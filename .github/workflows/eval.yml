@@ -19,8 +19,9 @@ name: Eval
 #    rejects or BLOCKED for one it accepts; test-unit: a listed test the
 #    runner never executes or a printed command that runs something else)
 # Separate from ci.yml: heavier, network-dependent, weekly + on demand. A push
-# does not start it. A manual dispatch from main is the required pre-tag
-# release dry run.
+# does not start it. A manual dispatch on the release commit is the pre-tag
+# dry run: when its release job passes, the Publish workflow does not repeat
+# the trust gate for that commit.
 
 on:
   workflow_dispatch:

@@ -180,8 +180,9 @@ checks still run and upload their reports.
 The [repository manifest](eval/lib/repos.js) records the full commits.
 The [Publish workflow](https://github.com/mleoca/ucn/actions/workflows/publish.yml)
 gates releases, and the [Eval workflow](https://github.com/mleoca/ucn/actions/workflows/eval.yml)
-runs the checks on schedule and on demand. Their run pages provide CI results
-and evaluation artifacts. Reproduce the checks locally with the oracle
+runs the checks on schedule and on demand. A release whose exact commit already
+passed the Eval workflow's release job is not gated a second time. Their run
+pages provide CI results and evaluation artifacts. Reproduce the checks locally with the oracle
 dependencies and the matrices' test runners installed:
 
 ```bash

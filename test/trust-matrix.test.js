@@ -30,6 +30,9 @@ const QUALIFIED_COMMANDS = [...MATRIX_COMMANDS, 'node eval/run-outcome-eval.js -
 const MATRIX_RUNNER = /eval\/run-(?:deletion|check|test-unit)-matrix\.js/;
 const QUALIFIED_RUNNER = /eval\/run-(?:(?:deletion|check|test-unit)-matrix|outcome-eval)\.js/;
 const TOOLCHAIN_ACTION = './.github/actions/matrix-toolchains';
+// The one condition a step of the publish test job may carry: no passed
+// release dry run of the tagged commit was found.
+const REHEARSAL_REUSE_OFF = "steps.rehearsal.outputs.reuse != 'true'";
 // The test-unit matrix alone starts a test runner about two thousand times.
 const MATRIX_MINUTES = 120;
 const EVAL_TRIGGERS = [['schedule', false], ['workflow_dispatch', false], ['workflow_dispatch', true]];
@@ -160,7 +163,7 @@ function stepActive(step, context) {
     if (step.condition === null) return true;
     return Boolean(vm.runInNewContext(step.condition, {
         github: { event_name: context.event }, inputs: { full: context.full }, matrix: context.row,
-        steps: { dependencies: { outcome: 'success' } },
+        steps: { dependencies: { outcome: 'success' }, rehearsal: { outputs: { reuse: context.reuse ?? 'false' } } },
         cancelled: () => false, failure: () => false, success: () => true, always: () => true,
     }));
 }
@@ -531,21 +534,60 @@ describe('command trust matrix: fail-closed proof coverage', () => {
             if (name === 'test') assertEnrolled(`publish.yml ${name}`, commands);
             else assertEnrolledTogether(`publish.yml ${name}`, commands);
         }
-        // Publishing waits for the job that runs the release gate, and that
-        // step can neither be skipped nor fail without failing the job.
-        const gateSteps = publishJobs.get('test').steps.filter(step => step.commands.includes('npm run trust:gate'));
+        // Publishing waits for the job that runs the release gate. That step
+        // fails the job when it fails, and is left out on one condition only:
+        // the Eval workflow's release job passed on the tagged commit.
+        const publishTest = publishJobs.get('test');
+        const gateSteps = publishTest.steps.filter(step => step.commands.includes('npm run trust:gate'));
         assert.strictEqual(gateSteps.length, 1, 'the publish test job runs the release gate');
-        assert.strictEqual(gateSteps[0].condition, null);
+        assert.strictEqual(gateSteps[0].condition, REHEARSAL_REUSE_OFF);
         assert.strictEqual(gateSteps[0].continueOnError, null);
         assert.strictEqual(publishJobs.get('publish-npm').needs, 'test');
+        assert.strictEqual(stepActive(gateSteps[0], { reuse: 'true' }), false);
+        assert.strictEqual(stepActive(gateSteps[0], { reuse: 'false' }), true);
+        assert.strictEqual(stepActive(gateSteps[0], { reuse: '' }), true, 'a lookup that gave no answer runs the gate');
 
-        // The pre-tag dry run rehearses what the publish job enforces.
+        // The lookup is one unconditional step before the gate, and the job
+        // may read the runs it asks about.
+        const lookupAt = publishTest.steps.findIndex(step => step.id === 'rehearsal');
+        assert.ok(lookupAt >= 0 && lookupAt < publishTest.steps.indexOf(gateSteps[0]),
+            'the dry-run lookup precedes the release gate');
+        assert.deepStrictEqual(publishTest.steps[lookupAt].commands, ['node scripts/release-rehearsal.js']);
+        assert.strictEqual(publishTest.steps[lookupAt].condition, null);
+        assert.strictEqual(publishTest.steps[lookupAt].continueOnError, null);
+        assert.strictEqual(publishTest.steps.filter(step => step.id === 'rehearsal').length, 1);
+        assert.match(publish, /\n  test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read/);
+
+        // No other condition exists in the job: the toolchains the gate
+        // judges by are installed whenever it runs, and the dependency
+        // install, lint and the test suite run on every release.
+        for (const step of publishTest.steps) {
+            assert.ok(step.condition === null || step.condition === REHEARSAL_REUSE_OFF,
+                `the publish test job has a step under another condition: ${step.condition}`);
+            assert.strictEqual(step.continueOnError, null);
+        }
+        assert.strictEqual(publishTest.steps.find(step => step.uses === TOOLCHAIN_ACTION).condition, REHEARSAL_REUSE_OFF);
+        for (const command of ['npm ci', 'npm run lint', 'npm test']) {
+            const own = publishTest.steps.filter(step => step.commands.length === 1 && step.commands[0] === command);
+            assert.strictEqual(own.length, 1, `the publish test job runs \`${command}\` as one step`);
+            assert.strictEqual(own[0].condition, null, `\`${command}\` runs on every release`);
+        }
+
+        // The pre-tag dry run rehearses what the publish job enforces, in
+        // the job and the workflow file the lookup reads.
         const qualifiedIn = steps => QUALIFIED_COMMANDS.filter(command =>
             steps.flatMap(step => leafCommands(step.commands, pkg.scripts)).includes(command));
         const dryRun = contexts.find(context => context.row.kind === 'release');
+        const { RELEASE_JOB, EVAL_WORKFLOW } = require('../scripts/release-rehearsal');
+        assert.ok(fs.existsSync(path.join(ROOT, EVAL_WORKFLOW)));
+        assert.strictEqual(EVAL_WORKFLOW, '.github/workflows/eval.yml');
+        assert.match(workflow, /\n    name: Eval \(\$\{\{ matrix\.id \}\}\)\n/);
+        assert.strictEqual(RELEASE_JOB, `Eval (${dryRun.row.id})`);
         assert.deepStrictEqual(qualifiedIn(evalJob.steps.filter(step => stepActive(step, dryRun))),
             qualifiedIn(publishJobs.get('test').steps),
             'the pre-tag dry run and the publish job hold the same qualified gates');
+        assert.ok(evalJob.steps.some(step => stepActive(step, dryRun) && step.commands.includes('npm run trust:gate')),
+            'the job the lookup reads runs the release gate');
     });
 
     it('keeps one machine-readable release board across gates and documentation', () => {
