@@ -185,6 +185,21 @@ jobs:
           tar -xzf /tmp/mcp-publisher.tar.gz mcp-publisher
           sudo mv mcp-publisher /usr/local/bin/
 
+      # npm accepts a publish before it serves the version, and the registry
+      # refuses a server whose npm package version it cannot read yet.
+      - name: Wait until npm serves this version
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          for attempt in $(seq 1 80); do
+            if [ "$(npm view "ucn@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+              echo "npm serves ucn@$VERSION (check $attempt)"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "npm does not serve ucn@$VERSION after 20 minutes" >&2
+          exit 1
+
       - name: Authenticate with MCP Registry via OIDC
         run: mcp-publisher login github-oidc
 
