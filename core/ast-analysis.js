@@ -283,6 +283,53 @@ function computedReceiver(callee) {
     return node?.type === 'identifier' ? node.text : null;
 }
 
+/** The receiver as written at this exact call, before aliases and field hops are resolved. */
+function writtenCallReceiver(root, span, name) {
+    if (!root || !span) return null;
+    let origin;
+    if (Number.isInteger(span.start) && Number.isInteger(span.end)) {
+        if (span.start < 0 || span.end <= span.start || span.end > root.endIndex) return null;
+        origin = root.descendantForIndex(span.start, span.end - 1);
+        if (!origin || origin.startIndex !== span.start || origin.endIndex !== span.end) return null;
+    } else if (Number.isInteger(span.column) && Number.isInteger(span.line) && span.line > 0 && span.column >= 0) {
+        origin = root.descendantForPosition({ row: span.line - 1, column: span.column });
+        if (origin?.startPosition.row !== span.line - 1 || origin.startPosition.column !== span.column) return null;
+    } else return null;
+    // Adapters record either the invocation span or the specific callee
+    // token. A different method on the same line cannot supply the receiver.
+    let call = origin;
+    while (call && !CALL_NODE_TYPES.has(call.type) && call.type !== 'method_invocation') call = call.parent;
+    if (!call) return null;
+    let member = call.childForFieldName('function');
+    if (member?.type === 'generic_function') member = member.childForFieldName('function');
+    let property;
+    let receiver;
+    if (call.type === 'method_invocation') {
+        property = call.childForFieldName('name');
+        receiver = call.childForFieldName('object');
+    } else if (member?.type === 'subscript_expression') {
+        property = member.childForFieldName('index');
+        receiver = member.childForFieldName('object');
+    } else if (member?.type === 'conditional_access_expression') {
+        property = member.namedChildren.find(child => child.type === 'member_binding_expression')?.childForFieldName('name');
+        receiver = member.childForFieldName('condition');
+    } else if (member) {
+        property = member.childForFieldName('property') || member.childForFieldName('field') ||
+            member.childForFieldName('attribute') || member.childForFieldName('name');
+        receiver = member.childForFieldName('object') || member.childForFieldName('operand') ||
+            member.childForFieldName('value') || member.childForFieldName('argument') || member.childForFieldName('expression');
+    }
+    if (property?.type === 'template_method' || property?.type === 'generic_name') {
+        property = property.childForFieldName('name') || property.namedChild(0);
+    }
+    if (!property || !receiver) return null;
+    const anchored = [property, member, call].some(node => node && node.startIndex === origin.startIndex &&
+        node.endIndex === origin.endIndex);
+    if (!anchored) return null;
+    const key = property.type === 'string' ? require('../languages/static-js').jsString(property) : property.text;
+    return key === name ? receiver.text : null;
+}
+
 /**
  * Extract recognized reflection operations and classify their member target:
  * a stable literal (`name`), literal fragments around a runtime part
@@ -441,6 +488,7 @@ module.exports = {
     COMMENT_NODES,
     declarationSnapshots,
     computeAstComplexity,
+    writtenCallReceiver,
     computedDispatchSites,
     projectComputedDispatch,
     projectReflectionSites,

@@ -13,7 +13,7 @@ const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
 const { paramFact } = require('./registry');
 const { parse } = require('./parser');
-const { detectLanguage, langTraits } = require('../languages');
+const { detectLanguage, langTraits, getParser } = require('../languages');
 const { NON_CALLABLE_TYPES, addTestExclusions,
     codeUnitCompare, formatSymbolHandle, isValueDefinition } = require('./shared');
 const { isTestFile } = require('./discovery');
@@ -24,7 +24,7 @@ const computeReachability = index => entrypoints().computeReachability(index);
 const symbolKey = (file, line) => entrypoints().symbolKey(file, line);
 const { getLanguageAdapter } = require('../languages');
 const { parseOpenCallShape } = require('../languages/rust-value-flow');
-const { projectComputedDispatch, declarationSnapshots } = require('./ast-analysis');
+const { projectComputedDispatch, declarationSnapshots, writtenCallReceiver } = require('./ast-analysis');
 const { callableContract, classifyChange, baseCounterpart, parseRevision, moduleChange, declaresPlainReturn, declaresNever } = require('./change-kinds');
 const { findAccessorReferences } = require('./accessors');
 
@@ -1132,6 +1132,37 @@ function unverifiedDetail(entry) {
     };
 }
 
+// The heading counts spellings, never objects. Read each site's exact AST
+// span: lookup may already have replaced a local alias by its field path.
+function groupUnverifiedReceivers(index, name, sites) {
+    const counts = new Map();
+    let previousFile, root;
+    for (const site of sites) {
+        const span = site.provenance?.facts?.site;
+        if (!span || (span.start == null && span.column == null)) continue;
+        if (previousFile !== site.file) {
+            previousFile = site.file;
+            root = null;
+            const file = path.resolve(index.root, site.file);
+            const language = index.files.get(file)?.language;
+            if (!language) continue;
+            try {
+                const source = index._readFile(file);
+                const embedded = langTraits(language)?.embeddedSyntax;
+                root = embedded ? require('./source-memo').parsedSource(embedded.language,
+                    embedded.source(source, getParser(language)))?.rootNode :
+                    index._getParsedTree(file, source, language)?.rootNode;
+            } catch { continue; }
+        }
+        const expression = writtenCallReceiver(root, span, name);
+        if (!expression) continue;
+        site.receiverExpression = expression;
+        counts.set(expression, (counts.get(expression) || 0) + 1);
+    }
+    return [...counts].map(([expression, count]) => ({ expression, count }))
+        .sort((a, b) => b.count - a.count || codeUnitCompare(a.expression, b.expression));
+}
+
 function impact(index, name, options = {}) {
     index._beginOp();
     try {
@@ -1399,6 +1430,8 @@ function impact(index, name, options = {}) {
         });
     }
 
+    const unverifiedReceivers = groupUnverifiedReceivers(index, name, unverifiedSites);
+
     // Accessors are consumed through reads/writes. They are intentionally a
     // separate dependency band rather than fake caller edges: the caller
     // oracle and conservation account remain call-shaped, while impact no
@@ -1526,6 +1559,7 @@ function impact(index, name, options = {}) {
         ...(scriptHints.length > 0 && { runtimeHints: scriptHints }),
         shownCallSites: filteredSites.length,
         unverifiedSites,
+        ...(unverifiedReceivers.length && { unverifiedReceivers }),
         ...(propertyAccesses && {
             propertyAccesses,
             totalDependencySites: totalBeforeLimit + propertyAccesses.confirmedCount,

@@ -18,6 +18,42 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #521: unverified impact sites by written receiver', () => {
+    it('preserves same-line sites, field aliases, bracket calls, filters and the caller account', () => {
+        const dir = tmp({
+            'model.js': 'export class A { reset() {} }\nexport class B { reset() {} }',
+            'first.js': [
+                'export function visit(x, state) {',
+                '  const local = state.widget;',
+                "  x.reset(); local['reset'](); state.widget?.reset();",
+                '  state.widget.reset();',
+                '}',
+            ].join('\n'),
+            'second.js': 'export function elsewhere(x) { x.reset(); }',
+        });
+        try {
+            const index = idx(dir);
+            const args = { name: 'model.js:1:reset', all: true };
+            const answer = execute(index, 'impact', args).result;
+            assert.deepStrictEqual(answer.unverifiedReceivers, [
+                { expression: 'state.widget', count: 2 }, { expression: 'x', count: 2 }, { expression: 'local', count: 1 },
+            ]);
+            assert.deepStrictEqual(answer.unverifiedSites.map(site => [site.file, site.line, site.receiverExpression]), [
+                ['first.js', 3, 'x'], ['first.js', 3, 'local'], ['first.js', 3, 'state.widget'],
+                ['first.js', 4, 'state.widget'], ['second.js', 1, 'x'],
+            ]);
+            assert.ok(answer.unverifiedSites.every(site => site.tier === 'unverified'));
+            assert.equal(answer.totalCallSites, 0);
+            assert.equal(answer.account.conserved, true);
+            const text = output.formatImpact(answer, { top: 1 });
+            assert.match(text, /by receiver spelling .*"state\.widget" \(2\), \+2 more/);
+            assert.match(output.formatImpact(answer, { all: true }), /"local" \(1\)/);
+            const scoped = execute(index, 'impact', { ...args, exclude: ['second.js'] }).result;
+            assert.equal(scoped.unverifiedReceivers.find(group => group.expression === 'x').count, 1);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #501: JSX intrinsic names conserve non-call occurrences', () => {
     for (const extension of ['js', 'ts', 'tsx', 'html']) it(`literal bracket callers and callees agree in ${extension}`, () => {
         const source = 'class Container { _target() { return 7; } }\nconst item=new Container();\nfunction exercise(){return item["_target"]();}\n';

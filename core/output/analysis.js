@@ -1049,6 +1049,16 @@ function formatImpact(impact, options = {}) {
         const reasons = reasonSummaryLine(impactUnverified, options.evidenceBands);
         if (reasons) lines.push(reasons);
         const cap = unverifiedCap;
+        if (impact.unverifiedReceivers?.length) {
+            const groups = impact.unverifiedReceivers;
+            const shown = groups.slice(0, options.all ? Infinity : Math.min(6, cap));
+            const labels = shown.map(({ expression, count }) => {
+                const label = !options.all && expression.length > 60 ? expression.slice(0, 59) + '…' : expression;
+                return `${JSON.stringify(label)} (${count})`;
+            });
+            if (shown.length < groups.length) labels.push(`+${groups.length - shown.length} more (${allHint})`);
+            lines.push(`  by receiver spelling (binding unverified): ${labels.join(', ')}`);
+        }
         for (const site of impactUnverified.slice(0, cap)) {
             const caller = site.callerName ? ` [${site.callerName}]` : '';
             const reason = site.reason ? ` (${unverifiedReasonLabel(site)})` : '';

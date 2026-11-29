@@ -910,3 +910,36 @@ describe('fix #444: a producer field is not its outer receiver', () => {
         });
     }
 });
+
+describe('fix #521: written receivers keep the grammar of each call site', () => {
+    const cases = [
+        ['javascript', 'function f(x) { x.field?.reset(); }', 'x.field'],
+        ['typescript', 'function f(x: T) { (x as U).reset(); }', '(x as U)'],
+        ['tsx', 'const f = (x: T) => x.field.reset();', 'x.field'],
+        ['python', 'def f(x): x.field.reset()', 'x.field'],
+        ['go', 'package p\nfunc f(x X){ x.field.reset() }', 'x.field'],
+        ['rust', 'fn f(x: X){ x.field.reset::<i32>(); }', 'x.field'],
+        ['java', 'class C { void f(X x) { x.field.reset(); } }', 'x.field'],
+        ['c', 'void f(struct X *x){ x->field.reset(); }', 'x->field'],
+        ['cpp', 'void f(X *x){ x->field.reset<int>(); }', 'x->field'],
+        ['csharp', 'class C { void F(X x) { x.field?.reset(); } }', 'x.field'],
+    ];
+    for (const [language, source, receiver] of cases) it(language, () => {
+        const root = require('../languages').getParser(language).parse(source).rootNode;
+        const start = source.indexOf('reset');
+        const read = require('../core/ast-analysis').writtenCallReceiver;
+        assert.strictEqual(read(root, { start, end: start + 'reset'.length }, 'reset'), receiver);
+        assert.strictEqual(read(root, { start, end: start + 'reset'.length }, 'unrelated'), null);
+    });
+
+    it('reads the indexed virtual script offsets in HTML', () => {
+        const dir = tmp({ 'page.html': [
+            '<section>introductory text</section>', '<script>',
+            'class A { reset() {} }', 'class B { reset() {} }', 'function visit(x) { x.field.reset(); }', '</script>',
+        ].join('\n') });
+        try {
+            const answer = idx(dir).impact('reset', { file: 'page.html', line: 3 });
+            assert.deepStrictEqual(answer.unverifiedReceivers, [{ expression: 'x.field', count: 1 }]);
+        } finally { rm(dir); }
+    });
+});

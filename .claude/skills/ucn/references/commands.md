@@ -110,6 +110,8 @@ Public JSON source paths (`file`, caller files, dependency roots and edges) are 
 
 Default test exclusions follow language conventions. Python `spec.py` and `*_spec.py` are production paths; `test_*.py`, `*_test.py`, and test directories are test paths. Structural search reports hidden test-file counts, including on empty results. `--include-tests` disables these defaults; explicit `--exclude` patterns still apply (`--exclude=spec` means the requested path exclusion).
 
+Caller traces count affected caller nodes. A node may represent a named function, a module-level call or an anonymous scope. For an `impact` query with unresolved method calls, the receiver-spelling summary groups those sites by the expression written at the call. JSON includes `receiverExpression` on matched sites and the counts in `unverifiedReceivers`. Identical spellings can refer to different objects.
+
 ## Command notes
 
 ### find

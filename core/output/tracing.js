@@ -331,7 +331,7 @@ function formatBlast(blast, options = {}) {
         lines.push('');
         const { totalAffected, totalFiles, unverifiedEdges, possiblyAffected } = blast.summary;
         if (totalAffected > 0) {
-            let s = `Summary: 1 function changed → ${totalAffected} function${totalAffected !== 1 ? 's' : ''} affected across ${totalFiles} file${totalFiles !== 1 ? 's' : ''}`;
+            let s = `Summary: ${totalAffected} affected caller node${totalAffected !== 1 ? 's' : ''} across ${totalFiles} file${totalFiles !== 1 ? 's' : ''}`;
             if (unverifiedEdges > 0) {
                 s += blast.expandUnverified
                     ? ` · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`

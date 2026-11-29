@@ -405,6 +405,7 @@ describe('blast: transitive blast radius', () => {
             summary: { totalAffected: 1, totalFiles: 1, maxDepthReached: 1 }
         });
         assert.ok(text.includes('3x'), 'should show 3x for 3 call sites');
+        assert.match(text, /1 affected caller node across 1 file/);
     });
 
     it('formatBlast shows (see above) for cycles', () => {
