@@ -1073,6 +1073,8 @@ function affectedTests(index, name, options = {}) {
             if (namesForCoverage.has(f)) linkedSet.add(f);
         }
         const notStaticallyLinked = [...namesForCoverage].filter(n => !linkedSet.has(n));
+        const candidates = options.integrationCandidates ? require('./integration-candidates').integrationCandidates(
+            index, model, [path.resolve(index.root, blastResult.file)], maxDepth, excludeArr) : [];
 
         return {
             root: blastResult.root, file: blastResult.file, line: blastResult.line,
@@ -1085,6 +1087,7 @@ function affectedTests(index, name, options = {}) {
             affectedFunctions: [...namesForCoverage],
             possiblyAffected: possiblyProduction,
             testFiles: results,
+            ...(candidates.length && { integrationCandidates: candidates }),
             possiblyAffectedTests: possibleResults,
             // The commands that run the confirmed files, where a runner is
             // proven and its command is known.

@@ -28,7 +28,7 @@ const { describeError } = require('./errors');
 // tool description and the usage guide.
 const NO_STATIC_TEST_LINK_NOTE =
     'No static test link found; this is not runtime coverage evidence ' +
-    '(tests that reach the target by subprocess, reflection or generated code are not seen).';
+    '(a subprocess, reflection or generated code may still reach the target).';
 
 function requireName(name) {
     if (!name || (typeof name === 'string' && !name.trim())) {
@@ -1575,6 +1575,7 @@ const HANDLERS = {
         }
         const result = index.tests(p.name, {
             callsOnly: p.callsOnly || false,
+            integrationCandidates: true,
             className: p.className,
             // A line pin names one definition, including the file/line
             // parameters passed by a composed command such as show.
@@ -1635,6 +1636,7 @@ const HANDLERS = {
         const result = index.affectedTests(p.name, {
             ...buildCallerOptions(p),
             depth: depthVal ?? 3,
+            integrationCandidates: !p.callsOnly,
         });
         if (!result) return { ok: false, error: symbolNotFound(index, p.name, 'Function') };
         const note = treeNote(result);

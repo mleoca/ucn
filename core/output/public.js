@@ -241,9 +241,24 @@ function formatImpact(result, params = {}, hints = presentationHints()) {
 }
 
 function formatTests(result, params = {}, hints = presentationHints()) {
-    return modeOf('tests', result) === 'affected'
+    const text = modeOf('tests', result) === 'affected'
         ? legacy.formatAffectedTests(result, { all: params.all, allHint: hints.all })
         : legacy.formatTests(result, params.name);
+    const candidates = result?.integrationCandidates;
+    if (!candidates?.length) return text;
+    const lines = ['INTEGRATION CANDIDATES (subprocess launches; runtime coverage unknown)'];
+    for (const row of candidates) {
+        const context = row.scope === 'test' ? `test "${row.test}" at L${row.testLine}`
+            : row.scope === 'test-file' ? 'test file, individual scenario unknown'
+            : 'script under a test path, invocation requirements unknown';
+        const status = [context, row.runner, row.skipped && 'skipped test', row.conditionalTest && 'conditional test',
+            row.conditionalCommand && 'one command alternative'].filter(Boolean).join(', ');
+        lines.push(`  ${row.file}:${row.line}  ${row.launcher} → ${row.entry} (${status})`);
+        const cwd = row.cwdLine ? `, working directory L${row.cwdLine}` : '';
+        const imports = row.importPath.length > 1 ? `; import path: ${row.importPath.join(' → ')}` : '';
+        lines.push(`    entry path L${row.pathLine}${cwd}${imports}`);
+    }
+    return text + '\n\n' + lines.join('\n');
 }
 
 function formatDeps(result, params = {}, hints = presentationHints()) {
@@ -478,6 +493,12 @@ function formatPublicJson(command, result, params = {}, execution = {}) {
     }
     if (command === 'usages' && result?.analysisGaps) {
         commandMeta.analysisGaps = result.analysisGaps;
+    }
+    // The established direct result is an array of linked and unverified
+    // matches. Keep subprocess evidence separate in the public envelope.
+    const directTests = command === 'show' ? result?.tests : command === 'tests' && result;
+    if (Array.isArray(directTests) && directTests.integrationCandidates) {
+        commandMeta.integrationCandidates = directTests.integrationCandidates;
     }
     // The reasons of the unverified callers with how often each was a real
     // edge on the release board: labels beside the data, never part of it.

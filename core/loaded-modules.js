@@ -929,6 +929,14 @@ function jsMembersWritten(scope, name) {
     return false;
 }
 
+// A default import or a global may hold a mutable Node module object.
+// Share the file-wide member-write scan across builtin calls in this read.
+function jsObjectMembersWritten(identifier, ctx) {
+    const key = 'node-member-writes\0' + identifier.text;
+    if (!ctx.sites.has(key)) ctx.sites.set(key, jsMembersWritten(ctx.tree.rootNode, identifier.text));
+    return ctx.sites.get(key);
+}
+
 /** Does a function stand between the node and the scope? */
 function jsCrossesFunction(node, scope) {
     for (let parent = node.parent; parent && !sameNode(parent, scope); parent = parent.parent) {
@@ -946,14 +954,35 @@ function jsCrossesFunction(node, scope) {
  * or its members are written.
  */
 function jsBoundValue(identifier, ctx) {
-    if (identifier?.type !== 'identifier') return null;
+    return jsBoundDeclarator(identifier, ctx, false)?.value || null;
+}
+
+// A simple object binding, e.g. const { spawn: run } = require(module),
+// has the same scope and write restrictions as a plain bound value.
+function jsBoundDeclarator(identifier, ctx, destructured) {
+    if (identifier?.type !== 'identifier' && identifier?.type !== 'shorthand_property_identifier') return null;
     const name = identifier.text;
     if (jsWrittenNames(ctx.tree).has(name)) return null;
     for (let scope = jsEnclosingScope(identifier); scope; scope = jsEnclosingScope(scope)) {
         const sites = jsScopeSites(scope, name, ctx);
         if (sites.length === 0) continue;
-        if (sites.length !== 1 || sites[0].kind !== 'declarator') return null;
-        const declarator = sites[0].node.parent;
+        if (sites.length !== 1) return null;
+        const site = sites[0];
+        let declarator = site.node.parent;
+        let member;
+        if (destructured) {
+            if (site.kind !== 'other') return null;
+            let pattern = site.node.parent;
+            if (pattern?.type === 'pair_pattern' && sameNode(site.node, pattern.childForFieldName('value')) &&
+                pattern.childForFieldName('key')?.type === 'property_identifier') {
+                member = pattern.childForFieldName('key').text;
+                pattern = pattern.parent;
+            } else if (site.node.type === 'shorthand_property_identifier_pattern') {
+                member = site.node.text;
+            } else return null;
+            if (pattern?.type !== 'object_pattern' || pattern.parent?.type !== 'variable_declarator') return null;
+            declarator = pattern.parent;
+        } else if (site.kind !== 'declarator') return null;
         const value = declarator.childForFieldName('value');
         if (!value) return null;
         let statement = declarator.parent;
@@ -963,9 +992,16 @@ function jsBoundValue(identifier, ctx) {
         if (!sameNode(statement.parent, body)) return null;
         if (!jsCrossesFunction(identifier, scope) && declarator.endIndex > identifier.startIndex) return null;
         if (jsMembersWritten(scope, name)) return null;
-        return value;
+        return { value, member };
     }
     return null;
+}
+
+function jsRequiredMember(identifier, ctx) {
+    const binding = jsBoundDeclarator(identifier, ctx, true);
+    if (!binding) return null;
+    const module = jsRequiredSpecifier(binding.value, ctx);
+    return module ? { module, name: binding.member } : null;
 }
 
 /** Is the name bound nowhere in the file (a global such as `require` or `__dirname`)? */
@@ -1227,4 +1263,9 @@ function jsPatternTail(body, rest) {
     return `${body}(?:${extensions}|/index${extensions})`;
 }
 
-module.exports = { loadedModuleOfReceiver, pythonLoadedModule, javascriptLoadedModule };
+module.exports = {
+    loadedModuleOfReceiver, pythonLoadedModule, javascriptLoadedModule,
+    jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
+    jsRequiredSpecifier, jsRequiredMember, jsPathOf, jsUnwrap, isExact,
+    jsIsParameter, jsWrittenNames,
+};

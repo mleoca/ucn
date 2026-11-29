@@ -1953,6 +1953,11 @@ function tests(index, nameOrFile, options = {}) {
     }
     results.sort((a, b) => codeUnitCompare(a.file || '', b.file || ''));
 
+    if (options.integrationCandidates && !options.callsOnly) {
+        const files = isFilePath ? [index.resolveFilePathForQuery(nameOrFile)] : targetDefs.map(def => def.file);
+        const candidates = require('./integration-candidates').integrationCandidates(index, model, files, 1, options.exclude);
+        if (candidates.length) Object.defineProperty(results, 'integrationCandidates', { value: candidates });
+    }
     return results;
     } finally { index._endOp(); }
 }
