@@ -210,6 +210,8 @@ Summary/stats `buildTime` is the duration of the last index build (discovery, pa
 
 ### deps
 
+`LOADED AS A RESOURCE` lists Node filesystem reads of indexed files whose path can be resolved from source. Each row gives the reader, its location, the resource path and the line that constructs the path. The importer count covers module imports. Use `--direction=importers` on the resource or `--direction=imports` on the reader. JSON exposes the reads in `data.resourceReads`.
+
 In JS/TS and Python, where an import runs the imported module, cycles distinguish eager edges from deferred ones. `eager` means every edge executes at module scope. `deferred` means at least one edge does not: a function-local import (Python `def`/`lambda` bodies; JS/TS `require()`/`import()` inside any function, including `() => require()` thunks), a Python `if TYPE_CHECKING:` import, or a TypeScript type-only import. Each deferred edge names its reason. A deferred chain is not an unconditional import-time cycle; function-local chains stay visible because invoking that function during initialization can still matter. Cycles are enumerated completely and independently of build history (capped at 500 with a disclosed truncation; groups above 2000 files skip enumeration); `CYCLE GROUPS` and the files-in-cycles count remain complete even when the enumerated cycle counts are lower bounds. `CYCLE GROUPS` lists each strongly connected file set, the unit a refactor has to break. A cycle of Go, Rust, Java, C#, C or C++ files, whose imports and includes run no module code, is `static` (`STATIC CYCLES`, JSON `classification: "static"`), neither eager nor deferred.
 
 ### endpoints

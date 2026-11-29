@@ -3646,3 +3646,39 @@ describe('fix #282: router mount-prefix composition (endpoints)', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('deps resource reads', () => {
+    it('finds a file URL at a Node reader in either direction and keeps module import counts independent', () => {
+        const dir = tmp({
+            'ui/page.html': '<button>Open</button>',
+            'mock.mjs': [
+                "import fs from 'node:fs';",
+                'fs.readFileSync = () => "";',
+                "export const contents = fs.readFileSync(new URL('./ui/page.html', import.meta.url));",
+            ].join('\n'),
+            'app.mjs': [
+                "import {readFile as read} from 'node:fs/promises';",
+                "const view = new URL('./ui/page.html', import.meta.url);",
+                'export const load = () => read(view);',
+                'export const shadow = read => read(view);',
+                "export const cwdRelative = () => read('ui/page.html');",
+                "export const unrelated = loader => loader.readFile(view);",
+                "export const dynamic = name => read(new URL(name, import.meta.url));",
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const { execute } = require('../core/execute');
+            const deps = (file, direction) => execute(index, 'deps', { file, direction }).result;
+            const expected = [{ file: 'app.mjs', line: 3, column: 26, reader: 'readFile', resource: 'ui/page.html', pathLine: 2 }];
+            assert.deepStrictEqual(deps('ui/page.html', 'importers').resourceReads, expected);
+            assert.deepStrictEqual(deps('app.mjs', 'imports').resourceReads, expected);
+            const both = deps('ui/page.html', 'both');
+            assert.deepStrictEqual(both.graph.importers.edges, []);
+            const text = require('../core/output').formatPublicText('deps', both);
+            assert.match(text, /LOADED AS A RESOURCE[\s\S]*app\.mjs:3.*ui\/page\.html.*app\.mjs:2/);
+            assert.strictEqual(deps('app.mjs', 'importers').resourceReads, undefined);
+            assert.strictEqual(deps('ui/page.html', 'imports').resourceReads, undefined);
+        } finally { rm(dir); }
+    });
+});

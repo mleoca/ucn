@@ -743,6 +743,9 @@ const HANDLERS = {
             if (!response.ok) return response;
             result.importers = response.result;
         }
+        const { resourceReads } = require('./resource-reads');
+        const reads = resourceReads(index, result.graph.root, result.graph.direction);
+        if (reads.length) result.resourceReads = reads;
         addMode(result, 'graph');
         return { ok: true, result };
     },

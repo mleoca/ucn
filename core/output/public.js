@@ -274,6 +274,11 @@ function formatDeps(result, params = {}, hints = presentationHints()) {
             : 'Use --depth=N for a deeper graph.',
         allHint: hints.all,
     })];
+    if (result.resourceReads?.length) {
+        const rows = result.resourceReads.map(site =>
+            `  ${site.file}:${site.line}  ${site.reader} → ${site.resource} (path at ${site.file}:${site.pathLine})`);
+        parts.push(block('LOADED AS A RESOURCE', rows.join('\n')));
+    }
     if (result.imports) parts.push(block('IMPORT DECLARATIONS', legacy.formatImports(result.imports, result.file)));
     if (result.importers) parts.push(block('IMPORTERS', legacy.formatExporters(result.importers, result.file)));
     return parts.join('\n\n');
