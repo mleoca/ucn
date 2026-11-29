@@ -12,7 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { addTestExclusions, pickBestDefinition, parseSymbolHandle, looksLikeHandle } = require('./shared');
+const { addTestExclusions, pickBestDefinition, parseSymbolHandle, formatSymbolHandle, looksLikeHandle } = require('./shared');
 const { cleanHtmlScriptTags, detectLanguage } = require('./parser');
 const { renderExpandItem } = require('./expand-cache');
 const { CANONICAL_COMMANDS, FLAG_APPLICABILITY, commandMode, paramDefault, paramTableError, toCliName } = require('./registry');
@@ -379,7 +379,7 @@ function checkFilePatternMatch(index, filePattern) {
  * `file`/`line` are given, some definition of the symbol must actually match
  * them. Without this, resolution silently falls back to the full definition
  * set and the command answers about a DIFFERENT definition than the one the
- * user pinned. Returns an error string, or null when the pin is satisfiable
+ * user pinned. Returns a refusal with replacement handles, or null when the pin is satisfiable
  * (or when the symbol has no definitions at all — the not-found path
  * downstream owns that case).
  */
@@ -392,11 +392,12 @@ function checkDefinitionPin(index, p) {
         const byClass = candidates.filter(d => d.className === p.className);
         if (byClass.length > 0) candidates = byClass;
     }
-    const describe = (list) => {
-        const shown = list.slice(0, 10)
-            .map(d => `  ${d.relativePath}:${d.startLine}${d.className ? ` (${d.className})` : ''}`)
-            .join('\n');
-        return list.length > 10 ? `${shown}\n  ... and ${list.length - 10} more` : shown;
+    const refusal = message => {
+        const shown = candidates.slice(0, 10);
+        const suggestedHandles = shown.map(formatSymbolHandle);
+        const locations = shown.map((d, i) => `  ${suggestedHandles[i]}${d.className ? ` (${d.className})` : ''}`);
+        if (candidates.length > shown.length) locations.push(`  ... and ${candidates.length - shown.length} more`);
+        return { ok: false, error: [message, ...locations].join('\n'), suggestedHandles };
     };
     if (p.file) {
         const resolvedFile = index.resolveFilePathForQuery(p.file);
@@ -404,7 +405,7 @@ function checkDefinitionPin(index, p) {
             ? candidates.filter(d => d.file === resolvedFile)
             : candidates.filter(d => d.relativePath && d.relativePath.includes(p.file));
         if (byFile.length === 0) {
-            return `Symbol "${p.name}" not found in files matching "${p.file}". Found ${candidates.length} definition(s) elsewhere:\n${describe(candidates)}\nUse file= with a path fragment from the list above to disambiguate.`;
+            return refusal(`Symbol "${p.name}" not found in files matching "${p.file}". Found ${candidates.length} definition(s) elsewhere:`);
         }
         candidates = byFile;
     }
@@ -413,7 +414,7 @@ function checkDefinitionPin(index, p) {
         const atLine = candidates.filter(d =>
             d.startLine === line || d.nameLine === line);
         if (atLine.length === 0) {
-            return `No definition of "${p.name}" at line ${line}${p.file ? ` in files matching "${p.file}"` : ''}. Definitions:\n${describe(candidates)}`;
+            return refusal(`No definition of "${p.name}" at line ${line}${p.file ? ` in files matching "${p.file}"` : ''}. Definitions:`);
         }
     }
     return null;
@@ -564,7 +565,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, query.name, query.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, query);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const resolved = index.resolveSymbol(query.name, {
             file: query.file,
             className: query.className,
@@ -678,7 +679,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, query.name, query.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, query);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
 
         // Use the same ranker as `show`; once selected, pin extraction to the
         // exact definition so a second handler cannot choose differently.
@@ -823,7 +824,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const result = index.context(p.name, {
             ...buildCallerOptions(p),
             maxCallers: num(p.top, undefined),
@@ -858,7 +859,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const result = index.impact(p.name, {
             file: p.file,
             className: p.className,
@@ -889,7 +890,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.blast(p.name, {
             ...buildCallerOptions(p),
@@ -913,7 +914,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.reverseTrace(p.name, {
             ...buildCallerOptions(p),
@@ -937,7 +938,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const result = index.smart(p.name, {
             ...buildCallerOptions(p),
             withTypes: p.withTypes || false,
@@ -967,7 +968,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.trace(p.name, {
             ...buildCallerOptions(p),
@@ -1022,7 +1023,7 @@ const HANDLERS = {
         const fileErr = checkFilePatternMatch(index, p.file);
         if (fileErr) return { ok: false, error: fileErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const result = index.related(p.name, {
@@ -1054,7 +1055,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const { brief } = require('./brief');
         // Thread the line pin (fix #249: a `lib.js:5:run` handle silently
         // resolved the OTHER same-name def — the pin's whole point).
@@ -1160,7 +1161,7 @@ const HANDLERS = {
         }
         if (p.line) {
             const pinErr = checkDefinitionPin(index, p);
-            if (pinErr) return { ok: false, error: pinErr };
+            if (pinErr) return pinErr;
         }
         // Symbol lookup is an inventory operation: a definition must not
         // disappear merely because it lives in a test file. Call-bearing
@@ -1545,7 +1546,7 @@ const HANDLERS = {
                 p.className = pinned[0].className;
             }
             const pinErr = checkDefinitionPin(index, p);
-            if (pinErr) return { ok: false, error: pinErr };
+            if (pinErr) return pinErr;
         }
         if (p.file) {
             const fileErr = checkFilePatternMatch(index, p.file);
@@ -1629,7 +1630,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.affectedTests(p.name, {
             ...buildCallerOptions(p),
@@ -2220,7 +2221,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         const result = index.verify(p.name, {
             file: p.file,
             className: p.className,
@@ -2254,7 +2255,7 @@ const HANDLERS = {
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         const pinErr = checkDefinitionPin(index, p);
-        if (pinErr) return { ok: false, error: pinErr };
+        if (pinErr) return pinErr;
         if (p.delete) {
             // The same eligibility rule the dead-code audit runs over every
             // name, asked about this one declaration (core/deletion.js).

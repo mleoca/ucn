@@ -102,6 +102,8 @@ Text and shell command errors exit 2. JSON command errors exit 1 with `meta.ok: 
 
 Symbol-listing commands emit handles such as `src/api.ts:42:handler`. Pass the full handle to symbol commands; `path:line` also works. Handles prevent same-named definitions from being silently combined. When a plain name selects more than one definition, `show`, `source`, `trace`, `impact`, `tests`, `check` and `plan` carry the same ambiguity warning; `show` lists the competing handles once above the sites.
 
+A stale line pin returns up to ten copyable replacement handles. CLI JSON lists the same candidates in `meta.suggestedHandles`.
+
 Definition handles and source spans start at the first decorator or annotation when present; literal usages point at the actual token line. Use a symbol's `nameLine` (when present, otherwise `startLine`) to compare declaration tokens with usages.
 
 Public JSON source paths (`file`, caller files, dependency roots and edges) are project-relative, with the absolute base in `meta.pathBase`. Project roots and external paths remain absolute. Indexed absolute handles are accepted as well as relative handles.

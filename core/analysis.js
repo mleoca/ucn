@@ -2173,7 +2173,7 @@ function diffImpact(index, options = {}) {
     try {
         gitRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: repoRoot, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
     } catch (e) {
-        throw new UcnError('Not a git repository. impact without a symbol requires git.', { cause: e });
+        throw new UcnError(`Not a git repository. ${options.command || 'impact'} without a symbol requires git.`, { cause: e });
     }
 
     // Build git diff command (use execFileSync to avoid shell expansion)

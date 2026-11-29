@@ -90,7 +90,7 @@ function resultExitCode(command, result) {
 }
 
 /** Emit the one CLI error contract, including failures before main dispatch. */
-function emitCliError(msg, command = activeCanonicalCommand, { internal = false } = {}) {
+function emitCliError(msg, command = activeCanonicalCommand, { internal = false, suggestedHandles } = {}) {
     const argv = process.argv.slice(2);
     const end = argv.indexOf('--');
     const wantsJson = parseProcessFlags(end === -1 ? argv : argv.slice(0, end)).json;
@@ -107,6 +107,7 @@ function emitCliError(msg, command = activeCanonicalCommand, { internal = false 
                 ok: false,
                 // An exception inside UCN, not a refusal (fix #394).
                 ...(internal && { internalError: true }),
+                ...(suggestedHandles && { suggestedHandles }),
                 ...(surfaceCommand && {
                     command: surfaceCommand,
                     ...(canonical && surfaceCommand !== canonical && {
@@ -137,7 +138,7 @@ function fail(msg, command = activeCanonicalCommand, options = {}) {
 /** Fail with an execute() error: refusals are rendered for the CLI, internal errors kept verbatim. */
 function failExecution(execution) {
     if (execution.internalError) fail(execution.error, activeCanonicalCommand, { internal: true });
-    fail(formatSurfaceMessage(execution.error, 'cli'));
+    fail(formatSurfaceMessage(execution.error, 'cli'), activeCanonicalCommand, { suggestedHandles: execution.suggestedHandles });
 }
 
 /** Report an exception caught outside execute(). */

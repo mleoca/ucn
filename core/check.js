@@ -765,7 +765,7 @@ function check(live, options = {}) {
             // Outside a repository there is no index to describe: the
             // ordinary "not a git repository" report is the truthful one.
             if (e.reason === 'not-a-repository') {
-                try { diffImpact(live, { base: options.base || 'HEAD', staged: true, file: options.file }); } catch (inner) {
+                try { diffImpact(live, { command: 'check', base: options.base || 'HEAD', staged: true, file: options.file }); } catch (inner) {
                     const message = inner && inner.message ? inner.message : 'diff failed';
                     return {
                         base: options.base || 'HEAD', staged: true, ok: false,
@@ -811,6 +811,7 @@ function checkTarget(index, options, repoRoot) {
     let dr;
     try {
         dr = diffImpact(index, {
+            command: 'check',
             base: options.base || 'HEAD',
             staged: !!options.staged,
             file: options.file,

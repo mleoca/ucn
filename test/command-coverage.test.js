@@ -1110,6 +1110,30 @@ describe('callee side-effect tags', () => {
 // ── check ──────────────────────────────────────────────────────────────────
 
 describe('check command', () => {
+    it('suggests complete handles for strict pins and keeps same-name choices in the requested file', () => {
+        const dir = tmp({
+            'a.js': 'class First { work() {} }\nclass Second { work() {} }',
+            'b.js': 'class Third { work() {} }',
+        });
+        try {
+            const index = idx(dir);
+            const expected = ['a.js:1:work', 'a.js:2:work'];
+            for (const command of ['show', 'source', 'impact', 'tests', 'check', 'plan', 'trace']) {
+                const params = { name: 'a.js:9:work' };
+                if (command === 'plan') params.renameTo = 'run';
+                const refused = execute(index, command, params);
+                assert.strictEqual(refused.ok, false, command);
+                assert.deepStrictEqual(refused.suggestedHandles, expected, command);
+                for (const handle of expected) {
+                    assert.ok(refused.error.includes(handle), command);
+                    assert.ok(execute(index, 'source', { name: handle }).ok, handle);
+                }
+            }
+            const envelope = JSON.parse(runCli(dir, 'impact', ['a.js:9:work', '--json']).split('\n')[0]);
+            assert.deepStrictEqual(envelope.meta.suggestedHandles, expected);
+        } finally { rm(dir); }
+    });
+
     it('reports not-a-repo status outside git — distinguishable from a clean tree', () => {
         const dir = tmp({
             'package.json': '{"name":"test"}',
@@ -1123,8 +1147,14 @@ describe('check command', () => {
             assert.ok(ok);
             assert.strictEqual(result.ok, false, 'gate-could-not-run carries ok:false');
             assert.strictEqual(result.status, 'not-a-repo');
-            assert.ok(result.error, 'carries the git error message');
+            assert.match(result.error, /check without a symbol requires git/i);
             assert.ok(!result.empty, 'must not claim empty when the diff never ran');
+            for (const staged of [false, true]) {
+                const impact = execute(index, 'impact', { staged });
+                assert.strictEqual(impact.ok, false);
+                assert.match(impact.error, /impact without a symbol requires git/i);
+                assert.match(execute(index, 'check', { staged }).result.error, /check without a symbol requires git/i);
+            }
         } finally { rm(dir); }
     });
 
