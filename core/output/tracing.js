@@ -8,7 +8,7 @@
  * conservation) lines close the arithmetic.
  */
 
-const { testCountText } = require('../test-units');
+const { testCountText, unitLabel } = require('../test-units');
 const { unverifiedReasonLabel } = require('./shared');
 const { codeUnitCompare } = require('../shared');
 const { formatAccountLines } = require('./analysis');
@@ -547,6 +547,32 @@ function linkList(names, options) {
     return `${names.slice(0, MAX_LINKS).join(', ')}, +${names.length - MAX_LINKS} more`;
 }
 
+function renderAffectedTestEvidence(lines, file, options) {
+    // A single source row can hold several tests, or a test's title can
+    // be on another line. Use the same units that JSON reports.
+    for (const unit of file.units || []) {
+        const kind = unit.inheritedFrom ? 'inherited-test' : unit.kind === 'test' ? 'test-case' : unit.kind;
+        const origin = unit.inheritedFrom ? ` (from ${unit.inheritedFrom})` : '';
+        const status = unit.skipped ? ' [skipped]' : unit.conditional ? ' [conditional]' : '';
+        lines.push(`    L${unit.line}: ${unitLabel(unit)}${origin}  [${kind}]${status}`);
+    }
+    if (!file.units?.length) {
+        // Languages without modeled units still supply source declarations.
+        for (const match of file.matches) {
+            if (match.matchType !== 'test-case' && match.matchType !== 'inherited-test') continue;
+            const origin = match.matchType === 'inherited-test' ? `  ${match.name} (from ${match.from})` : '';
+            lines.push(`    L${match.line}: ${match.content}${origin}  [${match.matchType}]`);
+        }
+    }
+    const evidence = file.matches.filter(match => match.matchType === 'call' || match.matchType === 'reference');
+    const shown = options.all ? evidence : evidence.slice(0, 5);
+    for (const match of shown) {
+        lines.push(`    L${match.line}: ${match.content}  [${match.matchType}]`);
+    }
+    const omitted = evidence.length - shown.length;
+    if (omitted) lines.push(`    ... ${omitted} more evidence row${omitted === 1 ? '' : 's'} (${options.allHint || 'use --all'})`);
+}
+
 function formatAffectedTests(result, options = {}) {
     if (!result) return 'Function not found.';
 
@@ -577,14 +603,7 @@ function formatAffectedTests(result, options = {}) {
             const count = counted ? ` · ${counted}` : '';
             const refusal = tf.runWithheld ? ` · no command: ${tf.runWithheld}` : '';
             lines.push(`  ${tf.file} (links: ${linkList(tf.linkedFunctions, options)})${count}${refusal}`);
-            // Show up to 5 key matches per file
-            const keyMatches = tf.matches
-                .filter(m => m.matchType === 'call' || m.matchType === 'test-case' || m.matchType === 'inherited-test')
-                .slice(0, 5);
-            for (const m of keyMatches) {
-                const origin = m.matchType === 'inherited-test' ? `  ${m.name} (from ${m.from})` : '';
-                lines.push(`    L${m.line}: ${m.content}${origin}  [${m.matchType}]`);
-            }
+            renderAffectedTestEvidence(lines, tf, options);
         }
         if (truncatedFiles > 0) {
             lines.push(`\n  ... ${truncatedFiles} more test files (use file= and exclude= to narrow scope)`);

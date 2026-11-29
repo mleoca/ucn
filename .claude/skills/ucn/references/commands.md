@@ -102,6 +102,8 @@ Text and shell command errors exit 2. JSON command errors exit 1 with `meta.ok: 
 
 Symbol-listing commands emit handles such as `src/api.ts:42:handler`. Pass the full handle to symbol commands; `path:line` also works. Handles prevent same-named definitions from being silently combined. When a plain name selects more than one definition, `show`, `source`, `trace`, `impact`, `tests`, `check` and `plan` carry the same ambiguity warning; `show` lists the competing handles once above the sites.
 
+Transitive `tests --depth=N` lists the selected test names before the matching lines in each file. The default excerpt shows five evidence rows per file and counts the rest. Use `--all` to expand them within the output budget.
+
 A stale line pin returns up to ten copyable replacement handles. CLI JSON lists the same candidates in `meta.suggestedHandles`.
 
 Definition handles and source spans start at the first decorator or annotation when present; literal usages point at the actual token line. Use a symbol's `nameLine` (when present, otherwise `startLine`) to compare declaration tokens with usages.

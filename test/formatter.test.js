@@ -2891,6 +2891,46 @@ describe('formatDiffImpact caller truncation and --all bypass', () => {
 });
 
 describe('formatAffectedTests test file truncation and --all bypass', () => {
+    it('fix #518: names every selected unit before capping its file\'s call evidence', () => {
+        const dir = tmp({
+            'lib.mjs': 'export function sample() { return 1; }',
+            'test/sample.test.mjs': [
+                "import { test } from 'node:test';",
+                "import { sample } from '../lib.mjs';",
+                "test('first scenario', () => {",
+                ...Array(5).fill('  sample();'),
+                '});',
+                'test(',
+                "  'second scenario', () => {",
+                '    sample();',
+                '    sample();',
+                '});',
+            ].join('\n'),
+        });
+        try {
+            const result = idx(dir).affectedTests('sample', { depth: 3 });
+            const { data } = JSON.parse(output.formatPublicJson('tests', result));
+            const file = data.testFiles[0];
+            assert.deepStrictEqual(file.units.map(unit => unit.name), ['first scenario', 'second scenario']);
+            assert.strictEqual(file.matches.filter(match => match.matchType === 'call').length, 7);
+            for (const surface of ['cli', 'mcp']) {
+                const render = all => output.formatPublicText('tests', result, { all }, { surface });
+                const excerpt = render(false);
+                const full = render(true);
+                for (const text of [excerpt, full]) {
+                    for (const unit of file.units) {
+                        const name = text.indexOf(`L${unit.line}: ${unit.name}  [test-case]`);
+                        assert.ok(name >= 0 && name < text.indexOf('[call]'), text);
+                    }
+                }
+                assert.strictEqual(excerpt.match(/\[call\]/g).length, 5);
+                assert.ok(excerpt.includes(`2 more evidence rows (use ${surface === 'cli' ? '--all' : 'all=true'})`), excerpt);
+                assert.strictEqual(full.match(/\[call\]/g).length, 7);
+                assert.doesNotMatch(full, /more evidence/);
+            }
+        } finally { rm(dir); }
+    });
+
     function makeAffectedResult(fileCount) {
         const testFiles = [];
         for (let i = 0; i < fileCount; i++) {
