@@ -6960,7 +6960,7 @@ describe('fix #221: bind/call/apply edges carry calledAs:bound', () => {
         } finally { rm(dir); }
     });
 
-    it('signature check maps .call arguments and explains .bind uncertainty', () => {
+    it('signature check maps .call arguments and classifies .bind as a reference', () => {
         const dir = tmp({
             'package.json': '{"name":"t"}',
             'lib.js': [
@@ -6976,10 +6976,11 @@ describe('fix #221: bind/call/apply edges carry calledAs:bound', () => {
             assert.ok(result.ok, result.error);
             assert.strictEqual(result.result.valid, 2,
                 'direct call and Function.call are both statically checkable');
-            assert.strictEqual(result.result.uncertain, 1);
-            assert.match(result.result.uncertainDetails[0].reason, /partial application/);
+            assert.strictEqual(result.result.uncertain, 0);
+            assert.deepStrictEqual(result.result.callableReferences.map(r => [r.line, r.referenceUse]),
+                [[4, 'partial-application']]);
             const text = output.formatVerify(result.result);
-            assert.match(text, /STATUS: ⚠ Partial verification/);
+            assert.match(text, /Callable references: 1/);
             assert.ok(!text.includes('Could not parse call arguments'));
         } finally { rm(dir); }
     });
@@ -12525,6 +12526,7 @@ describe('fix #423: JS/TS name scopes, own imports, self-package subpaths, runti
         assert.ok(r.ok, r.error);
         const ctx = r.result.context || r.result;
         return {
+            references: (ctx.callableReferences || []).map(c => `${c.file}:${c.line}:${c.tier}`).sort(),
             confirmed: (ctx.callers || []).map(c => `${c.relativePath}:${c.line}`).sort(),
             unverified: (ctx.unverifiedCallers || []).map(c => `${c.relativePath}:${c.line}:${c.reason}`).sort(),
             excluded: Object.fromEntries(Object.entries(ctx.meta?.account?.excluded?.byReason || {})
@@ -12596,8 +12598,8 @@ describe('fix #423: JS/TS name scopes, own imports, self-package subpaths, runti
             assert.ok(!plan(index, 'form.tsx:3:Field').edits.has('form.tsx:3') ||
                 plan(index, 'form.tsx:3:Field').edits.get('form.tsx:3').includes('<Field'),
             'the imported component keeps its JSX tag');
-            assert.deepStrictEqual(bands(index, 'transport.js:1:autoEnd').confirmed, ['transport.js:2']);
-            assert.deepStrictEqual(bands(index, 'tools.js:3:autoEnd').confirmed, ['tools.js:2']);
+            assert.deepStrictEqual(bands(index, 'transport.js:1:autoEnd').references, ['transport.js:2:confirmed']);
+            assert.deepStrictEqual(bands(index, 'tools.js:3:autoEnd').references, ['tools.js:2:confirmed']);
         } finally { rm(dir); }
     });
 
@@ -12620,10 +12622,11 @@ describe('fix #423: JS/TS name scopes, own imports, self-package subpaths, runti
         try {
             const index = idx(dir);
             const b = bands(index, 'lib.js:1:child');
-            assert.ok(!b.confirmed.includes('a.test.js:3') && !b.unverified.some(u => u.startsWith('a.test.js:3:')),
+            assert.ok(!b.confirmed.includes('a.test.js:3') && !b.unverified.some(u => u.startsWith('a.test.js:3:')) &&
+                !b.references.some(u => u.startsWith('a.test.js:3:')),
                 JSON.stringify(b));
             const member = bands(index, 'lib.js:3:submit');
-            assert.ok(member.confirmed.includes('b.test.jsx:2') || member.unverified.some(u => u.startsWith('b.test.jsx:2:')),
+            assert.ok(member.references.some(u => u.startsWith('b.test.jsx:2:')),
                 `a member reference is not a bare name: ${JSON.stringify(member)}`);
             assert.strictEqual(b.conserved, true);
         } finally { rm(dir); }
@@ -13372,7 +13375,8 @@ describe('fix #513: a module exposes a name per definition, not per file', () =>
         assert.strictEqual(account.conserved, true, JSON.stringify(account));
         assert.strictEqual(account.unaccounted, 0);
         const excluded = Object.fromEntries(Object.entries(account.excluded.byReason || {}).map(([reason, entry]) => [reason, entry.count]));
-        return { confirmed: confirmed.sort(), unverified: unverified.sort(), excluded };
+        const references = (result.result.callableReferences || []).map(r => `${r.file}:${r.line}:${r.tier}`).sort();
+        return { confirmed: confirmed.sort(), unverified: unverified.sort(), excluded, references };
     };
     // The callees one function's body resolves, as `file:line`.
     const calleesOf = (index, name, file, line) => {
@@ -13475,7 +13479,9 @@ describe('fix #513: a module exposes a name per definition, not per file', () =>
         });
         try {
             const index = idx(dir);
-            assert.deepStrictEqual(sitesOf(index, 'render', 'lib.ts', 1).confirmed, ['use.ts:10', 'use.ts:9']);
+            const root = sitesOf(index, 'render', 'lib.ts', 1);
+            assert.deepStrictEqual(root.confirmed, ['use.ts:10']);
+            assert.deepStrictEqual(root.references, ['use.ts:9:confirmed']);
             const member = sitesOf(index, 'render', 'lib.ts', 6);
             assert.deepStrictEqual(member.confirmed, []);
             assert.deepStrictEqual(member.unverified, []);
@@ -13501,10 +13507,13 @@ describe('fix #513: a module exposes a name per definition, not per file', () =>
             assert.strictEqual(nested.excluded['other-definition-import'], 1);
             assert.deepStrictEqual(sitesOf(index, 'localeData', 'plugin/index.js', 6).confirmed, []);
             const local = sitesOf(index, 'weekday', 'plugin2/index.js', 1);
-            assert.deepStrictEqual(local.confirmed, ['plugin2/index.js:6']);
+            assert.deepStrictEqual(local.confirmed, []);
+            assert.deepStrictEqual(local.references, ['plugin2/index.js:6:confirmed']);
             assert.strictEqual(local.excluded['other-definition-import'], 2);
             // A named default export is what its default import binds.
-            assert.deepStrictEqual(sitesOf(index, 'isoWeek', 'plugin3/index.js', 1).confirmed, ['use.js:10', 'use.js:9']);
+            const named = sitesOf(index, 'isoWeek', 'plugin3/index.js', 1);
+            assert.deepStrictEqual(named.confirmed, ['use.js:10']);
+            assert.deepStrictEqual(named.references, ['use.js:9:confirmed']);
         } finally { rm(dir); }
     });
 
@@ -13520,7 +13529,8 @@ describe('fix #513: a module exposes a name per definition, not per file', () =>
             // `memo(Button)` may hand back Button itself: never excluded.
             const button = sitesOf(index, 'Button', 'a.js', 3);
             assert.strictEqual(button.excluded['other-definition-import'], undefined);
-            assert.deepStrictEqual(button.confirmed, ['a.js:7', 'use.js:5', 'use.js:6']);
+            assert.deepStrictEqual(button.confirmed, ['use.js:5']);
+            assert.deepStrictEqual(button.references, ['a.js:7:confirmed', 'use.js:6:confirmed']);
         } finally { rm(dir); }
     });
 

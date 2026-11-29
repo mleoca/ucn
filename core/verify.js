@@ -1277,7 +1277,7 @@ function contractedCallerSweep(index, name, def, options = {}) {
     const rawCallers = index.findCallers(name, {
         includeMethods: true,
         targetDefinitions: [def],
-        collectAccount: true,
+        collectAccount: true, separateReferences: options.separateReferences,
         ...(options.constructionSites === false && { constructorProjection: false }),
     });
 
@@ -1323,10 +1323,13 @@ function contractedCallerSweep(index, name, def, options = {}) {
         index._opGroundSetCache?.set(name, groundSet);
     }
     const accountRaw = rawCallers.accountRaw || { unverifiedLines: [], excludedEntries: [] };
-    const confirmedEntries = confirmed.map(c => ({ file: c.file, line: c.line }));
+    const referenceEntries = accountRaw.referenceEntries || [
+        ...confirmed.filter(site => site.referenceUse), ...unverified.filter(site => site.referenceUse),
+    ];
+    const confirmedEntries = confirmed.filter(site => !site.referenceUse).map(c => ({ file: c.file, line: c.line }));
     const unverifiedEntries = [
         ...accountRaw.unverifiedLines,
-        ...unverified.map(u => ({ file: u.file, line: u.line })),
+        ...unverified.filter(site => !site.referenceUse).map(u => ({ file: u.file, line: u.line })),
     ];
     for (const s of rawCallers.shadowEntries || []) {
         (s.tier === 'unverified' ? unverifiedEntries : confirmedEntries).push({ file: s.file, line: s.line });
@@ -1335,6 +1338,7 @@ function contractedCallerSweep(index, name, def, options = {}) {
         groundSet,
         confirmedEntries,
         unverifiedEntries,
+        referenceEntries,
         excludedEntries: accountRaw.excludedEntries,
     });
 
@@ -1350,8 +1354,8 @@ function contractedCallerSweep(index, name, def, options = {}) {
     });
 
     return {
-        confirmed, unverified, account, groundSet, rebound, baseChanges: rebound.baseChanges || null,
-        accountParts: { confirmedEntries, unverifiedEntries, excludedEntries: accountRaw.excludedEntries },
+        confirmed, unverified, referenceEntries: accountRaw.referenceEntries, account, groundSet, rebound, baseChanges: rebound.baseChanges || null,
+        accountParts: { confirmedEntries, unverifiedEntries, referenceEntries, excludedEntries: accountRaw.excludedEntries },
     };
 }
 
@@ -1598,6 +1602,7 @@ function sitesReboundByChange(index, name, def, rawCallers, confirmed, unverifie
     const out = [];
     const seen = new Set();
     for (const { site, boundBefore } of before) {
+        if (site.referenceUse) continue;
         const key = siteKey(site);
         // A site still confirmed is arg-checked as usual. A site the old
         // declaration confirmed and the new one leaves unverified or
@@ -1736,8 +1741,8 @@ function computePlanCallSites(index, name, def, options = {}) {
     // A rename edits name tokens only; argument analysis (a parse of every
     // caller file) serves signature changes (fix #396).
     const analyzeArgs = options.analyzeArgs !== false;
-    const { confirmed, unverified, account, groundSet, accountParts } =
-        contractedCallerSweep(index, name, def, { constructionSites: options.constructionSites });
+    const { confirmed, unverified, account, groundSet, accountParts, referenceEntries } =
+        contractedCallerSweep(index, name, def, { constructionSites: options.constructionSites, separateReferences: analyzeArgs });
 
     const sites = [];
     const planLineSeen = new Map(); // 'file:line' -> per-line ordinal (fix #231)
@@ -1773,6 +1778,7 @@ function computePlanCallSites(index, name, def, options = {}) {
             line: call.line,
             ...(Number.isInteger(c.column) && { column: c.column }),
             ...(siteRange && { siteRange }),
+            ...(c.referenceUse && { referenceUse: c.referenceUse }),
             expression: (call.content || '').trim(),
             args: analysis.args,
             argCount: analysis.argCount,
@@ -1801,6 +1807,8 @@ function computePlanCallSites(index, name, def, options = {}) {
     const renameRelevant = u => u.macroExpansion?.origin !== 'template' && !u.targetTyped && !u.keywordDelegation;
     return {
         sites,
+        ...(referenceEntries?.length && { callableReferences:
+            require('./analysis').callableReferenceSites(index, { referenceEntries }) }),
         unverifiedSites: unverified.filter(renameRelevant).map(unverifiedSiteShape),
         // Plan-only evidence used to promote calls through a compiler-proven
         // Go interface slot. Kept out of the public JSON surface.
@@ -2540,6 +2548,7 @@ function verify(index, name, options = {}, direct = null) {
     try {
         sweep = direct ? { confirmed: direct.sites, unverified: [], account: null, rebound: [], baseChanges: [] }
             : contractedCallerSweep(index, name, def, {
+            separateReferences: true,
             baseChanges: () => baseDeclarationChanges(index, name, def, baseRef, baseRead),
         });
     } finally {
@@ -2907,6 +2916,8 @@ function verify(index, name, options = {}, direct = null) {
         // the text formatter renders it as `${min}+` (fix #230, was the
         // string '∞' leaking into JSON output).
         expectedArgs: { min: minArgs, max: hasRest ? null : expectedParamCount },
+        ...(sweep.referenceEntries?.length && { callableReferences:
+            require('./analysis').callableReferenceSites(index, sweep) }),
         totalCalls: valid.length + mismatches.length + uncertain.length,
         valid: valid.length,
         mismatches: mismatches.length,
@@ -3800,7 +3811,7 @@ function plan(index, name, options = {}) {
     const constructionSites = !(options.renameTo && require('./constructor-calls').isConstructor(def, index) &&
         externalContractOf(index, def)?.reason === 'language-protocol-member');
     const { sites: planCallSites, unverifiedSites: planUnverified, account: pinAccount,
-        groundSet: planGroundSet, accountParts: planAccountParts,
+        groundSet: planGroundSet, accountParts: planAccountParts, callableReferences,
         valueReferenceRename = false } = computePlanCallSites(index, name, def,
         { analyzeArgs: !options.renameTo, constructionSites,
             valueReferenceRename: !!options.renameTo && isValueDefinition(def) && !def.macroExpansion });
@@ -4183,12 +4194,13 @@ function plan(index, name, options = {}) {
                 expression: incoming.expression,
                 columns: [],
                 missingColumn: false,
-                callCount: 0,
+                callCount: 0, onlyReferences: true,
                 calledAs: incoming.calledAs,
                 change: null,
             };
             if (site.calledAs !== incoming.calledAs) site.calledAs = null;
             site.callCount++;
+            if (!incoming.referenceUse) site.onlyReferences = false;
             const column = Number.isInteger(incoming.column) ? incoming.column
                 : callTokenColumn(index, incoming.absoluteFile || incoming.file, incoming.siteRange,
                     name, incoming.line);
@@ -4236,9 +4248,9 @@ function plan(index, name, options = {}) {
                         file: site.file,
                         line: site.line,
                         expression: edit.source,
-                        suggestion: `Rename call identifier "${name}" to "${options.renameTo}" manually`,
+                        suggestion: `Rename identifier "${name}" to "${options.renameTo}" manually`,
                         needsReview: true,
-                        editKind: 'call',
+                        editKind: site.onlyReferences ? 'reference' : 'call',
                     };
                     if (site.change) {
                         for (const key of Object.keys(site.change)) delete site.change[key];
@@ -4256,7 +4268,7 @@ function plan(index, name, options = {}) {
                 expression: edit.source,
                 suggestion: `Rename to: ${newExpression}`,
                 newExpression,
-                editKind: 'call',
+                editKind: site.onlyReferences ? 'reference' : 'call',
             }, edit);
             // Another pass already edits this line (a slot member's
             // one-line declaration): add the call tokens to that edit.
@@ -6579,6 +6591,7 @@ function plan(index, name, options = {}) {
                     !typeDecided.has(`${relOf(entry.file)}:${entry.line}`)),
                 ...planUnverified.map(site => ({ file: absoluteOf(site.file), line: site.line })),
             ],
+            referenceEntries: planAccountParts.referenceEntries,
             excludedEntries: [...configurationOther, ...extra.excluded, ...planAccountParts.excludedEntries],
         });
         let extra = typeClaims((typePass?.removed || []).map(site => `${site.file}:${site.line}`));
@@ -6908,6 +6921,7 @@ function plan(index, name, options = {}) {
         filesAffected: new Set([...changes, ...reviewItems].map(c => c.file)).size,
         ...(fileRenames.length > 0 && { fileRenames }),
         changeSummary,
+        ...(callableReferences && { callableReferences }),
         changes,
         reviewItems,
         totalReviewItems: reviewItems.length,

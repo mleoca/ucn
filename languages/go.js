@@ -218,35 +218,39 @@ function goBindingFacts(fnNode) {
     if (facts) return facts;
     facts = { declared: new Map(), assigned: new Set() };
     const declare = node => {
-        if (node?.type === 'identifier') {
+        if (node?.type === 'identifier' || node?.type === 'type_identifier') {
             facts.declared.set(node.text, (facts.declared.get(node.text) || 0) + 1);
         } else if (node?.type === 'expression_list') {
             for (const child of node.namedChildren) declare(child);
         }
     };
+    const write = node => {
+        if (node?.type === 'expression_list') {
+            for (const child of node.namedChildren) write(child);
+            return;
+        }
+        while (node?.type === 'parenthesized_expression') node = node.namedChild(0);
+        if (node?.type === 'identifier') facts.assigned.add(node.text);
+    };
     const record = (child) => {
         if (child.type === 'parameter_declaration' || child.type === 'variadic_parameter_declaration' ||
-            child.type === 'var_spec' || child.type === 'const_spec') {
+            child.type === 'var_spec' || child.type === 'const_spec' ||
+            child.type === 'type_spec' || child.type === 'type_alias') {
             for (const name of child.childrenForFieldName('name')) declare(name);
         } else if (child.type === 'short_var_declaration' || child.type === 'range_clause' ||
             child.type === 'receive_statement') {
-            if (child.type !== 'receive_statement' || child.text.includes(':=')) {
-                declare(child.childForFieldName('left'));
-            }
+            const left = child.childForFieldName('left');
+            if (child.type === 'short_var_declaration' || child.children.some(token => token.type === ':=')) declare(left);
+            else write(left);
         } else if (child.type === 'type_switch_statement') {
             declare(child.childForFieldName('alias'));
         } else if (child.type === 'assignment_statement') {
-            const left = child.childForFieldName('left');
-            for (const target of left?.type === 'expression_list' ? left.namedChildren : [left]) {
-                if (target?.type === 'identifier') facts.assigned.add(target.text);
-            }
+            write(child.childForFieldName('left'));
         } else if (child.type === 'inc_statement' || child.type === 'dec_statement') {
-            const target = child.namedChild(0);
-            if (target?.type === 'identifier') facts.assigned.add(target.text);
+            write(child.namedChild(0));
         } else if (child.type === 'unary_expression' && child.child(0)?.type === '&') {
             // `&c` may be written through; not a stable alias.
-            const target = child.namedChild(0);
-            if (target?.type === 'identifier') facts.assigned.add(target.text);
+            write(child.namedChild(0));
         }
     };
     // Every named descendant, from the flat node list when one is cached
@@ -277,36 +281,42 @@ function goOuterFunction(node) {
 }
 
 /**
- * The selector `c` stands for after `c := s.config` (fix #381): one
- * declaration of `c` in the function, never assigned, the root never
- * reassigned, and the use inside the declaring block after the declaration.
+ * A stable selector (`c := s.config`, fix #381) or a package name copied
+ * into a local (`f := Work; f()`). The use must follow its sole declaration
+ * in an enclosing block, and no write or address escape may change it.
  */
-function goFieldAliasOf(identNode) {
+function goStableAlias(identNode, valueType) {
     const fnNode = goOuterFunction(identNode);
     if (!fnNode) return null;
     const name = identNode.text;
     const facts = goBindingFacts(fnNode);
     if (facts.declared.get(name) !== 1 || facts.assigned.has(name)) return null;
-    // The declaring statement is the nearest preceding short declaration in
-    // an enclosing block.
+    // Look for the initializer in an enclosing block, before this use.
     for (let block = identNode.parent; block && block.id !== fnNode.id; block = block.parent) {
         if (block.type !== 'block' && block.type !== 'statement_list') continue;
         for (const stmt of block.namedChildren) {
-            if (stmt.startIndex >= identNode.startIndex) break;
-            if (stmt.type !== 'short_var_declaration') continue;
-            const left = stmt.childForFieldName('left');
-            const right = stmt.childForFieldName('right');
-            const lefts = left?.type === 'expression_list' ? left.namedChildren : [left];
-            const rights = right?.type === 'expression_list' ? right.namedChildren : [right];
-            const index = lefts.findIndex(n => n?.type === 'identifier' && n.text === name);
-            if (index < 0) continue;
-            if (lefts.length !== rights.length) return null;
-            const value = rights[index];
-            if (value?.type !== 'selector_expression') return null;
-            const root = value.childForFieldName('operand');
-            if (root?.type !== 'identifier' || root.text === name ||
-                facts.assigned.has(root.text) || (facts.declared.get(root.text) || 0) > 1) return null;
-            return value;
+            if (stmt.endIndex > identNode.startIndex) break;
+            let specs;
+            if (stmt.type === 'short_var_declaration') specs = [stmt];
+            else if (valueType === 'identifier' && stmt.type === 'var_declaration') {
+                specs = goVarSpecs(stmt);
+            } else continue;
+            for (const spec of specs) {
+                const short = spec.type === 'short_var_declaration';
+                const lefts = short ? spec.childForFieldName('left')?.namedChildren.filter(child => child.type !== 'comment') || []
+                    : spec.childrenForFieldName('name');
+                const rights = spec.childForFieldName(short ? 'right' : 'value')?.namedChildren.filter(child => child.type !== 'comment') || [];
+                const at = lefts.findIndex(n => n.type === 'identifier' && n.text === name);
+                if (at < 0) continue;
+                if (lefts.length !== rights.length) return null;
+                const value = rights[at];
+                if (value?.type !== valueType) return null;
+                if (valueType === 'identifier') return facts.declared.has(value.text) ? null : value;
+                const root = value.childForFieldName('operand');
+                if (root?.type !== 'identifier' || root.text === name ||
+                    facts.assigned.has(root.text) || (facts.declared.get(root.text) || 0) > 1) return null;
+                return value;
+            }
         }
     }
     return null;
@@ -2962,8 +2972,11 @@ function findCallsInCode(code, parser, options = {}) {
 
                 // Direct call: foo()
                 const firstArg = getFirstStringArg(node);
+                const localShadow = isShadowedByLocal(funcNode, callName);
+                const alias = localShadow && goStableAlias(funcNode, 'identifier');
                 calls.push({
                     name: callName,
+                    ...(alias && { resolvedName: alias.text }),
                     line: node.startPosition.row + 1,
                     column: funcNode.startPosition.column,
                     callStart: node.startIndex,
@@ -2972,7 +2985,7 @@ function findCallsInCode(code, parser, options = {}) {
                     // A local of the name (`fn := c.render(); fn(w, c)`)
                     // is what the call invokes: the value it holds, never
                     // a package-level function spelled the same.
-                    ...(isShadowedByLocal(funcNode, callName) && { localShadow: true }),
+                    ...(localShadow && { localShadow: true }),
                     argCount,
                     ...(argSpread && { argSpread: true }),
                     ...(assigned && { assignedTo: assigned.assignedTo }),
@@ -3000,7 +3013,7 @@ function findCallsInCode(code, parser, options = {}) {
                 // `s.config.Load()`.
                 if (operandNode?.type === 'identifier' && !importAliases.has(operandNode.text) &&
                     !getReceiverType(operandNode.text, operandNode)) {
-                    const aliased = goFieldAliasOf(operandNode);
+                    const aliased = goStableAlias(operandNode, 'selector_expression');
                     if (aliased) operandNode = aliased;
                 }
 

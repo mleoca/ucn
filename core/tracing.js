@@ -32,16 +32,16 @@ const { createTestModel, addTestCaseRows, linkFiles, commandsFor, testSite, test
  * Unverified entries are fully enriched (content + enclosing caller): the
  * frontier display and the affected-tests possible closure need them all.
  */
-function _contractCallers(index, funcDef, { includeMethods, callerCache, pin }) {
+function _contractCallers(index, funcDef, { includeMethods, callerCache, pin, separateReferences }) {
     if (funcDef.syntheticScope) return { confirmed: [], unverified: [], raw: [] };
     const nodeKey = declarationKey(funcDef);
     const definitionKey = `${funcDef.name}:${nodeKey}`;
-    const cacheKey = `${pin ? 'pinned:' : ''}${definitionKey}`;
+    const cacheKey = `${separateReferences ? 'calls:' : ''}${pin ? 'pinned:' : ''}${definitionKey}`;
     let res = callerCache.get(cacheKey);
     if (!res) {
         const raw = index.findCallers(funcDef.name, {
             includeMethods,
-            collectAccount: true,
+            collectAccount: true, separateReferences,
             unverifiedEnrichLimit: Infinity,
             targetDefinitions: (funcDef.bindingId || pin) ? [funcDef] : undefined,
         });
@@ -194,7 +194,7 @@ function trace(index, name, options = {}) {
             if (hints.length) node.runtimeHints = hints;
             let callees = calleeCache.get(key);
             if (!callees) {
-                callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });
+                callees = index.findCallees(funcDef, { includeMethods, collectAccount: true, separateReferences: options.separateReferences });
                 calleeCache.set(key, callees);
             }
             // Callee contract: per-node account + visible unverified entries.
@@ -254,7 +254,7 @@ function trace(index, name, options = {}) {
     let account;
     if (direction === 'up' || direction === 'both') {
         const rawCallers = index.findCallers(name, {
-            includeMethods,
+            includeMethods, separateReferences: options.separateReferences,
             collectAccount: true,
             unverifiedEnrichLimit: Infinity,
             targetDefinitions: [def],
@@ -402,7 +402,7 @@ function blast(index, name, options = {}) {
 
             if (currentDepth < maxDepth) {
                 const { confirmed, unverified, raw } = _contractCallers(index, funcDef, {
-                    includeMethods, callerCache, pin: options._pinDefinitions,
+                    includeMethods, callerCache, pin: options._pinDefinitions, separateReferences: options.separateReferences,
                 });
                 treeAccount.nodesExpanded++;
                 _aggregateExcluded(treeAccount, raw);
@@ -620,7 +620,7 @@ function reverseTrace(index, name, options = {}) {
 
         // Tier-partitioned, exclude-filtered callers of a node (memoized).
         const nodeCallers = (funcDef, isExpansion) => {
-            const { confirmed, unverified, raw } = _contractCallers(index, funcDef, { includeMethods, callerCache });
+            const { confirmed, unverified, raw } = _contractCallers(index, funcDef, { includeMethods, callerCache, separateReferences: options.separateReferences });
             let conf = confirmed;
             let unv = unverified;
             if (exclude.length > 0) {
@@ -898,7 +898,9 @@ function affectedTests(index, name, options = {}) {
                 row.matches.push({
                     ...testSite(site),
                     content: (site.content || index.getLineContent(filePath, site.line) || '').trim(),
-                    matchType: 'call', functionName,
+                    matchType: site.referenceUse ? 'reference' : 'call', functionName,
+                    ...(site.referenceUse && { referenceUse: site.referenceUse }),
+                    ...(site.referenceConsumer && { referenceConsumer: site.referenceConsumer }),
                     ...(!confirmed && { evidenceTier: 'unverified', reason: site.reason || 'unverified-chain' }),
                 });
             }
@@ -920,7 +922,7 @@ function affectedTests(index, name, options = {}) {
                         matchType: 'import', functionName });
                 }
                 addTestCaseRows(model, index, filePath, functionName, own, {
-                    counts: match => match.matchType === 'call', titleNeedsMatch: true,
+                    counts: match => match.matchType === 'call' || match.matchType === 'reference', titleNeedsMatch: true,
                     extra: { functionName },
                 });
                 matches.push(...own);
@@ -993,7 +995,7 @@ function affectedTests(index, name, options = {}) {
                 const absFile = absoluteOf.get(row.file);
                 if (!absFile) continue;
                 linesByFile.set(absFile, row.matches
-                    .filter(match => match.matchType === 'call' || match.matchType === 'test-case'));
+                    .filter(match => ['call', 'reference', 'test-case'].includes(match.matchType)));
             }
             const byFile = new Map(rows.map(row => [row.file, row]));
             for (const [absFile, linked] of linkFiles(model, index, linesByFile)) {

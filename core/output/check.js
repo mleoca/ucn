@@ -20,6 +20,7 @@ function callersText(it) {
     if (it.kind === 'module') return '';
     let callers = it.callerCount != null ? `${it.callerCount} caller${it.callerCount === 1 ? '' : 's'}` : '';
     if (it.unverifiedCallerCount > 0) callers += ` (+${it.unverifiedCallerCount} unverified)`;
+    if (it.callableReferenceCount) callers += `, ${it.callableReferenceCount} callable reference(s)`;
     return callers;
 }
 

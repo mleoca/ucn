@@ -257,15 +257,18 @@ function composeAccount(index, name, rawCallers, filtered) {
 
     const confirmedEntries = [];
     const unverifiedEntries = [...accountRaw.unverifiedLines];
+    const referenceEntries = [...(accountRaw.referenceEntries || [])];
     const claimByTier = (entry) => {
-        if (entry.tier === 'unverified') unverifiedEntries.push({ file: entry.file, line: entry.line });
+        if (entry.referenceUse) referenceEntries.push(entry);
+        else if (entry.tier === 'unverified') unverifiedEntries.push({ file: entry.file, line: entry.line });
         else confirmedEntries.push({ file: entry.file, line: entry.line });
     };
     for (const c of rawCallers) claimByTier(c);
     for (const s of (rawCallers.shadowEntries || [])) claimByTier(s);
     // Retained unverified-tier entries (routed drops — Phase 3 engine retention)
     for (const u of (rawCallers.unverifiedEntries || [])) {
-        unverifiedEntries.push({ file: u.file, line: u.line });
+        if (u.referenceUse) referenceEntries.push(u);
+        else unverifiedEntries.push({ file: u.file, line: u.line });
     }
 
     return buildAccount(index, name, {
@@ -273,6 +276,7 @@ function composeAccount(index, name, rawCallers, filtered) {
         confirmedEntries,
         unverifiedEntries,
         excludedEntries: accountRaw.excludedEntries,
+        referenceEntries,
         filtered,
     });
 }
@@ -365,7 +369,7 @@ function context(index, name, options = {}) {
         // Pin caller resolution to the resolved class definition — same as the
         // function path below. Without this, same-name classes in other files
         // conflate (their usages attribute to whichever def displays).
-        let typeCallers = index.findCallers(name, { includeMethods, includeUncertain: options.includeUncertain, collectAccount: true, targetDefinitions: [def],
+        let typeCallers = index.findCallers(name, { includeMethods, includeUncertain: options.includeUncertain, collectAccount: true, separateReferences: options.separateReferences, targetDefinitions: [def],
             unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.maxCallers) });
         const rawTypeCallers = typeCallers;
         const typeFilteredByFlag = { exclude: 0, minConfidence: 0, unreachableOnly: 0 };
@@ -389,6 +393,7 @@ function context(index, name, options = {}) {
             if (fa !== fb) return codeUnitCompare(fa, fb);
             return (a.line || 0) - (b.line || 0);
         };
+        const callableReferences = callableReferenceSites(index, rawTypeCallers.accountRaw, { exclude: options.exclude }, typeFilteredByFlag);
         const typeAccount = composeAccount(index, name, rawTypeCallers,
             typeFilteredByFlag.exclude > 0 ? { total: typeFilteredByFlag.exclude, byFlag: typeFilteredByFlag } : undefined);
         typeUnverified.push(...callNotResolvedEntries(index, typeAccount, options));
@@ -423,6 +428,7 @@ function context(index, name, options = {}) {
                 line: member.startLine,
             })),
             // Also include places where the type is used in function parameters/returns
+            ...(callableReferences.length && { callableReferences }),
             callers: typeCallers,
             unverifiedCallers: typeUnverified,
             ...(typeAmbiguityCandidates && {
@@ -445,6 +451,7 @@ function context(index, name, options = {}) {
         includeMethods,
         includeUncertain: options.includeUncertain,
         stats,
+        separateReferences: options.separateReferences,
         targetDefinitions: [def],
         collectAccount: true,
         // --all lifts the unverified enrichment cap (content + caller
@@ -454,7 +461,7 @@ function context(index, name, options = {}) {
     // Callee side runs the contract too (v4): uncertain/unresolved calls in
     // the def's scope become VISIBLE unverifiedCallees entries + a conserved
     // per-node calleeAccount instead of silently dropping (#223 machinery).
-    let callees = index.findCallees(def, { includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true });
+    let callees = index.findCallees(def, { includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true, separateReferences: options.separateReferences });
     const rawCallees = callees;
     // Pre-display-filter result for the conservation account (filters below
     // build new arrays and would lose the non-enumerable accountRaw).
@@ -540,6 +547,7 @@ function context(index, name, options = {}) {
 
     // Conservation account: reconciles the caller answer against the text
     // ground set (pre-display truth; display-filter hides reported separately).
+    const callableReferences = callableReferenceSites(index, rawCallers.accountRaw, options, filteredByFlag);
     const filteredTotal = filteredByFlag.exclude + filteredByFlag.minConfidence + filteredByFlag.unreachableOnly;
     const account = composeAccount(index, name, rawCallers,
         filteredTotal > 0 ? { total: filteredTotal, byFlag: filteredByFlag } : undefined);
@@ -578,6 +586,7 @@ function context(index, name, options = {}) {
         params: def.params,
         returnType: def.returnType,
         callers,
+        ...(callableReferences.length && { callableReferences }),
         unverifiedCallers,
         ...(ambiguityCandidates && { ambiguityCandidates }),
         callees,
@@ -1163,6 +1172,31 @@ function groupUnverifiedReceivers(index, name, sites) {
         .sort((a, b) => b.count - a.count || codeUnitCompare(a.expression, b.expression));
 }
 
+function callableReferenceSites(index, accountRaw, options = {}, hidden) {
+    const entries = accountRaw?.referenceEntries || [];
+    if (!entries.length) return [];
+    const reachable = options.unreachableOnly ? computeReachability(index) : null;
+    const sites = [];
+    for (const entry of entries) {
+        const { file, relativePath, line, column, content, tier, referenceUse, referenceConsumer, reason, resolution, provenance } = entry;
+        let filtered;
+        if (options.exclude?.length && !index.matchesFilters(relativePath, { exclude: options.exclude })) filtered = 'exclude';
+        else if (tier !== 'unverified' && options.minConfidence > 0 && entry.confidence < options.minConfidence) filtered = 'minConfidence';
+        else if (tier !== 'unverified' && reachable && (!entry.callerStartLine ||
+            reachable.has(symbolKey(file, entry.callerStartLine)))) filtered = 'unreachableOnly';
+        if (filtered) {
+            if (hidden) hidden[filtered]++;
+            continue;
+        }
+        sites.push({
+            file: relativePath, line, ...(column != null && { column }), expression: (content || '').trim(),
+            tier, referenceUse, ...(referenceConsumer && { referenceConsumer }),
+            ...(reason && { reason }), resolution, provenance,
+        });
+    }
+    return sites.sort((a, b) => codeUnitCompare(a.file, b.file) || a.line - b.line || (a.column || 0) - (b.column || 0));
+}
+
 function impact(index, name, options = {}) {
     index._beginOp();
     try {
@@ -1203,7 +1237,7 @@ function impact(index, name, options = {}) {
             includeMethods: impactIncludeMethods,
             includeUncertain: impactIncludeUncertain,
             targetDefinitions: [def],
-            collectAccount: true,
+            collectAccount: true, separateReferences: true,
             unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
         });
         impactAccountRaw = callerResults.accountRaw;
@@ -1251,7 +1285,7 @@ function impact(index, name, options = {}) {
             includeMethods: impactIncludeMethods,
             includeUncertain: impactIncludeUncertain,
             targetDefinitions: [def],
-            collectAccount: true,
+            collectAccount: true, separateReferences: true,
             unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
         });
         impactAccountRaw = callerResults.accountRaw;
@@ -1397,6 +1431,7 @@ function impact(index, name, options = {}) {
 
     // Conservation account: claims from ALL call sites (pre-display filters,
     // pre-top truncation) plus engine-recorded and post-hoc drops.
+    const callableReferences = callableReferenceSites(index, impactAccountRaw, options, impactFilteredByFlag);
     const impactAccount = (() => {
         const { computeGroundSet, buildAccount } = require('./account');
         const groundSet = computeGroundSet(index, name);
@@ -1413,7 +1448,7 @@ function impact(index, name, options = {}) {
             groundSet,
             confirmedEntries,
             unverifiedEntries,
-            excludedEntries,
+            excludedEntries, referenceEntries: impactAccountRaw?.referenceEntries,
             filtered: filteredTotal > 0 ? { total: filteredTotal, byFlag: impactFilteredByFlag } : undefined,
         });
     })();
@@ -1540,6 +1575,7 @@ function impact(index, name, options = {}) {
     const scriptHints = require('./runtime-hints').serializedScriptHints(index, def, options);
     const affectedFiles = new Set([
         ...Array.from(byFile.keys()),
+        ...callableReferences.map(site => site.file),
         ...(propertyAccesses?.byFile || []).map(group => group.file),
         ...(propertyAccesses?.unverifiedSites || []).map(site => site.file),
         ...(typeReferences?.byFile || []).map(group => group.file),
@@ -1560,6 +1596,9 @@ function impact(index, name, options = {}) {
         shownCallSites: filteredSites.length,
         unverifiedSites,
         ...(unverifiedReceivers.length && { unverifiedReceivers }),
+        ...(callableReferences.length && {
+            callableReferences, affectedFiles: affectedFiles.size,
+        }),
         ...(propertyAccesses && {
             propertyAccesses,
             totalDependencySites: totalBeforeLimit + propertyAccesses.confirmedCount,
@@ -2746,7 +2785,7 @@ function diffImpact(index, options = {}) {
             const rawCallers = index.findCallers(symbol.name, {
                 targetDefinitions: targetDefs.length > 0 ? targetDefs : undefined,
                 includeMethods: true,
-                collectAccount: true,
+                collectAccount: true, separateReferences: true,
                 unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
             });
             // Call sites the base declaration bound that the changed one's
@@ -2793,6 +2832,8 @@ function diffImpact(index, options = {}) {
             for (const c of confirmed) {
                 callerFileSet.add(c.file);
             }
+            const callableReferences = callableReferenceSites(index, rawCallers.accountRaw);
+            for (const site of callableReferences) callerFileSet.add(path.resolve(index.root, site.file));
             totalCallSites += confirmed.length;
             totalUnverifiedSites += unverified.length;
 
@@ -2808,6 +2849,7 @@ function diffImpact(index, options = {}) {
                 // What the change did to the contract callers rely on:
                 // 'inert', 'contract' (with what moved) or 'unknown'.
                 change: contractChange(symbol),
+                ...(callableReferences.length && { callableReferences }),
                 callers: confirmed.map(c => ({
                     file: c.file,
                     relativePath: c.relativePath,
@@ -3935,6 +3977,7 @@ module.exports = {
     // Exported for tests: with the callback-gate fix every natural producer
     // of call-not-resolved is closed — the listing contract (counted ⇒
     // listed) is pinned directly since no fixture can reach it end-to-end.
+    callableReferenceSites,
     callNotResolvedEntries,
     // Shared with tracing.js (trace/blast/reverseTrace root accounts) — the
     // tree commands compose the same text-ground account at their root hop.

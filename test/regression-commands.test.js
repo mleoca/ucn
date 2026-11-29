@@ -5206,7 +5206,7 @@ describe('fix #246: affectedTests coverage bands agree with the engine account',
         } finally { rm(dir); }
     });
 
-    it('callback function-reference edge IS coverage', () => {
+    it('a callback argument links its test with the reference and consumer', () => {
         const dir = tmp({
             'package.json': '{"name":"test"}',
             'lib.js': 'function formatItem(item){return item;}\nmodule.exports={formatItem};\n',
@@ -5218,7 +5218,10 @@ describe('fix #246: affectedTests coverage bands agree with the engine account',
             assert.ok(r.ok);
             assert.strictEqual(r.result.notStaticallyLinked.length, 0);
             const tf = r.result.testFiles.find(t => t.file.includes('d.test.js'));
-            assert.ok(tf && tf.matches.some(m => m.matchType === 'call'), 'usage-style edge counts as call coverage');
+            assert.ok(tf.matches.some(m => m.line === 2 && m.matchType === 'reference' &&
+                m.referenceUse === 'callback-position' && m.referenceConsumer === 'map'));
+            assert.ok(!tf.matches.some(m => m.matchType === 'call'));
+            assert.deepStrictEqual(tf.units.map(unit => unit.name), ['cb']);
         } finally { rm(dir); }
     });
 

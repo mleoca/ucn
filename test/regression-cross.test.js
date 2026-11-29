@@ -19720,3 +19720,118 @@ describe('fix #506c: the callee a bare name denotes', () => {
         }
     });
 });
+
+describe('fix #517: callable identities and invocations', () => {
+    it('keeps value arguments and callback positions available to impact and rename', () => {
+        const dir = tmp({
+            'work.mjs': [
+                'export function adjust(value) { return value; }',
+                'function keep(callback) { return "stored"; }',
+                'export function register(events, page) {',
+                '  events.on("ready", adjust);',
+                '  events.off("ready", adjust);',
+                '  setTimeout(adjust, 100);',
+                '  page.evaluate(adjust);',
+                '  return keep(adjust);',
+                '}',
+                'export function run() { return adjust(17); }',
+            ].join('\n'),
+            'work.test.mjs': [
+                "import { test } from 'node:test';",
+                "import { adjust } from './work.mjs';",
+                "test('stores adjust in a set', () => {",
+                '  const labels = new Set();',
+                '  labels.add(adjust);',
+                '  labels.has(adjust);',
+                '});',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const query = (command, params = {}) => {
+                const response = execute(index, command, { name: 'adjust', ...params });
+                assert.ok(response.ok, response.error);
+                return response.result;
+            };
+            const impact = query('impact');
+            assert.strictEqual(impact.totalCallSites, 1);
+            assert.strictEqual(impact.byFile[0].sites[0].line, 10);
+            const sites = impact.callableReferences;
+            assert.deepStrictEqual(sites.map(site => [site.referenceConsumer, site.referenceUse]), [
+                ['on', 'listener-registration-position'], ['off', 'listener-removal-position'],
+                ['setTimeout', 'callback-position'], ['evaluate', 'possible-script-callback'],
+                ['keep', 'value-argument'], ['add', 'value-argument'], ['has', 'value-argument'],
+            ]);
+            assert.ok(sites.every(site => site.tier === 'confirmed' && site.provenance));
+            assert.strictEqual(impact.account.confirmed, 1);
+            assert.strictEqual(impact.account.nonCall.references, 7);
+            assert.ok(impact.account.conserved);
+            assert.match(output.formatImpact(impact), /CALLABLE REFERENCES \(7\)/);
+            const ctx = query('show', {sections: ['callers']}).context;
+            assert.strictEqual(ctx.callers.length, 1);
+            assert.deepStrictEqual(ctx.callableReferences, sites);
+            const direct = query('tests', { depth: 0 });
+            assert.deepStrictEqual(direct[0].matches.filter(m => m.referenceUse)
+                .map(m => [m.line, m.matchType, m.referenceConsumer]), [[5, 'reference', 'add'], [6, 'reference', 'has']]);
+            assert.strictEqual(query('tests', { callsOnly: true, depth: 0 }).length, 0);
+            const affected = query('tests', { depth: 3 });
+            assert.strictEqual(affected.account.confirmed, 1);
+            assert.strictEqual(affected.account.nonCall.references, 7);
+            assert.strictEqual(affected.testFiles[0].testCount, 1);
+            const check = query('check');
+            assert.strictEqual(check.valid, 1);
+            assert.strictEqual(check.uncertain, 0);
+            assert.deepStrictEqual(check.callableReferences, sites);
+            const plan = query('plan', { renameTo: 'mend' });
+            assert.strictEqual(plan.changeSummary.calls, 1);
+            assert.strictEqual(plan.changeSummary.references, 7);
+        } finally { rm(dir); }
+    });
+
+    it('records only the possible script callback position and distinguishes binding from invocation', () => {
+        const dir = tmp({ 'use.js': [
+            'function adjust(x) { return x; }',
+            'function use(page, events) {',
+            '  page.evaluateHandle(adjust, adjust);',
+            '  events.addListener("event", adjust);',
+            '  events.removeListener("event", adjust);',
+            '  const fn = adjust.bind(null);',
+            '  adjust.call(null, 1);',
+            '  adjust.apply(null, [1]);',
+            '  (adjust.bind(null))(1);',
+            '  return fn;',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const r = index.impact('adjust');
+            assert.deepStrictEqual(r.byFile[0].sites.map(s => s.line), [7, 8, 9]);
+            assert.deepStrictEqual(r.callableReferences.map(s => [s.line, s.referenceUse]), [
+                [3, 'possible-script-callback'], [3, 'value-argument'], [4, 'listener-registration-position'],
+                [5, 'listener-removal-position'], [6, 'partial-application'],
+            ]);
+            assert.strictEqual(r.account.confirmed, 3);
+            assert.strictEqual(r.account.nonCall.references, 4);
+            assert.ok(r.account.conserved);
+        } finally { rm(dir); }
+    });
+
+    it('retains an invocation sharing a line with a value use across languages', () => {
+        for (const [file, source] of [
+            ['mixed.js', 'function target(n) { return n; }\nfunction keep(a, b) {}\nfunction run() { keep(target, target(1)); }'],
+            ['mixed.py', 'def target(n): return n\ndef keep(a, b): pass\ndef run(): keep(target, target(1))'],
+        ]) {
+            const dir = tmp({ [file]: source });
+            try {
+                const index = idx(dir);
+                const result = index.impact('target');
+                assert.strictEqual(result.totalCallSites, 1, file);
+                assert.strictEqual(result.callableReferences.length, 1, file);
+                assert.strictEqual(result.callableReferences[0].line, 3, file);
+                assert.strictEqual(result.account.confirmed, 1);
+                assert.strictEqual(result.account.nonCall.references, 0);
+                assert.ok(result.account.conserved);
+            } finally { rm(dir); }
+        }
+    });
+});

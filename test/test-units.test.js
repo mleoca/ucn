@@ -3193,6 +3193,7 @@ describe('fix #503: test-link identity at the bounded frontier', () => {
                 'foreign_test.go': 'package linkfixture\nimport ("testing"; "linkfixture/foreign")\nfunc TestForeign(t *testing.T) { if foreign.Dispatch() != 9 { t.Fatal("wrong") } }\n',
             },
             callback: 'package linkfixture\nimport "testing"\nfunc TestReal(t *testing.T) { callback := Dispatch; if callback() != 1 { t.Fatal("wrong") } }\n',
+            callbackInvocation: 'callback()',
             retarget: text => text.replace('import "testing"', 'import ("testing"; "linkfixture/foreign")').replace(':= Dispatch', ':= foreign.Dispatch').replace('if Dispatch()', 'if foreign.Dispatch()'),
         },
     ];
@@ -3219,7 +3220,19 @@ describe('fix #503: test-link identity at the bounded frontier', () => {
                     assert.deepStrictEqual(rows[depth].testFiles.map(row => row.file), [fixture.real]);
                     assert.ok(rows[depth].testFiles[0].units?.some(unit => unit.kind === 'test'));
                 }
-                assert.deepStrictEqual(rows.direct.map(row => row.file), [fixture.real], 'file eligibility is not call identity');
+                const hasInvocation = form !== 'callback' || !!fixture.callbackInvocation;
+                assert.deepStrictEqual(rows.direct.map(row => row.file), hasInvocation ? [fixture.real] : [],
+                    'only a written invocation links an invocations-only query');
+                if (form === 'callback') {
+                    const links = rows[2].testFiles[0].matches.filter(match => match.referenceUse);
+                    assert.ok(links.some(match => match.matchType === 'reference' && match.functionName === fixture.frontier));
+                    if (fixture.callbackInvocation) {
+                        const lines = fixture.callback.split('\n');
+                        const tokens = rows.direct[0].matches.filter(match => match.matchType === 'call')
+                            .map(match => lines[match.line - 1].slice(match.column, match.column + fixture.callbackInvocation.length));
+                        assert.deepStrictEqual(tokens, [fixture.callbackInvocation]);
+                    }
+                }
                 assert.strictEqual(query(index, true), initial, 'query order');
                 index.saveCache();
                 index.saveUsageCache();
@@ -3296,11 +3309,14 @@ describe('fix #503: exclusions belong to the selected declaration and site', () 
         });
         try {
             const index = idx(dir);
-            const pinned = index.tests('target', { file: 'library.js', callsOnly: true });
+            const pinned = index.tests('target', { file: 'library.js' });
             assert.deepStrictEqual(pinned.map(row => row.file), ['test/mixed.test.js']);
             assert.deepStrictEqual(pinned[0].units.map(unit => unit.name), ['mixed']);
-            assert.deepStrictEqual(index.tests('target', { callsOnly: true }).map(row => row.file),
-                ['test/foreign.test.js', 'test/mixed.test.js']);
+            const references = pinned[0].matches.filter(match => match.referenceUse);
+            assert.strictEqual(references.length, 1);
+            assert.strictEqual(references[0].column, references[0].content.indexOf('target'));
+            assert.deepStrictEqual(index.tests('target', { file: 'library.js', callsOnly: true }), []);
+            assert.deepStrictEqual(index.tests('target', { callsOnly: true }).map(row => row.file), ['test/foreign.test.js']);
         } finally { rm(dir); }
     });
 });

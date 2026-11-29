@@ -3,7 +3,7 @@
  */
 
 const { unverifiedReasonLabel, advisoryLine } = require('./shared');
-const { formatAccountLines } = require('./analysis');
+const { callableReferenceLines, formatAccountLines } = require('./analysis');
 const { formatSurfaceMessage } = require('../registry');
 
 /**
@@ -210,6 +210,7 @@ function formatPlan(plan, options = {}) {
 
     // v4 tiered contract: candidates without evidence are not planned but
     // stay visible — a rename that misses one of these breaks at runtime.
+    lines.push(...callableReferenceLines(plan.callableReferences, options));
     lines.push(..._unverifiedBandLines(plan.unverifiedSites));
     const planAccountLines = formatAccountLines(plan.account);
     if (planAccountLines.length > 0) {
@@ -298,6 +299,7 @@ function formatPlanJson(plan) {
             })),
             ...(plan.contract && { contract: plan.contract }),
             // v4 tiered contract passthrough
+            ...(plan.callableReferences && { callableReferences: plan.callableReferences }),
             unverifiedCount: plan.unverifiedCount,
             unverifiedSites: plan.unverifiedSites,
         },
@@ -375,6 +377,9 @@ function formatVerify(result, options = {}) {
     }
     lines.push(`STATUS: ${status}`);
     lines.push(`  Total calls: ${result.totalCalls}`);
+    if (result.callableReferences?.length) {
+        lines.push(`  Callable references: ${result.callableReferences.length} (no invocation arguments at these sites)`);
+    }
     lines.push(`  Valid: ${result.valid}`);
     lines.push(`  Mismatches: ${result.mismatches}`);
     lines.push(`  Uncertain: ${result.uncertain}`);
@@ -471,6 +476,7 @@ function formatVerifyJson(result) {
             signature: result.signature,
             expectedArgs: result.expectedArgs,
             totalCalls: result.totalCalls,
+            ...(result.callableReferences?.length && { callableReferences: result.callableReferences }),
             valid: result.valid,
             mismatches: result.mismatches,
             uncertain: result.uncertain,

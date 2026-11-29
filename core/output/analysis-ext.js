@@ -4,7 +4,7 @@
 
 const { dynamicImportsNote, formatLineRanges, unverifiedReasonLabel, advisoryLine } = require('./shared');
 const { paramFact } = require('../registry');
-const { formatAccountLines, formatSharedAccountLines, formatCalleeAccountLine, unverifiedCalleeLines, initializerReviewLines } = require('./analysis');
+const { callableReferenceLines, formatAccountLines, formatSharedAccountLines, formatCalleeAccountLine, unverifiedCalleeLines, initializerReviewLines } = require('./analysis');
 
 /**
  * Format related command output - text
@@ -277,6 +277,8 @@ function formatDiffImpact(result, options = {}) {
                     lines.push(`    (+${unverified.length - cap} more unverified)`);
                 }
             }
+
+            for (const line of callableReferenceLines(fn.callableReferences, options)) lines.push(`  ${line}`);
 
             // Conservation contract lines, indented inside the function block.
             // What holds for every symbol of the repository is said once,

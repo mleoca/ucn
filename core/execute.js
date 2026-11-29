@@ -608,7 +608,7 @@ const HANDLERS = {
             if (response) result.summary = response.result;
         }
         if (selected.has('callers') || selected.has('callees')) {
-            const response = run('relationships', 'context', targetParams);
+            const response = run('relationships', 'context', { ...targetParams, separateReferences: true });
             if (response) {
             // Apply the projection in the engine result so text and JSON
             // expose the same sections. ACCOUNT/CONTRACT metadata stays
@@ -617,6 +617,7 @@ const HANDLERS = {
             if (!selected.has('callers')) {
                 delete result.context.callers;
                 delete result.context.unverifiedCallers;
+                delete result.context.callableReferences;
             }
             if (!selected.has('callees')) {
                 delete result.context.callees;
@@ -829,7 +830,7 @@ const HANDLERS = {
         const pinErr = checkDefinitionPin(index, p);
         if (pinErr) return pinErr;
         const result = index.context(p.name, {
-            ...buildCallerOptions(p),
+            ...buildCallerOptions(p), separateReferences: p.separateReferences,
             maxCallers: num(p.top, undefined),
             maxCallees: num(p.top, undefined),
             unreachableOnly: !!p.unreachableOnly,
@@ -896,7 +897,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.blast(p.name, {
-            ...buildCallerOptions(p),
+            ...buildCallerOptions(p), separateReferences: true,
             depth: depthVal ?? paramDefault('depth', 'trace'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,
@@ -920,7 +921,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.reverseTrace(p.name, {
-            ...buildCallerOptions(p),
+            ...buildCallerOptions(p), separateReferences: true,
             depth: depthVal ?? paramDefault('depth', 'trace', 'entrypoints'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,
@@ -974,7 +975,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.trace(p.name, {
-            ...buildCallerOptions(p),
+            ...buildCallerOptions(p), separateReferences: true,
             depth: depthVal ?? paramDefault('depth', 'trace'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,

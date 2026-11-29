@@ -514,6 +514,7 @@ function formatContext(ctx, options = {}) {
         }
 
         const callers = ctx.callers || [];
+        lines.push(...callableReferenceLines(ctx.callableReferences, ctx.meta));
         const typeCallerTotal = ctx.meta?.callerTotal ?? callers.length;
         const typeCallerLabel = typeCallerTotal > callers.length
             ? `${callers.length} shown of ${typeCallerTotal}` : `${callers.length}`;
@@ -650,6 +651,7 @@ function formatContext(ctx, options = {}) {
         for (const c of testCallers) renderCaller(c);
     }
     if (callerReach.note && !compact) lines.push(callerReach.note);
+    lines.push(...callableReferenceLines(ctx.callableReferences, ctx.meta));
 
     // No hedge note here: under the tiered contract, instance-dispatch caller
     // candidates ARE analyzed — they render in the unverified band with
@@ -887,6 +889,20 @@ function formatTypeAccount(name, band) {
         `${account.conserved ? '' : ' [NOT CONSERVED]'}`;
 }
 
+function callableReferenceLines(sites, options = {}) {
+    if (!sites?.length) return [];
+    const cap = unverifiedRowCap(options);
+    const lines = [`CALLABLE REFERENCES (${sites.length}) — tier describes the target identity:`];
+    for (const site of sites.slice(0, cap)) {
+        const use = site.referenceUse.replaceAll('-', ' ');
+        const consumer = site.referenceConsumer ? ` to ${site.referenceConsumer}` : '';
+        const why = site.reason ? `, ${site.reason}` : '';
+        lines.push(`  ${site.file}:${site.line} [${use}${consumer}, ${site.tier}${why}] ${site.expression}`);
+    }
+    if (sites.length > cap) lines.push(`  (+${sites.length - cap} more callable references — ${options.allHint || 'use --all'})`);
+    return lines;
+}
+
 function formatImpact(impact, options = {}) {
     if (!impact) {
         return 'Function not found.';
@@ -986,6 +1002,8 @@ function formatImpact(impact, options = {}) {
         }
     }
     if (impactReach.note && !compact) lines.push(impactReach.note);
+
+    lines.push(...callableReferenceLines(impact.callableReferences, options));
 
     if (impact.propertyAccesses || impact.valueAccesses) {
         const access = impact.propertyAccesses || impact.valueAccesses;
@@ -1373,6 +1391,7 @@ module.exports = {
     formatContext,
     formatContextJson,
     formatImpact,
+    callableReferenceLines,
     formatImpactJson,
     formatAbout,
     formatAboutJson,

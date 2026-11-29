@@ -1,7 +1,7 @@
 /** Validate changed calls against the project declarations they can reach. */
 'use strict';
 
-const { getCachedCalls } = require('./callers');
+const { callableReferenceUse, getCachedCalls } = require('./callers');
 const { verifyCallSites } = require('./verify');
 const { langTraits } = require('../languages');
 const { unsettledReason, plainOwner, calleeIdentifierAt, resultReach } = require('./call-fit');
@@ -71,7 +71,7 @@ function outgoingChecker(index, judge, addedLinesByFile) {
         const data = read(definition.file);
         const changedRanges = !added ? change?.changedCalls : null;
         const lines = addedLinesByFile.get(definition.relativePath) || new Set();
-        const records = data.calls.filter(call => !call.isFunctionReference &&
+        const records = data.calls.filter(call => !callableReferenceUse(call) &&
             call.line >= definition.startLine && call.line <= definition.endLine &&
             (changedRanges ? changedRanges.some(range =>
                 range.start <= (call.callStart ?? call.callSite?.start) &&

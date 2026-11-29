@@ -244,7 +244,7 @@ function _applyFindFilters(index, matches, options) {
         const callers = index.findCallers(m.name, {
             targetDefinitions: [m],
             includeTests: true,
-            collectAccount: true,
+            collectAccount: true, separateReferences: true,
         });
         const confirmedCalls = callers.filter(caller =>
             caller.tier !== 'unverified').length;
@@ -1313,6 +1313,34 @@ function typedef(index, name, options = {}) {
     }));
 }
 
+// Exact-target evidence replaces the location-only reference from the
+// usage pass. Separate tokens on one line keep their own identity and tier.
+function addCallableTestMatch(index, matches, site) {
+    const kind = site.referenceUse ? 'reference' : 'call';
+    const evidence = {
+        matchType: site._testEvidenceTier === 'confirmed' ? kind : 'unverified-' + kind,
+        evidenceTier: site._testEvidenceTier,
+        ...(site.referenceUse && { referenceUse: site.referenceUse }),
+        ...(site.referenceConsumer && { referenceConsumer: site.referenceConsumer }),
+        ...(site.resolution && { resolution: site.resolution }),
+        ...(site.reason && { reason: site.reason }),
+        ...(site._testEvidenceTier !== 'confirmed' && site.dispatchVia && { dispatchVia: site.dispatchVia }),
+    };
+    const existing = matches.find(m => testSiteKey(m) === testSiteKey(site) && m.matchType === evidence.matchType);
+    if (existing) {
+        Object.assign(existing, evidence);
+        return;
+    }
+    const coarse = matches.findIndex(m => m.line === site.line && (m.matchType === 'test-case' ||
+        (site.referenceUse && m.matchType === 'reference' && !m.referenceUse)));
+    if (coarse >= 0) matches.splice(coarse, 1);
+    matches.push({
+        ...testSite(site),
+        content: (site.content || index.getLineContent(site.file, site.line) || '').trim(),
+        ...evidence,
+    });
+}
+
 /**
  * Find tests for a function or file (AST-based).
  *
@@ -1405,7 +1433,7 @@ function tests(index, nameOrFile, options = {}) {
             targetDefinitions: [def], collectAccount: true, unverifiedEnrichLimit: Infinity,
         });
         callerSites.push(
-            ...raw.map(site => ({ ...site, _testEvidenceTier: 'confirmed' })),
+            ...raw.map(site => ({ ...site, _testEvidenceTier: site.tier || 'confirmed' })),
             ...(globallyUniqueTarget ? (raw.unverifiedEntries || []).map(site => ({
                 ...site, _testEvidenceTier: 'unverified',
             })) : []),
@@ -1462,7 +1490,7 @@ function tests(index, nameOrFile, options = {}) {
             });
             const globallyUnique = index.symbols.get(def.name)?.length === 1;
             const sites = [
-                ...raw.map(site => ({ ...site, _testEvidenceTier: 'confirmed' })),
+                ...raw.map(site => ({ ...site, _testEvidenceTier: site.tier || 'confirmed' })),
                 ...(globallyUnique ? (raw.unverifiedEntries || []).map(site => ({
                     ...site,
                     _testEvidenceTier: 'unverified',
@@ -1716,19 +1744,8 @@ function tests(index, nameOrFile, options = {}) {
             // import the implementation file, without falling back to a
             // basename text heuristic.
             for (const site of provenFileSites) {
-                const matchType = site._testEvidenceTier === 'confirmed'
-                    ? 'call'
-                    : 'unverified-call';
-                if (matches.some(m => testSiteKey(m) === testSiteKey(site) && m.matchType === matchType)) continue;
-                matches.push({
-                    ...testSite(site),
-                    content: (site.content || index.getLineContent(testPath, site.line) || '').trim(),
-                    matchType,
-                    evidenceTier: site._testEvidenceTier,
-                    ...(site.resolution && { resolution: site.resolution }),
-                    ...(site.reason && { reason: site.reason }),
-                    ...(site._testEvidenceTier !== 'confirmed' && site.dispatchVia && { dispatchVia: site.dispatchVia }),
-                });
+                if (options.callsOnly && site.referenceUse) continue;
+                addCallableTestMatch(index, matches, site);
             }
 
             // Under a local same-name shadow the term in a test's title is
@@ -1778,6 +1795,7 @@ function tests(index, nameOrFile, options = {}) {
         // A pinned definition's unverified sites were adjudicated against it
         // alone, like a globally unique name's (fix #430).
         for (const site of callerSites) {
+            if (options.callsOnly && site.referenceUse) continue;
             const info = testInfoOf(site.file);
             if (!info) continue;
             if (info.testRanges && !lineInRanges(site.line, info.testRanges)) continue;
@@ -1807,19 +1825,7 @@ function tests(index, nameOrFile, options = {}) {
                 fileResult = { file: info.entry.relativePath, matches: [] };
                 results.push(fileResult);
             }
-            if (fileResult.matches.some(m => testSiteKey(m) === testSiteKey(site) &&
-                ['call', 'unverified-call'].includes(m.matchType))) continue;
-            fileResult.matches = fileResult.matches.filter(m =>
-                !(m.line === site.line && m.matchType === 'test-case'));
-            fileResult.matches.push({
-                ...testSite(site),
-                content: (site.content || index.getLineContent(site.file, site.line) || '').trim(),
-                matchType: site._testEvidenceTier === 'confirmed' ? 'call' : 'unverified-call',
-                evidenceTier: site._testEvidenceTier,
-                ...(site.resolution && { resolution: site.resolution }),
-                ...(site.reason && { reason: site.reason }),
-                ...(site._testEvidenceTier !== 'confirmed' && site.dispatchVia && { dispatchVia: site.dispatchVia }),
-            });
+            addCallableTestMatch(index, fileResult.matches, site);
         }
 
         // Accessor targets (fix #398F): a property is consumed by reads and
@@ -1907,7 +1913,7 @@ function tests(index, nameOrFile, options = {}) {
         if (!testPath) continue;
         addTestCaseRows(model, index, testPath, isFilePath ? null : searchTerm, fileResult.matches, {
             counts: match => match.matchType !== 'import' && !isUnverifiedTestRow(match),
-            titles: titled.has(fileResult.file),
+            titles: !options.callsOnly && titled.has(fileResult.file),
             titleNeedsMatch: !!className,
         });
         for (const match of fileResult.matches) {

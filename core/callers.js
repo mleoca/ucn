@@ -748,6 +748,14 @@ function _sortPendingSites(pending) {
     return pending;
 }
 
+/** What a callable value is used for at this site. JSX component construction
+ * has its own runtime invocation semantics. Go method values can carry just
+ * isPotentialCallback; both parser markers describe a reference. */
+function callableReferenceUse(call) {
+    return call.referenceUse ||
+        (!call.isJsxComponent && (call.isFunctionReference || call.isPotentialCallback) ? 'value' : null);
+}
+
 /**
  * Find all call sites that invoke the named symbol.
  *
@@ -1715,6 +1723,12 @@ function findCallers(index, name, options = {}) {
                     (call.resolvedName === name ||
                      (call.resolvedNames && call.resolvedNames.includes(name)))) {
                     calledAs = call.name;
+                    // A stable local copy of a package function resolves at
+                    // its initializer. A package function named like the
+                    // local cannot own this call (fix #523).
+                    if (call.localShadow && call.resolvedName === name && langTraits(fileEntry.language)?.packageScope === 'directory') {
+                        call = { ...call, name, localShadow: false };
+                    }
                 }
                 // fix #380: a written generic arity names one type of the
                 // name (`Outcome.X()` is never `Outcome<T>`'s, `new
@@ -8367,6 +8381,7 @@ function findCallers(index, name, options = {}) {
     // `maxResults` candidates in Phase 2 — file reads stay bounded.
     const enrichLimit = (needsTotal && maxResults) ? maxResults : Infinity;
     let enrichedCount = 0;
+    let separatedMainReferences = 0;
 
     // BUG-H1: shadow records for un-enriched candidates so post-call filters
     // (exclude / minConfidence) can produce an accurate total without forcing
@@ -8459,6 +8474,26 @@ function findCallers(index, name, options = {}) {
             // surface name (they describe the same slot and are rarer). Label
             // only, computed at edge construction: routing logic never sees it.
             const edgeCalledAs = calledAs || (call.boundCall ? 'bound' : undefined);
+            const referenceUse = callableReferenceUse(call);
+            const referenceFields = referenceUse ? {
+                referenceUse, ...(call.referenceConsumer && { referenceConsumer: call.referenceConsumer }),
+            } : {};
+            if (referenceUse && options.separateReferences && collectAccount) {
+                const tier = routedTier || (_evidence?.typeMismatch
+                    ? TIER.UNVERIFIED : tierForResolution(scored.resolution));
+                const reason = routedReason || (tier === TIER.UNVERIFIED &&
+                    _unverifiedReasonFor(scored.resolution, _evidence));
+                if (!routedTier) separatedMainReferences++;
+                (accountRaw.referenceEntries ||= []).push({
+                    file: filePath, relativePath: fileEntry.relativePath, line: call.line,
+                    ...(Number.isInteger(call.column) && { column: call.column }),
+                    content: index.getLineContent(filePath, call.line),
+                    ...referenceFields, tier, ...(reason && { reason }),
+                    confidence: scored.confidence, callerStartLine: callerSymbol?.startLine,
+                    resolution: scored.resolution, provenance: scored.provenance,
+                });
+                continue;
+            }
             if (routedTier) {
                 // Routed unverified entry — never competes with the main
                 // answer for maxResults/enrichLimit slots.
@@ -8481,6 +8516,7 @@ function findCallers(index, name, options = {}) {
                     }),
                     isMethod: call.isMethod || false,
                     ...(isFunctionReference && { isFunctionReference: true }),
+                    ...referenceFields,
                     ...(isTypeReference && { isTypeReference: true }),
                     ...(receiver !== undefined && { receiver }),
                     ...(receiverType && { receiverType }),
@@ -8541,6 +8577,7 @@ function findCallers(index, name, options = {}) {
                     ...(tierReason && { reason: tierReason }),
                     isMethod: call.isMethod || false,
                     ...(isFunctionReference && { isFunctionReference: true }),
+                    ...referenceFields,
                     ...(isTypeReference && { isTypeReference: true }),
                     ...(receiver !== undefined && { receiver }),
                     ...(receiverType && { receiverType }),
@@ -8572,6 +8609,7 @@ function findCallers(index, name, options = {}) {
                 callerEndLine: callerSymbol ? callerSymbol.endLine : null,
                 isMethod,
                 ...(isFunctionReference && { isFunctionReference: true }),
+                ...referenceFields,
                 ...(isTypeReference && { isTypeReference: true }),
                 ...(receiver !== undefined && { receiver }),
                 ...(receiverType && { receiverType }),
@@ -8603,7 +8641,7 @@ function findCallers(index, name, options = {}) {
     // when needsTotal:true was passed). Defined as non-enumerable so JSON.stringify
     // won't surprise consumers; defaults to callers.length when not set.
     Object.defineProperty(callers, 'totalCount', {
-        value: needsTotal ? totalCount : callers.length,
+        value: needsTotal ? totalCount - separatedMainReferences : callers.length,
         enumerable: false,
         writable: true,
         configurable: true,
@@ -8775,7 +8813,9 @@ function findCallees(index, definition, options = {}) {
         // constructors of the bases its class declares elsewhere and it
         // does not initialize (fix #421): unverified candidate records.
         const calls = [...(rangeRecords !== undefined ? rangeRecords : _callsInDefinitionRange(index, def.file, allCalls,
-            def.startLine, def.endLine)).filter(call => !call.annotationElement && !isDataMemberReference(
+            def.startLine, def.endLine)).filter(call =>
+            !(options.separateReferences && callableReferenceUse(call)) &&
+            !call.annotationElement && !isDataMemberReference(
             index.files.get(def.file), call, index.symbols.get(call.name) || [])),
         ...require('./out-of-class-members').implicitBaseRecords(index, def, name => _cppNamesType(index, name))];
         // The reachability walk uses the legacy (non-accounting) path and most
@@ -9031,6 +9071,9 @@ function findCallees(index, definition, options = {}) {
         // range), so a restricted run returns exactly those sites' edges.
         const siteStarts = options.siteStarts || null;
         for (let call of calls) {
+            if (call.localShadow && call.resolvedName && langTraits(language)?.packageScope === 'directory') {
+                call = { ...call, name: call.resolvedName, localShadow: false };
+            }
             siteOrdinal++;
             if (siteStarts && !siteStarts.has(call.callStart ?? call.callSite?.start)) continue;
             if (langTraits(language)?.inheritedOverloadSignatures ||
@@ -33266,6 +33309,6 @@ function findCallbackUsages(index, name) {
     return usages;
 }
 
-module.exports = { argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
+module.exports = { callableReferenceUse, argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
     _isConfigurationAlternative, _isCrossFileConfigurationMember, _configurationAlternativeFiles, _sameOwnerPath,
     _goFileConstraint, _typeQueryRecords };

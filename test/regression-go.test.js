@@ -9145,3 +9145,76 @@ describe('fix #515: a local spelled like a type is that local, never the type', 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #523: a call through a stable local copy of a Go package function', () => {
+    it('a local type of the alias spelling owns its conversion', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/project\ngo 1.21\n',
+            'lib.go': ['package project', 'func Work(n int) int { return n }', 'func demo() {',
+                ' f := Work; _ = f', ' { type f int; _ = f(1) }', '}'].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('Work');
+            assert.strictEqual(impact.totalCallSites, 0);
+            assert.deepStrictEqual(impact.callableReferences.map(r => r.line), [4]);
+            const trace = execute(index, 'trace', { name: 'demo', direction: 'callees', depth: 1 }).result;
+            assert.ok(!trace.tree.children.some(edge => edge.name === 'Work'));
+        } finally { rm(dir); }
+    });
+
+    it('keeps the call on the invocation line and renames the source token only', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/project\ngo 1.21\n',
+            'work.go': 'package project\nfunc Work(n int) int { return n }\nfunc f() int { return -1 }\n',
+            'other/work.go': 'package other\nfunc Work(n int) int { return 0 }\n',
+            'use.go': ['package project', 'func short() int {', ' f := Work', ' return f(1)', '}',
+                'func declared() int {', ' var f func(int) int = Work', ' return f(2)', '}'].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('Work', { file: 'work.go' });
+            assert.deepStrictEqual(impact.byFile.map(row => [row.file, row.sites.map(site => site.line)]), [['use.go', [4, 8]]]);
+            assert.deepStrictEqual(impact.callableReferences.map(site => site.line), [3, 7]);
+            assert.strictEqual(impact.account.beyondText.count, 2);
+            assert.strictEqual(impact.account.unaccounted, 0);
+            assert.strictEqual(index.impact('Work', { file: 'other/work.go' }).totalCallSites, 0);
+            assert.strictEqual(index.impact('f', { file: 'work.go' }).totalCallSites, 0);
+            for (const name of ['short', 'declared']) {
+                const trace = execute(index, 'trace', { name, direction: 'callees', depth: 1 }).result;
+                assert.deepStrictEqual(trace.tree.children.map(edge => [edge.file, edge.name]), [['work.go', 'Work']]);
+            }
+            const verified = execute(index, 'verify', { name: 'Work', file: 'work.go' }).result;
+            assert.deepStrictEqual(verified.validDetails.map(site => site.line), [4, 8]);
+            const plan = execute(index, 'plan', { name: 'Work', file: 'work.go', renameTo: 'Perform' }).result;
+            assert.deepStrictEqual(plan.changes.filter(change => change.file === 'use.go')
+                .map(change => [change.line, change.editKind]), [[3, 'reference'], [7, 'reference']]);
+        } finally { rm(dir); }
+    });
+
+    it('withholds the target of a rewritten or escaped alias, a shadowed source, and a computed result', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/project\ngo 1.21\n',
+            'work.go': 'package project\nfunc Work() {}\nfunc other() {}\n',
+            'use.go': [
+                'package project',
+                'func rewrite() { f := Work; f = other; f() }',
+                'func pointer() { f := Work; p := &(f); *p = other; f() }',
+                'func receive(ch chan func()) { f := Work; select { case f = <-ch: }; f() }',
+                'func capture() { f := Work; mutate := func() { f = other }; mutate(); f() }',
+                'func shadow(Work func()) { f := Work; f() }',
+                'func dynamic(create func() func()) { f := create(); f() }',
+                'func stored() func() { f := Work; return f }',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('Work', { file: 'work.go' });
+            assert.strictEqual(impact.totalCallSites, 0);
+            for (const name of ['rewrite', 'pointer', 'receive', 'capture', 'shadow', 'dynamic', 'stored']) {
+                const trace = execute(index, 'trace', { name, direction: 'callees', depth: 1 }).result;
+                assert.ok(!trace.tree.children.some(edge => edge.name === 'Work'), name);
+            }
+        } finally { rm(dir); }
+    });
+});

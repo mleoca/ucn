@@ -3253,8 +3253,15 @@ function findCallsInCode(code, parser) {
         // Event — second arg is the callback (first is event name string)
         ['addEventListener', new Set([1])], ['removeEventListener', new Set([1])],
         ['on', new Set([1])], ['once', new Set([1])], ['off', new Set([1])],
+        ['addListener', new Set([1])], ['removeListener', new Set([1])],
         // Other common HOFs — all args
         ['pipe', null], ['subscribe', null], ['tap', null], ['use', null]
+    ]);
+    const LISTENER_POSITIONS = new Map([
+        ['on', 'listener-registration-position'], ['once', 'listener-registration-position'],
+        ['addEventListener', 'listener-registration-position'], ['addListener', 'listener-registration-position'],
+        ['off', 'listener-removal-position'], ['removeEventListener', 'listener-removal-position'],
+        ['removeListener', 'listener-removal-position'],
     ]);
     // Standalone HOFs (called as free functions, not methods)
     const HOF_FUNCTIONS = new Map([
@@ -4373,13 +4380,18 @@ function findCallsInCode(code, parser) {
                     // calledAs:'bound' so consumers know reference oracles see a
                     // non-call reference here.
                     if (['call', 'apply', 'bind'].includes(propName) && objNode) {
+                        let boundValue = node;
+                        while (boundValue.parent?.type === 'parenthesized_expression') boundValue = boundValue.parent;
+                        const bindingOnly = propName === 'bind' && !(boundValue.parent?.type === 'call_expression' &&
+                            sameNode(boundValue.parent.childForFieldName('function'), boundValue));
+                        const reference = bindingOnly ? { referenceUse: 'partial-application', referenceConsumer: 'bind' } : {};
                         if (objNode.type === 'identifier') {
                             // foo.call() -> call to foo
                             calls.push({
                                 name: objNode.text,
                                 line: node.startPosition.row + 1,
                                 isMethod: false,
-                                boundCall: true,
+                                boundCall: true, ...reference,
                                 ...destructuredFields(objNode),
                                 enclosingFunction
                             });
@@ -4403,7 +4415,7 @@ function findCallsInCode(code, parser) {
                                     name: innerProp.text,
                                     line: node.startPosition.row + 1,
                                     isMethod: true,
-                                    boundCall: true,
+                                    boundCall: true, ...reference,
                                     receiver: boundReceiver,
                                     ...(boundReceiverType && { receiverType: boundReceiverType,
                                         ...(prototypeOwner ? {
@@ -4496,7 +4508,10 @@ function findCallsInCode(code, parser) {
             const hofFuncIndices = (funcNode.type === 'identifier' && calledName) ? HOF_FUNCTIONS.get(calledName) : undefined;
             const isHOF = HOF_METHODS.has(calledName) || (funcNode.type === 'identifier' && HOF_FUNCTIONS.has(calledName));
             const callbackIndices = hofMethodIndices !== undefined ? hofMethodIndices : hofFuncIndices;
+            // Describe the written argument position. A method of the same
+            // name can be user-defined, so this is never invocation evidence.
             if (isHOF) {
+                const callbackPosition = LISTENER_POSITIONS.get(calledName) || 'callback-position';
                 const argsNode = node.childForFieldName('arguments');
                 if (argsNode) {
                     let argIdx = 0;
@@ -4511,8 +4526,12 @@ function findCallsInCode(code, parser) {
                                 calls.push({
                                     name: arg.text,
                                     line: arg.startPosition.row + 1,
+                                    column: arg.startPosition.column,
+                                    callStart: arg.startIndex, callEnd: arg.endIndex,
                                     isMethod: false,
                                     isFunctionReference: true,
+                                    referenceUse: callbackPosition,
+                                    referenceConsumer: calledName,
                                     ...bareReferenceBindingFields(arg),
                                     enclosingFunction
                                 });
@@ -4528,11 +4547,15 @@ function findCallsInCode(code, parser) {
                                     const hofRecvType = hofRecv ? localVarTypes.get(hofRecv) : undefined;
                                     calls.push({
                                         name: propNode.text,
-                                        line: arg.startPosition.row + 1,
+                                        line: propNode.startPosition.row + 1,
+                                        column: propNode.startPosition.column,
+                                        callStart: propNode.startIndex, callEnd: propNode.endIndex,
                                         isMethod: true,
                                         receiver: hofRecv,
                                         ...(hofRecvType && { receiverType: hofRecvType, ...localVarTypes.fields(hofRecv, hofRecvType) }),
                                         isFunctionReference: true,
+                                        referenceUse: callbackPosition,
+                                        referenceConsumer: calledName,
                                         enclosingFunction
                                     });
                                 }
@@ -4549,14 +4572,23 @@ function findCallsInCode(code, parser) {
             if (!isHOF) {
                 const argsNode = node.childForFieldName('arguments');
                 if (argsNode) {
+                    let argIndex = 0;
                     for (let i = 0; i < argsNode.namedChildCount; i++) {
                         const arg = argsNode.namedChild(i);
+                        if (arg.type.endsWith('comment')) continue;
+                        const scriptPosition = argIndex++ === 0 && funcNode.type === 'member_expression' &&
+                            (calledName === 'evaluate' || calledName === 'evaluateHandle');
+                        const referenceUse = scriptPosition ? 'possible-script-callback' : 'value-argument';
                         if (arg.type === 'identifier' && !SKIP_IDENTS.has(arg.text) && !nonCallableNames.has(arg.text)) {
                             calls.push({
                                 name: arg.text,
                                 line: arg.startPosition.row + 1,
+                                column: arg.startPosition.column,
+                                callStart: arg.startIndex, callEnd: arg.endIndex,
                                 isMethod: false,
                                 isFunctionReference: true,
+                                referenceUse,
+                                ...(calledName && { referenceConsumer: calledName }),
                                 isPotentialCallback: true,
                                 ...bareReferenceBindingFields(arg),
                                 enclosingFunction
@@ -4576,11 +4608,15 @@ function findCallsInCode(code, parser) {
                                 const mvType = localVarTypes.get(mvObj.text);
                                 calls.push({
                                     name: mvProp.text,
-                                    line: arg.startPosition.row + 1,
+                                    line: mvProp.startPosition.row + 1,
+                                    column: mvProp.startPosition.column,
+                                    callStart: mvProp.startIndex, callEnd: mvProp.endIndex,
                                     isMethod: true,
                                     receiver: mvObj.text,
                                     ...(mvType && { receiverType: mvType, ...localVarTypes.fields(mvObj.text, mvType) }),
                                     isFunctionReference: true,
+                                    referenceUse,
+                                    ...(calledName && { referenceConsumer: calledName }),
                                     enclosingFunction
                                 });
                             }
@@ -4596,8 +4632,12 @@ function findCallsInCode(code, parser) {
                                         calls.push({
                                             name: val.text,
                                             line: val.startPosition.row + 1,
+                                            column: val.startPosition.column,
+                                            callStart: val.startIndex, callEnd: val.endIndex,
                                             isMethod: false,
                                             isFunctionReference: true,
+                                            referenceUse: 'value-argument',
+                                            ...(calledName && { referenceConsumer: calledName }),
                                             isPotentialCallback: true,
                                             ...bareReferenceBindingFields(val),
                                             enclosingFunction

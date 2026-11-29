@@ -143,11 +143,11 @@ const COMMAND_CONTRACTS = Object.freeze({
         purpose: 'List direct symbol dependencies or compose repository impact from changed lines.',
         target: 'Optional symbol/handle. Omitting it selects Git-diff mode.',
         modes: [
-            { name: 'symbol', when: 'A symbol target is supplied.', answer: 'Tiered direct call sites grouped by file with patterns/accounting; accessor targets also list receiver-tiered property reads/writes.' },
+            { name: 'symbol', when: 'A symbol target is supplied.', answer: 'Direct invocation sites grouped by file, callable-value references with identity evidence, and property reads and writes for accessor targets.' },
             { name: 'diff', when: 'No symbol is supplied; `base` or `staged` selects the diff.', answer: 'Changed definitions and their composed impact.' },
         ],
         defaults: ['Symbol output is compact.', 'Diff base defaults to the repository default used by the Git analysis layer.'],
-        truth: 'Symbol impact is static tiered caller evidence plus a separate accessor-dependency band where applicable; diff impact composes indexed changed definitions and does not imply runtime reachability completeness.',
+        truth: 'Symbol impact distinguishes evidence of invocation from evidence that a value refers to the target. Accessor targets also report property reads and writes. Diff impact summarizes indexed changes. Runtime reachability can require additional evidence.',
         nonGoals: ['Automatic edits.', 'Behavioral equivalence or deployment impact.'],
         invalidCombinations: [
             'A named symbol cannot also select staged/diff scope.',

@@ -1046,6 +1046,7 @@ function checkTarget(index, options, repoRoot) {
                 kind: 'modified',
                 change: change.kind,
                 callerCount: callers.length,
+                ...(fn.callableReferences?.length && { callableReferenceCount: fn.callableReferences.length }),
                 unverifiedCallerCount: unverifiedCallers.length,
                 signatureMismatches: 0,
                 account: summarizeAccount(fn.account || null),
@@ -1228,7 +1229,7 @@ function checkTarget(index, options, repoRoot) {
             }
             for (const name of tf.linkedFunctions || []) held.linked.add(name);
             for (const match of tf.matches || []) {
-                if (match.matchType === 'call' || match.matchType === 'test-case') {
+                if (['call', 'reference', 'test-case'].includes(match.matchType)) {
                     held.lines.set(testSiteKey(match), match);
                 }
             }

@@ -289,7 +289,7 @@ class LineKeys {
  *   callNotResolved: Array<{file: string, relativePath: string, line: number}>
  * }}
  */
-function classifyGroundLines(index, name, groundSet, claimedKeys) {
+function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys) {
     const nonCall = { imports: 0, definitions: 0, references: 0, unclassifiedText: 0, total: 0 };
     const callNotResolved = [];
 
@@ -322,7 +322,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys) {
         if (!getCachedCallsBearing) getCachedCallsBearing = require('./callers').getCachedCallsBearing;
         const unclaimedLines = new Set(unclaimed);
         const cachedCalls = getCachedCallsBearing(index, filePath, name, unclaimedLines);
-        const recordIsNoCall = require('./callers')._recordIsNoCall;
+        const { _recordIsNoCall: recordIsNoCall, callableReferenceUse } = require('./callers');
         const callLines = new Set();
         // `(T)(x)` casts: uses of the type, not calls (fix #427).
         let castLines = null;
@@ -336,7 +336,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys) {
                 // syntax. Let the usage AST classify them as references;
                 // merely entering the candidate cache is not a call fact.
                 // An implicit initializer has no written invocation either.
-                if (c.isFunctionReference || c.isTypeReference || c.constructorSyntax === 'implicit') continue;
+                if (callableReferenceUse(c) || c.isTypeReference || c.constructorSyntax === 'implicit') continue;
                 // Nor a data member's mem-initializer or a default
                 // initialization of no class (fix #421).
                 if ((c.memberInitializer || c.constructorSyntax === 'default') && recordIsNoCall(index, filePath, c)) continue;
@@ -353,7 +353,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys) {
         for (const line of unclaimed) {
             if (callLines.has(line)) {
                 callNotResolved.push({ file: filePath, relativePath, line });
-            } else if (castLines?.has(line)) {
+            } else if (castLines?.has(line) || referenceKeys?.has({ file: filePath, line })) {
                 nonCall.references++;
             } else if (defLines && defLines.has(line)) {
                 nonCall.definitions++;
@@ -470,11 +470,20 @@ function buildAccount(index, name, parts) {
     for (const e of confirmedEntries) claim(e, () => { confirmed++; });
     for (const e of unverifiedEntries) claim(e, () => { unverified++; });
 
+    // A value can name the target exactly without calling it. A line
+    // containing both a reference and an invocation keeps the call claim.
+    const referenceKeys = new LineKeys();
+    for (const e of sortedSites(parts.referenceEntries || [])) {
+        const key = referenceKeys.key(e.file, e.line);
+        if (groundKeys.has(key)) referenceKeys.add(key);
+        else claim(e, () => {}); // Alias beyond the literal-name ground set.
+    }
+
     const excludedByReason = {};
     let excludedTotal = 0;
     for (const e of excludedEntries) {
         const key = claimedKeys.key(e.file, e.line);
-        if (claimedKeys.has(key)) continue;
+        if (claimedKeys.has(key) || referenceKeys.has(key)) continue;
         claimedKeys.add(key);
         if (!groundKeys.has(key)) continue; // excluded non-ground line: irrelevant to both grep and display
         excludedTotal++;
@@ -486,7 +495,7 @@ function buildAccount(index, name, parts) {
         }
     }
 
-    const { nonCall, callNotResolved } = classifyGroundLines(index, name, groundSet, claimedKeys);
+    const { nonCall, callNotResolved } = classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys);
     // Ground call-lines nobody claimed are unverified by contract: the engine
     // saw call syntax it didn't resolve. This converts engine misses into
     // visible entries instead of silent gaps.

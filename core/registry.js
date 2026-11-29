@@ -211,7 +211,7 @@ const PARAMS = {
     },
     includeExported: { type: 'boolean', text: 'Include exported symbols in deadcode results' },
     includeDecorated: { type: 'boolean', text: 'Include decorated/annotated symbols in deadcode results' },
-    callsOnly: { type: 'boolean', text: 'tests: retain direct calls and test-case matches only.' },
+    callsOnly: { type: 'boolean', text: 'tests: show direct invocation candidates and their test cases. Omit callable-value references.' },
     maxLines: {
         type: 'integer',
         min: 1,

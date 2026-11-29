@@ -1037,7 +1037,9 @@ function clearAllCaches() {
 // parameter or local of the enclosing function carry `receiverLocalBinding`,
 // as the Python and JavaScript records do; a C# receiver so bound is not
 // `receiverIsTypeQualified`.
-const CACHE_FORMAT_VERSION = 341;
+// v342 (fixes #517, #523): JS-family callable arguments carry their consumer and position.
+// Go calls through a stable local copy of a package function carry its resolved name.
+const CACHE_FORMAT_VERSION = 342;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

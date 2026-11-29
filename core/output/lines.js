@@ -145,8 +145,16 @@ function searchRecords(result) {
     return { records: out, notes };
 }
 
+function pushCallableReferences(out, sites) {
+    for (const site of sites || []) {
+        out.push(record(site.file, site.line, site.expression,
+            `${site.tier} callable reference: ${site.referenceUse}${site.referenceConsumer ? ' to ' + site.referenceConsumer : ''}`));
+    }
+}
+
 function callerRecords(context) {
     const out = [];
+    pushCallableReferences(out, context.callableReferences);
     for (const caller of context.callers || []) {
         const tag = caller.tier && caller.tier !== 'confirmed' ? unverifiedTag(caller) : '';
         out.push(record(pathOf(caller), caller.line, caller.content, tag));
@@ -231,6 +239,7 @@ function impactRecords(result) {
     for (const site of result.unverifiedSites || []) {
         out.push(record(pathOf(site), site.line, site.content || site.expression, unverifiedTag(site)));
     }
+    pushCallableReferences(out, result.callableReferences);
     if (result.propertyAccesses) {
         const accesses = result.propertyAccesses;
         for (const group of accesses.byFile || []) {
