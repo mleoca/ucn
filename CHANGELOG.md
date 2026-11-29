@@ -2,6 +2,31 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.7.0 - 2026-11-29
+
+### Features
+
+- show script sinks and literal search clues at runtime boundaries (c86e01b)
+- show source-relative Node resource reads in file dependencies (12d4801)
+- show subprocess entry-script evidence alongside test selections (ad7518f)
+
+### Fixes
+
+- keep functions handed over as values in traces and callee lists as labeled reference edges (2997196)
+- distinguish callable references from invocations in impact, tests and checks (9695c61)
+- group unresolved receivers by spelling and count caller nodes in traces (64d4501)
+- show selected test names before transitive match excerpts (231e524)
+- suggest complete symbol handles and name the requested diff command (189ab40)
+
+### Performance
+
+- reuse source-local Node resource paths across dependency queries (d33d749)
+
+### Maintenance
+
+- the MCP registry job waits until npm serves the published version before it publishes the server entry that names it (bb04817)
+- the publish job does not repeat the release gate for a commit whose Eval release job passed; in every other case, a failed lookup included, it runs the gate, and lint and the test suite run on every release (f0784ae)
+
 ## 5.6.2 - 2026-11-20
 
 ### Fixes
