@@ -1504,6 +1504,7 @@ function impact(index, name, options = {}) {
         }
     }
 
+    const scriptHints = require('./runtime-hints').serializedScriptHints(index, def, options);
     const affectedFiles = new Set([
         ...Array.from(byFile.keys()),
         ...(propertyAccesses?.byFile || []).map(group => group.file),
@@ -1522,6 +1523,7 @@ function impact(index, name, options = {}) {
         params: def.params,
         paramsStructured: def.paramsStructured,
         totalCallSites: totalBeforeLimit,
+        ...(scriptHints.length > 0 && { runtimeHints: scriptHints }),
         shownCallSites: filteredSites.length,
         unverifiedSites,
         ...(propertyAccesses && {

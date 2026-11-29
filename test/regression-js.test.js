@@ -13778,3 +13778,67 @@ describe('fix #515: a receiver spelled like a class is that class only when the 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #520: runtime boundaries in impact and trace', () => {
+    for (const ext of ['js', 'ts', 'tsx']) {
+        it(`follows script text and names the sink in ${ext}`, () => {
+            const dir = tmp({
+                [`worker.${ext}`]: 'export function encode() { return 1; }',
+                [`page.${ext}`]: [
+                    "import { encode as imported } from './worker';",
+                    'function setup(page) {',
+                    '  const segment = "(" + imported + ")";',
+                    '  const content = `${segment}()`;',
+                    '  page.addInitScript({content});',
+                    '  page.addScriptTag({content: imported.toString()});',
+                    '  page.evaluate(imported);',
+                    '  page.addInitScript({path: segment});',
+                    '  writeLog(segment);',
+                    '  page.evaluate("" + imported());',
+                    '}',
+                    'function shadow(page, imported) { page.evaluate("" + imported); }',
+                    'function overwrite(page) { let text = "" + imported; text = ""; page.evaluate(text); }',
+                    'function external(page) { page.addScriptTag({url: "other.js", content: "" + imported}); }',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const answer = index.impact('encode', { file: `worker.${ext}` });
+                assert.deepStrictEqual(answer.runtimeHints?.map(h => [h.line, h.sinkLine, h.sink]),
+                    [[3, 5, 'page.addInitScript'], [6, 6, 'page.addScriptTag']]);
+                assert.match(output.formatImpact(answer), /POSSIBLE SCRIPT USES/);
+                assert.match(output.formatImpact(answer), /imported in script text → page.addInitScript/);
+                assert.strictEqual(index.impact('encode', { file: `worker.${ext}`, exclude: ['page'] }).runtimeHints, undefined);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('grounds a computed dispatch search in written arguments of the selected function', () => {
+        const dir = tmp({ 'dispatch.js': [
+            'export function send(action, handler) {',
+            '  return globalThis[handler](action);',
+            '}',
+            'send(enabled ? "start-job" : "stop-job", getHandler());',
+            'function other(send) { send("different-owner"); }',
+            'function consume(action) { return table[action]; }',
+            'function unknown(key) { return table[key](); }',
+            'function outer(action) { register(action => globalThis[handler](action)); }',
+            'outer("unrelated");',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const trace = index.trace('send', { depth: 1 });
+            assert.deepStrictEqual(trace.tree.runtimeHints, [{ kind: 'computed-dispatch', file: 'dispatch.js', line: 2,
+                expression: 'globalThis[handler](action)', searchLiterals: [
+                    { value: 'start-job', file: 'dispatch.js', line: 4 }, { value: 'stop-job', file: 'dispatch.js', line: 4 },
+                ] }]);
+            assert.match(output.formatTrace(trace), /search for literals "start-job", "stop-job"/);
+            assert.strictEqual(index.trace('consume', { depth: 1 }).tree.runtimeHints, undefined);
+            assert.strictEqual(index.trace('outer', { depth: 1 }).tree.runtimeHints, undefined);
+            assert.strictEqual(index.trace('send', { depth: 0 }).tree.runtimeHints, undefined);
+            const unread = index.trace('unknown', { depth: 1 });
+            assert.strictEqual(unread.tree.runtimeHints[0].searchLiterals, undefined);
+            assert.match(output.formatTrace(unread), /inspect the key/);
+        } finally { rm(dir); }
+    });
+});

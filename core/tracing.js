@@ -190,6 +190,8 @@ function trace(index, name, options = {}) {
         if (currentDepth >= maxDepth) return node;
 
         if (dir === 'down' || dir === 'both') {
+            const hints = require('./runtime-hints').computedDispatchHints(index, funcDef);
+            if (hints.length) node.runtimeHints = hints;
             let callees = calleeCache.get(key);
             if (!callees) {
                 callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });

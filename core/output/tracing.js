@@ -47,6 +47,11 @@ function renderFrontier(lines, frontier, options = {}, expanded = false) {
  */
 function undecidedLeafLines(node) {
     const out = [];
+    for (const hint of node.runtimeHints || []) {
+        const terms = hint.searchLiterals?.map(item => JSON.stringify(item.value));
+        const next = terms?.length ? `search for literals ${terms.join(', ')}` : 'inspect the key and search for its possible values';
+        out.push(`[computed dispatch] ${hint.file}:${hint.line} ${hint.expression} — ${next}`);
+    }
     for (const u of node.unverifiedCallees || []) {
         const owners = u.ownerCount > 1 ? ` (${u.ownerCount} owners)` : '';
         const linesPart = u.sites && u.sites.length > 0 ? ` L${u.sites.join(',L')}` : '';
@@ -158,7 +163,7 @@ function formatTrace(trace, options = {}) {
 
         if (node.children && !node.alreadyShown) {
             const hasMore = node.truncatedChildren > 0;
-            const hasUnverified = node.unverifiedCallees?.length > 0 || node.initializerReviews?.length > 0;
+            const hasUnverified = node.unverifiedCallees?.length > 0 || node.initializerReviews?.length > 0 || node.runtimeHints?.length > 0;
             for (let i = 0; i < node.children.length; i++) {
                 const isChildLast = !hasMore && !hasUnverified && i === node.children.length - 1;
                 renderNode(node.children[i], prefix + extension, isChildLast);

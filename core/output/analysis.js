@@ -1060,6 +1060,13 @@ function formatImpact(impact, options = {}) {
         }
     }
 
+    if (impact.runtimeHints?.length) {
+        lines.push('POSSIBLE SCRIPT USES (script API name matched, execution unverified):');
+        for (const hint of impact.runtimeHints) {
+            lines.push(`  ${hint.file}:${hint.line} ${hint.reference} in script text → ${hint.sink} at ${hint.file}:${hint.sinkLine}`);
+        }
+    }
+
     // Conservation contract lines
     const impactAccountLines = formatAccountLines(impact.account);
     if (impactAccountLines.length > 0) {
