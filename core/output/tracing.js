@@ -9,7 +9,7 @@
  */
 
 const { testCountText, unitLabel } = require('../test-units');
-const { unverifiedReasonLabel } = require('./shared');
+const { unverifiedReasonLabel, referenceEdgeSuffix } = require('./shared');
 const { codeUnitCompare } = require('../shared');
 const { formatAccountLines } = require('./analysis');
 
@@ -83,6 +83,7 @@ function treeAccountLine(ta) {
         .map(([r, n]) => `${n} ${r}`).join(', ');
     let line = `TREE ACCOUNT: ${ta.nodesExpanded} node${ta.nodesExpanded === 1 ? '' : 's'} expanded · ` +
         `${ta.confirmedEdges} confirmed edge${ta.confirmedEdges === 1 ? '' : 's'} · ` +
+        (ta.referenceEdges > 0 ? `${ta.referenceEdges} callable-reference edge${ta.referenceEdges === 1 ? '' : 's'} · ` : '') +
         `${ta.unverifiedEdges} unverified${reasons ? ` (${reasons})` : ''} · ` +
         `${ta.excludedTotal} excluded${excludedReasons ? ` (${excludedReasons})` : ''}`;
     if (ta.recursiveEdges > 0) {
@@ -104,7 +105,8 @@ function calleeAccountLine(ta) {
         .sort((a, b) => codeUnitCompare(a[0], b[0]))
         .map(([r, n]) => `${n} ${r}`).join(', ');
     let line = `CALLEE ACCOUNT: ${ta.nodesExpanded} node${ta.nodesExpanded === 1 ? '' : 's'} expanded · ` +
-        `${cs.total} call site${cs.total === 1 ? '' : 's'} = ${cs.confirmed} confirmed + ` +
+        `${cs.total} call site${cs.total === 1 ? '' : 's'} = ${cs.confirmed} confirmed` +
+        `${cs.references > 0 ? ` (${cs.references} callable reference${cs.references === 1 ? '' : 's'})` : ''} + ` +
         `${cs.unverified} unverified${reasons ? ` (${reasons})` : ''} + ` +
         `${cs.external} external/builtin + ${cs.excluded} excluded`;
     if (cs.filtered > 0) line += ` + ${cs.filtered} filtered`;
@@ -155,6 +157,7 @@ function formatTrace(trace, options = {}) {
         if (node.callCount) {
             label += ` ${node.callCount}x`;
         }
+        label += referenceEdgeSuffix(node, node.callCount);
         if (node.alreadyShown) {
             label += ' (see above)';
         }
@@ -199,7 +202,7 @@ function formatTrace(trace, options = {}) {
         lines.push('');
         lines.push('CALLED BY:');
         for (const c of trace.callers) {
-            lines.push(`  ${c.name} - ${c.file}:${c.line}`);
+            lines.push(`  ${c.name} - ${c.file}:${c.line}${referenceEdgeSuffix(c, 1)}`);
             lines.push(`    ${c.expression}`);
         }
         if (trace.truncatedCallers) {
@@ -285,6 +288,7 @@ function formatBlast(blast, options = {}) {
         if (node.callSites && node.callSites > 1) {
             label += ` ${node.callSites}x`;
         }
+        label += referenceEdgeSuffix(node, node.callSites);
         if (node.viaUnverified) {
             label += ` [⚠ via ${node.viaUnverified}]`;
         } else if (node.chainUnverified) {
@@ -329,9 +333,15 @@ function formatBlast(blast, options = {}) {
     // Summary
     if (blast.summary) {
         lines.push('');
-        const { totalAffected, totalFiles, unverifiedEdges, possiblyAffected } = blast.summary;
-        if (totalAffected > 0) {
-            let s = `Summary: ${totalAffected} affected caller node${totalAffected !== 1 ? 's' : ''} across ${totalFiles} file${totalFiles !== 1 ? 's' : ''}`;
+        const { totalAffected, totalFiles, unverifiedEdges, possiblyAffected, referenceReached = 0 } = blast.summary;
+        if (totalAffected > 0 || referenceReached > 0) {
+            // A node behind a callable reference runs when its consumer runs
+            // it: listed and walked, never counted as an invocation.
+            const invoked = totalAffected > 0
+                ? `${totalAffected} affected caller node${totalAffected !== 1 ? 's' : ''}` : 'no confirmed invocation';
+            const handed = referenceReached > 0
+                ? ` · ${referenceReached} caller node${referenceReached !== 1 ? 's' : ''} reached through a callable reference` : '';
+            let s = `Summary: ${invoked}${handed} across ${totalFiles} file${totalFiles !== 1 ? 's' : ''}`;
             if (unverifiedEdges > 0) {
                 s += blast.expandUnverified
                     ? ` · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
@@ -419,6 +429,7 @@ function formatReverseTrace(result, options = {}) {
         if (node.callSites && node.callSites > 1) {
             label += ` ${node.callSites}x`;
         }
+        label += referenceEdgeSuffix(node, node.callSites);
         if (node.viaUnverified) {
             label += ` [⚠ via ${node.viaUnverified}]`;
         } else if (node.chainUnverified) {

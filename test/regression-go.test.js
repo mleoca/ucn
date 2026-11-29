@@ -9158,8 +9158,10 @@ describe('fix #523: a call through a stable local copy of a Go package function'
             const impact = index.impact('Work');
             assert.strictEqual(impact.totalCallSites, 0);
             assert.deepStrictEqual(impact.callableReferences.map(r => r.line), [4]);
+            // The copy on line 4 hands Work over; no site of demo invokes it.
             const trace = execute(index, 'trace', { name: 'demo', direction: 'callees', depth: 1 }).result;
-            assert.ok(!trace.tree.children.some(edge => edge.name === 'Work'));
+            assert.deepStrictEqual(trace.tree.children.filter(edge => edge.name === 'Work')
+                .map(edge => [edge.callCount, edge.referenceSites, edge.referenceUses.map(use => use.line)]), [[1, 1, [4]]]);
         } finally { rm(dir); }
     });
 
@@ -9211,9 +9213,14 @@ describe('fix #523: a call through a stable local copy of a Go package function'
             const index = idx(dir);
             const impact = index.impact('Work', { file: 'work.go' });
             assert.strictEqual(impact.totalCallSites, 0);
-            for (const name of ['rewrite', 'pointer', 'receive', 'capture', 'shadow', 'dynamic', 'stored']) {
+            // The copy is a reference edge where the package function is
+            // copied; the call through the local is never an edge to Work.
+            const copies = { rewrite: 1, pointer: 1, receive: 1, capture: 1, shadow: 0, dynamic: 0, stored: 1 };
+            for (const [name, count] of Object.entries(copies)) {
                 const trace = execute(index, 'trace', { name, direction: 'callees', depth: 1 }).result;
-                assert.ok(!trace.tree.children.some(edge => edge.name === 'Work'), name);
+                const edges = trace.tree.children.filter(edge => edge.name === 'Work');
+                assert.strictEqual(edges.length, count, name);
+                assert.ok(edges.every(edge => edge.referenceSites === edge.callCount), name);
             }
         } finally { rm(dir); }
     });

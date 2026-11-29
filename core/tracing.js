@@ -25,6 +25,7 @@ const { paramDefault } = require('./registry');
 const { isTestFile } = require('./discovery');
 const { getLanguageAdapter } = require('../languages');
 const { createTestModel, addTestCaseRows, linkFiles, commandsFor, testSite, testSiteKey } = require('./test-units');
+const { calleeReferenceEdges, callerReferenceUses } = require('./reference-edges');
 
 /**
  * Contract-mode caller expansion for the tree commands. Memoizes the full
@@ -32,16 +33,16 @@ const { createTestModel, addTestCaseRows, linkFiles, commandsFor, testSite, test
  * Unverified entries are fully enriched (content + enclosing caller): the
  * frontier display and the affected-tests possible closure need them all.
  */
-function _contractCallers(index, funcDef, { includeMethods, callerCache, pin, separateReferences }) {
+function _contractCallers(index, funcDef, { includeMethods, callerCache, pin }) {
     if (funcDef.syntheticScope) return { confirmed: [], unverified: [], raw: [] };
     const nodeKey = declarationKey(funcDef);
     const definitionKey = `${funcDef.name}:${nodeKey}`;
-    const cacheKey = `${separateReferences ? 'calls:' : ''}${pin ? 'pinned:' : ''}${definitionKey}`;
+    const cacheKey = `${pin ? 'pinned:' : ''}${definitionKey}`;
     let res = callerCache.get(cacheKey);
     if (!res) {
         const raw = index.findCallers(funcDef.name, {
             includeMethods,
-            collectAccount: true, separateReferences,
+            collectAccount: true,
             unverifiedEnrichLimit: Infinity,
             targetDefinitions: (funcDef.bindingId || pin) ? [funcDef] : undefined,
         });
@@ -112,7 +113,14 @@ function _resolveCallerEntries(index, callers, exclude) {
         };
         const key = named ? declarationKey(named) : `${declarationKey(def)}:${testSiteKey(site)}`;
         if (uniqueCallers.has(key)) uniqueCallers.get(key).callSites++;
-        else uniqueCallers.set(key, { def, callSites: 1, reason: site.reason });
+        else uniqueCallers.set(key, { def, callSites: 1, reason: site.reason, sites: [] });
+        uniqueCallers.get(key).sites.push(site);
+    }
+    // A caller node that only hands the target over is a reference edge.
+    for (const entry of uniqueCallers.values()) {
+        const uses = callerReferenceUses(entry.sites);
+        delete entry.sites;
+        if (uses.length) Object.assign(entry, { referenceSites: uses.length, referenceUses: uses });
     }
     return [...uniqueCallers.values()].sort((a, b) =>
         codeUnitCompare(a.def.file, b.def.file) || a.def.startLine - b.def.startLine ||
@@ -194,13 +202,19 @@ function trace(index, name, options = {}) {
             if (hints.length) node.runtimeHints = hints;
             let callees = calleeCache.get(key);
             if (!callees) {
-                callees = index.findCallees(funcDef, { includeMethods, collectAccount: true, separateReferences: options.separateReferences });
+                callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });
                 calleeCache.set(key, callees);
             }
+            // A function handed over as a value stays an edge of the tree,
+            // labeled as a reference and counted apart from invocations.
+            const references = calleeReferenceEdges(index, funcDef, callees);
             // Callee contract: per-node account + visible unverified entries.
             const acct = callees.calleeAccount;
             if (acct && downAccount) {
-                node.calleeAccount = acct;
+                node.calleeAccount = references.siteCount ? { ...acct, referenceSites: references.siteCount } : acct;
+                if (references.siteCount) {
+                    downAccount.callSites.references = (downAccount.callSites.references || 0) + references.siteCount;
+                }
                 downAccount.nodesExpanded++;
                 downAccount.callSites.total += acct.totalSites;
                 downAccount.callSites.confirmed += acct.confirmed;
@@ -231,6 +245,7 @@ function trace(index, name, options = {}) {
                         ...childTree,
                         callCount: callee.callCount,
                         weight: callee.weight,
+                        ...references.edges.get(callee),
                         ...(callee.initializerOf && { constructs: callee.initializerOf }),
                     });
                 }
@@ -254,7 +269,7 @@ function trace(index, name, options = {}) {
     let account;
     if (direction === 'up' || direction === 'both') {
         const rawCallers = index.findCallers(name, {
-            includeMethods, separateReferences: options.separateReferences,
+            includeMethods,
             collectAccount: true,
             unverifiedEnrichLimit: Infinity,
             targetDefinitions: [def],
@@ -277,7 +292,8 @@ function trace(index, name, options = {}) {
             name: c.callerName || '(anonymous)',
             file: c.relativePath,
             line: c.line,
-            expression: (c.content || '').trim()
+            expression: (c.content || '').trim(),
+            ...(c.referenceUse && { referenceSites: 1, referenceUses: callerReferenceUses([c]) }),
         }));
         if (confirmed.length > maxChildren) {
             truncatedCallers = confirmed.length - maxChildren;
@@ -347,6 +363,14 @@ function blast(index, name, options = {}) {
         const affectedFunctions = new Set();
         const possiblyAffectedSet = new Set();
         const affectedFiles = new Set();
+        // Caller nodes an invocation reaches from each node: an edge whose
+        // every site hands the target over as a value is not among them.
+        const invocationEdges = new Map();
+        const noteInvocationEdge = (fromKey, entry) => {
+            if (entry.referenceSites >= entry.callSites) return;
+            if (!invocationEdges.has(fromKey)) invocationEdges.set(fromKey, new Set());
+            invocationEdges.get(fromKey).add(declarationKey(entry.def));
+        };
         const frontier = [];
         let maxDepthReached = 0;
         let rootRaw = null;
@@ -402,7 +426,7 @@ function blast(index, name, options = {}) {
 
             if (currentDepth < maxDepth) {
                 const { confirmed, unverified, raw } = _contractCallers(index, funcDef, {
-                    includeMethods, callerCache, pin: options._pinDefinitions, separateReferences: options.separateReferences,
+                    includeMethods, callerCache, pin: options._pinDefinitions,
                 });
                 treeAccount.nodesExpanded++;
                 _aggregateExcluded(treeAccount, raw);
@@ -425,7 +449,9 @@ function blast(index, name, options = {}) {
                     treeAccount.recursiveEdges += recursiveCallers.length;
                     if (currentDepth === 0) rootSelfRecursive = true;
                 }
-                treeAccount.confirmedEdges += callers.length;
+                const referenceEdges = callers.filter(c => c.referenceUse).length;
+                treeAccount.confirmedEdges += callers.length - referenceEdges;
+                if (referenceEdges) treeAccount.referenceEdges = (treeAccount.referenceEdges || 0) + referenceEdges;
                 if (collect && !chainUnverified) {
                     for (const c of callers) collect.onConfirmed?.(funcDef, c);
                 }
@@ -452,11 +478,15 @@ function blast(index, name, options = {}) {
                 }
 
                 const callerEntries = _resolveCallerEntries(index, callers, []);
+                if (!chainUnverified) {
+                    for (const entry of callerEntries) noteInvocationEdge(key, entry);
+                }
 
-                for (const { def: cDef, callSites } of callerEntries.slice(0, maxChildren)) {
+                for (const { def: cDef, callSites, referenceSites, referenceUses } of callerEntries.slice(0, maxChildren)) {
                     const childTree = buildCallerTree(cDef, currentDepth + 1, chainUnverified);
                     if (childTree) {
                         childTree.callSites = callSites;
+                        if (referenceSites) Object.assign(childTree, { referenceSites, referenceUses });
                         node.children.push(childTree);
                     }
                 }
@@ -535,6 +565,22 @@ function blast(index, name, options = {}) {
         }
         _sortFrontier(frontier);
 
+        // A caller node counts as affected when a chain of invocations
+        // reaches it. The rest of the confirmed tree hangs on a reference.
+        const invoked = new Set();
+        const pending = [declarationKey(def)];
+        while (pending.length) {
+            for (const caller of invocationEdges.get(pending.pop()) || []) {
+                if (invoked.has(caller)) continue;
+                invoked.add(caller);
+                pending.push(caller);
+            }
+        }
+        let referenceReached = 0;
+        for (const key of affectedFunctions) {
+            if (!invoked.has(key)) referenceReached++;
+        }
+
         // Smart hints
         if (tree && tree.children.length === 0) {
             if (maxDepth === 0) {
@@ -558,7 +604,8 @@ function blast(index, name, options = {}) {
             treeAccount,
             ...(account && { account }),
             summary: {
-                totalAffected: affectedFunctions.size,
+                totalAffected: affectedFunctions.size - referenceReached,
+                ...(referenceReached > 0 && { referenceReached }),
                 totalFiles: affectedFiles.size,
                 maxDepthReached,
                 unverifiedEdges: treeAccount.unverifiedEdges,
@@ -620,7 +667,7 @@ function reverseTrace(index, name, options = {}) {
 
         // Tier-partitioned, exclude-filtered callers of a node (memoized).
         const nodeCallers = (funcDef, isExpansion) => {
-            const { confirmed, unverified, raw } = _contractCallers(index, funcDef, { includeMethods, callerCache, separateReferences: options.separateReferences });
+            const { confirmed, unverified, raw } = _contractCallers(index, funcDef, { includeMethods, callerCache });
             let conf = confirmed;
             let unv = unverified;
             if (exclude.length > 0) {
@@ -672,7 +719,9 @@ function reverseTrace(index, name, options = {}) {
                     rootRaw = raw;
                     rootUnverifiedCount = unverified.length;
                 }
-                treeAccount.confirmedEdges += confirmed.length;
+                const referenceEdges = confirmed.filter(c => c.referenceUse).length;
+                treeAccount.confirmedEdges += confirmed.length - referenceEdges;
+                if (referenceEdges) treeAccount.referenceEdges = (treeAccount.referenceEdges || 0) + referenceEdges;
                 for (const u of unverified) {
                     treeAccount.unverifiedEdges++;
                     const r = u.reason || 'unverified';
@@ -687,10 +736,11 @@ function reverseTrace(index, name, options = {}) {
 
                 const callerEntries = _resolveCallerEntries(index, confirmed, []);
 
-                for (const { def: cDef, callSites } of callerEntries.slice(0, maxChildren)) {
+                for (const { def: cDef, callSites, referenceSites, referenceUses } of callerEntries.slice(0, maxChildren)) {
                     const childTree = buildCallerTree(cDef, currentDepth + 1, chainUnverified);
                     if (childTree) {
                         childTree.callSites = callSites;
+                        if (referenceSites) Object.assign(childTree, { referenceSites, referenceUses });
                         node.children.push(childTree);
                     }
                 }

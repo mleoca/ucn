@@ -406,8 +406,23 @@ function advisoryLine(advisory) {
     return `Advisory: ${desc} — suggestions, not verified claims.`;
 }
 
+/**
+ * What an edge adds to its node when some of its sites hand the target over
+ * as a value: `callback position to setTimeout` when every site does, the
+ * share when only some do. Empty for an edge of invocations.
+ */
+function referenceEdgeSuffix(edge, total) {
+    if (!edge?.referenceSites) return '';
+    if (edge.referenceSites < total) return ` (${edge.referenceSites} of ${total} as a callable reference)`;
+    const labels = [...new Set(edge.referenceUses.map(use =>
+        use.referenceUse.replaceAll('-', ' ') + (use.referenceConsumer ? ` to ${use.referenceConsumer}` : '')))];
+    const shown = labels.length > 2 ? `${labels.slice(0, 2).join(', ')}, +${labels.length - 2} more` : labels.join(', ');
+    return ` [callable reference: ${shown}]`;
+}
+
 module.exports = {
     advisoryLine,
+    referenceEdgeSuffix,
     dynamicImportsNote,
     formatFileError,
     unverifiedReasonLabel,

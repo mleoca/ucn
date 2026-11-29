@@ -112,6 +112,8 @@ Default test exclusions follow language conventions. Python `spec.py` and `*_spe
 
 Caller traces count affected caller nodes. A node may represent a named function, a module-level call or an anonymous scope. For an `impact` query with unresolved method calls, the receiver-spelling summary groups those sites by the expression written at the call. JSON includes `receiverExpression` on matched sites and the counts in `unverifiedReceivers`. Identical spellings can refer to different objects.
 
+`trace` and the callees in `show` keep an edge whose sites hand the function over as a value and label it `[callable reference: …]`, or `(N of M as a callable reference)` when the edge also has invocations. The walk continues through such an edge. A caller trace counts the nodes reached only through one apart from the affected nodes, and the tree and callee accounts name the reference sites beside the confirmed ones. JSON carries `referenceSites` and `referenceUses` on the edge, `summary.referenceReached` and `treeAccount.referenceEdges` on a caller trace, `treeAccount.callSites.references` on a callee trace, and `referenceSites` in a callee account.
+
 ## Command notes
 
 ### find

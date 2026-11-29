@@ -897,7 +897,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.blast(p.name, {
-            ...buildCallerOptions(p), separateReferences: true,
+            ...buildCallerOptions(p),
             depth: depthVal ?? paramDefault('depth', 'trace'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,
@@ -921,7 +921,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.reverseTrace(p.name, {
-            ...buildCallerOptions(p), separateReferences: true,
+            ...buildCallerOptions(p),
             depth: depthVal ?? paramDefault('depth', 'trace', 'entrypoints'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,
@@ -975,7 +975,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const depthVal = num(p.depth, undefined);
         const result = index.trace(p.name, {
-            ...buildCallerOptions(p), separateReferences: true,
+            ...buildCallerOptions(p),
             depth: depthVal ?? paramDefault('depth', 'trace'),
             all: !!p.all,
             expandUnverified: !!p.expandUnverified,

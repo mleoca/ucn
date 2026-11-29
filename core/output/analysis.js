@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { langTraits } = require('../../languages');
-const { dynamicImportsNote, formatGitLine, unverifiedReasonLabel } = require('./shared');
+const { dynamicImportsNote, formatGitLine, unverifiedReasonLabel, referenceEdgeSuffix } = require('./shared');
 const { paramFact } = require('../registry');
 const { provenanceReplacer } = require('./provenance');
 const { matchLabelCounts, reasonList } = require('../source-universe');
@@ -234,8 +234,10 @@ function unverifiedRowCap(options) {
  */
 function formatCalleeAccountLine(acct) {
     if (!acct) return null;
+    const references = acct.referenceSites > 0
+        ? ` (${acct.referenceSites} callable reference${acct.referenceSites === 1 ? '' : 's'})` : '';
     let line = `CALLEE ACCOUNT: ${acct.totalSites} call site${acct.totalSites === 1 ? '' : 's'} = ` +
-        `${acct.confirmed} confirmed + ${acct.unverified} unverified + ` +
+        `${acct.confirmed} confirmed${references} + ${acct.unverified} unverified + ` +
         `${acct.external.count} external/builtin + ${acct.excluded.total} excluded`;
     if (acct.filtered.count > 0) line += ` + ${acct.filtered.count} filtered`;
     if (!acct.conserved) line += ` — ${acct.unaccounted} UNACCOUNTED`;
@@ -447,6 +449,7 @@ function formatContextJson(context) {
                 ...(c.tier && { tier: c.tier }),
                 ...(c.sites && { sites: c.sites }),
                 ...(c.functionReference && { functionReference: true }),
+                ...(c.referenceSites && { referenceSites: c.referenceSites, referenceUses: c.referenceUses }),
                 ...(c.initializerOf && { initializerOf: c.initializerOf }),
                 ...(c.configurationAlternativeOf && { configurationAlternativeOf: c.configurationAlternativeOf }),
                 ...(c.reachable !== undefined && { reachable: c.reachable }),
@@ -810,9 +813,9 @@ function formatContext(ctx, options = {}) {
         if (compact) {
             const snip = c.docstring ? calleeDocstringSnippet(c.docstring) : '';
             const docPart = snip ? `: ${snip}` : '';
-            lines.push(`  [${itemNum}] ${c.name}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${docPart}${unreachableMark}`);
+            lines.push(`  [${itemNum}] ${c.name}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${docPart}${unreachableMark}`);
         } else {
-            lines.push(`  [${itemNum}] ${c.name}${weight}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${unreachableMark}`);
+            lines.push(`  [${itemNum}] ${c.name}${weight}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${unreachableMark}`);
             if (c.docstring) {
                 const snip = calleeDocstringSnippet(c.docstring);
                 if (snip) lines.push(`    "${snip}"`);

@@ -75,7 +75,7 @@ Caller, callee and trace views carry the applicable trust lines below, preserved
 - `WARNING` lists what weakens the claim for this name: unparsed files that contain it, its occurrence sites in unanalyzed source with their line text, and paths that could not be read, so nothing text search would show is hidden. `usages` and `tests` carry the same disclosure as a note.
 - `FILTERED` means query options hid evidence. `CALLEE ACCOUNT` and `TREE ACCOUNT` do the same for callees and `trace` trees.
 
-For a callable target, `impact` and the callers in `show` distinguish invocation sites from `CALLABLE REFERENCES`. At a reference, the tier describes the identity of the function being passed, stored or removed. For example, `handlers.add(f)` uses the value of `f`, while `f()` invokes it. Use ordinary `tests` and rename plans to find value dependencies. Use direct `tests --calls-only` to look for invocations.
+For a callable target, `impact` and the callers in `show` distinguish invocation sites from `CALLABLE REFERENCES`. At a reference, the tier describes the identity of the function being passed, stored or removed. For example, `handlers.add(f)` uses the value of `f`, while `f()` invokes it. `trace` and the callees in `show` keep such a site as a labeled reference edge and count it apart from invocations. Use ordinary `tests` and rename plans to find value dependencies. Use direct `tests --calls-only` to look for invocations.
 
 A field, constant, enum member or module value adds `VALUE ACCESS SITES` and a `VALUE ACCOUNT` to `impact`. Conditional value reexports and unresolved implementation owners stay visible for review. Its rename plan edits proven references by the language's own lookup and lists unresolved bindings for review.
 

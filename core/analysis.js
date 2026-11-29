@@ -461,8 +461,16 @@ function context(index, name, options = {}) {
     // Callee side runs the contract too (v4): uncertain/unresolved calls in
     // the def's scope become VISIBLE unverifiedCallees entries + a conserved
     // per-node calleeAccount instead of silently dropping (#223 machinery).
-    let callees = index.findCallees(def, { includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true, separateReferences: options.separateReferences });
+    let callees = index.findCallees(def, { includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true });
     const rawCallees = callees;
+    // Where callers separate references, the callee side names them too: a
+    // function this one hands over stays listed, labeled and counted apart.
+    const calleeReferences = options.separateReferences
+        ? require('./reference-edges').calleeReferenceEdges(index, def, rawCallees) : null;
+    if (calleeReferences?.edges.size) {
+        callees = callees.map(callee => calleeReferences.edges.has(callee)
+            ? { ...callee, ...calleeReferences.edges.get(callee) } : callee);
+    }
     // Pre-display-filter result for the conservation account (filters below
     // build new arrays and would lose the non-enumerable accountRaw).
     const rawCallers = callers;
@@ -603,7 +611,8 @@ function context(index, name, options = {}) {
             includeMethods: !!includeMethods,
             projectLanguage: index._getPredominantLanguage(),
             account,
-            calleeAccount: rawCallees.calleeAccount,
+            calleeAccount: calleeReferences?.siteCount
+                ? { ...rawCallees.calleeAccount, referenceSites: calleeReferences.siteCount } : rawCallees.calleeAccount,
             callerTotal,
             calleeTotal,
             // No detected entry points (e.g. library code) — reachability

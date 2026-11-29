@@ -19835,3 +19835,135 @@ describe('fix #517: callable identities and invocations', () => {
         }
     });
 });
+
+describe('fix #524: a function handed over as a value stays an edge of the trees', () => {
+    const run = (index, command, params) => {
+        const response = execute(index, command, params);
+        assert.ok(response.ok, response.error);
+        return response.result;
+    };
+    const edge = node => [node.name, node.callSites ?? node.callCount, node.referenceSites || 0];
+
+    it('walks callback, listener and value-argument sites as labeled reference edges', () => {
+        const dir = tmp({
+            'work.mjs': [
+                'function onTick(payload) { return payload; }',
+                'function startTimer() { setTimeout(onTick, 1000); }',
+                'export function wire(emitter) {',
+                '  emitter.on("tick", onTick);',
+                '  startTimer();',
+                '}',
+                'export function main(emitter) {',
+                '  wire(emitter);',
+                '  return [1, 2].map(onTick);',
+                '}',
+                'export function both(value) { setTimeout(onTick, 5); return onTick(value); }',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const blast = run(index, 'trace', { name: 'onTick', direction: 'callers' });
+            assert.deepStrictEqual(blast.tree.children.map(edge),
+                [['startTimer', 1, 1], ['wire', 1, 1], ['main', 1, 1], ['both', 2, 1]]);
+            assert.deepStrictEqual(blast.tree.children[0].referenceUses,
+                [{ line: 2, referenceUse: 'callback-position', referenceConsumer: 'setTimeout' }]);
+            // Only `both` invokes; wire and main hang on a reference edge.
+            assert.strictEqual(blast.summary.totalAffected, 1);
+            assert.strictEqual(blast.summary.referenceReached, 3);
+            assert.strictEqual(blast.treeAccount.confirmedEdges, 3);
+            assert.strictEqual(blast.treeAccount.referenceEdges, 4);
+            assert.strictEqual(blast.account.confirmed, 1);
+            assert.strictEqual(blast.account.nonCall.references, 3);
+            assert.ok(blast.account.conserved);
+            const blastText = output.formatBlast(blast);
+            assert.match(blastText, /startTimer \(work\.mjs:2\) \[callable reference: callback position to setTimeout\]/);
+            assert.match(blastText, /wire \(work\.mjs:3\) \[callable reference: listener registration position to on\]/);
+            assert.match(blastText, /both \(work\.mjs:11\) 2x \(1 of 2 as a callable reference\)/);
+            assert.match(blastText, /Summary: 1 affected caller node · 3 caller nodes reached through a callable reference across 1 file/);
+            assert.match(blastText, /3 confirmed edges · 4 callable-reference edges/);
+            assert.doesNotMatch(blastText, /root\/entry point/);
+
+            const reverse = run(index, 'trace', { name: 'onTick', direction: 'callers', to: 'entrypoints' });
+            assert.deepStrictEqual(reverse.tree.children.map(edge),
+                [['startTimer', 1, 1], ['wire', 1, 1], ['main', 1, 1], ['both', 2, 1]]);
+            assert.ok(!reverse.tree.entryPoint);
+            assert.match(output.formatReverseTrace(reverse), /main \(work\.mjs:7\) \[callable reference: callback position to map\]/);
+
+            const down = run(index, 'trace', { name: 'main', direction: 'callees' });
+            assert.deepStrictEqual(down.tree.children.map(edge), [['wire', 1, 0], ['onTick', 1, 1]]);
+            assert.deepStrictEqual(down.tree.children[0].children.map(edge), [['onTick', 1, 1], ['startTimer', 1, 0]]);
+            assert.strictEqual(down.tree.calleeAccount.referenceSites, 1);
+            assert.strictEqual(down.treeAccount.callSites.references, 3);
+            const downText = output.formatTrace(down);
+            assert.match(downText, /onTick \(work\.mjs:1\).* 1x \[callable reference: listener registration position to on\]/);
+            assert.match(downText, /= 5 confirmed \(3 callable references\) \+/);
+
+            // The callee list of `show` keeps the handed-over function; the
+            // caller list still separates invocations from references.
+            const callee = run(index, 'show', { name: 'main', sections: ['callees'] }).context;
+            assert.deepStrictEqual(callee.callees.map(c => [c.name, c.callCount, c.referenceSites || 0]),
+                [['onTick', 1, 1], ['wire', 1, 0]]);
+            assert.strictEqual(callee.meta.calleeAccount.referenceSites, 1);
+            const calleeText = output.formatContext(callee).text;
+            assert.match(calleeText, /onTick \[utility\] - work\.mjs:1 \[callable reference: callback position to map\]/);
+            assert.match(calleeText, /CALLEE ACCOUNT: 4 call sites = 2 confirmed \(1 callable reference\)/);
+            const mixed = run(index, 'show', { name: 'both', sections: ['callees'] }).context;
+            assert.deepStrictEqual(mixed.callees.map(c => [c.name, c.callCount, c.referenceSites]), [['onTick', 2, 1]]);
+            assert.match(output.formatContext(mixed).text, /onTick.* - work\.mjs:1 \(1 of 2 as a callable reference\)/);
+            const callers = run(index, 'show', { name: 'onTick', sections: ['callers'] }).context;
+            assert.deepStrictEqual(callers.callers.map(c => c.line), [11]);
+            assert.deepStrictEqual(callers.callableReferences.map(site => site.line), [2, 4, 9, 11]);
+
+            // A query that separates nothing keeps its plain callee rows.
+            const plain = index.context('main');
+            assert.ok(plain.callees.every(c => c.referenceSites === undefined));
+            assert.strictEqual(plain.meta.calleeAccount.referenceSites, undefined);
+        } finally { rm(dir); }
+    });
+
+    it('reaches a holder through its reference in every language that records one', () => {
+        const fixtures = {
+            'lib.py': ['def adjust(value):', '    return value', '', 'def keep(callback):', '    return "stored"', '',
+                'def save():', '    return keep(adjust)', '', 'def run():', '    return save()'].join('\n'),
+            'lib.go': ['package project', 'func adjust(value int) int { return value }',
+                'func keep(callback func(int) int) string { return "stored" }',
+                'func save() string { return keep(adjust) }', 'func run() string { return save() }'].join('\n'),
+            'Lib.java': ['import java.util.function.Function;', 'class Lib {',
+                '  static int adjust(int value) { return value; }',
+                '  static String keep(Function<Integer, Integer> callback) { return "stored"; }',
+                '  static String save() { return keep(Lib::adjust); }',
+                '  static String run() { return save(); }', '}'].join('\n'),
+        };
+        for (const [file, source] of Object.entries(fixtures)) {
+            const dir = tmp({ [file]: source, ...(file.endsWith('.go') && { 'go.mod': 'module example.com/project\ngo 1.21\n' }) });
+            try {
+                const index = idx(dir);
+                const blast = run(index, 'trace', { name: 'adjust', direction: 'callers' });
+                assert.deepStrictEqual(blast.tree.children.map(edge), [['save', 1, 1]], file);
+                assert.deepStrictEqual(blast.tree.children[0].children.map(edge), [['run', 1, 0]], file);
+                assert.strictEqual(blast.summary.totalAffected, 0, file);
+                assert.strictEqual(blast.summary.referenceReached, 2, file);
+                assert.strictEqual(blast.account.confirmed, 0, file);
+                assert.ok(blast.account.conserved, file);
+                assert.match(output.formatBlast(blast),
+                    /Summary: no confirmed invocation · 2 caller nodes reached through a callable reference across 1 file/, file);
+                const down = run(index, 'trace', { name: 'save', direction: 'callees', depth: 1 });
+                assert.deepStrictEqual(down.tree.children.map(edge).sort(), [['adjust', 1, 1], ['keep', 1, 0]], file);
+                assert.strictEqual(down.treeAccount.callSites.references, 1, file);
+                const callee = run(index, 'show', { name: 'save', sections: ['callees'] }).context;
+                assert.deepStrictEqual(callee.callees.filter(c => c.referenceSites).map(c => c.name), ['adjust'], file);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('keeps the root claim for a function nothing calls or holds', () => {
+        const dir = tmp({ 'alone.mjs': 'export function alone() { return 1; }\n' });
+        try {
+            const index = idx(dir);
+            const blast = run(index, 'trace', { name: 'alone', direction: 'callers' });
+            assert.strictEqual(blast.summary.referenceReached, undefined);
+            assert.strictEqual(blast.treeAccount.referenceEdges, undefined);
+            assert.match(output.formatBlast(blast), /No callers found — this function is a root\/entry point\./);
+        } finally { rm(dir); }
+    });
+});
