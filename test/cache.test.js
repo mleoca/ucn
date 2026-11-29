@@ -4354,3 +4354,65 @@ describe('fix #433: loaded symbols keep the build key order', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('deps: persisted Node resource reads', () => {
+    const deps = (index, file, direction) =>
+        require('../core/execute').execute(index, 'deps', { file, direction }).result.resourceReads || [];
+
+    it('reuses a saved file read by source hash; the current index decides which resources exist', () => {
+        const dir = tmp({
+            'view.html': '<button>Go</button>',
+            'app.mjs': [
+                "import {readFile as read} from 'node:fs/promises';",
+                "export const first = () => read(new URL('./view.html', import.meta.url));",
+                "export const next = () => read(new URL('./next.html', import.meta.url));",
+            ].join('\n'),
+        });
+        try {
+            const cold = idx(dir);
+            const first = deps(cold, 'view.html', 'importers');
+            assert.deepStrictEqual(first.map(row => row.resource), ['view.html']);
+            cold.saveCache();
+            cold.saveUsageCache();
+            const warm = new ProjectIndex(dir);
+            assert.ok(warm.loadCache());
+            const parse = warm._getParsedTree;
+            let readsParsed = 0;
+            warm._getParsedTree = function(file, ...rest) {
+                if (file === path.join(dir, 'app.mjs')) readsParsed++;
+                return parse.call(this, file, ...rest);
+            };
+            assert.deepStrictEqual(deps(warm, 'app.mjs', 'imports'), first);
+            assert.strictEqual(readsParsed, 0, 'fresh process reuses the persisted resource syntax');
+            fs.writeFileSync(path.join(dir, 'next.html'), '<output>Next</output>');
+            fs.unlinkSync(path.join(dir, 'view.html'));
+            warm.build(null, { quiet: true, forceRebuild: true });
+            const added = deps(warm, 'app.mjs', 'imports');
+            assert.deepStrictEqual(added.map(row => row.resource), ['next.html']);
+            assert.deepStrictEqual(deps(warm, 'next.html', 'importers'), added);
+            assert.deepStrictEqual(deps(idx(dir), 'app.mjs', 'imports'), added);
+            assert.strictEqual(readsParsed, 0, 'unchanged reader still has the path that was previously absent');
+        } finally { rm(dir); }
+    });
+
+    it('a stale source read changes neither the indexed binding evidence nor the saved facts', () => {
+        const reader = "import {readFile as read} from 'node:fs/promises';\nexport const text = read(new URL('./view.html', import.meta.url));";
+        const dir = tmp({ 'view.html': '<button/>', 'next.html': '<main/>', 'app.mjs': reader,
+            'other.mjs': 'export const readFile = () => {};' });
+        try {
+            const index = idx(dir);
+            const initial = deps(index, 'app.mjs', 'imports');
+            assert.deepStrictEqual(initial.map(row => row.resource), ['view.html']);
+            const file = path.join(dir, 'app.mjs');
+            fs.writeFileSync(file, reader.replace('view.html', 'next.html'));
+            assert.deepStrictEqual(deps(index, 'app.mjs', 'imports').map(row => row.resource), ['next.html']);
+            fs.writeFileSync(file, reader.replace('node:fs/promises', './other.mjs'));
+            assert.deepStrictEqual(deps(index, 'app.mjs', 'imports'), []);
+            fs.writeFileSync(file, reader);
+            assert.deepStrictEqual(deps(index, 'app.mjs', 'imports'), initial);
+            fs.writeFileSync(file, reader.replace('view.html', 'next.html'));
+            index.build(null, { quiet: true, forceRebuild: true });
+            assert.deepStrictEqual(deps(index, 'app.mjs', 'imports'), deps(idx(dir), 'app.mjs', 'imports'));
+        } finally { rm(dir); }
+    });
+});
