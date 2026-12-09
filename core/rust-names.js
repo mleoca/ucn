@@ -16,6 +16,23 @@
  * decide (a module whose item macros or includes may declare names, an
  * unresolvable path, a file the module tree cannot place). Callers keep
  * their other evidence rules for null.
+ *
+ * Conditional binders (fix #525): an item or `use` under `#[cfg(..)]` binds
+ * its name, and shadows what lies behind it, only where its predicates
+ * hold. When every binder of a name is conditional and their predicates do
+ * not cover every configuration, the scope behind (the module's globs; for
+ * a block, the scopes around it) still binds the name elsewhere. A name
+ * that imports bind to different things in different configurations is
+ * `conditional`: a reader that asks for alternatives gets `{ defs,
+ * conditional: true }`, every other reader the answer it would get without
+ * the conditional binders' fallback, or null where that answer would name
+ * one configuration's binding as the only one. `settled` lists the
+ * definitions of a conditional answer the name reaches wherever they are
+ * compiled: the items the binding scope itself declares, while its binders
+ * leave no configuration to the scope behind (`#[cfg(not(x))] fn f` beside
+ * `#[cfg(x)] use other::f`). `open: true` marks an answer whose binders are
+ * all conditional while the scope behind them is undecided: its items are
+ * bound, others may be too.
  */
 
 'use strict';
@@ -181,7 +198,8 @@ function moduleContent(index, tree, mod) {
             if (!inModule(detail.line)) continue;
             if (detail.type === 'include') { opaque = true; continue; }
             const site = { path: detail.module, file: entry.file, line: detail.line,
-                visibility: detail.visibility || null, isUse: true };
+                visibility: detail.visibility || null, isUse: true,
+                conditions: detail.conditions || null };
             if (detail.type === 'use-glob') { globs.push(site); continue; }
             for (const local of detail.names || []) {
                 if (!uses.has(local)) uses.set(local, []);
@@ -248,20 +266,187 @@ function visibleFrom(index, visibility, file, line, siteFile, siteLine) {
     return rustItemAccessible(index, normalized, file, line, siteFile, siteLine);
 }
 
+const defKey = item => `${item.def.file}\0${item.def.startLine}\0${item.def.type}\0${item.def.name}`;
+
 function merge(results) {
     const defs = new Map();
     let external = false;
     let unknown = false;
     let cut = false;
+    let conditional = false;
+    let widened = false;
     for (const result of results) {
         if (result.cut) cut = true;
+        if (result.conditional) conditional = true;
+        if (result.widened) widened = true;
         if (result.unknown) unknown = true;
         else if (result.external) external = true;
-        for (const item of result.defs || []) {
-            defs.set(`${item.def.file}\0${item.def.startLine}\0${item.def.type}\0${item.def.name}`, item);
-        }
+        for (const item of result.defs || []) defs.set(defKey(item), item);
     }
-    return { defs: [...defs.values()], external, unknown, cut };
+    return { defs: [...defs.values()], external, unknown, cut,
+        ...(conditional && { conditional }), ...(widened && { widened }) };
+}
+
+/**
+ * A `#[cfg(..)]` predicate as a boolean formula over its options: `{ op:
+ * 'all' | 'any' | 'not', args }`, `{ value }` for `true`/`false`, `{ atom }`
+ * for an option (`unix`, `feature="x"`) or anything else, read whole.
+ */
+function parseCfgPredicate(text) {
+    let i = 0;
+    const word = () => {
+        const start = i;
+        while (i < text.length && /[A-Za-z0-9_#]/.test(text[i])) i++;
+        return text.slice(start, i);
+    };
+    const balanced = () => {
+        for (let depth = 0; i < text.length; i++) {
+            if (text[i] === '"') { string(); i--; continue; }
+            if (text[i] === '(') depth++;
+            else if (text[i] === ')' && --depth === 0) { i++; return; }
+        }
+        throw new Error('unbalanced');
+    };
+    const string = () => {
+        for (i++; i < text.length; i++) {
+            if (text[i] === '\\') i++;
+            else if (text[i] === '"') { i++; return; }
+        }
+        throw new Error('unterminated');
+    };
+    const predicate = () => {
+        const start = i;
+        const name = word();
+        if (!name) throw new Error('predicate');
+        if (text[i] === '(') {
+            if (name !== 'all' && name !== 'any' && name !== 'not') {
+                balanced();
+                return { atom: text.slice(start, i) };
+            }
+            i++;
+            const args = [];
+            while (text[i] !== ')') {
+                if (i >= text.length) throw new Error('unbalanced');
+                args.push(predicate());
+                if (text[i] === ',') i++;
+                else if (text[i] !== ')') throw new Error('separator');
+            }
+            i++;
+            if (name === 'not' && args.length !== 1) throw new Error('not');
+            return { op: name, args };
+        }
+        if (text[i] === '=') {
+            i++;
+            word();
+            if (text[i] !== '"') throw new Error('value');
+            string();
+            return { atom: text.slice(start, i) };
+        }
+        if (name === 'true' || name === 'false') return { value: name === 'true' };
+        return { atom: name };
+    };
+    try {
+        const formula = predicate();
+        if (i !== text.length) throw new Error('trailing');
+        return formula;
+    } catch (e) {
+        return { atom: text };
+    }
+}
+
+const CFG_ATOM_LIMIT = 10;
+const coverMemo = new Map();
+
+/**
+ * Do the binders' predicates cover every configuration (fix #525)? Each
+ * binder is compiled where all of its predicates hold; the answer is yes
+ * only when every assignment of the options they read compiles one of them
+ * (options are taken as independent, so `unix` beside `windows` is not a
+ * cover). More than CFG_ATOM_LIMIT options: not proven.
+ */
+function coversEveryConfiguration(binders) {
+    if (binders.some(conditions => !conditions || conditions.length === 0)) return true;
+    const key = binders.map(conditions => conditions.join('\x01')).join('\x02');
+    if (coverMemo.has(key)) return coverMemo.get(key);
+    const formulas = binders.map(conditions => conditions.map(parseCfgPredicate));
+    const atoms = new Map();
+    const collect = formula => {
+        if (formula.atom != null && !atoms.has(formula.atom)) atoms.set(formula.atom, atoms.size);
+        for (const arg of formula.args || []) collect(arg);
+    };
+    for (const formula of formulas.flat()) collect(formula);
+    let covers = atoms.size <= CFG_ATOM_LIMIT;
+    const holds = (formula, row) => {
+        if (formula.value != null) return formula.value;
+        if (formula.atom != null) return (row >> atoms.get(formula.atom)) & 1;
+        if (formula.op === 'not') return !holds(formula.args[0], row);
+        return formula.op === 'all' ? formula.args.every(arg => holds(arg, row))
+            : formula.args.some(arg => holds(arg, row));
+    };
+    for (let row = 0; covers && row < (1 << atoms.size); row++) {
+        covers = formulas.some(all => all.every(formula => holds(formula, row)));
+    }
+    if (coverMemo.size > 4096) coverMemo.clear();
+    coverMemo.set(key, covers);
+    return covers;
+}
+
+/**
+ * What the explicit binders of a name give with the scope behind them (fix
+ * #525). `binders` are the bindings found (`{ result, conditions, use }`,
+ * conditions null for one every configuration compiles); `behind()` answers
+ * for the scope they shadow.
+ */
+function bindExplicit(binders, behind) {
+    const merged = merge(binders.map(binder => binder.result));
+    const cut = merged.cut;
+    if (merged.unknown) return { unknown: true, cut };
+    const allConditional = binders.every(binder => binder.conditions);
+    const marks = { ...(merged.conditional && { conditional: true }), ...(merged.widened && { widened: true }) };
+    const sets = binders.map(binder => (binder.result.defs || []).map(defKey).sort().join('\x01'));
+    // Binders of different things, each compiled under its own predicate.
+    const family = allConditional && sets.some(set => set !== sets[0]);
+    // An item the scope declares is the name's binding wherever that item
+    // is compiled; so is one an import carries over, unless the import is
+    // one of a family's alternatives.
+    const settled = new Set();
+    for (const binder of binders) {
+        if (!binder.use) for (const item of binder.result.defs || []) settled.add(defKey(item));
+        else if (!family) for (const key of binder.result.settled || []) settled.add(key);
+    }
+    let result;
+    if (merged.external && merged.defs.length > 0) {
+        // A project item in some configurations, an outside one in others.
+        result = allConditional ? { defs: merged.defs, cut, conditional: true, widened: true }
+            : { unknown: true, cut };
+    } else if (merged.defs.length > 0) {
+        result = { defs: merged.defs, cut, ...marks };
+        // Imports of different items under different predicates. Items a
+        // module declares twice are one item's alternatives.
+        if (family && binders.some(binder => binder.use)) result.conditional = true;
+    } else {
+        result = { external: true, cut, ...marks };
+    }
+    if (result.conditional && settled.size > 0) result.settled = settled;
+    if (result.unknown || !allConditional || coversEveryConfiguration(binders.map(binder => binder.conditions))) {
+        return result;
+    }
+    // Some configuration compiles none of the binders: the scope behind
+    // binds the name there.
+    const rest = behind();
+    const restCut = cut || !!rest.cut;
+    if (!(rest.defs?.length > 0)) {
+        // Undecided behind the binders: what binds the name elsewhere is
+        // not known, so the binders' items are not proven its only ones.
+        return { ...result, cut: restCut, ...(rest.unknown && { open: true }) };
+    }
+    const own = new Set((result.defs || []).map(defKey));
+    if (result.defs && rest.defs.every(item => own.has(defKey(item))) && !rest.conditional) {
+        return restCut && !result.cut ? { ...result, cut: restCut } : result;
+    }
+    // Another item's name where no binder is compiled: the site names two
+    // items, and none of them in every configuration that compiles it.
+    return { defs: merge([{ defs: result.defs || [] }, rest]).defs, cut: restCut, conditional: true, widened: true };
 }
 
 function finish(state, key, result) {
@@ -290,58 +475,67 @@ function lookupInModule(index, tree, mod, name, ns, site, depth) {
         for (const def of moduleItems(index, tree, mod, name, ns)) {
             if (site) {
                 const visible = visibleFrom(index, def.modifiers, def.file, def.startLine, site.file, site.line);
-                if (visible === null) { explicit.push(UNKNOWN); continue; }
+                if (visible === null) { explicit.push({ result: UNKNOWN }); continue; }
                 if (!visible) continue;
             }
-            explicit.push({ defs: [{ def, module: mod }] });
+            explicit.push({ result: { defs: [{ def, module: mod }] }, conditions: def.conditions || null });
         }
         for (const use of content.uses.get(name) || []) {
             if (site) {
                 const visible = visibleFrom(index, use.visibility, use.file, use.line, site.file, site.line);
-                if (visible === null) { explicit.push(UNKNOWN); continue; }
+                if (visible === null) { explicit.push({ result: UNKNOWN }); continue; }
                 if (!visible) continue;
             }
-            explicit.push(resolveUsePath(index, tree, mod, use, ns, depth + 1));
+            explicit.push({ result: resolveUsePath(index, tree, mod, use, ns, depth + 1),
+                conditions: use.conditions || null, use: true });
         }
-        const found = explicit.filter(result => !result.absent);
-        const cutExplicit = explicit.some(result => result.cut);
-        if (found.length > 0) {
-            const merged = merge(found);
-            merged.cut = merged.cut || cutExplicit;
-            if (merged.unknown || (merged.external && merged.defs.length > 0)) {
-                return finish(state, key, { unknown: true, cut: merged.cut });
-            }
-            if (merged.defs.length > 0) return finish(state, key, { defs: merged.defs, cut: merged.cut });
-            return finish(state, key, { external: true, cut: merged.cut });
-        }
+        const found = explicit.filter(binder => !binder.result.absent);
+        const cutExplicit = explicit.some(binder => binder.result.cut);
         // Globs: an explicit name (an item a macro may still declare)
-        // shadows them.
-        const fromGlobs = [];
-        const opaque = content.opaque || content.macroWords.has(name);
-        let globUnknown = opaque;
-        let globExternal = false;
-        let cut = cutExplicit;
-        for (const glob of content.globs) {
-            // An outer glob reaches this module's glob imports only where
-            // the `use` is visible to it.
-            if (site) {
-                const visible = visibleFrom(index, glob.visibility, glob.file, glob.line, site.file, site.line);
-                if (visible === null) { globUnknown = true; continue; }
-                if (!visible) continue;
+        // shadows them wherever it is compiled.
+        const globs = () => {
+            const fromGlobs = [];
+            const opaque = content.opaque || content.macroWords.has(name);
+            let globUnknown = opaque;
+            let globExternal = false;
+            let cut = cutExplicit;
+            for (const glob of content.globs) {
+                // An outer glob reaches this module's glob imports only where
+                // the `use` is visible to it.
+                if (site) {
+                    const visible = visibleFrom(index, glob.visibility, glob.file, glob.line, site.file, site.line);
+                    if (visible === null) { globUnknown = true; continue; }
+                    if (!visible) continue;
+                }
+                const result = resolveGlob(index, tree, mod, glob, name, ns, depth + 1);
+                if (result.cut) cut = true;
+                if (result.defs?.length > 0) fromGlobs.push({ result, conditions: glob.conditions || null });
+                else if (result.unknown) globUnknown = true;
+                else if (result.external) globExternal = true;
             }
-            const result = resolveGlob(index, tree, mod, glob, name, ns, depth + 1);
-            if (result.cut) cut = true;
-            if (result.defs?.length > 0) fromGlobs.push(result);
-            else if (result.unknown) globUnknown = true;
-            else if (result.external) globExternal = true;
+            if (fromGlobs.length > 0 && !opaque) {
+                const merged = merge(fromGlobs.map(from => from.result));
+                // Globs of different items, one of them conditional (fix #525).
+                const sets = fromGlobs.map(from => from.result.defs.map(defKey).sort().join('\x01'));
+                const differing = sets.some(set => set !== sets[0]);
+                const conditional = merged.conditional || (fromGlobs.some(from => from.conditions) && differing);
+                const settled = new Set();
+                if (conditional && !differing) {
+                    for (const from of fromGlobs) for (const key of from.result.settled || []) settled.add(key);
+                }
+                return { defs: merged.defs, cut: cut || merged.cut,
+                    ...(conditional && { conditional: true }), ...(merged.widened && { widened: true }),
+                    ...(settled.size > 0 && { settled }) };
+            }
+            if (globUnknown) return { unknown: true, cut };
+            if (globExternal) return { external: true, cut };
+            return cut ? { absent: true, cut: true } : ABSENT;
+        };
+        if (found.length > 0) {
+            const bound = bindExplicit(found, globs);
+            return finish(state, key, cutExplicit && !bound.cut ? { ...bound, cut: true } : bound);
         }
-        if (fromGlobs.length > 0 && !opaque) {
-            const merged = merge(fromGlobs);
-            return finish(state, key, { defs: merged.defs, cut: cut || merged.cut });
-        }
-        if (globUnknown) return finish(state, key, { unknown: true, cut });
-        if (globExternal) return finish(state, key, { external: true, cut });
-        return finish(state, key, cut ? { absent: true, cut: true } : ABSENT);
+        return finish(state, key, globs());
     } finally {
         state.inProgress.delete(key);
     }
@@ -406,6 +600,9 @@ function resolvePathPrefix(index, tree, mod, use, segments, depth) {
             ? moduleObject(tree, mod.root, []) || mod : mod;
         const local = lookupInModule(index, tree, scope, first, 'type', null, depth + 1);
         if (local.cut) cut = true;
+        // A segment only some configurations bind here (fix #525) names no
+        // one module.
+        if (local.widened) return done(UNKNOWN);
         if (local.defs?.length > 0) {
             const step = stepInto(tree, local.defs, segments.length === 1);
             if (!step) return done(UNKNOWN);
@@ -423,6 +620,7 @@ function resolvePathPrefix(index, tree, mod, use, segments, depth) {
     for (; i < segments.length; i++) {
         const result = lookupInModule(index, tree, current, segments[i], 'type', null, depth + 1);
         if (result.cut) cut = true;
+        if (result.widened) return done(UNKNOWN);
         if (result.external) return done(EXTERNAL);
         if (!(result.defs?.length > 0)) return done(UNKNOWN);
         const step = stepInto(tree, result.defs, i === segments.length - 1);
@@ -480,10 +678,25 @@ function resolveUsePath(index, tree, mod, use, ns, depth) {
     return { unknown: true, cut };
 }
 
-function publicResult(result) {
+/**
+ * The answer a reader gets. One that asks for `alternatives` gets a
+ * conditional answer marked (fix #525); any other reader is never told that
+ * one configuration's binding is the name's only one.
+ */
+function publicResult(result, alternatives = false) {
     if (!result || result.unknown) return null;
-    if (result.defs?.length > 0) return { defs: result.defs.map(item => item.def) };
-    if (result.external || result.absent) return { external: true, ...(result.absent && { unbound: true }) };
+    if (result.widened && !alternatives) return null;
+    const open = alternatives && result.open ? { open: true } : null;
+    if (result.defs?.length > 0) {
+        // `settled`: the definitions the name reaches wherever they are
+        // compiled, the scope's own alternatives of a conditional answer.
+        const settled = alternatives && result.conditional && result.settled
+            ? result.defs.filter(item => result.settled.has(defKey(item))).map(item => item.def) : null;
+        return { defs: result.defs.map(item => item.def),
+            ...(alternatives && result.conditional && { conditional: true }),
+            ...(settled?.length > 0 && { settled }), ...open };
+    }
+    if (result.external || result.absent) return { external: true, ...(result.absent && { unbound: true }), ...open };
     return null;
 }
 
@@ -493,9 +706,10 @@ function publicResult(result) {
  * enclosing blocks' binding of the name (fix #422), if any.
  * @returns {{ defs: object[] } | { external: true, unbound?: true } | null}
  */
-function resolveRustName(index, file, line, name, ns, scopeBinding = null) {
-    return answer(index, `n\0${file}\0${line}\0${name}\0${ns}\0${bindingKey(scopeBinding)}`,
-        () => resolveRustNameUncached(index, file, line, name, ns, scopeBinding));
+function resolveRustName(index, file, line, name, ns, scopeBinding = null, options = null) {
+    const alternatives = !!options?.alternatives;
+    return answer(index, `n\0${file}\0${line}\0${name}\0${ns}\0${bindingKey(scopeBinding)}\0${alternatives ? 'a' : ''}`,
+        () => resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives));
 }
 
 /**
@@ -514,33 +728,53 @@ function answer(index, key, compute) {
 function bindingKey(binding) {
     if (!binding) return '';
     return `${binding.kind}\x02${binding.path || ''}\x02${binding.line ?? ''}\x02` +
-        `${(binding.innerGlobs || []).join(',')}\x02${(binding.paths || []).join(',')}`;
+        `${(binding.innerGlobs || []).join(',')}\x02${(binding.paths || []).join(',')}\x02` +
+        `${(binding.conditions || []).join('\x03')}\x02${(binding.alternatives || []).map(bindingKey).join('\x04')}`;
 }
 
-function resolveRustNameUncached(index, file, line, name, ns, scopeBinding) {
+function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives) {
     const entry = index.files.get(file);
     if (entry?.language !== 'rust' || !name) return null;
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, line);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    // What a block's `use` or item binds, as a lookup result.
+    const blockBinding = binding => {
+        if (binding.kind === 'use') {
+            return resolveUsePath(index, tree, mod, { path: binding.path, file, line: binding.line, isUse: true }, ns, 0);
+        }
+        const defs = (index.symbols.get(name) || []).filter(def => def.file === file &&
+            def.startLine === binding.line && inNamespace(def, ns));
+        return defs.length > 0 ? { defs: defs.map(def => ({ def, module: null })) } : UNKNOWN;
+    };
     if (scopeBinding) {
         if (scopeBinding.innerGlobs) return null;
+        // A block binding under `#[cfg(..)]` (fix #525): the block's other
+        // bindings of the name are its alternatives, and where none is
+        // compiled the module's scope binds it (a block between the two
+        // that binds the name is not read: the answer stays an alternative).
+        if (scopeBinding.conditions && (scopeBinding.kind === 'use' || scopeBinding.kind === 'item')) {
+            const binders = [scopeBinding, ...(scopeBinding.alternatives || [])].map(binding => ({
+                result: blockBinding(binding), conditions: binding.conditions || null, use: binding.kind === 'use' }));
+            const found = binders.filter(binder => !binder.result.absent);
+            if (found.length === 0) return null;
+            return publicResult(bindExplicit(found, () => lookupInModule(index, tree, mod, name, ns, null, 0)),
+                alternatives);
+        }
         if (scopeBinding.kind === 'use') {
-            const use = { path: scopeBinding.path, file, line: scopeBinding.line, isUse: true };
-            const result = resolveUsePath(index, tree, mod, use, ns, 0);
+            const result = blockBinding(scopeBinding);
             if (result.absent) return null;
-            return publicResult(result);
+            return publicResult(result, alternatives);
         }
         if (scopeBinding.kind === 'item') {
-            const defs = (index.symbols.get(name) || []).filter(def => def.file === file &&
-                def.startLine === scopeBinding.line && inNamespace(def, ns));
-            return defs.length > 0 ? { defs } : null;
+            const result = blockBinding(scopeBinding);
+            return result.defs ? { defs: result.defs.map(item => item.def) } : null;
         }
         if (scopeBinding.kind === 'globs') {
             const results = scopeBinding.paths.map(globPath =>
                 resolveGlob(index, tree, mod, { path: globPath, file, line, isUse: true }, name, ns, 0));
             const found = results.filter(result => result.defs?.length > 0);
-            if (found.length > 0) return publicResult(merge(found));
+            if (found.length > 0) return publicResult(merge(found), alternatives);
             if (results.some(result => result.unknown)) return null;
         }
     }
@@ -552,7 +786,7 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding) {
             !!require('../languages').langTraits(entry.language)?.implicitPreludeNames?.has(name);
         return prelude ? { external: true, unbound: true } : null;
     }
-    return publicResult(result);
+    return publicResult(result, alternatives);
 }
 
 /**

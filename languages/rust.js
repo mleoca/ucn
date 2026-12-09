@@ -618,6 +618,27 @@ function outerAttributeNodes(node) {
     return attributes;
 }
 
+/**
+ * The `#[cfg(..)]` predicates an item is compiled under (fix #525), each
+ * written without whitespace; null for an item every configuration holds.
+ * `cfg_attr` conditions an attribute, never the item.
+ */
+function rustCfgPredicates(node) {
+    const predicates = [];
+    for (const attribute of outerAttributeNodes(node)) {
+        if (rustAttributePath(attribute.namedChild(0)) !== 'cfg') continue;
+        const args = attribute.childForFieldName('arguments');
+        predicates.push(args ? args.text.slice(1, -1).replace(/\s+/g, '') : '');
+    }
+    return predicates.length > 0 ? predicates : null;
+}
+
+/** `conditions` record field of an item under `#[cfg(..)]` (fix #525), or nothing. */
+function rustItemConditions(node) {
+    const conditions = rustCfgPredicates(node);
+    return conditions ? { conditions } : null;
+}
+
 function extractAttributes(node) {
     const skip = new Set(['allow', 'deny', 'warn', 'forbid', 'cfg_attr', 'doc']);
     // Preserve the established nearest-first modifier ordering. Ownership
@@ -742,7 +763,8 @@ function _processFunction(node, functions, processedRanges, lines, code) {
                 ...(docstring && { docstring }),
                 ...(generics && { generics }),
                 ...(genericBounds && { genericBounds }),
-                ...(attributesWithArgs.length > 0 && { attributesWithArgs })
+                ...(attributesWithArgs.length > 0 && { attributesWithArgs }),
+                ...rustItemConditions(node),
             });
         }
         return true;
@@ -1035,6 +1057,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 modifiers,
                 ...(valueShape && { valueShape }),
                 ...rustBlockItemScope(node),
+                ...rustItemConditions(node),
                 ...(docstring && { docstring }),
                 ...(generics && { generics })
             });
@@ -1067,6 +1090,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 members: extractEnumVariants(node, lines),
                 modifiers,
                 ...rustBlockItemScope(node),
+                ...rustItemConditions(node),
                 ...(docstring && { docstring }),
                 ...(generics && { generics })
             });
@@ -1097,6 +1121,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 members: extractTraitMembers(node, lines),
                 modifiers: visibility ? [visibility] : [],
                 ...rustBlockItemScope(node),
+                ...rustItemConditions(node),
                 ...(docstring && { docstring }),
                 ...(generics && { generics }),
                 ...(supertraits && { supertraits }),
@@ -1166,6 +1191,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 type: 'module',
                 members: [],
                 modifiers,
+                ...rustItemConditions(node),
                 ...(docstring && { docstring })
             });
         }
@@ -1258,6 +1284,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 members: [],
                 modifiers: visibility ? [visibility] : [],
                 ...(aliasOf && { aliasOf }),
+                ...rustItemConditions(node),
                 ...(futureShape && { futureReturn: { kind: 'future', output: futureShape.output } }),
                 aliasTypeText: node.childForFieldName('type')?.text,
                 aliasTypeParameters: (node.childForFieldName('type_parameters')?.namedChildren || [])
@@ -1348,6 +1375,7 @@ function _processState(node, objects, lines) {
                 const plain = typeNode && (typeNode.type === 'type_identifier' ||
                     typeNode.type === 'scoped_type_identifier');
                 objects.push({ name, startLine, endLine, sourceSpan, ...rustBlockItemScope(node),
+                    ...rustItemConditions(node),
                     ...(plain && !mutable && { valueType: typeNode.text,
                         ...(deref && { valueDerefVia: deref.via }) }) });
             }
@@ -3591,11 +3619,19 @@ function rustBlockBindingTable(block) {
     let value = null;
     let type = null;
     let globs = null;
+    // A binding under `#[cfg(..)]` holds in some configurations only (fix
+    // #525): the block's other bindings of the name are its alternatives.
     const bind = (map, name, binding) => {
         if (!name) return map;
         const out = map || new Map();
-        if (!out.has(name)) out.set(name, binding);
+        const first = out.get(name);
+        if (!first) out.set(name, binding);
+        else if (first.conditions) (first.alternatives || (first.alternatives = [])).push(binding);
         return out;
+    };
+    const conditional = (binding, item) => {
+        const conditions = rustCfgPredicates(item);
+        return conditions ? { ...binding, conditions } : binding;
     };
     for (let i = 0; i < block.namedChildCount; i++) {
         const item = block.namedChild(i);
@@ -3607,9 +3643,9 @@ function rustBlockBindingTable(block) {
                         if (leaf.path) (globs || (globs = [])).push(leaf.path);
                         return;
                     }
-                    const binding = { kind: 'use', path: leaf.path, line };
-                    value = bind(value, leaf.local, binding);
-                    type = bind(type, leaf.local, binding);
+                    // One record per namespace: each keeps its own alternatives.
+                    value = bind(value, leaf.local, conditional({ kind: 'use', path: leaf.path, line }, item));
+                    type = bind(type, leaf.local, conditional({ kind: 'use', path: leaf.path, line }, item));
                 });
             }
             continue;
@@ -3626,13 +3662,13 @@ function rustBlockBindingTable(block) {
         const nameNode = (RUST_BLOCK_VALUE_ITEMS.has(item.type) || RUST_BLOCK_TYPE_ITEMS.has(item.type))
             ? item.childForFieldName('name') : null;
         if (!nameNode) continue;
-        const binding = { kind: 'item', line: item.startPosition.row + 1 };
+        const binding = () => conditional({ kind: 'item', line: item.startPosition.row + 1 }, item);
         if (RUST_BLOCK_VALUE_ITEMS.has(item.type)) {
-            value = bind(value, nameNode.text, binding);
+            value = bind(value, nameNode.text, binding());
             continue;
         }
-        type = bind(type, nameNode.text, binding);
-        if (item.type === 'struct_item' && rustStructValueShape(item)) value = bind(value, nameNode.text, binding);
+        type = bind(type, nameNode.text, binding());
+        if (item.type === 'struct_item' && rustStructValueShape(item)) value = bind(value, nameNode.text, binding());
     }
     return value || type || globs ? { value, type, globs } : EMPTY_BLOCK_TABLE;
 }
@@ -5746,8 +5782,11 @@ function findImportsInCode(code, parser) {
             // glob of its module reaches it from (fix #422).
             const visibility = node.namedChildren.find(child => child.type === 'visibility_modifier')
                 ?.text.replace(/\s+/g, '');
-            const recordScope = scope.lexicalScopeStartLine != null || visibility
-                ? { ...scope, ...(visibility && { visibility }) } : null;
+            // A `use` under `#[cfg(..)]` binds its names only where the
+            // predicates hold (fix #525).
+            const conditions = rustCfgPredicates(node);
+            const recordScope = scope.lexicalScopeStartLine != null || visibility || conditions
+                ? { ...scope, ...(visibility && { visibility }), ...(conditions && { conditions }) } : null;
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 collectUseTree(child, line, recordScope);

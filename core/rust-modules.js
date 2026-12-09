@@ -1,10 +1,13 @@
 /**
  * core/rust-modules.js - Rust module tree (fix #377).
  *
- * Every Rust source file belongs to exactly one module of one crate: crate
- * roots are the files no `mod` declaration loads, and a declared file's
- * module path is its parent's path plus the enclosing inline modules plus
- * the declared name. Inline `mod NAME { ... }` blocks are modules too.
+ * A Rust source file is a module of a crate: crate roots are the files no
+ * `mod` declaration loads, and a declared file's module path is its
+ * parent's path plus the enclosing inline modules plus the declared name.
+ * Inline `mod NAME { ... }` blocks are modules too. A file several `mod`
+ * declarations load (`tests/common/mod.rs` under each integration test) is
+ * a module of each of them (fix #525): `moduleOf` answers with its first
+ * placement, `placementsOf` with all, and `entries` holds every one.
  *
  * `rustPathModule` resolves the qualifier of a path call (`crate::a::b`,
  * `super::super`, `self::inner`, `net::conn`) from the call site's own
@@ -20,6 +23,7 @@
 const { rustModDeclarationFiles, rustInlineModules, rustInlineChainAt } = require('./imports');
 
 const FUNCTION_KINDS = new Set(['function', 'method', 'constructor', 'static']);
+const PLACEMENT_LIMIT = 64;
 
 function isRustEntry(entry) {
     return entry?.language === 'rust';
@@ -29,7 +33,7 @@ function moduleTree(index) {
     const memo = index._rustScopeMemo || (index._rustScopeMemo = new Map());
     const cached = memo.get('\x01rustModuleTree');
     if (cached) return cached;
-    const parents = new Map(); // child file -> { file, chain, name }
+    const parents = new Map(); // child file -> [{ file, chain, name }], the first declaration first
     const inlineByFile = new Map();
     const exists = candidate => isRustEntry(index.files.get(candidate));
     for (const [file, entry] of index.files) {
@@ -42,8 +46,12 @@ function moduleTree(index) {
             if (detail.type !== 'mod' || !declared.has(detail.module)) continue;
             const chain = rustInlineChainAt(inline, detail.line);
             for (const child of declared.get(detail.module)) {
-                if (child === file || parents.has(child)) continue;
-                parents.set(child, { file, chain, name: detail.module });
+                if (child === file) continue;
+                const declarations = parents.get(child);
+                if (!declarations) parents.set(child, [{ file, chain, name: detail.module }]);
+                else if (!declarations.some(parent => parent.file === file)) {
+                    declarations.push({ file, chain, name: detail.module });
+                }
             }
         }
     }
@@ -51,7 +59,7 @@ function moduleTree(index) {
     const moduleOf = (file, seen = new Set()) => {
         const hit = fileModules.get(file);
         if (hit) return hit;
-        const parent = parents.get(file);
+        const parent = parents.get(file)?.[0];
         let result;
         if (!parent || seen.has(file)) {
             result = { root: file, segs: [] };
@@ -63,6 +71,31 @@ function moduleTree(index) {
         fileModules.set(file, result);
         return result;
     };
+    // Every module a file is (fix #525), `moduleOf`'s first. A file loaded
+    // through more than PLACEMENT_LIMIT declaration paths keeps the first.
+    const filePlacements = new Map(); // file -> [{ root, segs }]
+    const placementsOf = (file, seen = new Set()) => {
+        const hit = filePlacements.get(file);
+        if (hit) return hit;
+        const declarations = parents.get(file);
+        const result = [moduleOf(file)];
+        if (!declarations || seen.has(file)) return result;
+        seen.add(file);
+        const keys = new Set([`${result[0].root}\0${result[0].segs.join('::')}`]);
+        for (const parent of declarations) {
+            for (const up of placementsOf(parent.file, seen)) {
+                const placement = { root: up.root, segs: [...up.segs, ...parent.chain, parent.name] };
+                const key = `${placement.root}\0${placement.segs.join('::')}`;
+                if (keys.has(key) || result.length >= PLACEMENT_LIMIT) continue;
+                keys.add(key);
+                result.push(placement);
+            }
+        }
+        seen.delete(file);
+        // An answer cut at a declaration cycle is not kept.
+        if (seen.size === 0) filePlacements.set(file, result);
+        return result;
+    };
     const entries = new Map(); // root \0 path -> [{ file, chain }]
     const add = (root, segs, file, chain) => {
         const key = `${root}\0${segs.join('::')}`;
@@ -70,14 +103,15 @@ function moduleTree(index) {
         entries.get(key).push({ file, chain });
     };
     for (const [file, inline] of inlineByFile) {
-        const own = moduleOf(file);
-        add(own.root, own.segs, file, []);
-        for (const mod of inline) {
-            const chain = rustInlineChainAt(inline, mod.startLine);
-            add(own.root, [...own.segs, ...chain], file, chain);
+        for (const own of placementsOf(file)) {
+            add(own.root, own.segs, file, []);
+            for (const mod of inline) {
+                const chain = rustInlineChainAt(inline, mod.startLine);
+                add(own.root, [...own.segs, ...chain], file, chain);
+            }
         }
     }
-    const tree = { moduleOf, entries, inlineByFile };
+    const tree = { moduleOf, placementsOf, entries, inlineByFile };
     memo.set('\x01rustModuleTree', tree);
     return tree;
 }
@@ -186,9 +220,25 @@ function rustModulePathAt(index, filePath, line) {
 function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine) {
     const mods = (modifiers || []).map(m => String(m).replace(/\s+/g, ''));
     if (mods.includes('pub')) return true;
-    const item = rustModulePathAt(index, file, line);
-    const site = rustModulePathAt(index, siteFile, siteLine);
-    if (!item || !site || item.root !== site.root) return false;
+    let item = rustModulePathAt(index, file, line);
+    let site = rustModulePathAt(index, siteFile, siteLine);
+    if (!item || !site) return false;
+    if (item.root !== site.root) {
+        // A file several crates load is a module of each (fix #525): the
+        // item and the site are read in a crate that holds both.
+        const tree = moduleTree(index);
+        const at = (placement, path, position) => ({ root: placement.root, segs: [...placement.segs,
+            ...rustInlineChainAt(tree.inlineByFile.get(path) || [], position)] });
+        const sites = tree.placementsOf(siteFile);
+        let shared = null;
+        for (const placed of tree.placementsOf(file)) {
+            const other = sites.find(candidate => candidate.root === placed.root);
+            if (other) { shared = [placed, other]; break; }
+        }
+        if (!shared) return false;
+        item = at(shared[0], file, line);
+        site = at(shared[1], siteFile, siteLine);
+    }
     if (mods.includes('pub(crate)')) return true;
     let scope = item.segs;
     if (mods.includes('pub(super)')) {

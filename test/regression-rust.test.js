@@ -10126,3 +10126,237 @@ describe('fix #515: a Rust path names what the item scopes bind, a module beside
         } finally { rm(dir); }
     });
 });
+
+describe('fix #525: a Rust name bound under #[cfg] is bound there only', () => {
+    const CARGO = '[package]\nname = "fx"\nversion = "0.1.0"\nedition = "2021"\n';
+    // Callers of the definition a handle names, as `file:line tier[ reason]`.
+    const callersOf = (index, handle) => {
+        const context = execute(index, 'context', { name: handle });
+        assert.ok(context.ok, context.error);
+        return [
+            ...context.result.callers.map(site => `${site.relativePath}:${site.line} confirmed`),
+            ...(context.result.unverifiedCallers || []).map(site => `${site.relativePath}:${site.line} unverified ${site.reason}`),
+        ].sort();
+    };
+    const SHAPES = {
+        'Cargo.toml': CARGO,
+        'src/main.rs': 'mod x;\nmod y;\nmod g;\nmod over_glob;\nmod pair;\nmod gated_item;\nmod block;\nmod alone;\nmod same;\n\n' +
+            'fn main() {\n    over_glob::run();\n    pair::run();\n    gated_item::run();\n    block::run();\n    alone::run();\n    same::run();\n}\n',
+        'src/x.rs': 'pub fn f() -> u32 { 1 }\npub fn only() -> u32 { 1 }\n',
+        'src/y.rs': 'pub fn f() -> u32 { 2 }\n',
+        'src/g.rs': 'pub fn f() -> u32 { 3 }\npub fn h() -> u32 { 4 }\npub use crate::x::only as again;\n',
+        // rustc: g::f without `--cfg a`, x::f with it; h is g::h in both.
+        'src/over_glob.rs': 'use crate::g::*;\n#[cfg(a)]\nuse crate::x::f;\n\npub fn run() -> u32 {\n    f() + h()\n}\n',
+        // rustc: y::f without `--cfg a`, x::f with it.
+        'src/pair.rs': 'use crate::g::*;\n#[cfg(a)]\nuse crate::x::f;\n#[cfg(not(a))]\nuse crate::y::f;\n\npub fn run() -> u32 {\n    f()\n}\n',
+        // rustc: g::f without `--cfg a`, the module's own f with it.
+        'src/gated_item.rs': 'use crate::g::*;\n#[cfg(a)]\nfn f() -> u32 { 5 }\n\npub fn run() -> u32 {\n    f()\n}\n',
+        // rustc: g::f without `--cfg a`, x::f with it.
+        'src/block.rs': 'use crate::g::*;\n\npub fn run() -> u32 {\n    #[cfg(a)]\n    use crate::x::f;\n    f()\n}\n',
+        // Nothing else binds the name: the call compiles only where the import does.
+        'src/alone.rs': '#[cfg(a)]\nuse crate::x::only;\n\n#[cfg(a)]\npub fn run() -> u32 {\n    only()\n}\n#[cfg(not(a))]\npub fn run() -> u32 { 0 }\n',
+        // Two predicates, one item.
+        'src/same.rs': '#[cfg(a)]\nuse crate::x::only;\n#[cfg(not(a))]\nuse crate::x::only;\n\npub fn run() -> u32 {\n    only()\n}\n',
+    };
+
+    it('the parser records the predicates of imports, items and block bindings', () => {
+        const parser = require('../languages').getParser('rust');
+        const rust = require('../languages/rust');
+        const code = [
+            '#[cfg(feature = "a")]',
+            'use crate::x::{f as g2, h};',
+            '#[cfg(not(feature = "a"))]',
+            '#[cfg(unix)]',
+            'pub use crate::y::*;',
+            '#[cfg_attr(unix, allow(dead_code))]',
+            'use crate::z::plain;',
+            '#[cfg(all(unix, not(feature = "a")))]',
+            'pub const K: u32 = 1;',
+            '#[cfg(windows)]',
+            'pub struct S;',
+            'fn main() {',
+            '    #[cfg(unix)]',
+            '    use crate::x::q;',
+            '    #[cfg(not(unix))]',
+            '    use crate::y::q;',
+            '    q();',
+            '}',
+        ].join('\n');
+        const imports = rust.findImportsInCode(code, parser);
+        const conditions = name => imports.find(item => item.names.includes(name)).conditions;
+        assert.deepStrictEqual(conditions('g2'), ['feature="a"']);
+        assert.deepStrictEqual(conditions('h'), ['feature="a"']);
+        assert.deepStrictEqual(conditions('*'), ['not(feature="a")', 'unix']);
+        assert.strictEqual(conditions('plain'), undefined);
+        const parsed = parse(code, 'rust');
+        assert.deepStrictEqual(parsed.stateObjects.find(item => item.name === 'K').conditions, ['all(unix,not(feature="a"))']);
+        assert.deepStrictEqual(parsed.classes.find(item => item.name === 'S').conditions, ['windows']);
+        assert.strictEqual(parsed.functions.find(item => item.name === 'main').conditions, undefined);
+        const call = rust.findCallsInCode(code, parser).find(item => item.name === 'q');
+        assert.deepStrictEqual(call.scopeBinding, { kind: 'use', path: 'crate::x::q', line: 14, conditions: ['unix'],
+            alternatives: [{ kind: 'use', path: 'crate::y::q', line: 16, conditions: ['not(unix)'] }] });
+    });
+
+    it('a gated import over a glob leaves both items as alternatives, confirmed and excluded for none', () => {
+        const dir = tmp(SHAPES);
+        try {
+            const index = idx(dir);
+            const gated = callersOf(index, 'src/x.rs:1:f');
+            const globbed = callersOf(index, 'src/g.rs:1:f');
+            assert.ok(gated.includes('src/over_glob.rs:6 unverified configuration-alternative'), gated.join('\n'));
+            assert.ok(globbed.includes('src/over_glob.rs:6 unverified configuration-alternative'), globbed.join('\n'));
+            // A name only the glob binds is the glob's.
+            assert.deepStrictEqual(callersOf(index, 'src/g.rs:2:h'), ['src/over_glob.rs:6 confirmed']);
+            // The site carries the family the configuration selects from.
+            const site = execute(index, 'context', { name: 'src/g.rs:1:f' }).result.unverifiedCallers
+                .find(entry => entry.relativePath === 'src/over_glob.rs');
+            assert.strictEqual(site.uncertaintyClass, 'compile-time-dispatch');
+            assert.strictEqual(site.dispatchFamily, 'f conditional imports');
+        } finally { rm(dir); }
+    });
+
+    it('imports of two items under predicates that cover every configuration never reach the glob', () => {
+        const dir = tmp(SHAPES);
+        try {
+            const index = idx(dir);
+            const row = 'src/pair.rs:8 unverified configuration-alternative';
+            assert.ok(callersOf(index, 'src/x.rs:1:f').includes(row));
+            assert.ok(callersOf(index, 'src/y.rs:1:f').includes(row));
+            const globbed = callersOf(index, 'src/g.rs:1:f');
+            assert.ok(!globbed.some(entry => entry.startsWith('src/pair.rs:8')), globbed.join('\n'));
+        } finally { rm(dir); }
+    });
+
+    it('a gated item and a gated block import shadow the glob where they are compiled', () => {
+        const dir = tmp(SHAPES);
+        try {
+            const index = idx(dir);
+            const globbed = callersOf(index, 'src/g.rs:1:f');
+            assert.ok(globbed.includes('src/gated_item.rs:6 unverified configuration-alternative'), globbed.join('\n'));
+            assert.ok(globbed.includes('src/block.rs:6 unverified configuration-alternative'), globbed.join('\n'));
+            assert.ok(callersOf(index, 'src/gated_item.rs:3:f')
+                .includes('src/gated_item.rs:6 unverified configuration-alternative'));
+            assert.ok(callersOf(index, 'src/x.rs:1:f').includes('src/block.rs:6 unverified configuration-alternative'));
+        } finally { rm(dir); }
+    });
+
+    it('a gated import nothing else competes with, or two of one item, stay confirmed', () => {
+        const dir = tmp(SHAPES);
+        try {
+            const index = idx(dir);
+            const rows = callersOf(index, 'src/x.rs:2:only');
+            assert.ok(rows.includes('src/alone.rs:6 confirmed'), rows.join('\n'));
+            assert.ok(rows.includes('src/same.rs:7 confirmed'), rows.join('\n'));
+        } finally { rm(dir); }
+    });
+
+    it('the callee list, the rename plan and a two-worker build agree', () => {
+        const dir = tmp(SHAPES);
+        try {
+            const index = idx(dir);
+            const run = execute(index, 'context', { name: 'src/over_glob.rs:5:run' });
+            assert.ok(run.ok, run.error);
+            assert.deepStrictEqual(run.result.callees.map(c => `${c.name} ${c.relativePath}`), ['h src/g.rs']);
+            assert.deepStrictEqual(run.result.unverifiedCallees.map(c => `${c.name} ${c.reason}`),
+                ['f configuration-alternative']);
+            // The plan rewrites no call the configuration decides.
+            const plan = execute(index, 'plan', { name: 'src/x.rs:1:f', renameTo: 'fx' });
+            assert.ok(plan.ok, plan.error);
+            const edits = plan.result.changes.map(change => `${change.file}:${change.line}`);
+            assert.deepStrictEqual(edits.filter(edit => !/^src\/x\.rs:1$/.test(edit)).sort(),
+                ['src/block.rs:5', 'src/over_glob.rs:3', 'src/pair.rs:3'], 'the imports that name it, no call');
+            assert.deepStrictEqual(plan.result.unverifiedSites.map(site => `${site.relativePath || site.file}:${site.line} ${site.reason}`).sort(),
+                ['src/block.rs:6 configuration-alternative', 'src/over_glob.rs:6 configuration-alternative',
+                    'src/pair.rs:8 configuration-alternative']);
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            const facts = built => [...built.files.values()].map(entry => [entry.relativePath,
+                (entry.importDetails || []).map(detail => [detail.module, detail.conditions || null]),
+                (entry.symbols || []).map(symbol => [symbol.name, symbol.conditions || null])]);
+            assert.deepStrictEqual(facts(parallel), facts(index));
+            assert.deepStrictEqual(callersOf(parallel, 'src/g.rs:1:f'), callersOf(index, 'src/g.rs:1:f'));
+        } finally { rm(dir); }
+    });
+
+    it('a module file several test crates load is a module of each', () => {
+        // `cargo test`: both tests call util::req; under `--cfg node` test_b calls node::req.
+        const dir = tmp({
+            'Cargo.toml': CARGO,
+            'src/lib.rs': 'pub fn parse(text: &str) -> usize { text.len() }\n',
+            'tests/util/mod.rs': 'pub(super) fn req(text: &str) -> usize { fx::parse(text) }\npub(super) fn version(text: &str) -> usize { text.len() }\n',
+            'tests/node/mod.rs': '#![cfg(node)]\n\npub(super) fn req(text: &str) -> usize {\n    crate::util::req(text) + 1\n}\n',
+            'tests/test_a.rs': 'mod util;\n\nuse crate::util::*;\n\n#[test]\nfn a() {\n    assert_eq!(req("1"), version("1"));\n}\n',
+            'tests/test_b.rs': 'mod node;\nmod util;\n\nuse crate::util::*;\n\n#[cfg(node)]\nuse node::req;\n\n#[test]\nfn b() {\n    assert_eq!(req("1"), version("1"));\n}\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callersOf(index, 'tests/util/mod.rs:1:req'), [
+                'tests/node/mod.rs:4 confirmed',
+                'tests/test_a.rs:7 confirmed',
+                'tests/test_b.rs:11 unverified configuration-alternative',
+            ]);
+            assert.deepStrictEqual(callersOf(index, 'tests/node/mod.rs:3:req'),
+                ['tests/test_b.rs:11 unverified configuration-alternative']);
+            assert.deepStrictEqual(callersOf(index, 'tests/util/mod.rs:2:version'),
+                ['tests/test_a.rs:7 confirmed', 'tests/test_b.rs:11 confirmed']);
+        } finally { rm(dir); }
+    });
+
+    it('an item the scope declares under a predicate is reached wherever it is compiled', () => {
+        const dir = tmp({
+            'Cargo.toml': CARGO,
+            // rustc: util's own eq without `--cfg uni`, the outside one with it.
+            'src/util.rs': '#[cfg(not(uni))]\npub fn eq(a: &str, b: &str) -> bool {\n    a == b\n}\n\n' +
+                '#[cfg(uni)]\npub use outside::same_text as eq;\n\npub fn same(a: &str) -> bool {\n    eq(a, a)\n}\n',
+            // rustc: the module's own parse without `--cfg md`, md::parse with it.
+            'src/doc.rs': '#[cfg(md)]\nuse md::parse;\n\n#[cfg(not(md))]\nfn parse(text: &str) -> usize {\n    text.len()\n}\n\n' +
+                '#[cfg(md)]\nmod md {\n    pub(super) fn parse(text: &str) -> usize {\n        text.len() + 1\n    }\n}\n\n' +
+                'pub fn run(text: &str) -> usize {\n    parse(text)\n}\n',
+            // Alternatives of one item a block declares.
+            'src/nested.rs': 'pub fn run() -> u32 {\n    #[cfg(unix)]\n    fn imp() -> u32 { 1 }\n    #[cfg(windows)]\n    fn imp() -> u32 { 2 }\n' +
+                '    #[cfg(not(any(unix, windows)))]\n    fn imp() -> u32 { 3 }\n    imp()\n}\n',
+            'src/main.rs': 'mod util;\nmod doc;\nmod nested;\nuse crate::util::eq;\n\nfn main() {\n    let _ = eq("a", "b");\n' +
+                '    let _ = util::same("a");\n    let _ = doc::run("a");\n    let _ = nested::run();\n}\n',
+        });
+        try {
+            const index = idx(dir);
+            // The outside alternative is no project callee: the item is the name's only one here.
+            assert.deepStrictEqual(callersOf(index, 'src/util.rs:2:eq'),
+                ['src/main.rs:7 confirmed', 'src/util.rs:10 confirmed']);
+            const plan = execute(index, 'plan', { name: 'src/util.rs:2:eq', renameTo: 'eq2' });
+            assert.ok(plan.ok, plan.error);
+            const edits = plan.result.changes.map(change => `${change.file}:${change.line}`);
+            for (const edit of ['src/util.rs:2', 'src/util.rs:7', 'src/main.rs:4', 'src/main.rs:7']) {
+                assert.ok(edits.includes(edit), `the definition, the alias beside it, the import and the call: ${edit} in ${edits}`);
+            }
+            assert.deepStrictEqual(plan.result.unverifiedSites || [], []);
+            // A project item an import brings in is reached under the import's predicate only.
+            assert.deepStrictEqual(callersOf(index, 'src/doc.rs:5:parse'), ['src/doc.rs:17 confirmed']);
+            assert.deepStrictEqual(callersOf(index, 'src/doc.rs:11:parse'),
+                ['src/doc.rs:17 unverified configuration-alternative']);
+            const run = execute(index, 'context', { name: 'src/doc.rs:16:run' });
+            assert.deepStrictEqual(run.result.callees.map(c => c.name), []);
+            assert.deepStrictEqual(run.result.unverifiedCallees.map(c => `${c.name} ${c.reason}`),
+                ['parse configuration-alternative']);
+            // Every alternative of the block's item is a callee and has the caller.
+            for (const line of [3, 5, 7]) {
+                assert.deepStrictEqual(callersOf(index, `src/nested.rs:${line}:imp`), ['src/nested.rs:8 confirmed'], `imp at ${line}`);
+            }
+            const nested = execute(index, 'context', { name: 'src/nested.rs:1:run' });
+            assert.deepStrictEqual(nested.result.callees.map(c => `${c.name}:${c.startLine}`).sort(), ['imp:3', 'imp:5', 'imp:7']);
+        } finally { rm(dir); }
+    });
+
+    it('an outside item under a predicate does not hide the project item a glob binds', () => {
+        const dir = tmp({
+            'Cargo.toml': CARGO,
+            'src/g.rs': 'pub fn swap(a: &mut u32, b: &mut u32) { let t = *a; *a = *b; *b = t; }\n',
+            'src/main.rs': 'mod g;\nuse crate::g::*;\n#[cfg(feature = "std")]\nuse std::mem::swap;\n\nfn main() {\n    let (mut a, mut b) = (1, 2);\n    swap(&mut a, &mut b);\n}\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callersOf(index, 'src/g.rs:1:swap'),
+                ['src/main.rs:8 unverified configuration-alternative']);
+        } finally { rm(dir); }
+    });
+});

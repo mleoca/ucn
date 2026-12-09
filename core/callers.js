@@ -1902,6 +1902,17 @@ function findCallers(index, name, options = {}) {
                         recordExcluded(filePath, call.line, 'name-not-in-scope');
                         continue;
                     }
+                    // A name imports bind to different items in different
+                    // configurations (fix #525): the call reaches the
+                    // target in some builds only. Visible for every
+                    // alternative, confirmed and excluded for none.
+                    if (scoped === 'alternative') {
+                        routeUnverified(filePath, fileEntry, call, 'configuration-alternative', calledAs, {
+                            uncertaintyClass: 'compile-time-dispatch',
+                            dispatchFamily: `${name} conditional imports`,
+                        });
+                        continue;
+                    }
                     if (scoped === 'target') {
                         const callerSymbol = index.findEnclosingFunction(filePath, call.line, true, call);
                         if (!pendingByFile.has(filePath)) pendingByFile.set(filePath, []);
@@ -10844,11 +10855,20 @@ function findCallees(index, definition, options = {}) {
                 !call.isMethod && !call.receiver && !call.isConstructor && !call.localShadow &&
                 !call.inMacroDefinition && !call.macroScopeUnknown) {
                 const named = _rustCallName(index, def.file, call);
-                if (named?.external) {
+                if (named?.external && !named.open) {
                     noteSite(siteId, 'external', null, call);
                     continue;
                 }
                 const callables = named?.defs?.filter(d => d.type === 'function' && !d.className && !d.receiver);
+                // The callee depends on the configuration (fix #525): one
+                // visible entry, as for the other languages' conditional
+                // imports. Alternatives the binding scope declares itself
+                // are callees wherever they are compiled.
+                if (named?.conditional && callables.length > 0 &&
+                    !named.defs.every(d => (named.settled || []).includes(d))) {
+                    noteUnverified(siteId, call, 'configuration-alternative');
+                    continue;
+                }
                 if (callables?.length > 0 && callables.length === named.defs.length) {
                     for (const match of callables) {
                         const key = match.bindingId || `${match.file}:${match.startLine}:${call.name}`;
@@ -21754,7 +21774,7 @@ function _itemScopeCandidate(call, targets) {
  */
 function _rustCallName(index, filePath, call) {
     return _rustRecordAnswer(index, '\x01rustCallName', call, () => require('./rust-names')
-        .resolveRustName(index, filePath, call.line, call.name, 'value', call.scopeBinding));
+        .resolveRustName(index, filePath, call.line, call.name, 'value', call.scopeBinding, { alternatives: true }));
 }
 
 function _rustCallQualifier(index, filePath, call) {
@@ -21774,17 +21794,25 @@ function _rustRecordAnswer(index, slot, call, compute) {
 
 /**
  * 'target' when the scopes binding the call's name name one of `targets`,
- * 'other' when they name other project items or an external item,
- * 'unbound' when no scope binds it (the prelude's, or a compile error),
- * null when the module tree cannot decide.
+ * 'alternative' when they do in some configurations only (fix #525: an
+ * import under `#[cfg(..)]` binds the name there and another binding holds
+ * elsewhere; an item the binding scope declares under `#[cfg(..)]` is a
+ * 'target'), 'other' when they name other project items or an external
+ * item, 'unbound' when no scope binds it (the prelude's, or a compile
+ * error), null when the module tree cannot decide.
  */
 function _itemScopeVerdict(index, filePath, call, targets) {
     const named = _rustCallName(index, filePath, call);
     if (!named) return null;
-    if (named.external) return named.unbound ? 'unbound' : 'other';
-    const hit = named.defs.some(def => targets.some(target =>
+    // Conditional binders over a scope the tree cannot read (`open`) prove
+    // no other item out.
+    if (named.external) return named.open ? null : named.unbound ? 'unbound' : 'other';
+    const names = defs => defs.some(def => targets.some(target =>
         sameDeclaration(declarationIdentity(def), declarationIdentity(target))));
-    return hit ? 'target' : 'other';
+    if (!names(named.defs)) return named.open ? null : 'other';
+    // An alternative the binding scope declares is reached wherever it is
+    // compiled; one an import or the scope behind supplies is not.
+    return named.conditional && !names(named.settled || []) ? 'alternative' : 'target';
 }
 
 /**

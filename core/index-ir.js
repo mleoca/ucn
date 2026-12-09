@@ -118,6 +118,8 @@ function createFileEntryFromIR({
                 lexicalScopeEndLine: item.lexicalScopeEndLine,
             }),
             ...(item.visibility && { visibility: item.visibility }),
+            // Rust `#[cfg(..)] use` (fix #525): the predicates it binds under.
+            ...(item.conditions && { conditions: [...item.conditions] }),
         })),
         globalImports: imports.filter(item => item.global).map(item => item.module),
         importNames: imports.flatMap(item => item.names || []),
@@ -191,7 +193,7 @@ const OPTIONAL_SYMBOL_FIELDS = Object.freeze([
     'traitName', 'isSignature', 'memberAssigned', 'assignedReceiver', 'assignedObject', 'selfNamed', 'bodyScopedName',
     'registryMember', 'registryContainer', 'registryContainerType', 'objectLiteralLine', 'namespace', 'isConstructor',
     'isExtensionMethod', 'extensionReceiver', 'explicitInterface', 'primaryParams',
-    'lexicalScopeStartLine', 'lexicalScopeEndLine',
+    'lexicalScopeStartLine', 'lexicalScopeEndLine', 'conditions',
     'returnTypeQualifier', 'returnTypeResolved', 'supertraits', 'ownerGenericBounds', 'ownerSelfArgs', 'implSelfRef', 'implSelfQualifier', 'blanketSelfBounds', 'selfParamKind', 'macroNeverReturns', 'callbackParamTypes', 'iteratorItemType', 'futureReturn',
     'returnedConcreteType', 'returnedConstructors', 'templateDependent',
     'returnedCallStart', 'returnedCallEnd',

@@ -1039,7 +1039,11 @@ function clearAllCaches() {
 // `receiverIsTypeQualified`.
 // v342 (fixes #517, #523): JS-family callable arguments carry their consumer and position.
 // Go calls through a stable local copy of a package function carry its resolved name.
-const CACHE_FORMAT_VERSION = 342;
+// v343 (fix #525): Rust items, `use` import details and block bindings under
+// `#[cfg(..)]` carry `conditions`, the predicates they are compiled under; a
+// conditional block binding lists the block's other bindings of the name as
+// `alternatives`.
+const CACHE_FORMAT_VERSION = 343;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

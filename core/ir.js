@@ -70,7 +70,7 @@ function normalizeSymbol(symbol, family, language, kind, owner = null) {
         'traitName', 'isSignature', 'memberAssigned', 'assignedReceiver', 'assignedObject', 'selfNamed', 'bodyScopedName',
         'registryMember', 'registryContainer', 'registryContainerType', 'objectLiteralLine', 'isConstructor',
         'isExtensionMethod', 'extensionReceiver', 'explicitInterface', 'primaryParams',
-        'namespace', 'lexicalScopeStartLine', 'lexicalScopeEndLine',
+        'namespace', 'lexicalScopeStartLine', 'lexicalScopeEndLine', 'conditions',
         'returnTypeQualifier', 'returnTypeResolved', 'supertraits', 'ownerGenericBounds', 'ownerSelfArgs', 'implSelfRef', 'implSelfQualifier', 'blanketSelfBounds', 'selfParamKind', 'macroNeverReturns', 'callbackParamTypes', 'iteratorItemType', 'futureReturn',
         'returnedConcreteType', 'returnedConstructors', 'templateDependent',
         'returnedCallStart', 'returnedCallEnd',
