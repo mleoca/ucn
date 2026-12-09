@@ -2,6 +2,16 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.7.1 - 2026-12-09
+
+### Fixes
+
+- a Rust name bound under #[cfg] is bound in that configuration only: an import or item under a predicate leaves the scope behind it in force elsewhere, imports of different items under different predicates are configuration alternatives, the alternatives a scope declares itself stay confirmed, and a module file several crates declare is a module of each; semver joins the pinned board (fb2db8d)
+
+### Documentation
+
+- the README cites the November 29 release dry run (e7a087a)
+
 ## 5.7.0 - 2026-11-29
 
 ### Features
