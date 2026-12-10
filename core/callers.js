@@ -10380,6 +10380,7 @@ function findCallees(index, definition, options = {}) {
                     // and inherent-before-trait precedence select one of the
                     // type's same-name members, or leave the site unverified.
                     let rustTypedProbe = null;
+                    let rustReceiverKey = null;
                     if (language === 'rust' && call.isMethod && !call.isPathCall &&
                         call.receiver !== 'self' && symbols && (receiverTypeDefinition || receiverOriginFile)) {
                         const ref = directReceiverFlow?.type ? directReceiverFlow.valueRef
@@ -10394,6 +10395,7 @@ function findCallees(index, definition, options = {}) {
                             : typeKeys.size === 1 ? [...typeKeys][0] : null;
                         const key = typeKey && symbols.some(symbol => !NON_CALLABLE_TYPES.has(symbol.type) &&
                             ownerRefOf(index, symbol)?.key === typeKey) ? typeKey : null;
+                        rustReceiverKey = key;
                         if (key && (ref === 'owned' || ref === '&' || ref === '&mut')) {
                             rustTypedProbe = _rustMethodProbeSelect(index, def.file, call.line,
                                 { key, layers: ref === 'owned' ? [] : [ref] }, call.name);
@@ -10408,10 +10410,22 @@ function findCallees(index, definition, options = {}) {
                             continue;
                         }
                     }
+                    // A Rust impl is an item of its own, anywhere in the
+                    // type's crate (fix #526): a member whose owner is the
+                    // receiver's type is one of its members wherever its
+                    // file sits, unless its impl names an outside type of
+                    // the same name. The directory of the type's file
+                    // stands in for that identity where no owner resolves.
+                    const acceptsMember = rustReceiverKey && !constructedClass && !aliasedClass
+                        ? symbol => acceptsReceiverDefinition(symbol) ||
+                            (isCallableRT(symbol) && ownerRefOf(index, symbol)?.key === rustReceiverKey &&
+                                !externalTypeDenotation(index, symbol.file, symbol.className,
+                                    symbol.implSelfQualifier || null, symbol.startLine))
+                        : acceptsReceiverDefinition;
                     const sel = rustTypedProbe?.match ? { match: rustTypedProbe.match }
                         : _calleeSelectReceiverMethod(
                         index, call, symbols || [], typeName, language, def.file,
-                        acceptsReceiverDefinition, constructedClass || aliasedClass
+                        acceptsMember, constructedClass || aliasedClass
                             ? { fromFile: (constructedClass || aliasedClass).file,
                                 definition: constructedClass || aliasedClass, constructed: true,
                                 classRef: _classRefOfDefinition(index, constructedClass || aliasedClass) }

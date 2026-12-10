@@ -1043,7 +1043,7 @@ function clearAllCaches() {
 // `#[cfg(..)]` carry `conditions`, the predicates they are compiled under; a
 // conditional block binding lists the block's other bindings of the name as
 // `alternatives`.
-const CACHE_FORMAT_VERSION = 343;
+const CACHE_FORMAT_VERSION = 344;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

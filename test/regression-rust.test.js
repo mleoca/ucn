@@ -10360,3 +10360,224 @@ describe('fix #525: a Rust name bound under #[cfg] is bound there only', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #526: a Rust impl anywhere in the crate holds its type\'s members, and a bracketed path head in a macro is a path head', () => {
+    const CARGO = '[package]\nname = "fx"\nversion = "0.1.0"\nedition = "2021"\n';
+    const answers = (index, handle) => {
+        const context = execute(index, 'context', { name: handle });
+        assert.ok(context.ok, context.error);
+        return {
+            callers: [
+                ...context.result.callers.map(site => `${site.relativePath}:${site.line} confirmed`),
+                ...(context.result.unverifiedCallers || []).map(site => `${site.relativePath}:${site.line} unverified ${site.reason}`),
+            ].sort(),
+            callees: (context.result.callees || []).map(callee => `${callee.relativePath}:${callee.startLine}:${callee.name}`).sort(),
+            unverifiedCallees: (context.result.unverifiedCallees || []).map(callee => `${callee.name} ${callee.reason} L${callee.sites.join(',L')}`).sort(),
+        };
+    };
+
+    it('a by-value receiver reaches the impl another module of the crate declares', () => {
+        // rustc: `bag.into_iter()` on an owned Bag is the impl in src/iterators/mod.rs;
+        // the `&Bag` and `&mut Bag` impls beside the type are later probe steps.
+        const dir = tmp({
+            'Cargo.toml': CARGO,
+            'src/lib.rs': [
+                'pub mod iterators;',
+                'pub trait Alloc {}',
+                'pub struct Global;',
+                'impl Alloc for Global {}',
+                'pub struct Bag<T, A: Alloc> { pub items: Vec<T>, pub alloc: A }',
+                '',
+                'impl<\'a, T, A: Alloc> IntoIterator for &\'a Bag<T, A> {',
+                '    type Item = &\'a T;',
+                '    type IntoIter = std::slice::Iter<\'a, T>;',
+                '    fn into_iter(self) -> Self::IntoIter { self.items.iter() }',
+                '}',
+                '',
+                'impl<\'a, T, A: Alloc> IntoIterator for &\'a mut Bag<T, A> {',
+                '    type Item = &\'a mut T;',
+                '    type IntoIter = std::slice::IterMut<\'a, T>;',
+                '    fn into_iter(self) -> Self::IntoIter { self.items.iter_mut() }',
+                '}',
+                '',
+                'pub fn drain_all(bag: Bag<u8, Global>) -> usize {',
+                '    let all = bag.into_iter();',
+                '    all.count()',
+                '}',
+                '',
+            ].join('\n'),
+            'src/iterators/mod.rs': [
+                'use crate::{Alloc, Bag};',
+                '',
+                'impl<T, A: Alloc> IntoIterator for Bag<T, A> {',
+                '    type Item = T;',
+                '    type IntoIter = std::vec::IntoIter<T>;',
+                '    fn into_iter(self) -> Self::IntoIter { self.items.into_iter() }',
+                '}',
+                '',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const caller = answers(index, 'src/lib.rs:19:drain_all');
+            assert.ok(caller.callees.includes('src/iterators/mod.rs:6:into_iter'), JSON.stringify(caller));
+            assert.ok(!caller.callees.includes('src/lib.rs:10:into_iter'), JSON.stringify(caller));
+            assert.deepStrictEqual(answers(index, 'src/iterators/mod.rs:6:into_iter').callers, ['src/lib.rs:20 confirmed']);
+            assert.ok(!answers(index, 'src/lib.rs:10:into_iter').callers.includes('src/lib.rs:20 confirmed'));
+        } finally { rm(dir); }
+    });
+
+    it('the parser reads a bracketed path head in a macro as a path head', () => {
+        const parser = require('../languages').getParser('rust');
+        const rust = require('../languages/rust');
+        const code = [
+            'fn f(v: Small, x: u8, y: u8, z: u8) {',
+            '    let _ = <[u8; 2]>::try_from(v);',
+            '    assert!(<[u8; 2]>::try_from(v).is_err());',
+            '    let _ = <Other>::try_from(v);',
+            '    assert!(<Other>::try_from(v).is_err());',
+            '    let _ = <Other as Conv>::convert(v);',
+            '    assert!(<Other as Conv>::convert(v).is_err());',
+            '    let _ = <[u8; 2] as TryFrom<Small>>::try_from(v);',
+            '    assert!(<[u8; 2] as TryFrom<Small>>::try_from(v).is_err());',
+            '    assert!(Wrap::<Wrap<u8>>::make().is_none());',
+            '    assert!(x < y && z > ::make());',
+            '}',
+        ].join('\n');
+        const calls = rust.findCallsInCode(code, parser);
+        const shape = (line, name) => {
+            const call = calls.find(item => item.line === line && item.name === name);
+            assert.ok(call, `no ${name} call on line ${line}`);
+            return [call.isMethod, call.isPathCall, call.receiver || null, call.receiverQualifiedSelf || null];
+        };
+        // A self type that is no plain path: a qualified call with no receiver, in and out of a macro.
+        assert.deepStrictEqual(shape(2, 'try_from'), [true, true, null, null]);
+        assert.deepStrictEqual(shape(3, 'try_from'), shape(2, 'try_from'));
+        assert.deepStrictEqual(shape(4, 'try_from'), [true, true, 'Other', null]);
+        assert.deepStrictEqual(shape(5, 'try_from'), shape(4, 'try_from'));
+        // A head naming a trait is not read from a macro's tokens: the record keeps its earlier shape.
+        assert.deepStrictEqual(shape(6, 'convert'), [true, true, 'Conv', 'Other']);
+        assert.deepStrictEqual(shape(7, 'convert'), [false, true, null, null]);
+        assert.deepStrictEqual(shape(8, 'try_from'), [true, true, null, null]);
+        assert.deepStrictEqual(shape(9, 'try_from'), [false, true, null, null]);
+        // Two closing brackets that meet are one token in a macro.
+        assert.deepStrictEqual(shape(10, 'make'), [true, true, 'Wrap', null]);
+        // A `<` after an operand compares: the call behind `>` stays a bare path.
+        assert.deepStrictEqual(shape(11, 'make'), [false, true, null, null]);
+    });
+
+    it('a call through a bracketed head in a macro is no call of every function of the name', () => {
+        // rustc: lines 15 and 19 are the array impl (line 6), 23 and 27 are Other's (line 11),
+        // 37 is Wrap::make (line 32), 41 is the free make (line 34).
+        const dir = tmp({
+            'Cargo.toml': CARGO,
+            'src/lib.rs': [
+                'pub struct Small;',
+                'pub struct Other;',
+                '',
+                'impl TryFrom<Small> for [u8; 2] {',
+                '    type Error = ();',
+                '    fn try_from(_s: Small) -> Result<Self, ()> { Err(()) }',
+                '}',
+                '',
+                'impl TryFrom<Small> for Other {',
+                '    type Error = ();',
+                '    fn try_from(_s: Small) -> Result<Self, ()> { Err(()) }',
+                '}',
+                '',
+                'pub fn plain() {',
+                '    let _ = <[u8; 2]>::try_from(Small);',
+                '}',
+                '',
+                'pub fn in_macro() {',
+                '    assert!(<[u8; 2]>::try_from(Small).is_err());',
+                '}',
+                '',
+                'pub fn nominal() {',
+                '    let _ = <Other>::try_from(Small);',
+                '}',
+                '',
+                'pub fn nominal_macro() {',
+                '    assert!(<Other>::try_from(Small).is_err());',
+                '}',
+                '',
+                'pub struct Wrap<T>(pub T);',
+                'impl<T> Wrap<T> {',
+                '    pub fn make() -> Option<Self> { None }',
+                '}',
+                'pub fn make() -> u8 { 0 }',
+                '',
+                'pub fn nested_turbofish_macro() {',
+                '    assert!(Wrap::<Wrap<u8>>::make().is_none());',
+                '}',
+                '',
+                'pub fn free_call_macro() {',
+                '    assert!(make() == 0);',
+                '}',
+                '',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const array = answers(index, 'src/lib.rs:6:try_from');
+            const other = answers(index, 'src/lib.rs:11:try_from');
+            // The macro form answers as the plain form does, for both impls.
+            assert.deepStrictEqual(array.callers, [
+                'src/lib.rs:15 unverified method-ambiguous',
+                'src/lib.rs:19 unverified method-ambiguous',
+            ]);
+            assert.ok(!other.callers.includes('src/lib.rs:19 confirmed'), JSON.stringify(other.callers));
+            assert.ok(other.callers.includes('src/lib.rs:19 unverified method-ambiguous'), JSON.stringify(other.callers));
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:18:in_macro').unverifiedCallees, ['try_from method-ambiguous L19']);
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:14:plain').unverifiedCallees, ['try_from method-ambiguous L15']);
+            // A plain-path head names its type in a macro too.
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:26:nominal_macro').callees, ['src/lib.rs:11:try_from']);
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:22:nominal').callees, ['src/lib.rs:11:try_from']);
+            // A nested turbofish names its type; the free function of the name is not called there.
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:32:make').callers, ['src/lib.rs:37 confirmed']);
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:34:make').callers, ['src/lib.rs:41 confirmed']);
+            assert.deepStrictEqual(answers(index, 'src/lib.rs:36:nested_turbofish_macro').callees, ['src/lib.rs:32:make']);
+        } finally { rm(dir); }
+    });
+
+    it('an impl for an outside type of the same name holds no member of the project type', () => {
+        // rustc: `bag.drain_all()` on the project's owned Bag is the `&Bag` impl (autoref);
+        // the by-value impl in src/iterators/mod.rs is for `ext::Bag`.
+        const dir = tmp({
+            'Cargo.toml': `${CARGO}\n[dependencies]\next = "1"\n`,
+            'src/lib.rs': [
+                'pub mod iterators;',
+                'pub trait Alloc {}',
+                'pub struct Global;',
+                'impl Alloc for Global {}',
+                'pub struct Bag<T, A: Alloc> { pub items: Vec<T>, pub alloc: A }',
+                'pub trait Drain { fn drain_all(self) -> usize; }',
+                '',
+                'impl<\'a, T, A: Alloc> Drain for &\'a Bag<T, A> {',
+                '    fn drain_all(self) -> usize { self.items.len() }',
+                '}',
+                '',
+                'pub fn total(bag: Bag<u8, Global>) -> usize {',
+                '    let n = bag.drain_all();',
+                '    n',
+                '}',
+                '',
+            ].join('\n'),
+            'src/iterators/mod.rs': [
+                'use ext::Bag;',
+                'use crate::{Alloc, Drain};',
+                '',
+                'impl<T, A: Alloc> Drain for Bag<T, A> {',
+                '    fn drain_all(self) -> usize { 0 }',
+                '}',
+                '',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const caller = answers(index, 'src/lib.rs:12:total');
+            assert.deepStrictEqual(caller.callees, ['src/lib.rs:9:drain_all'], JSON.stringify(caller));
+            assert.ok(!answers(index, 'src/iterators/mod.rs:5:drain_all').callers.includes('src/lib.rs:13 confirmed'));
+        } finally { rm(dir); }
+    });
+});

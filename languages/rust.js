@@ -2815,12 +2815,15 @@ function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverTy
             const isSegment = (n) => n && [
                 'identifier', 'primitive_type', 'metavariable', 'self', 'super', 'crate',
             ].includes(n.type);
+            const angleCloses = type => type === '>' ? 1 : type === '>>' ? 2 : 0;
+            const angleOpens = type => type === '<' ? 1 : type === '<<' ? 2 : 0;
             const segments = [];
+            let head = null;
             let startNode = tok;
             let j = i - 1;
             while (j >= 1 && children[j].type === '::') {
                 let k = j - 1;
-                if (children[k] && children[k].type === '>') {
+                if (children[k] && angleCloses(children[k].type)) {
                     // Turbofish: `Vec::<PatternSource>::new(...)` — angle
                     // brackets do NOT group into token_trees, so skip the
                     // <...> token run (nesting-aware) back to the matching
@@ -2828,15 +2831,30 @@ function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverTy
                     // Without this the walk stopped at `>`, emitted a
                     // receiver-less path call, and `Vec::<T>::new()` inside
                     // assert_eq! scope-confirmed against every project `new`
-                    // (fix #222, ripgrep-seed-C-measured).
-                    let depth = 1;
+                    // (fix #222, ripgrep-seed-C-measured). Two brackets
+                    // that meet are one token there (`Vec::<Vec<u8>>::new`,
+                    // fix #526) and count twice.
+                    let depth = angleCloses(children[k].type);
                     k--;
                     while (k >= 0 && depth > 0) {
-                        if (children[k].type === '>') depth++;
-                        else if (children[k].type === '<') depth--;
+                        depth += angleCloses(children[k].type) - angleOpens(children[k].type);
                         if (depth > 0) k--;
                     }
-                    if (k < 1 || children[k - 1].type !== '::') break;
+                    if (depth !== 0) break;
+                    if (k < 1 || children[k - 1].type !== '::') {
+                        // A qualified path head (fix #526): `<T>::f(..)`.
+                        // The `<` opens the path, so no operand stands
+                        // before it. A plain path names the receiver; a
+                        // self type that is none (`<[u8; 4]>::f(..)`)
+                        // leaves a qualified call with no receiver, never
+                        // a call of a bare name.
+                        if (segments.length === 0 && k >= 1 && angleOpens(children[k].type) &&
+                            !RUST_OPERAND_END_TOKENS.has(children[k - 1].type)) {
+                            head = rustQualifiedHeadOfTokens(children.slice(k + 1, j - 1));
+                            if (head) startNode = children[k];
+                        }
+                        break;
+                    }
                     k -= 2;
                 }
                 if (!isSegment(children[k])) break;
@@ -2844,18 +2862,20 @@ function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverTy
                 startNode = children[k];
                 j = k - 1;
             }
-            const tokenArgTypes = segments.length > 0 ? rustArgTypesOfTokens(callArgs, argTypeOfName) : null;
+            const receiverPath = head?.receiver ? head.receiver.split('::') : segments;
+            const qualifiedCall = receiverPath.length > 0 || !!head;
+            const tokenArgTypes = qualifiedCall ? rustArgTypesOfTokens(callArgs, argTypeOfName) : null;
             const record = {
                 name: tok.text,
                 line: tok.startPosition.row + 1,
                 callStart: startNode.startIndex,
                 callEnd: callArgs.endIndex,
-                isMethod: segments.length > 0,
+                isMethod: qualifiedCall,
                 isPathCall: true,
-                receiver: segments.length > 0 ? segments.join('::') : undefined,
+                receiver: receiverPath.length > 0 ? receiverPath.join('::') : undefined,
                 ...(tokenArgTypes && { argTypes: tokenArgTypes }),
-                ...(segments.length > 0 && rustReceiverScopeBindingField(tok, segments.join('::'))),
-                ...(segments.length > 0 && rustTokenTreeMayBind(tok, segments[0]) && { macroScopeUnknown: true }),
+                ...(receiverPath.length > 0 && rustReceiverScopeBindingField(tok, receiverPath.join('::'))),
+                ...(receiverPath.length > 0 && rustTokenTreeMayBind(tok, receiverPath[0]) && { macroScopeUnknown: true }),
                 ...macroFields,
                 enclosingFunction
             };
@@ -3714,6 +3734,40 @@ function rustQualifiedPathHead(pathNode) {
     }
     const typeName = plainPath(inner);
     return typeName ? { receiver: typeName } : null;
+}
+
+/**
+ * Token types that end an operand in a macro's token tree: a `<` after one
+ * of them compares, it opens no path.
+ */
+const RUST_OPERAND_END_TOKENS = new Set([
+    'identifier', 'metavariable', 'primitive_type', 'self', 'super', 'crate', 'token_tree', '>', '?',
+    'integer_literal', 'float_literal', 'string_literal', 'raw_string_literal', 'char_literal', 'boolean_literal',
+]);
+
+/**
+ * A path head's tokens in a macro's token tree (fix #526), `<T>::f(..)`
+ * between its `<` and `>`: `{ receiver }` for a plain path, as
+ * rustQualifiedPathHead reads the node, and `{}` for a self type that is no
+ * plain path (`<[u8; 4]>`, `<Vec<u8>>`): a qualified call with no receiver.
+ * null for a head naming a trait (`<T as Trait>`), which this reading does
+ * not model.
+ */
+function rustQualifiedHeadOfTokens(tokens) {
+    let depth = 0;
+    let plain = tokens.length % 2 === 1;
+    for (let i = 0; i < tokens.length; i++) {
+        const type = tokens[i].type;
+        if (type === '<') depth++;
+        else if (type === '<<') depth += 2;
+        else if (type === '>') depth--;
+        else if (type === '>>') depth -= 2;
+        const word = type === 'as' || (type === 'identifier' && tokens[i].text === 'as');
+        if (word && depth === 0) return null;
+        if (i % 2 === 1 ? type !== '::'
+            : word || !(type === 'identifier' || type === 'metavariable' || type === 'crate' || type === 'self' || type === 'super')) plain = false;
+    }
+    return plain ? { receiver: tokens.map(token => token.text === '$crate' ? 'crate' : token.text).join('') } : {};
 }
 
 const rustTokenTreeScopeFacts = new WeakMap();

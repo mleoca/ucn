@@ -588,6 +588,19 @@ const REPOS = [
         targetCandidates: ['.'],
     },
     {
+        // A fresh finding on the callee side: `impl IntoIterator for
+        // SmallVec` sits in `src/iterators/`, away from the type's file, so
+        // a by-value `v.into_iter()` was given the `&SmallVec` impl and
+        // then dropped; and `<[u8; N]>::try_from(..)` inside `assert_eq!`
+        // was read as a call of a bare name. Pinned at the commit of the
+        // failed draw.
+        name: 'smallvec',
+        url: 'https://github.com/smallvec/smallvec',
+        commit: 'ed7571fc4f3c71aa6a3285886533f9767c2b8c3a',
+        language: 'rust',
+        targetCandidates: ['.'],
+    },
+    {
         // An APPLICATION, not a library: a Django site whose static assets
         // vendor two bundled `*.min.js` files beside its Python and
         // JavaScript sources. The board had no repository where unindexed
@@ -656,8 +669,8 @@ const RELEASE_REPOS = Object.freeze(RELEASE_REPO_NAMES.map(name => {
 // not rotate it away or weaken the gate. Tuning it triggers graduation.
 // Packaging replaces the repaired cachetools draw using source/build
 // eligibility only; it has not been screened for passing answers. So does
-// sqlparse for the repaired python-dateutil draw, and smallvec for the
-// repaired semver draw.
+// sqlparse for the repaired python-dateutil draw, smallvec for the repaired
+// semver draw, and bytes for the repaired smallvec draw.
 const FRESH_POOL = [
     { name: 'jinja', url: 'https://github.com/pallets/jinja', language: 'python', targetCandidates: ['.'] },
     { name: 'papaparse', url: 'https://github.com/mholt/PapaParse', language: 'javascript', targetCandidates: ['.'] },
@@ -666,7 +679,7 @@ const FRESH_POOL = [
     { name: 'sqlparse', url: 'https://github.com/andialbrecht/sqlparse', language: 'python', targetCandidates: ['.'] },
     { name: 'toml', url: 'https://github.com/BurntSushi/toml', language: 'go', targetCandidates: ['.'] },
     { name: 'resty', url: 'https://github.com/go-resty/resty', language: 'go', targetCandidates: ['.'] },
-    { name: 'smallvec', url: 'https://github.com/smallvec/smallvec', language: 'rust', targetCandidates: ['.'] },
+    { name: 'bytes', url: 'https://github.com/tokio-rs/bytes', language: 'rust', targetCandidates: ['.'] },
     { name: 'humantime', url: 'https://github.com/chronotope/humantime', language: 'rust', targetCandidates: ['.'] },
     { name: 'commons-csv', url: 'https://github.com/apache/commons-csv', language: 'java', targetCandidates: ['.'] },
     { name: 'sprache', url: 'https://github.com/sprache/Sprache', language: 'csharp', targetCandidates: ['.'] },
