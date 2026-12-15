@@ -2,6 +2,7 @@
 
 const { describe, it, before, after } = require('node:test');
 const assert = require('node:assert');
+const { execFileSync, spawnSync } = require('node:child_process');
 const fs = require('fs');
 const path = require('path');
 
@@ -25,7 +26,8 @@ const {
 const { execute } = require('../core/execute');
 const { formatPublicJson, formatPublicText } = require('../core/output');
 const { normalizeSurfaceGuidance } = require('./agent-public-surface-benchmark');
-const { tmp, rm, idx, runCli, runInteractive, McpClient } = require('./helpers');
+const { CLI_PATH, tmp, rm, idx, runCli, runInteractive, McpClient } = require('./helpers');
+const { getProjectCachePath, clearProjectCache } = require('../core/cache');
 
 const ROOT = path.join(__dirname, '..');
 const EXPECTED_COMMANDS = [
@@ -108,6 +110,87 @@ describe('v5 public command registry', () => {
         assert.strictEqual(document.meta.contract.decisionSafety, 'navigation');
         assert.ok(document.meta.contract.truth);
         assert.ok(document.meta.contract.next.length > 0);
+    });
+});
+
+describe('fix #528: project discovery and targets across surfaces', () => {
+    let dir;
+    before(() => {
+        dir = tmp({
+            'package.json': '{}',
+            'a.js': 'export function local() {}\nlocal();',
+            'sub/b.js': 'export function inside() {}',
+            'pack.min.js': 'function packed() {}',
+        });
+        fs.symlinkSync('a.js', path.join(dir, 'link.js'));
+    });
+    after(() => { clearProjectCache(dir); rm(dir); });
+
+    it('CLI and MCP isolate discovery overrides from the default disk and memory caches', async () => {
+        const mcp = new McpClient();
+        const cache = getProjectCachePath(dir);
+        const find = opts => mcp.callTool({ command: 'find', project_dir: dir, name: 'local', ...opts });
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            assert.match((await find({ follow_symlinks: false })).text, /Found 1 match/);
+            assert.ok(!fs.existsSync(cache));
+            assert.match(runCli(dir, 'find', ['local'], ['--no-follow-symlinks']), /Found 1 match/);
+            assert.ok(!fs.existsSync(cache));
+            assert.match(runCli(dir, 'find', ['local']), /Found 2 match/);
+            assert.match((await find()).text, /Found 2 match/);
+            const warm = fs.readFileSync(cache, 'utf8');
+            assert.match((await find({ follow_symlinks: false })).text, /Found 1 match/);
+            assert.match(runCli(dir, 'find', ['local'], ['--no-follow-symlinks']), /Found 1 match/);
+            assert.match(runCli(dir, 'repo', [], ['--sections=files', '--max-files=1']), /PROJECT: 1 files/);
+            assert.strictEqual(fs.readFileSync(cache, 'utf8'), warm);
+            const reused = spawnSync(process.execPath, [CLI_PATH, dir, 'find', 'local', '--verbose'], { encoding: 'utf8' });
+            assert.match(reused.stderr, /Using cached index/);
+            assert.match(reused.stdout, /Found 2 match/);
+            assert.match((await find()).text, /Found 2 match/);
+        } finally {
+            mcp.stop();
+        }
+    });
+
+    it('glob discovery honors symlink and file limits', () => {
+        const glob = path.join(dir, '*.js');
+        assert.match(runCli(glob, 'find', ['local'], ['--no-follow-symlinks']), /Found 1 match/);
+        const limited = runCli(glob, 'find', ['local'], ['--max-files=1']);
+        assert.match(limited, /Found 1 match/);
+        assert.match(limited, /Index limited to 1 files/);
+    });
+
+    it('interactive commands restore session discovery options after overrides and rebuilds', () => {
+        const files = 'repo --sections=files';
+        const out = runInteractive(dir, [
+            files, files, files + ' --max-files=1', files, 'rebuild', files,
+        ], ['--no-follow-symlinks', '--include-bundled']);
+        assert.deepStrictEqual([...out.matchAll(/PROJECT: (\d+) files/g)].map(m => Number(m[1])), [3, 3, 1, 3, 3]);
+        assert.doesNotMatch(out, /Source changed|link\.js/);
+        assert.match(out, /pack\.min\.js/);
+        const limited = runInteractive(dir, [files, 'rebuild', files], ['--max-files=1']);
+        assert.strictEqual((limited.match(/PROJECT: 1 files/g) || []).length, 2);
+        assert.doesNotMatch(limited, /Source changed/);
+    });
+
+    it('interactive commands scope to the requested directory unless explicitly overridden', () => {
+        const out = runInteractive(path.join(dir, 'sub'), ['repo --sections=files', 'repo --sections=files --in=a.js']);
+        assert.strictEqual((out.match(/PROJECT: 1 files/g) || []).length, 2);
+        assert.match(out, /sub\/b\.js/);
+        assert.match(out, /a\.js/);
+    });
+
+    it('interactive impact and check without a target enter Git diff mode', () => {
+        const out = runInteractive(dir, ['impact', 'check']);
+        assert.match(out, /impact without a symbol requires git/);
+        assert.match(out, /check without a symbol requires git/);
+    });
+
+    it('source accepts a separate file and range with the implicit project target', () => {
+        const out = execFileSync(process.execPath,
+            [CLI_PATH, 'source', 'a.js', '1-2'], { cwd: dir, encoding: 'utf8' });
+        assert.strictEqual(out, runCli(dir, 'source', ['a.js', '1-2']));
     });
 });
 

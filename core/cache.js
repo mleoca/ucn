@@ -1728,7 +1728,7 @@ function failedFileStats(index, root) {
     return stats;
 }
 
-function isCacheStale(index) {
+function isCacheStale(index, options = {}) {
     const currentConfigHash = crypto.createHash('md5')
         .update(JSON.stringify(index.config || {})).digest('hex');
     if (index._loadedConfigHash && currentConfigHash !== index._loadedConfigHash) {
@@ -1806,7 +1806,7 @@ function isCacheStale(index) {
     // rebuild. An edit that can change WHAT is indexed (a file gone, an
     // oversized file back under the limit) is a rebuild.
     const discovery = projectDiscoveryOptions(index.root, index.config || {},
-        { includeBundled: index.includeBundled === true });
+        { ...options, includeBundled: index.includeBundled === true });
     const refreshed = require('./source-universe').refreshTextOnly(index,
         { maxFileSize: discovery.maxFileSize ?? (8 * 1024 * 1024) });
     if (refreshed === 'reindex') return true;

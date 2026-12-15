@@ -17,7 +17,7 @@ const path = require('path');
 
 const { detectLanguage } = require('../core/parser');
 const { ProjectIndex } = require('../core/project');
-const { expandGlob, findProjectRoot } = require('../core/discovery');
+const { expandGlob, findProjectRoot, canShareProjectIndex } = require('../core/discovery');
 const output = require('../core/output');
 const {
     getCliCommandSet,
@@ -177,7 +177,7 @@ const argsAfterDoubleDash = doubleDashIdx === -1 ? [] : rawArgs.slice(doubleDash
 const flags = parseFlags(args);
 flags.json = processFlags.json ?? false;
 flags.quiet = processFlags.quiet ?? true;
-flags.cache = (processFlags.cache ?? true) && !flags.includeBundled;
+flags.cache = processFlags.cache ?? true;
 flags.clearCache = processFlags.clearCache ?? false;
 flags.interactive = processFlags.interactive ?? false;
 flags.followSymlinks = flags.followSymlinks ?? paramDefault('followSymlinks');
@@ -385,10 +385,11 @@ function main() {
         target = positionalArgs[0];
         command = positionalArgs[1] || 'repo';
         arg = positionalArgs[2];
-        // source accepts `<file> <range>` as two positionals.
-        if (command === 'source' && positionalArgs.length > 3) {
-            arg = positionalArgs.slice(2).join(' ');
-        }
+    }
+
+    // source accepts `<file> <range>` with or without an explicit project.
+    if (command === 'source' && arg !== undefined) {
+        arg = positionalArgs.slice(COMMANDS.has(positionalArgs[0]) ? 1 : 2).join(' ');
     }
 
     // Determine mode: single file, glob pattern, or project.
@@ -536,57 +537,56 @@ function runFileCommand(filePath, command, arg) {
 // PROJECT MODE
 // ============================================================================
 
-function runProjectCommand(rootDir, command, arg) {
+function discoveryFlags(overrides = {}) {
+    return {
+        followSymlinks: overrides.followSymlinks ?? flags.followSymlinks,
+        includeBundled: overrides.includeBundled ?? flags.includeBundled ?? false,
+        maxFiles: overrides.maxFiles ?? flags.maxFiles,
+    };
+}
+
+// Directory targets scope the results, while cross-file resolution still
+// uses the project root. An explicit --in always takes precedence.
+function projectScopeFlags(rootDir, index, params) {
+    const target = path.resolve(rootDir);
+    if (params.in || !target.startsWith(index.root + path.sep)) return params;
+    return { ...params, in: path.relative(index.root, target) };
+}
+
+function openProjectIndex(rootDir, discovery, clearCache = false) {
     const index = new ProjectIndex(rootDir);
-
-    // Detect subdirectory scope: if rootDir resolves to a subdirectory of the project root,
-    // use it as an implicit scope filter (e.g., "ucn src deadcode" → scope to src/)
-    const resolvedTarget = path.resolve(rootDir);
-    const subdirScope = resolvedTarget !== index.root && resolvedTarget.startsWith(index.root + path.sep)
-        ? path.relative(index.root, resolvedTarget)
-        : null;
-
-    // Clear cache if requested
-    if (flags.clearCache) {
+    if (clearCache) {
         const removed = index.clearCache();
-        if (removed.length > 0 && !flags.quiet) {
-            console.error('Cache cleared');
-        }
+        if (removed.length > 0 && !flags.quiet) console.error('Cache cleared');
+    }
+    const quiet = flags.interactive || flags.quiet;
+    const buildOpts = { ...discovery, quiet, workers: flags.workers };
+    if (!flags.cache || !canShareProjectIndex(discovery)) {
+        index.build(null, buildOpts);
+        return index;
     }
 
-    // Try to load cache if enabled
-    let usedCache = false;
-    let cacheWasLoaded = false;
-    if (flags.cache && !flags.clearCache) {
-        const loaded = index.loadCache();
-        cacheWasLoaded = !!loaded;
-        if (loaded && !index.includeBundled && !flags.maxFiles) {
-            if (!index.isCacheStale()) {
-                usedCache = true;
-                if (!flags.quiet) {
-                    console.error('Using cached index');
-                }
-            }
-        }
+    const loaded = !clearCache && index.loadCache();
+    if (loaded && !index.includeBundled && !index.isCacheStale()) {
+        if (!quiet) console.error('Using cached index');
+    } else {
+        // Cross-process build lock (fix #354): concurrent cold-cache
+        // invocations share one build instead of each rebuilding.
+        index.buildCached({ ...buildOpts, forceRebuild: !!loaded }, {
+            onWait: () => {
+                const message = 'Waiting for another ucn process building the index...';
+                if (flags.interactive) console.log(message);
+                else if (!quiet) console.error(message);
+            },
+        });
     }
+    return index;
+}
 
-    // Build/rebuild if cache not used
-    // If cache was loaded but stale, force rebuild to avoid duplicates
-    let needsCacheSave = false;
-    if (!usedCache) {
-        const buildOpts = { quiet: flags.quiet, forceRebuild: cacheWasLoaded, followSymlinks: flags.followSymlinks, includeBundled: flags.includeBundled, maxFiles: flags.maxFiles, workers: flags.workers };
-        if (flags.cache && !flags.maxFiles) {
-            // Cross-process build lock (fix #354): concurrent cold-cache
-            // invocations share one build instead of each rebuilding.
-            index.buildCached(buildOpts, {
-                onWait: () => { if (!flags.quiet) console.error('Waiting for another ucn process building the index...'); },
-            });
-            needsCacheSave = false; // buildCached saved (or loaded the other process's cache)
-        } else {
-            index.build(null, buildOpts);
-            needsCacheSave = flags.cache;
-        }
-    }
+function runProjectCommand(rootDir, command, arg) {
+    const discovery = discoveryFlags();
+    const index = openProjectIndex(rootDir, discovery, flags.clearCache);
+    const useCache = flags.cache && canShareProjectIndex(discovery);
 
     try {
     // Resolve CLI spelling to the canonical command ID.
@@ -599,10 +599,7 @@ function runProjectCommand(rootDir, command, arg) {
     warnInapplicableFlags(canonical, flags, (message) => console.error(message));
 
     // Public commands share one argument builder, executor, and formatter.
-    const publicParams = buildPublicParams(canonical, arg, {
-        ...flags,
-        ...(subdirScope && !flags.in ? { in: subdirScope } : {}),
-    });
+    const publicParams = buildPublicParams(canonical, arg, projectScopeFlags(rootDir, index, flags));
     const publicExecution = execute(index, canonical, publicParams);
     if (!publicExecution.ok) {
         failExecution(publicExecution);
@@ -630,17 +627,17 @@ function runProjectCommand(rootDir, command, arg) {
         // subsequent cold invocations don't repeat the 7-11s tax).
         // Files whose macro-expansion calls the command derived in part are
         // derived whole first, so the next invocation reads them persisted.
-        if (flags.cache) {
+        if (useCache) {
             try { index.completeMacroCallDerivations(); } catch (e) { /* best-effort */ }
         }
-        if (flags.cache && (needsCacheSave || index.callsCacheDirty || index.reachabilityDirty || index.computedDispatchDirty || index.macroExpansionDirty)) {
+        if (useCache && (index.callsCacheDirty || index.reachabilityDirty || index.computedDispatchDirty || index.macroExpansionDirty)) {
             try { index.saveCache(); } catch (e) { /* best-effort */ }
         }
-        if (flags.cache && index.usageCacheDirty) {
+        if (useCache && index.usageCacheDirty) {
             try { index.saveUsageCache(); } catch (e) { /* best-effort */ }
         }
         // A HOT ranking computed by this command, for the next one.
-        if (flags.cache && index.hotSummaryDirty) {
+        if (useCache && index.hotSummaryDirty) {
             try { index.saveHotSummaries(); } catch (e) { /* best-effort */ }
         }
     }
@@ -651,9 +648,10 @@ function runProjectCommand(rootDir, command, arg) {
 // ============================================================================
 
 function runGlobCommand(pattern, command, arg) {
+    const discovery = discoveryFlags();
     const discoveryIssues = [];
     const files = expandGlob(pattern, {
-        includeBundled: flags.includeBundled,
+        ...discovery,
         onDiscoveryIssue: issue => discoveryIssues.push(issue),
     });
 
@@ -669,11 +667,7 @@ function runGlobCommand(pattern, command, arg) {
     // limit, all flags — no bespoke logic, no parity drift.
     const rootDir = findProjectRoot(path.dirname(files[0]));
     const index = new ProjectIndex(rootDir);
-    index.build(files, { quiet: true });
-    index.discoveryIssues.push(...discoveryIssues.map(issue => ({
-        ...issue, relativePath: path.relative(index.root, issue.path), path: undefined,
-    })));
-    index._sourceUniverse = null; // classify with the glob walk's facts included
+    index.build(files, { quiet: true, ...discovery, discoveryIssues });
 
     if (!isPublicCommand(canonical)) {
         fail(unknownCommandMessage(command));
@@ -822,31 +816,10 @@ Quick start:
 
 function runInteractive(rootDir) {
     const readline = require('readline');
-    // ProjectIndex already required at top of file
 
     console.log('Building index...');
-    const index = new ProjectIndex(rootDir);
-    if (flags.clearCache) {
-        const removed = index.clearCache();
-        if (removed.length > 0 && !flags.quiet) {
-            console.error('Cache cleared');
-        }
-    }
-    // Same cache discipline as one-shot mode (fix #250: the REPL fully
-    // re-parsed every session and never consumed cache-persisted state —
-    // the divergence mechanism behind the relocation P1).
-    let iCacheFresh;
-    if (flags.cache) {
-        const loaded = !flags.clearCache && index.loadCache();
-        iCacheFresh = loaded && !index.includeBundled && !index.isCacheStale();
-        if (!iCacheFresh) {
-            index.buildCached({ quiet: true, forceRebuild: !!loaded, workers: flags.workers }, {
-                onWait: () => console.log('Waiting for another ucn process building the index...'),
-            });
-        }
-    } else {
-        index.build(null, { quiet: true, workers: flags.workers, includeBundled: flags.includeBundled });
-    }
+    let discovery = discoveryFlags();
+    let index = openProjectIndex(rootDir, discovery, flags.clearCache);
     console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
     console.log('Type commands (e.g., "find parseFile", "show main", "repo")');
     console.log('Type "help" for commands, "quit" to exit\n');
@@ -905,7 +878,8 @@ Flags can be added per-command: show myFunc --sections=source,callers
 
         if (input === 'rebuild') {
             console.log('Rebuilding index...');
-            index.build(null, { quiet: true, forceRebuild: true, workers: flags.workers });
+            discovery = discoveryFlags();
+            index.build(null, { ...discovery, quiet: true, forceRebuild: true, workers: flags.workers });
             console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             rl.prompt();
             return;
@@ -932,7 +906,7 @@ Flags can be added per-command: show myFunc --sections=source,callers
                 argTokens.push(tokens[i]);
             }
         }
-        const arg = argTokens.join(' ');
+        const arg = argTokens.length ? argTokens.join(' ') : undefined;
 
         // Unknown flags error instead of folding their value into the symbol
         // name. Same vocabulary as one-shot mode.
@@ -965,28 +939,16 @@ Flags can be added per-command: show myFunc --sections=source,callers
             // refreshes individual call records lazily; without this matching
             // rebuild a newly added definition was invisible while its calls
             // appeared in neighbouring answers (UCN5-044).
-            const includeBundled = !!(iflags.includeBundled || flags.includeBundled);
-            if (!!index.includeBundled !== includeBundled || index.isCacheStale()) {
-                console.log('Source changed; rebuilding index...');
-                const rebuildOpts = {
-                    quiet: true,
-                    forceRebuild: true,
-                    followSymlinks: flags.followSymlinks,
-                    includeBundled,
-                    maxFiles: flags.maxFiles,
-                    workers: flags.workers,
-                };
-                if (flags.cache && !flags.maxFiles && !includeBundled) {
-                    index.buildCached(rebuildOpts, {
-                        onWait: () => console.log('Waiting for another ucn process building the index...'),
-                    });
-                } else {
-                    index.build(null, rebuildOpts);
-                }
+            const requested = discoveryFlags(iflags);
+            const changed = Object.keys(requested).some(key => requested[key] !== discovery[key]);
+            if (changed || index.isCacheStale(requested)) {
+                console.log(changed ? 'Updating index for new discovery options...' : 'Source changed; rebuilding index...');
+                index = openProjectIndex(rootDir, requested);
+                discovery = requested;
                 console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             }
             const iCanonical = resolveCommand(command, 'cli') || command;
-            executeInteractiveCommand(index, iCanonical, arg, iflags);
+            executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir);
         } catch (e) {
             if (e instanceof FlagValidationError) {
                 console.log(e.message);
@@ -1004,14 +966,14 @@ Flags can be added per-command: show myFunc --sections=source,callers
     });
 }
 
-function executeInteractiveCommand(index, command, arg, iflags = {}) {
+function executeInteractiveCommand(index, command, arg, iflags, rootDir) {
     warnInapplicableFlags(command, iflags, (message) => console.log(message));
 
     if (!isPublicCommand(command)) {
         console.log(unknownCommandMessage(command, { interactive: true }));
         return;
     }
-    const publicParams = buildPublicParams(command, arg, iflags);
+    const publicParams = buildPublicParams(command, arg, projectScopeFlags(rootDir, index, iflags));
     const publicExecution = execute(index, command, publicParams);
     if (!publicExecution.ok) {
         console.log(publicExecution.internalError ? publicExecution.error

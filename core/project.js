@@ -657,6 +657,9 @@ class ProjectIndex {
         }
         if (Array.isArray(pattern)) {
             files = pattern;
+            // A pre-expanded glob can also hit file limits. Include the
+            // walk's issues before computing truncation and source coverage.
+            for (const issue of options.discoveryIssues || []) recordDiscoveryIssue(issue);
         } else {
             if (!pattern) {
                 pattern = detectProjectPattern(this.root);
@@ -707,13 +710,13 @@ class ProjectIndex {
             }
             files = expandGlob(pattern, globOpts);
             this.unsupportedFiles.sort((a, b) => compareNames(a.relativePath, b.relativePath));
-            this.discoveryIssues.sort((a, b) => compareNames(a.relativePath, b.relativePath));
         }
+        this.discoveryIssues.sort((a, b) => compareNames(a.relativePath, b.relativePath));
 
         // Track if files were truncated by maxFiles limit
-        const maxFiles = options.maxFiles || this.config.maxFiles || paramDefault('maxFiles');
+        const maxFiles = options.maxFiles || (!Array.isArray(pattern) && this.config.maxFiles) || paramDefault('maxFiles');
         const maxFileIssues = this.discoveryIssues.filter(issue => issue.reason === 'max-files');
-        if (!Array.isArray(pattern) && maxFileIssues.length > 0) {
+        if (maxFileIssues.length > 0) {
             this.truncated = { indexed: files.length, maxFiles, skipped: maxFileIssues.length };
         } else {
             this.truncated = null;
@@ -3155,8 +3158,8 @@ class ProjectIndex {
     /** Load callsCache from separate file on demand (called by findCallers/findCallees) */
     loadCallsCache() { return indexCache.loadCallsCache(this); }
 
-    /** Check if cache is stale (any files changed or new files added) */
-    isCacheStale() { return indexCache.isCacheStale(this); }
+    /** Check for source changes using the discovery options of the active build. */
+    isCacheStale(options) { return indexCache.isCacheStale(this, options); }
 
     /**
      * Find the best usage example of a function.

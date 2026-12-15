@@ -1102,9 +1102,16 @@ function projectDiscoveryOptions(root, config = {}, overrides = {}) {
     return options;
 }
 
+// Both the disk cache and MCP's LRU are keyed by project root alone.
+// A request that changes the file set must bypass both reads and writes.
+function canShareProjectIndex({ maxFiles, followSymlinks, includeBundled }) {
+    return !maxFiles && followSymlinks !== false && !includeBundled;
+}
+
 module.exports = {
     expandGlob,
     projectDiscoveryOptions,
+    canShareProjectIndex,
     parseGlobPattern,
     globToRegex,
     walkDir,

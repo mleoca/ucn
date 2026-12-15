@@ -21,7 +21,7 @@ const { StdioMcpServer } = require('./stdio-server');
 // ============================================================================
 
 const { ProjectIndex } = require('../core/project');
-const { findProjectRoot } = require('../core/discovery');
+const { findProjectRoot, canShareProjectIndex } = require('../core/discovery');
 const output = require('../core/output');
 const {
     getMcpCommandEnum,
@@ -49,47 +49,37 @@ const { applyOutputBudget, MAX_OUTPUT_CHARS } = require('../core/output-budget')
 const indexCache = new Map(); // projectDir → { index, checkedAt }
 const MAX_CACHE_SIZE = 10;
 
-function getIndex(projectDir, options) {
+function getIndex(projectDir, options = {}) {
     if (typeof projectDir !== 'string' || projectDir.trim().length === 0) {
         throw new UcnError('project_dir is required and must be a non-empty path.');
     }
-    const maxFiles = options && options.maxFiles;
-    const followSymlinks = options && options.followSymlinks;
-    const includeBundled = options?.includeBundled === true;
     const absDir = path.resolve(projectDir);
     if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
         throw new UcnError(`Project directory not found: ${absDir}`);
     }
     const root = findProjectRoot(absDir);
+    if (!canShareProjectIndex(options)) {
+        const { maxFiles, followSymlinks, includeBundled } = options;
+        const index = new ProjectIndex(root);
+        index.build(null, { quiet: true, maxFiles, followSymlinks, includeBundled });
+        return index;
+    }
     const cached = indexCache.get(root);
 
     // Always check staleness — MCP is used in iterative agent loops where
     // files change between requests, so a throttle causes stale results.
-    if (cached && !maxFiles && !includeBundled) {
-        if (!cached.index.isCacheStale()) {
-            cached.checkedAt = Date.now();
-            return cached.index;
-        }
+    if (cached && !cached.index.isCacheStale()) {
+        cached.checkedAt = Date.now();
+        return cached.index;
     }
 
     // Build new index (or rebuild stale one)
     const index = new ProjectIndex(root);
-    const buildOpts = { quiet: true, forceRebuild: false };
-    if (maxFiles) buildOpts.maxFiles = maxFiles;
-    if (followSymlinks === false) buildOpts.followSymlinks = false;
-    buildOpts.includeBundled = includeBundled;
-    const loaded = !includeBundled && index.loadCache();
-    if (loaded && !index.includeBundled && !maxFiles && !index.isCacheStale()) {
-        // Disk cache is fresh (skip when maxFiles is set — cached index may have different file count)
-    } else {
-        buildOpts.forceRebuild = !!loaded;
-        if (maxFiles || includeBundled) {
-            index.build(null, buildOpts); // Don't pollute disk cache with partial indexes
-        } else {
-            // Cross-process build lock (fix #354): a CLI or another MCP
-            // server building the same repo at the same moment shares one build
-            index.buildCached(buildOpts);
-        }
+    const loaded = index.loadCache();
+    if (!loaded || index.includeBundled || index.isCacheStale()) {
+        // Cross-process build lock (fix #354): a CLI or another MCP
+        // server building the same repo at the same moment shares one build
+        index.buildCached({ quiet: true, forceRebuild: !!loaded });
     }
 
     // LRU eviction
@@ -107,10 +97,7 @@ function getIndex(projectDir, options) {
         }
     }
 
-    // Don't cache partial indexes (maxFiles) — they'd serve wrong results for full queries
-    if (!maxFiles && !includeBundled) {
-        indexCache.set(root, { index, checkedAt: Date.now() });
-    }
+    indexCache.set(root, { index, checkedAt: Date.now() });
     return index;
 }
 
@@ -460,13 +447,13 @@ server.registerTool(
             // so we save here to avoid re-parsing all files on every MCP session.
             // MED-1: also persist when reachability was computed in-process so
             // long-lived MCP servers carry the BFS result forward to disk.
-            if (index && !ep.includeBundled && !ep.maxFiles &&
+            if (index && canShareProjectIndex(ep) &&
                 (index.callsCacheDirty || index.reachabilityDirty || index.computedDispatchDirty || index.macroExpansionDirty)) {
                 try { index.saveCache(); } catch (_) { /* best-effort */ }
                 index.callsCacheDirty = false;
             }
             // A HOT ranking this request computed, for the next session.
-            if (index && !ep.includeBundled && !ep.maxFiles && index.hotSummaryDirty) {
+            if (index && canShareProjectIndex(ep) && index.hotSummaryDirty) {
                 try { index.saveHotSummaries(); } catch (_) { /* best-effort */ }
             }
         }
