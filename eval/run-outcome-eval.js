@@ -1640,12 +1640,15 @@ function findRepo(name) {
 }
 
 function parseSeed(raw) {
-    const seed = Number.parseInt(raw, raw.startsWith('0x') ? 16 : 10);
-    if (!Number.isFinite(seed)) throw new Error(`seed must be a number (got ${raw})`);
+    const seed = Number(raw);
+    if (!raw.trim() || !Number.isSafeInteger(seed)) throw new Error(`invalid seed "${raw}" (expected an integer)`);
     return seed;
 }
 
 const DEFAULT_SEED = 42;
+const TASK_COUNTS = {
+    'rename-tasks': 10, 'delete-tasks': 6, 'seeded-dead': 2, 'seeded-contract-bound': 1, 'check-tasks': 2,
+};
 
 async function main() {
     const { values } = require('node:util').parseArgs({
@@ -1654,8 +1657,7 @@ async function main() {
             gate: { type: 'boolean' },
             tuned: { type: 'boolean' },
             'oracle-targets': { type: 'boolean' },
-            ...Object.fromEntries(['seed', 'seeds', 'repo', 'targets', 'kinds', 'rename-tasks',
-                'delete-tasks', 'seeded-dead', 'seeded-contract-bound', 'check-tasks']
+            ...Object.fromEntries(['seed', 'seeds', 'repo', 'targets', 'kinds', ...Object.keys(TASK_COUNTS)]
                 .map(key => [key, { type: 'string' }])),
         },
     });
@@ -1667,7 +1669,7 @@ $UCN_EVAL_REPORTS_DIR (default eval/reports).
 
   --repo NAME[,NAME]         select repositories
   --tuned                    use the pinned regression set
-  --gate                     enforce thresholds on the pinned gate set
+  --gate                     enforce thresholds with fixed repos, seed and task counts
   --seed N | --seeds N,N     sampling seeds (default 42)
   --targets HANDLE[,HANDLE]  rename specific declarations (requires --repo)
   --oracle-targets           select targets from the language server
@@ -1684,25 +1686,29 @@ $UCN_EVAL_REPORTS_DIR (default eval/reports).
     for (const [key, value] of Object.entries(values)) {
         if (typeof value !== 'string') continue;
         if (!value.trim()) throw new Error(`--${key} requires a value`);
-        if (key.endsWith('-tasks') || key.startsWith('seeded-')) {
-            if (!Number.isSafeInteger(Number(value)) || Number(value) < 0) {
-                throw new Error(`--${key} requires a non-negative integer`);
-            }
+    }
+    const counts = { ...TASK_COUNTS };
+    for (const key of Object.keys(counts)) {
+        if (values[key] == null) continue;
+        const count = Number(values[key]);
+        if (!Number.isSafeInteger(count) || count < 0) {
+            throw new Error(`--${key} requires a non-negative integer`);
         }
+        if (values.gate && count !== counts[key]) {
+            throw new Error(`--gate requires --${key}=${counts[key]}. Omit --gate for a custom measurement.`);
+        }
+        counts[key] = count;
     }
     const { seed: seedRaw, seeds: seedsRaw, repo: repoFilterRaw, targets: targetsRaw } = values;
+    if (seedRaw && seedsRaw) throw new Error('Specify either --seed or --seeds');
     // --seeds 42,7,101 runs the whole board once per seed. Non-default seeds
     // write their own report filenames (suffix AFTER the date, so the dated
     // rollup regex never merges them — the oracle-eval convention).
     const seeds = seedsRaw
         ? seedsRaw.split(',').map(value => parseSeed(value.trim()))
         : [seedRaw == null ? DEFAULT_SEED : parseSeed(seedRaw)];
-    const renameTasks = Number(values['rename-tasks'] ?? 10);
-    const deleteTasks = Number(values['delete-tasks'] ?? 6);
-    // Seeded delete tasks and check tasks (judged mutations per kind).
-    const seededDead = Number(values['seeded-dead'] ?? 2);
-    const seededContractBound = Number(values['seeded-contract-bound'] ?? 1);
-    const checkTasks = Number(values['check-tasks'] ?? 2);
+    const { 'rename-tasks': renameTasks, 'delete-tasks': deleteTasks, 'seeded-dead': seededDead,
+        'seeded-contract-bound': seededContractBound, 'check-tasks': checkTasks } = counts;
     const targets = targetsRaw
         ? targetsRaw.split(',').map(value => value.trim()).filter(Boolean)
         : null;
@@ -1720,9 +1726,11 @@ $UCN_EVAL_REPORTS_DIR (default eval/reports).
     if (gateMode && kinds !== 'callable') {
         throw new Error('--gate runs the callable board; --kinds value is a measurement mode');
     }
-    if (gateMode && (oracleTargets || targets || seeds.length > 1)) {
-        throw new Error('--gate is the deterministic pinned board: ' +
-            '--oracle-targets/--targets/--seeds are measurement-mode flags');
+    if (gateMode && (seeds.length !== 1 || seeds[0] !== DEFAULT_SEED)) {
+        throw new Error(`--gate requires seed ${DEFAULT_SEED}. Omit --gate to customize --seed or --seeds.`);
+    }
+    if (gateMode && (repoFilterRaw || oracleTargets || targets)) {
+        throw new Error('--gate requires the full pinned board. Omit --gate to use --repo, --oracle-targets or --targets.');
     }
     if (targets && !repoFilterRaw) {
         throw new Error('--targets needs --repo (handles are repo-relative)');

@@ -29,12 +29,29 @@ describe('fix #527: outcome runner argument handling', () => {
         for (const [args, message] of [
             [['--gaet'], /Unknown option.*--gaet/],
             [['--seed'], /--seed.*argument/],
+            [['--seed=42oops'], /invalid seed/],
+            [['--seed=42', '--seeds=7'], /either --seed or --seeds/],
             [['--check-tasks=NaN'], /--check-tasks requires a non-negative integer/],
         ]) {
             const result = run(...args);
             assert.strictEqual(result.status, 1);
             assert.match(result.stderr, message);
         }
+    });
+
+    it('never applies release thresholds to a different project set, seed or task count', () => {
+        for (const flag of ['--repo', '--seed=7', '--seeds=7', '--rename-tasks=0', '--delete-tasks=0',
+            '--seeded-dead=1', '--seeded-contract-bound=0', '--check-tasks=1']) {
+            const args = flag === '--repo' ? [] : [flag];
+            const result = run('--gate', ...args);
+            assert.strictEqual(result.status, 1);
+            assert.ok(result.stderr.includes('--gate') && result.stderr.includes(flag.split('=')[0]), result.stderr);
+            assert.doesNotMatch(result.stdout, /clone @|OUTCOME GATE: PASS/);
+        }
+        // The same selectors still work for measurements: execution reaches
+        // repository lookup instead of rejecting an override.
+        const measurement = run('--seed=0x2a', '--rename-tasks=0', '--delete-tasks=0');
+        assert.match(measurement.stderr, /Unknown repo "unknown-fixture"/);
     });
 });
 
