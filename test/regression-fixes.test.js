@@ -217,17 +217,27 @@ it('FIX 88 — MCP context/smart pass undefined includeMethods for language defa
 });
 
 it('FIX 92 — file-mode auto-routes project-wide public commands', () => {
-    const { execSync } = require('child_process');
-    const testFile = path.join(PROJECT_DIR, 'core', 'parser.js');
-
-    // check should auto-route to project mode, not error with "Unknown command"
+    const { spawnSync } = require('child_process');
+    // A project of its own: the command indexes the file's whole project.
+    // No shell, so a timeout stops the command itself and fails the test.
+    const dir = tmp({
+        'package.json': '{"name":"t"}',
+        'core/parser.js': 'function parse(code) { return code; }\nmodule.exports = { parse };\n',
+        'main.js': "const { parse } = require('./core/parser');\nparse('x');\n",
+    });
     try {
-        const out = execSync(`node ${CLI_PATH} ${testFile} check parse 2>&1`, { timeout: 30000 }).toString();
-        assert.ok(!out.includes('Unknown command'), 'check should not be "Unknown command" in file mode');
-    } catch (e) {
-        const stderr = e.stderr?.toString() || e.stdout?.toString() || '';
-        assert.ok(!stderr.includes('Unknown command'),
-            `check should auto-route in file mode, got: ${stderr.slice(0, 200)}`);
+        const result = spawnSync(process.execPath, [CLI_PATH, path.join(dir, 'core', 'parser.js'), 'check', 'parse'],
+            { encoding: 'utf-8', timeout: 30000 });
+        const out = `${result.stdout}${result.stderr}`;
+        assert.strictEqual(result.error, undefined, `check did not finish: ${result.error?.message}`);
+        // check should auto-route to project mode, not error with "Unknown command"
+        assert.ok(!out.includes('Unknown command'),
+            `check should auto-route in file mode, got: ${out.slice(0, 200)}`);
+        // The caller in another file is counted: the answer is project-wide.
+        assert.match(out, /Verification: parse/);
+        assert.match(out, /Total calls: 1/);
+    } finally {
+        rm(dir);
     }
 });
 
@@ -306,15 +316,25 @@ it('FIX 99 — dead code: javaSuffixMap and filesToCheck removed', () => {
 });
 
 it('FIX 101 — CLI positional args uses index not indexOf for duplicate args', () => {
-    const { execSync } = require('child_process');
+    const { spawnSync } = require('child_process');
+    // A project of its own, and no shell: see FIX 92.
+    const dir = tmp({
+        'package.json': '{"name":"t"}',
+        'project.js': 'function parser() {}\nmodule.exports = { parser };\n',
+        'other.js': 'function parser() {}\n',
+    });
     try {
-        const out = execSync(`node ${CLI_PATH} . find --file project parser parser 2>&1`, { timeout: 30000 }).toString();
+        const result = spawnSync(process.execPath, [CLI_PATH, dir, 'find', '--file', 'project', 'parser', 'parser'],
+            { encoding: 'utf-8', timeout: 30000 });
+        const out = `${result.stdout}${result.stderr}`;
+        assert.strictEqual(result.error, undefined, `find did not finish: ${result.error?.message}`);
         assert.ok(!out.includes('No name specified') && !out.includes('Usage:'),
             'duplicate positional arg should not be filtered: ' + out.slice(0, 200));
-    } catch (e) {
-        const stderr = e.stderr?.toString() || e.stdout?.toString() || '';
-        assert.ok(!stderr.includes('No name specified'),
-            `search term should not be dropped: ${stderr.slice(0, 200)}`);
+        // The search term survives beside the equal positional, and --file still applies.
+        assert.match(out, /Found 1 match\(es\) for "parser"/);
+        assert.match(out, /project\.js:1:parser/);
+    } finally {
+        rm(dir);
     }
 });
 
