@@ -2,9 +2,43 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
 const { idx, tmp, rm } = require('./helpers');
 const { execute } = require('../core/execute');
 const { formatPublicText, formatPublicJson } = require('../core/output/public');
+
+describe('fix #532: reuse launch sites across test queries', () => {
+    it('reuses syntax across targets and invalidates it when a launcher changes', () => {
+        const script = file => `
+const {fork} = require('node:child_process');
+const path = require('node:path');
+fork(path.join(__dirname, '../${file}.js'));`;
+        const dir = tmp({
+            'package.json': '{}',
+            'a.js': 'export function firstTarget() {}',
+            'b.js': 'export function secondTarget() {}',
+            'tests/worker.js': script('a'),
+        });
+        try {
+            const index = idx(dir);
+            const query = name => {
+                const result = execute(index, 'tests', { name });
+                assert.ok(result.ok, result.error);
+                return (result.result.integrationCandidates || []).map(row => row.entry);
+            };
+            assert.deepEqual(query('firstTarget'), ['a.js']);
+            index._clearParsedTreeCache();
+            assert.deepEqual(query('secondTarget'), []);
+            const worker = path.join(index.root, 'tests/worker.js');
+            assert.ok(!index._parsedTreeKeys.has(worker), 'unrelated targets should not reparse the launcher');
+            fs.writeFileSync(worker, script('b'));
+            index.build(null, { quiet: true, forceRebuild: true });
+            assert.deepEqual(query('firstTarget'), []);
+            assert.deepEqual(query('secondTarget'), ['b.js']);
+        } finally { rm(dir); }
+    });
+});
 
 describe('fix #519: tests that launch entry scripts', () => {
     it('reports the launch, its path and the file import chain apart from selected tests', () => {

@@ -7,6 +7,7 @@ const { isTestFile } = require('./discovery');
 const { jsBoundValue, jsUnbound, jsUnwrap, jsObjectMembersWritten } = require('./loaded-modules');
 const { nodeBuiltinMember, nodeFileArgument } = require('./node-file-arguments');
 const { codeUnitCompare } = require('./shared');
+const { indexedContent, digestOf } = require('./source-memo');
 const { unitLabel } = require('./test-units');
 
 const LAUNCHERS = new Set(['fork', 'spawn', 'spawnSync', 'execFile', 'execFileSync']);
@@ -115,6 +116,44 @@ function entryPaths(index, targets, depth) {
     return paths;
 }
 
+// A launcher and its entry argument depend only on this file. Keep plain
+// locations for the lifetime of the indexed entry, never tree-sitter nodes,
+// graph reachability, runner settings or a previous query's test labels.
+const launchSites = new WeakMap();
+
+function launchesIn(index, filePath, entry) {
+    let source;
+    try { source = index._readFile(filePath); } catch { return []; }
+    const key = indexedContent(index, filePath, entry, source) &&
+        digestOf([filePath, entry.language, entry.hash, entry.importBindings, entry.moduleResolved]);
+    const cached = launchSites.get(entry);
+    if (key && cached?.key === key) return cached.sites;
+    const tree = index._getParsedTree(filePath, source, entry.language);
+    if (!tree) return [];
+    const ctx = { tree, filePath, entry, sites: new Map() };
+    const names = new Set(LAUNCHERS);
+    for (const binding of entry.importBindings || []) {
+        if (LAUNCHERS.has(binding.name) && binding.alias) names.add(binding.alias);
+    }
+    const sites = [];
+    for (const call of tree.rootNode.descendantsOfType('call_expression')) {
+        const callee = call.childForFieldName('function');
+        if (!names.has(callee?.type === 'identifier' ? callee.text : callee?.childForFieldName('property')?.text)) continue;
+        const launcher = nodeBuiltinMember(callee, 'child_process', ctx);
+        if (!LAUNCHERS.has(launcher)) continue;
+        for (const argument of entryArguments(call, launcher, ctx)) {
+            const located = launchEntry(argument, launcher, ctx);
+            if (!located) continue;
+            sites.push({
+                ...located, launcher, line: call.startPosition.row + 1, column: call.startPosition.column,
+                callStart: call.startIndex, callEnd: call.endIndex, conditional: argument.conditional,
+            });
+        }
+    }
+    if (key) launchSites.set(entry, { key, sites });
+    return sites;
+}
+
 function integrationCandidates(index, model, targets, depth, exclude) {
     if (!targets.length) return [];
     const paths = entryPaths(index, targets, depth);
@@ -123,38 +162,22 @@ function integrationCandidates(index, model, targets, depth, exclude) {
         if (langTraits(entry.language)?.testRunnerFamily !== 'javascript' ||
             !entry.imports?.some(mod => mod === 'child_process' || mod === 'node:child_process') ||
             (exclude?.length && !index.matchesFilters(entry.relativePath, { exclude }))) continue;
-        if (!isTestFile(entry.relativePath, entry.language) && !model.testRangesOf(filePath).length) continue;
-        let source;
-        try { source = index._readFile(filePath); } catch { continue; }
-        const tree = index._getParsedTree(filePath, source, entry.language);
-        if (!tree) continue;
-        const ctx = { tree, filePath, entry, sites: new Map() };
-        const names = new Set(LAUNCHERS);
-        for (const binding of entry.importBindings || []) {
-            if (LAUNCHERS.has(binding.name) && binding.alias) names.add(binding.alias);
-        }
-        for (const call of tree.rootNode.descendantsOfType('call_expression')) {
-            const callee = call.childForFieldName('function');
-            if (!names.has(callee?.type === 'identifier' ? callee.text : callee?.childForFieldName('property')?.text)) continue;
-            const launcher = nodeBuiltinMember(callee, 'child_process', ctx);
-            if (!LAUNCHERS.has(launcher)) continue;
-            const line = call.startPosition.row + 1;
-            for (const argument of entryArguments(call, launcher, ctx)) {
-                const located = launchEntry(argument, launcher, ctx);
-                const importPath = located && paths.get(located.file);
-                if (!importPath) continue;
-                const unit = model.unitAt(filePath, { line, callStart: call.startIndex, callEnd: call.endIndex });
-                const role = model.roleOf(filePath);
-                const runner = role === 'tests' && model.runnerOf(filePath)?.id;
-                const scope = unit?.kind === 'test' ? 'test' : role === 'tests' ? 'test-file' : 'test-path-script';
-                candidates.push({
-                    file: entry.relativePath, line, column: call.startPosition.column, launcher, entry: importPath[0],
-                    importPath, pathLine: located.pathLine, ...(located.cwdLine && { cwdLine: located.cwdLine }),
-                    scope, ...(runner && { runner }), ...(scope === 'test' && { test: unitLabel(unit), testLine: unit.line,
-                        ...(unit.skipped && { skipped: true }), ...(unit.conditional && { conditionalTest: true }) }),
-                    ...(argument.conditional && { conditionalCommand: true }),
-                });
-            }
+        for (const site of launchesIn(index, filePath, entry)) {
+            const importPath = paths.get(site.file);
+            if (!importPath) continue;
+            if (!isTestFile(entry.relativePath, entry.language) && !model.testRangesOf(filePath).length) break;
+            const { line, callStart, callEnd } = site;
+            const unit = model.unitAt(filePath, { line, callStart, callEnd });
+            const role = model.roleOf(filePath);
+            const runner = role === 'tests' && model.runnerOf(filePath)?.id;
+            const scope = unit?.kind === 'test' ? 'test' : role === 'tests' ? 'test-file' : 'test-path-script';
+            candidates.push({
+                file: entry.relativePath, line: site.line, column: site.column, launcher: site.launcher, entry: importPath[0],
+                importPath, pathLine: site.pathLine, ...(site.cwdLine && { cwdLine: site.cwdLine }),
+                scope, ...(runner && { runner }), ...(scope === 'test' && { test: unitLabel(unit), testLine: unit.line,
+                    ...(unit.skipped && { skipped: true }), ...(unit.conditional && { conditionalTest: true }) }),
+                ...(site.conditional && { conditionalCommand: true }),
+            });
         }
     }
     return candidates.sort((a, b) => codeUnitCompare(a.file, b.file) || a.line - b.line ||
