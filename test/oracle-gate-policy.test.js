@@ -1064,6 +1064,91 @@ describe('fix #429: jdtls method-reference definitions', () => {
     });
 });
 
+describe('fix #527: jdtls must serve references before judging deadcode', () => {
+    const { tmp, rm } = require('./helpers');
+    const { realpathSync } = require('fs');
+    const { jdtlsOracle, waitForReferenceIndex } = require('../eval/oracles/jdtls-oracle');
+    const { pathToUri } = require('../eval/oracles/lsp-client');
+
+    // Exercise the real name-position, URI and reference classification path
+    // with the replies seen when Maven could not resolve a parent POM.
+    function fixture(t, { imported = true, used = 'A', kind = 'method', stalled = false } = {}) {
+        const repoRoot = realpathSync(tmp({ 'pom.xml': '', 'module/pom.xml': '', 'module/src/A.java': '' }));
+        t.after(() => rm(repoRoot));
+        const root = path.join(repoRoot, 'module');
+        const src = path.join(root, 'src');
+        const symbols = ['A', 'B', 'C', 'D', 'E', 'F'].map(name =>
+            ({ name, kind, file: `src/${name}.java`, line: 1 }));
+        symbols.unshift({ name: 'Example', kind, file: 'doc/Example.java', line: 1 });
+        const builds = [], probes = [], notifications = [];
+        const helper = {
+            async request({ op, line }) {
+                if (op === 'list_symbols') return { symbols };
+                if (op === 'name_position') return { line, utf16Col: 0 };
+                assert.equal(op, 'classify_ref');
+                return { kind: line === 1 ? 'definition' : 'call' };
+            },
+        };
+        const lsp = {
+            notify(method, params) { notifications.push({ method, params }); },
+            async request(method, params) {
+                if (method === 'java/buildWorkspace') {
+                    builds.push(params);
+                    if (params && notifications.some(n => n.method === 'java/projectConfigurationUpdate')) imported = true;
+                    if (params) stalled = false;
+                    return imported ? 1 : 2;
+                }
+                if (method === 'workspace/executeCommand') {
+                    assert.equal(params.command, 'java.project.listSourcePaths');
+                    return { data: imported ? [{ path: src }] : [] };
+                }
+                assert.equal(method, 'textDocument/references');
+                const { uri } = params.textDocument;
+                probes.push(path.basename(uri));
+                if (stalled) return [];
+                const line = uri.endsWith(`/${used}.java`) ? 1 : 0;
+                return [{ uri, range: { start: { line, character: 0 } } }];
+            },
+        };
+        return { handle: { repoRoot, root, lsp, helper }, builds, probes, notifications, src };
+    }
+
+    it('refreshes the nearest Maven project, rebuilds and reads the new source paths', async t => {
+        const { handle, builds, notifications, probes, src } = fixture(t, { imported: false });
+        await waitForReferenceIndex(handle, { pollMs: 0 });
+        assert.deepEqual(builds, [false, true]);
+        assert.equal(notifications[0].method, 'workspace/didChangeConfiguration');
+        assert.equal(notifications[0].params.settings.java.maven.updateSnapshots, true);
+        assert.deepEqual(notifications[1], { method: 'java/projectConfigurationUpdate',
+            params: { uri: pathToUri(path.join(handle.root, 'pom.xml')) } });
+        assert.deepEqual(handle.sourcePaths, [src]);
+        assert.deepEqual(probes, ['A.java']);
+    });
+
+    it('rebuilds an imported project when every reference query returns an empty list', async t => {
+        const { handle, builds, probes } = fixture(t, { stalled: true });
+        await waitForReferenceIndex(handle, { pollMs: 0 });
+        assert.deepEqual(builds, [false, true]);
+        assert.equal(probes.at(-1), 'A.java');
+    });
+
+    it('moves past five unused methods and ignores declarations outside the build path', async t => {
+        const { handle, builds, probes } = fixture(t, { used: 'F' });
+        await waitForReferenceIndex(handle, { pollMs: 0 });
+        assert.deepEqual(probes, ['A.java', 'B.java', 'C.java', 'D.java', 'E.java', 'F.java']);
+        assert.deepEqual(builds, [false]);
+        assert.equal((await jdtlsOracle.referenceBlindness(handle, { file: 'doc/Example.java' })).reason,
+            'outside-build-path');
+    });
+
+    it('rejects empty imports and declaration-only answers even in a class-only project', async t => {
+        const empty = fixture(t, { imported: false });
+        await assert.rejects(waitForReferenceIndex(empty.handle, { timeoutMs: 0 }), /probes=0, source folders=0/);
+        const unused = fixture(t, { kind: 'class', used: null });
+        await assert.rejects(waitForReferenceIndex(unused.handle, { timeoutMs: 0 }), /probes=5, source folders=1/);
+    });
+});
+
 describe('fix #429: jdtls oracle helpers', () => {
     const { documentMethodSignatures, nestedTypeRanges, onBuildPath, declaringTypeName } =
         require('../eval/oracles/jdtls-oracle');

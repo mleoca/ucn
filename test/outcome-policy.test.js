@@ -11,6 +11,33 @@ const assert = require('node:assert');
 
 const policy = require('../eval/outcome-policy');
 
+describe('fix #527: outcome runner argument handling', () => {
+    const { spawnSync } = require('node:child_process');
+    const runner = require.resolve('../eval/run-outcome-eval');
+    // An invalid repository keeps this test offline even if help regresses.
+    const run = (...args) => spawnSync(process.execPath, [runner, '--repo=unknown-fixture', ...args],
+        { encoding: 'utf8' });
+
+    it('prints help before selecting, cloning or judging repositories', () => {
+        const result = run('--help');
+        assert.strictEqual(result.status, 0, result.stderr);
+        assert.match(result.stdout, /^Usage: .*run-outcome-eval/);
+        assert.match(result.stdout, /--gate/);
+    });
+
+    it('rejects misspelled options, missing values and invalid task counts before evaluation', () => {
+        for (const [args, message] of [
+            [['--gaet'], /Unknown option.*--gaet/],
+            [['--seed'], /--seed.*argument/],
+            [['--check-tasks=NaN'], /--check-tasks requires a non-negative integer/],
+        ]) {
+            const result = run(...args);
+            assert.strictEqual(result.status, 1);
+            assert.match(result.stderr, message);
+        }
+    });
+});
+
 describe('outcome-policy: identifier rename mechanics', () => {
     it('renames word-boundary occurrences only', () => {
         assert.strictEqual(

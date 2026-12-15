@@ -106,6 +106,20 @@ jobs:
           distribution: temurin
           java-version: 21
 
+      # Both full-board jobs import the same pinned Maven projects. Reuse
+      # their dependencies across runs, never Maven's failed-transfer markers
+      # or a language server's workspace. The projects are cloned later.
+      - name: Cache Java oracle dependencies
+        if: ${{ (matrix.id == 'oracle-java' || matrix.kind == 'checks') && (github.event_name == 'schedule' || inputs.full) }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.m2/repository/**/*.pom
+            ~/.m2/repository/**/*.jar
+            ~/.m2/repository/**/_remote.repositories
+          key: jdtls-maven-${{ runner.os }}-${{ hashFiles('eval/lib/repos.js') }}
+          restore-keys: jdtls-maven-${{ runner.os }}-
+
       - name: Install jdtls (Java oracle)
         run: |
           # Eclipse prunes old milestones (only the latest is served) — when this

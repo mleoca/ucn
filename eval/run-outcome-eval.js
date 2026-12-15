@@ -45,8 +45,8 @@
  * never used to tune a fix). Pinned-board repos can be forced via --repo for
  * cross-checks; the report marks them tunedRepo:true.
  *
- * This is a measurement instrument, not a gate: exit 1 means infrastructure
- * failure (toolchain missing, judge crashed), never a metric level.
+ * Measurement runs exit 1 on infrastructure failures. With --gate, a
+ * breached threshold also fails the run.
  *
  * Usage:
  *   node eval/run-outcome-eval.js                       # whole OUTCOME_POOL
@@ -106,16 +106,6 @@ const SKIP_DIRS = new Set(['.git', 'node_modules', '.ucn-cache', 'target',
     '__pycache__', '.venv', 'venv', 'dist', 'build']);
 
 const { codeUnitCompare } = policy;
-
-function readArgValue(argv, key) {
-    const equals = argv.find(arg => arg.startsWith(`${key}=`));
-    if (equals) return equals.slice(key.length + 1);
-    const index = argv.indexOf(key);
-    if (index >= 0 && index + 1 < argv.length && !argv[index + 1].startsWith('--')) {
-        return argv[index + 1];
-    }
-    return null;
-}
 
 function nowMs() {
     return Number(process.hrtime.bigint()) / 1e6;
@@ -1148,7 +1138,9 @@ function runCheckTasks(context, options, pools) {
                     },
                 });
                 judged++;
-                log(`  check ${kind} ${label}: ${verdict} · ` +
+                // setup-go's problem matcher reads any ".go: " as a compiler
+                // error, even a successful check of a generated file.
+                log(`  check ${kind} ${label} · ${verdict} · ` +
                     `dependents ${placed.outside > 0 ? `BROKE (${placed.outside})` : 'clean'}` +
                     `${placed.inside > 0 ? ` · ${placed.inside} in the change` : ''}`);
             } catch (error) {
@@ -1656,37 +1648,75 @@ function parseSeed(raw) {
 const DEFAULT_SEED = 42;
 
 async function main() {
-    const argv = process.argv.slice(2);
-    const seedRaw = readArgValue(argv, '--seed');
-    const seedsRaw = readArgValue(argv, '--seeds');
+    const { values } = require('node:util').parseArgs({
+        options: {
+            help: { type: 'boolean', short: 'h' },
+            gate: { type: 'boolean' },
+            tuned: { type: 'boolean' },
+            'oracle-targets': { type: 'boolean' },
+            ...Object.fromEntries(['seed', 'seeds', 'repo', 'targets', 'kinds', 'rename-tasks',
+                'delete-tasks', 'seeded-dead', 'seeded-contract-bound', 'check-tasks']
+                .map(key => [key, { type: 'string' }])),
+        },
+    });
+    if (values.help) {
+        process.stdout.write(`Usage: node eval/run-outcome-eval.js [options]
+
+Run compiler-judged changes on the outcome pool. Reports go to
+$UCN_EVAL_REPORTS_DIR (default eval/reports).
+
+  --repo NAME[,NAME]         select repositories
+  --tuned                    use the pinned regression set
+  --gate                     enforce thresholds on the pinned gate set
+  --seed N | --seeds N,N     sampling seeds (default 42)
+  --targets HANDLE[,HANDLE]  rename specific declarations (requires --repo)
+  --oracle-targets           select targets from the language server
+  --kinds callable|value     default callable, value measures renames only
+  --rename-tasks N           rename tasks per repo (default 10)
+  --delete-tasks N           deletion tasks per repo (default 6)
+  --seeded-dead N            unused additions (default 2)
+  --seeded-contract-bound N  contract-bound additions (default 1)
+  --check-tasks N            changes per kind (default 2)
+  -h, --help                 print this help and exit
+`);
+        return;
+    }
+    for (const [key, value] of Object.entries(values)) {
+        if (typeof value !== 'string') continue;
+        if (!value.trim()) throw new Error(`--${key} requires a value`);
+        if (key.endsWith('-tasks') || key.startsWith('seeded-')) {
+            if (!Number.isSafeInteger(Number(value)) || Number(value) < 0) {
+                throw new Error(`--${key} requires a non-negative integer`);
+            }
+        }
+    }
+    const { seed: seedRaw, seeds: seedsRaw, repo: repoFilterRaw, targets: targetsRaw } = values;
     // --seeds 42,7,101 runs the whole board once per seed. Non-default seeds
     // write their own report filenames (suffix AFTER the date, so the dated
     // rollup regex never merges them — the oracle-eval convention).
     const seeds = seedsRaw
         ? seedsRaw.split(',').map(value => parseSeed(value.trim()))
         : [seedRaw == null ? DEFAULT_SEED : parseSeed(seedRaw)];
-    const renameTasks = Number(readArgValue(argv, '--rename-tasks') || 10);
-    const deleteTasks = Number(readArgValue(argv, '--delete-tasks') || 6);
+    const renameTasks = Number(values['rename-tasks'] ?? 10);
+    const deleteTasks = Number(values['delete-tasks'] ?? 6);
     // Seeded delete tasks and check tasks (judged mutations per kind).
-    const seededDead = Number(readArgValue(argv, '--seeded-dead') ?? 2);
-    const seededContractBound = Number(readArgValue(argv, '--seeded-contract-bound') ?? 1);
-    const checkTasks = Number(readArgValue(argv, '--check-tasks') ?? 2);
-    const repoFilterRaw = readArgValue(argv, '--repo');
-    const targetsRaw = readArgValue(argv, '--targets');
+    const seededDead = Number(values['seeded-dead'] ?? 2);
+    const seededContractBound = Number(values['seeded-contract-bound'] ?? 1);
+    const checkTasks = Number(values['check-tasks'] ?? 2);
     const targets = targetsRaw
         ? targetsRaw.split(',').map(value => value.trim()).filter(Boolean)
         : null;
-    const oracleTargets = argv.includes('--oracle-targets');
+    const oracleTargets = values['oracle-targets'] ?? false;
     // --kinds value: value-member rename tasks only (fix #429). Measurement
     // mode: deadcode makes no value claims, so there are no delete tasks.
-    const kinds = readArgValue(argv, '--kinds') || 'callable';
+    const kinds = values.kinds || 'callable';
     if (!['callable', 'value'].includes(kinds)) throw new Error('--kinds must be callable or value');
     // --gate: run the PINNED tuned regression set and fail on the explicit
     // thresholds in OUTCOME_GATE_THRESHOLDS (pinned commit + fixed seed →
     // deterministic tasks; unpinned holdouts never gate). --tuned runs the
     // same set without gating.
-    const gateMode = argv.includes('--gate');
-    const tunedMode = gateMode || argv.includes('--tuned');
+    const gateMode = values.gate ?? false;
+    const tunedMode = gateMode || values.tuned;
     if (gateMode && kinds !== 'callable') {
         throw new Error('--gate runs the callable board; --kinds value is a measurement mode');
     }
@@ -1706,6 +1736,7 @@ async function main() {
                 if (!repo) throw new Error(`Unknown repo "${name}" (not in OUTCOME_TUNED/OUTCOME_POOL/FRESH_POOL/REPOS)`);
                 return repo;
             });
+        if (!repos.length) throw new Error('--repo needs at least one repository');
     } else if (tunedMode) {
         if (OUTCOME_TUNED.length === 0) {
             throw new Error('--tuned/--gate need a non-empty OUTCOME_TUNED set in eval/lib/repos.js');

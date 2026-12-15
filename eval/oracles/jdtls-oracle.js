@@ -10,12 +10,12 @@
  *
  * Readiness camp: like rust-analyzer, jdtls imports the project async after
  * initialize and answers early requests from an incomplete index. The
- * barrier is the custom `language/status` notification with type
- * "ServiceReady" (all import/index jobs done).
+ * barrier requires ServiceReady, a workspace build, and a real reference
+ * from a declaration on the imported build path.
  *
  * jdtls resolution: $UCN_EVAL_JDTLS, else `jdtls` on PATH. Java resolution:
  * $UCN_EVAL_JAVA, else $JAVA_HOME/bin/java, else `java`, else Homebrew's
- * keg-only openjdk. JDK 17+ required (jdtls and the single-file helper).
+ * keg-only openjdk. The pinned jdtls requires JDK 21+.
  */
 
 'use strict';
@@ -29,6 +29,17 @@ const { makeHelperHandle } = require('./jsonl-helper');
 
 const HELPER_PATH = path.join(__dirname, 'JavaAstHelper.java');
 const READY_TIMEOUT_MS = 600000; // first run imports the Maven project
+
+const JAVA_SETTINGS = {
+    // autobuild ON: JDT's search engine answers references from
+    // the BUILT index — with autobuild off every query returns []
+    autobuild: { enabled: true },
+    import: { gradle: { enabled: false }, maven: { enabled: true } },
+    // includeAccessors (jdtls default true) adds a field's
+    // getter/setter calls to its references: accessor calls
+    // are not uses of the field (fix #429, value arm).
+    references: { includeDecompiledSources: false, includeAccessors: false },
+};
 
 const jdtlsOracle = {
     name: 'jdtls',
@@ -48,130 +59,28 @@ const jdtlsOracle = {
             stdio: ['pipe', 'pipe', 'inherit'],
         });
         const helper = makeHelperHandle(helperChild, { label: 'java ast helper' });
-        const banner = JSON.parse(await helper.expectLine());
-        if (!banner.ok) throw new Error(`java ast helper failed to start: ${banner.error}`);
-
-        const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-jdtls-data-'));
-        const compileErrors = new Map();
-        let ready;
-        const serviceReady = new Promise((resolve, reject) => {
-            ready = resolve;
-            setTimeout(() => reject(new Error(`jdtls not ServiceReady after ${READY_TIMEOUT_MS}ms`)),
-                READY_TIMEOUT_MS).unref();
-        });
-        const javaHome = path.dirname(path.dirname(java));
-        // jdtls wrapper script needs a JDK on PATH/JAVA_HOME
-        const lsp2 = new LspClient(jdtls, ['-data', dataDir], {
-            timeoutMs: READY_TIMEOUT_MS,
-            env: { ...process.env, JAVA_HOME: javaHome, PATH: `${path.join(javaHome, 'bin')}:${process.env.PATH}` },
-            onNotification: (method, params) => {
-                if (method === 'language/status' && params?.type === 'ServiceReady') ready(params);
-                // Compile errors per file, as the build reports them.
-                if (method === 'textDocument/publishDiagnostics' && params?.uri) {
-                    const errors = (params.diagnostics || []).filter(d => d.severity === 1);
-                    compileErrors.set(safeRealpath(uriToPath(params.uri)), errors.length);
-                }
-            },
-        });
-        await lsp2.initialize(repoRoot, {
-            // Definitions in JDK/library classes come back as jdt:// class
-            // file locations only when the client says it can read them;
-            // without this jdtls answers nothing for `obj.hashCode()` on an
-            // Object receiver, and the edge read as definition-unresolved
-            // instead of statically bound to an external member (fix #429).
-            extendedClientCapabilities: { classFileContentsSupport: true },
-            settings: {
-                java: {
-                    // autobuild ON: JDT's search engine answers references from
-                    // the BUILT index — with autobuild off every query returns []
-                    autobuild: { enabled: true },
-                    import: { gradle: { enabled: false }, maven: { enabled: true } },
-                    // includeAccessors (jdtls default true) adds a field's
-                    // getter/setter calls to its references: accessor calls
-                    // are not uses of the field (fix #429, value arm).
-                    references: { includeDecompiledSources: false, includeAccessors: false },
-                },
-            },
-        });
-        process.stdout.write('  waiting for jdtls to import the project (ServiceReady)...\n');
-        await serviceReady;
-        // Deterministic index barrier, two stages — ServiceReady alone races
-        // the background indexer (measured: empty reference sets on EVERY
-        // query):
-        //  1. java/buildWorkspace and wait for it. Retried: the command's
-        //     registration itself races ServiceReady (measured: one run threw
-        //     "unsupported method", leaving the index unbuilt).
-        //  2. Sentinel poll: a declaration queried with includeDeclaration
-        //     MUST return at least itself once the index serves references.
-        for (let attempt = 0; attempt < 3; attempt++) {
-            try {
-                const buildStatus = await lsp2.request('java/buildWorkspace', false);
-                if (buildStatus === 0 || buildStatus === 3) {
-                    process.stdout.write(`  ⚠ jdtls buildWorkspace status ${buildStatus} (failed/cancelled)\n`);
-                }
-                break;
-            } catch (e) {
-                if (attempt === 2) process.stdout.write(`  ⚠ jdtls buildWorkspace unavailable: ${e.message}\n`);
-                await new Promise(r => setTimeout(r, 2000));
+        const handle = { helper, root: repoDir, repoRoot, sourcePaths: null, compileErrors: new Map() };
+        try {
+            const banner = JSON.parse(await helper.expectLine());
+            if (!banner.ok) throw new Error(`java ast helper failed to start: ${banner.error}`);
+            handle.dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-jdtls-data-'));
+            await startServer(handle, java, jdtls);
+            await waitForReferenceIndex(handle);
+            const { dataDir, compileErrors } = handle;
+            process.stdout.write(`  jdtls ready (root ${path.relative(repoDir, repoRoot) || '.'}, workspace ${dataDir}, ` +
+                `${handle.sourcePaths.length} source folder(s))\n`);
+            const erroneous = [...compileErrors.values()].filter(count => count > 0).length;
+            if (erroneous > 0) {
+                process.stdout.write(`  ⚠ jdtls build reports compile errors in ${erroneous} file(s) (a language level or ` +
+                    'classpath its project model does not reproduce): definition lookups there abstain\n');
             }
-        }
-        const handle = { lsp: lsp2, helper, root: repoDir, repoRoot, sourcePaths: null, compileErrors };
-        // The build path: jdtls compiles and indexes only the source folders
-        // of the projects it imported (Maven source/test roots). Java files
-        // elsewhere (commons-pool `doc/*.java` examples) are outside the
-        // oracle's projection (fix #429).
-        handle.sourcePaths = await listSourcePaths(lsp2, 3);
-        // jdtls does NOT honor includeDeclaration (measured), so a zero-usage
-        // sentinel legitimately returns [] — poll across several symbols; ANY
-        // non-empty result proves the search index is serving. Sentinels come
-        // from build-path files, one per file: files jdtls never indexes
-        // answer [] forever (fix #429: commons-pool's first five methods were
-        // all in doc/*.java and failed the run).
-        const sentinels = [];
-        const sentinelFiles = new Set();
-        for (const symbol of (await helper.request({ op: 'list_symbols' })).symbols) {
-            if (symbol.kind !== 'method' || sentinelFiles.has(symbol.file) ||
-                !onBuildPath(handle, symbol.file)) continue;
-            sentinelFiles.add(symbol.file);
-            sentinels.push(symbol);
-            // Without the build path, more files make it likelier that one
-            // is on it.
-            if (sentinels.length >= (handle.sourcePaths ? 5 : 20)) break;
-        }
-        if (sentinels.length > 0) {
-            const deadline = Date.now() + 180000;
-            let lastError = null;
-            polling: for (;;) {
-                for (const sentinel of sentinels) {
-                    try {
-                        const refs = await jdtlsOracle.findReferences(handle, sentinel);
-                        if (refs.length > 0) break polling;
-                    } catch (e) {
-                        lastError = e;
-                    }
-                }
-                if (Date.now() > deadline) {
-                    throw new Error('jdtls index never served references (5 sentinels empty after 180s)' +
-                        (lastError ? `; last error: ${lastError.message}` : '; queries returned [] throughout'));
-                }
-                await new Promise(r => setTimeout(r, 2000));
-            }
-        }
-        // The command registers with the project model; once the index
-        // serves references it answers (measured: early calls fail).
-        if (!handle.sourcePaths) handle.sourcePaths = await listSourcePaths(lsp2, 15);
-        if (!handle.sourcePaths) {
-            process.stdout.write('  ⚠ jdtls did not list its source paths; every Java file under the root is treated as on the build path\n');
-        }
-        process.stdout.write(`  jdtls ready (root ${path.relative(repoDir, repoRoot) || '.'}, workspace ${dataDir}` +
-            `${handle.sourcePaths ? `, ${handle.sourcePaths.length} source folder(s)` : ''})\n`);
-        const erroneous = [...compileErrors.values()].filter(count => count > 0).length;
-        if (erroneous > 0) {
-            process.stdout.write(`  ⚠ jdtls build reports compile errors in ${erroneous} file(s) (a language level or ` +
-                'classpath its project model does not reproduce): definition lookups there abstain\n');
-        }
 
-        return handle;
+            return handle;
+        } catch (error) {
+            // A rejected prepare never hands the caller a handle to dispose.
+            await stopServer(handle, false);
+            throw error;
+        }
     },
 
     /** javac-enumerated defs (methods incl. static, classes/enums/records)
@@ -294,6 +203,9 @@ const jdtlsOracle = {
      *  is reached through that contract by code reference search cannot
      *  see (fix #429). */
     async referenceBlindness(handle, { name, file, line }) {
+        // A partial Maven import can serve references in one module while
+        // answering [] for every declaration in another.
+        if (!onBuildPath(handle, file)) return { reason: 'outside-build-path', detail: file };
         const owner = await handle.helper.request({ op: 'method_owner', file, line, name });
         if (owner.line == null) return null;
         const absFile = path.join(handle.root, file);
@@ -343,13 +255,72 @@ const jdtlsOracle = {
     },
 
     async dispose(handle) {
-        try { handle.helper.child.stdin.write(JSON.stringify({ op: 'shutdown' }) + '\n'); } catch (e) { /* gone */ }
-        try {
-            await handle.lsp.request('shutdown');
-            handle.lsp.notify('exit');
-        } catch (e) { /* gone */ }
+        await stopServer(handle, true);
     },
 };
+
+async function stopServer({ helper, lsp, dataDir }, graceful) {
+    helper.child.kill();
+    if (lsp) {
+        if (graceful) {
+            try {
+                await lsp.request('shutdown');
+                lsp.notify('exit');
+            } catch { /* gone */ }
+        }
+        if (!graceful || !await lsp.waitForExit()) {
+            lsp.kill();
+            await lsp.waitForExit();
+        }
+    }
+    if (dataDir) {
+        try { fs.rmSync(dataDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+}
+
+async function startServer(handle, java, jdtls) {
+    const { dataDir, repoRoot, compileErrors } = handle;
+    let ready;
+    const serviceReady = new Promise(resolve => { ready = resolve; });
+    const javaHome = path.dirname(path.dirname(java));
+    // jdtls wrapper script needs a JDK on PATH/JAVA_HOME
+    handle.lsp = new LspClient(jdtls, ['-data', dataDir], {
+        timeoutMs: READY_TIMEOUT_MS,
+        env: { ...process.env, JAVA_HOME: javaHome, PATH: `${path.join(javaHome, 'bin')}:${process.env.PATH}` },
+        onNotification: (method, params) => {
+            if (method === 'language/status' && params?.type === 'ServiceReady') ready(params);
+            // Compile errors per file, as the build reports them.
+            if (method === 'textDocument/publishDiagnostics' && params?.uri) {
+                const errors = (params.diagnostics || []).filter(d => d.severity === 1);
+                compileErrors.set(safeRealpath(uriToPath(params.uri)), errors.length);
+            }
+        },
+    });
+    await handle.lsp.initialize(repoRoot, {
+        // Definitions in JDK/library classes come back as jdt:// class
+        // file locations only when the client says it can read them;
+        // without this jdtls answers nothing for `obj.hashCode()` on an
+        // Object receiver, and the edge read as definition-unresolved
+        // instead of statically bound to an external member (fix #429).
+        extendedClientCapabilities: { classFileContentsSupport: true },
+        settings: { java: JAVA_SETTINGS },
+    });
+    process.stdout.write('  waiting for jdtls to import the project (ServiceReady)...\n');
+    const { lsp } = handle;
+    if (lsp.dead) throw lsp.dead;
+    let timer, onExit;
+    try {
+        await Promise.race([serviceReady, new Promise((_, reject) => {
+            onExit = () => reject(lsp.dead || new Error('jdtls exited before ServiceReady'));
+            lsp.child.once('exit', onExit);
+            timer = setTimeout(() => reject(new Error(`jdtls not ServiceReady after ${READY_TIMEOUT_MS}ms`)),
+                READY_TIMEOUT_MS);
+        })]);
+    } finally {
+        clearTimeout(timer);
+        lsp.child.off('exit', onExit);
+    }
+}
 
 /** Whether the declaration line at `uri` (a project file or a jdt:// class
  *  file, read through `java/classFileContents`) spells `name`. */
@@ -664,25 +635,103 @@ function nestedTypeRanges(symbols, outer) {
     return ranges;
 }
 
-/** The source folders of every project jdtls imported (absolute paths), or
- *  null when the server does not answer the command. */
-async function listSourcePaths(lsp, attempts = 3) {
-    for (let attempt = 0; attempt < attempts; attempt++) {
+// The command's registration can race ServiceReady. A WITH_ERROR build (2)
+// can still serve references, e.g. when only test sources fail to compile.
+async function buildWorkspace(lsp, force) {
+    for (let attempt = 0; ; attempt++) {
+        try {
+            return await lsp.request('java/buildWorkspace', force);
+        } catch (error) {
+            if (lsp.dead || attempt === 2) throw error;
+            await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+    }
+}
+
+function targetPom({ root, repoRoot }) {
+    for (let dir = root; ; dir = path.dirname(dir)) {
+        const pom = path.join(dir, 'pom.xml');
+        if (fs.existsSync(pom)) return pom;
+        if (dir === repoRoot || path.dirname(dir) === dir) return null;
+    }
+}
+
+/** ServiceReady can mean that Maven finished with an unresolved parent
+ *  and NO Java project. Polling the same closed files never repairs that.
+ *  Refresh the target project once and re-read the build path. Neither a
+ *  successful build nor a declaration returned as its own reference proves
+ *  search works. Require an actual use before scoring any empty answer. */
+async function waitForReferenceIndex(handle, { timeoutMs = 180000, pollMs = 2000 } = {}) {
+    const { lsp, helper } = handle;
+    let status = await buildWorkspace(lsp, false);
+    const { symbols } = await helper.request({ op: 'list_symbols' });
+    // Prefer methods in distinct files (#429), then rotate beyond the first
+    // five, which can all legitimately be unused. Include class-only files.
+    const files = new Set();
+    const first = [], rest = [];
+    for (const symbol of symbols) {
+        if (symbol.kind === 'method' && !files.has(symbol.file)) {
+            first.push(symbol);
+            files.add(symbol.file);
+        } else {
+            rest.push(symbol);
+        }
+    }
+    const candidates = first.concat(rest);
+    if (!candidates.length) throw new Error('jdtls readiness: javac found no declarations to probe');
+    const deadline = Date.now() + timeoutMs;
+    let cursor = 0, queries = 0, lastError;
+    for (let round = 0; ; round++) {
+        if (lsp.dead) throw lsp.dead;
         try {
             const response = await lsp.request('workspace/executeCommand', {
                 command: 'java.project.listSourcePaths', arguments: [],
             });
-            const paths = (response?.data || []).map(entry => entry.path).filter(Boolean);
             // Declared folders need not exist (a Maven resources root).
-            if (paths.length > 0) {
-                return paths.map(entry => {
-                    try { return fs.realpathSync(entry); } catch { return path.resolve(entry); }
-                });
+            handle.sourcePaths = response.data.map(entry => entry.path).filter(Boolean).map(safeRealpath);
+        } catch (error) {
+            // Registration can race the first build.
+            lastError = error;
+        }
+        let batch = 0;
+        const available = handle.sourcePaths?.length ? candidates.length : 0;
+        for (let i = 0; i < available && batch < 5; i++) {
+            const symbol = candidates[cursor++ % candidates.length];
+            if (!onBuildPath(handle, symbol.file)) continue;
+            batch++;
+            queries++;
+            try {
+                const refs = await jdtlsOracle.findReferences(handle, symbol);
+                if (refs.some(ref => ref.kind !== 'definition')) return;
+            } catch (error) {
+                lastError = error;
             }
-        } catch { /* registration can race readiness: retry */ }
-        await new Promise(resolve => setTimeout(resolve, 2000));
+        }
+        if (Date.now() >= deadline) {
+            throw new Error(`jdtls index never served references after ${timeoutMs}ms (probes=${queries}, ` +
+                `source folders=${handle.sourcePaths?.length ?? 'unknown'}, build status=${status})` +
+                (lastError ? `; last error: ${lastError.message}` : ''));
+        }
+        const refresh = round === 1;
+        if (refresh) {
+            const pom = targetPom(handle);
+            console.warn(`  ⚠ jdtls: no references (probes=${queries}, ` +
+                `source folders=${handle.sourcePaths?.length ?? 'unknown'}, build status=${status}). ` +
+                (pom ? 'Refreshing Maven project and rebuilding...' : 'Rebuilding...'));
+            if (pom) {
+                // Force Maven to retry cached failed transfers on the update.
+                lsp.notify('workspace/didChangeConfiguration', { settings: {
+                    java: { ...JAVA_SETTINGS, maven: { updateSnapshots: true } },
+                } });
+                lsp.notify('java/projectConfigurationUpdate', { uri: pathToUri(pom) });
+            }
+        }
+        await new Promise(resolve => setTimeout(resolve, pollMs));
+        if (refresh) {
+            status = await buildWorkspace(lsp, true);
+            handle.sourcePaths = null;
+        }
     }
-    return null;
 }
 
 function onBuildPath(handle, relFile) {
@@ -778,5 +827,5 @@ function findRepoRoot(dir) {
     return pomRoot || dir;
 }
 
-module.exports = { jdtlsOracle, constructedReceiverAt, documentMethodSignatures, nestedTypeRanges, onBuildPath, declarationSpells,
+module.exports = { jdtlsOracle, waitForReferenceIndex, constructedReceiverAt, documentMethodSignatures, nestedTypeRanges, onBuildPath, declarationSpells,
     declaringTypeName };
