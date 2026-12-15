@@ -194,6 +194,57 @@ describe('fix #528: project discovery and targets across surfaces', () => {
     });
 });
 
+describe('fix #530: source range shorthand on every surface', () => {
+    const mcp = new McpClient();
+    let dir;
+    before(async () => {
+        dir = tmp({
+            'package.json': '{}',
+            'src/my module.js': 'export function task() {\n  return 42;\n}',
+            'other.js': 'export function task() { return -1; }',
+        });
+        await mcp.start();
+        await mcp.initialize();
+    });
+    after(() => { mcp.stop(); clearProjectCache(dir); rm(dir); });
+
+    it('extracts exactly the named rows and keeps named handles as symbol targets', async () => {
+        const index = idx(dir);
+        for (const [target, expected] of [
+            ['src/my module.js:1', 'export function task() {'],
+            ['src/my module.js:2-3', '  return 42;\n}'],
+            ['src/my module.js 2-3', '  return 42;\n}'],
+            ['src/my module.js:1:task', 'export function task() {\n  return 42;\n}'],
+        ]) {
+            const cli = runCli(dir, 'source', [target, '--raw']);
+            assert.strictEqual(cli.trimEnd(), expected, target);
+            const repl = runInteractive(dir, [`source ${target} --raw`]);
+            assert.ok(repl.includes(`ucn> ${expected}\nucn>`), repl);
+            const result = await mcp.callTool({ command: 'source', project_dir: dir, name: target, raw: true });
+            assert.strictEqual(result.isError, false, result.text);
+            assert.strictEqual(result.text.trimEnd(), expected, target);
+            const params = { name: target, raw: true };
+            const direct = execute(index, 'source', params);
+            assert.ok(direct.ok, direct.error);
+            assert.strictEqual(formatPublicText('source', direct.result, params, direct), expected);
+        }
+    });
+
+    it('keeps the path boundary for shorthand and refuses two different range targets', async () => {
+        const outside = tmp({ 'other.js': 'const markerOutside = 1;' });
+        try {
+            const rejected = await mcp.callTool({ command: 'source', project_dir: dir,
+                name: path.join(outside, 'other.js') + ':1' });
+            assert.strictEqual(rejected.isError, true);
+            assert.doesNotMatch(rejected.text, /markerOutside/);
+            const name = 'src/my module.js:1';
+            const conflict = await mcp.callTool({ command: 'source', project_dir: dir, file: 'other.js', name });
+            assert.strictEqual(conflict.isError, true);
+            assert.match(runCli(dir, 'source', [name, '--file=other.js']), /either a symbol target or a file range/);
+        } finally { rm(outside); }
+    });
+});
+
 describe('single-router architecture', () => {
     const cliCode = fs.readFileSync(path.join(ROOT, 'cli', 'index.js'), 'utf8');
     const mcpCode = fs.readFileSync(path.join(ROOT, 'mcp', 'server.js'), 'utf8');

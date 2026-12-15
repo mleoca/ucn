@@ -382,10 +382,15 @@ server.registerTool(
             // Post-result checks are still retained below for symbol-derived
             // paths, but a range request may point at a real file outside the
             // project and must fail before any content leaves the process.
-            // `name` is the file of a range request (name=<file>, range="N-M").
+            // A range can be written as name=<file>, range="N-M" or
+            // name="<file>:N-M". Resolve both before checking the path.
             if (canonicalCommand === 'source') {
                 const target = sourceRangeTarget(ep);
-                if (target !== ep) { delete ep.name; ep.file = target.file; }
+                if (target !== ep) {
+                    if (!target.name) delete ep.name;
+                    ep.file = target.file;
+                    ep.range = target.range;
+                }
             }
             if (canonicalCommand === 'source' && ep.file) {
                 const sourcePath = resolveAndValidatePath(index, ep.file);
