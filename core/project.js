@@ -95,6 +95,39 @@ function enclosingCandidates(byLine, fileEntry, lineNum) {
     return state.lines.get(lineNum) || [];
 }
 
+const stringList = value => Array.isArray(value) && value.every(item => typeof item === 'string');
+const patterns = value => typeof value === 'string' || stringList(value);
+const nonnegativeLimit = value => Number.isSafeInteger(value) && value >= 0;
+const CONFIG_CHECKS = {
+    exclude: patterns,
+    outsideProject: patterns,
+    aliases: value => value && typeof value === 'object' && !Array.isArray(value) &&
+        Object.values(value).every(target => typeof target === 'string'),
+    includePaths: stringList,
+    maxFiles: value => nonnegativeLimit(value) && value > 0,
+    maxDepth: nonnegativeLimit,
+    maxFileSize: nonnegativeLimit,
+    textScanBudgetBytes: nonnegativeLimit,
+};
+
+function readProjectConfig(root) {
+    try {
+        const config = JSON.parse(fs.readFileSync(path.join(root, '.ucn.json'), 'utf8'));
+        if (!config || typeof config !== 'object' || Array.isArray(config)) {
+            return { config: {}, error: '.ucn.json must contain a JSON object.' };
+        }
+        // Keep valid settings (particularly outsideProject) if another key
+        // cannot be used. Do not feed malformed paths to the import graph.
+        const invalid = Object.keys(CONFIG_CHECKS).filter(key => Object.hasOwn(config, key) && !CONFIG_CHECKS[key](config[key]));
+        if (!invalid.length) return { config };
+        for (const key of invalid) delete config[key];
+        return { config, error: `.ucn.json has invalid settings: ${invalid.join(', ')}` };
+    } catch (e) {
+        if (e.code === 'ENOENT') return { config: {} };
+        return { config: {}, error: `.ucn.json could not be parsed: ${e.message}` };
+    }
+}
+
 class ProjectIndex {
     /**
      * Create a new ProjectIndex
@@ -579,16 +612,16 @@ class ProjectIndex {
     /**
      * Load .ucn.json config if present (data-only, no code execution)
      */
-    loadConfig() {
-        const jsonPath = path.join(this.root, '.ucn.json');
-        if (fs.existsSync(jsonPath)) {
-            try {
-                return JSON.parse(fs.readFileSync(jsonPath, 'utf-8'));
-            } catch (e) {
-                this.configError = `.ucn.json could not be parsed: ${e.message}`;
-            }
-        }
-        return {};
+    loadConfig(parsed = readProjectConfig(this.root)) {
+        // Keep the disk snapshot separate from the effective configuration:
+        // callers can add in-memory exclusions before building.
+        this._configSnapshot = JSON.stringify(parsed);
+        this.configError = parsed.error;
+        return parsed.config;
+    }
+
+    configChanged(parsed = readProjectConfig(this.root)) {
+        return this._configSnapshot !== JSON.stringify(parsed);
     }
 
     /**
@@ -600,6 +633,12 @@ class ProjectIndex {
     build(pattern = null, options = {}) {
         const startTime = Date.now();
         const quiet = options.quiet !== false;
+        const parsed = readProjectConfig(this.root);
+        if (this.configChanged(parsed)) this.config = this.loadConfig(parsed);
+        this._loadedConfigHash = null;
+        this._loadedDiscoveryHash = null;
+        this._lastFreshAt = null;
+        this._walkedDirectories = null;
 
         // Build/discovery can add, remove, or reclassify files. Do not retain
         // a text-universe answer across that boundary. Hash-keyed usage
@@ -667,13 +706,14 @@ class ProjectIndex {
 
             // Shared with the staleness walk (cache.js): both must read the
             // project's configuration the same way.
-            const globOpts = projectDiscoveryOptions(this.root, this.config, {
+            this._discoveryOverrides = {
                 maxFiles: options.maxFiles,
                 maxDepth: options.maxDepth,
                 maxFileSize: options.maxFileSize,
                 followSymlinks: options.followSymlinks,
                 includeBundled: this.includeBundled,
-            });
+            };
+            const globOpts = projectDiscoveryOptions(this.root, this.config, this._discoveryOverrides);
 
             // Merge .gitignore and .ucn.json exclude into file discovery
             // A snapshot exported from the git index is not a repository:
@@ -3159,7 +3199,7 @@ class ProjectIndex {
     loadCallsCache() { return indexCache.loadCallsCache(this); }
 
     /** Check for source changes using the discovery options of the active build. */
-    isCacheStale(options) { return indexCache.isCacheStale(this, options); }
+    isCacheStale() { return indexCache.isCacheStale(this); }
 
     /**
      * Find the best usage example of a function.

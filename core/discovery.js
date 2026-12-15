@@ -353,6 +353,7 @@ function expandGlob(pattern, options = {}) {
         // Anchored gitignore patterns ('/name') apply only to entries directly
         // under the project root — the .gitignore's own directory (fix #226).
         anchorRoot: root,
+        onDirectory: options.onDirectory,
         onSkippedFile: options.onSkippedFile,
         onDiscoveryIssue: options.onDiscoveryIssue,
         disclosureIgnores: options.disclosureIgnores,
@@ -576,6 +577,7 @@ function walkDir(dir, options, depth = 0, visited = new Set(), knownRealDir = nu
     if (visited.has(realDir)) return;
     visited.add(realDir);
 
+    options.onDirectory?.(dir);
     let entries;
     try {
         entries = fs.readdirSync(dir, { withFileTypes: true });

@@ -1644,6 +1644,9 @@ function loadCache(index, cachePath) {
         index._loadedConfigHash = cacheData.configHash || null;
         index._loadedDiscoveryHash = cacheData.discoveryHash || null;
         index._discoveryHash = null;
+        index._discoveryOverrides = null;
+        index._lastFreshAt = null;
+        index._walkedDirectories = null;
         index._macroExpansionPersisted = cacheData.macroExpansion &&
             typeof cacheData.macroExpansion.signature === 'string'
             ? cacheData.macroExpansion : null;
@@ -1728,7 +1731,12 @@ function failedFileStats(index, root) {
     return stats;
 }
 
-function isCacheStale(index, options = {}) {
+function isCacheStale(index) {
+    // Both an absent config and a parse failure use {} as the effective
+    // config. Only the latter withdraws completeness, even on a warm cache.
+    if (index.configChanged()) return true;
+    const configError = index.discoveryIssues?.find(issue => issue.reason === 'invalid-config')?.detail;
+    if (configError !== index.configError) return true;
     const currentConfigHash = crypto.createHash('md5')
         .update(JSON.stringify(index.config || {})).digest('hex');
     if (index._loadedConfigHash && currentConfigHash !== index._loadedConfigHash) {
@@ -1742,19 +1750,17 @@ function isCacheStale(index, options = {}) {
     // One git subprocess answers both questions discovery asks (fix #375).
     let listing;
     const gitListingOnce = () => (listing === undefined ? (listing = gitListing(index.root)) : listing);
-    if (index._loadedDiscoveryHash) {
+    const discoveryHash = index._discoveryHash || index._loadedDiscoveryHash;
+    if (discoveryHash) {
         gitignoreRules = parseGitignore(index.root, gitListingOnce());
-        if (discoveryFingerprint(gitignoreRules, listing) !== index._loadedDiscoveryHash) {
+        if (discoveryFingerprint(gitignoreRules, listing) !== discoveryHash) {
             return true;
         }
     }
     // Modified/deleted detection (stat sweep) runs UNCONDITIONALLY — agents
     // edit a file and re-query through MCP within seconds, and a stale answer
     // presented as fresh is the worst trust failure the tool can produce.
-    // The 2s freshness window below shields only the expensive directory
-    // walk (new-file detection): a brand-new file queried within 2s of the
-    // last full check is a far rarer race than an edit, and the walk is the
-    // part that costs real time on large repos.
+    // The 2s freshness window below shields only the expensive directory walk.
 
     // Fast path: check cached files for modifications/deletions first (stat-only).
     // This returns early without the expensive directory walk when any file changed.
@@ -1806,7 +1812,7 @@ function isCacheStale(index, options = {}) {
     // rebuild. An edit that can change WHAT is indexed (a file gone, an
     // oversized file back under the limit) is a rebuild.
     const discovery = projectDiscoveryOptions(index.root, index.config || {},
-        { ...options, includeBundled: index.includeBundled === true });
+        { ...index._discoveryOverrides, includeBundled: index.includeBundled === true });
     const refreshed = require('./source-universe').refreshTextOnly(index,
         { maxFileSize: discovery.maxFileSize ?? (8 * 1024 * 1024) });
     if (refreshed === 'reindex') return true;
@@ -1824,7 +1830,8 @@ function isCacheStale(index, options = {}) {
     // Ultra-fast skip for the SLOW path only: last confirmed-fresh < 2s ago
     // (covers MCP burst calls). Uses _lastFreshAt (set at the end of a
     // successful full check), never the cache save timestamp.
-    if (index._lastFreshAt && Date.now() - index._lastFreshAt < 2000) {
+    if (index._lastFreshAt && Date.now() - index._lastFreshAt < 2000 &&
+        index._walkedDirectories?.every(([dir, time]) => time != null && directoryTime(dir) === time)) {
         return false;
     }
 
@@ -1834,10 +1841,14 @@ function isCacheStale(index, options = {}) {
     const currentUnsupported = [];
     const currentIssues = [];
     const currentManifests = [];
+    const walkedDirectories = [];
     // The same options the build used (shared with project.js): a walk that
     // reads the configuration differently sees a different file set.
     const globOpts = {
         ...discovery,
+        // Capture every visited directory before listing it, including
+        // empty ones. An addition invalidates the burst skip immediately.
+        onDirectory: dir => walkedDirectories.push([dir, directoryTime(dir)]),
         onDiscoveryIssue: issue => {
             currentIssues.push(`${issue.reason}\0${path.relative(index.root, issue.path || index.root) || '.'}`);
         },
@@ -1903,8 +1914,13 @@ function isCacheStale(index, options = {}) {
     }
 
     // Record when we last confirmed the cache is fresh (enables 2s skip on burst calls)
+    index._walkedDirectories = walkedDirectories;
     index._lastFreshAt = Date.now();
     return false;
+}
+
+function directoryTime(dir) {
+    try { return fs.statSync(dir).mtimeMs; } catch (_) { return null; }
 }
 
 /**

@@ -23,7 +23,85 @@ const {
     getLegacyProjectCacheDir,
     clearProjectCache,
 } = require('../core/cache');
-const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
+const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
+
+describe('fix #529: discovery changes between cached requests', () => {
+    it('does not reuse a complete account for broken config or a degraded account after repair', () => {
+        const dir = tmp({ 'package.json': '{}', 'app.js': 'export function local() {}' });
+        const config = path.join(dir, '.ucn.json');
+        const show = () => runCli(dir, 'show', ['local']);
+        try {
+            assert.match(show(), /CONTRACT: text-complete/);
+            for (const invalid of ['{broken', 'null', '[]']) {
+                fs.writeFileSync(config, invalid);
+                const out = show();
+                assert.match(out, /CONTRACT: degraded/);
+                assert.match(out, /invalid-config/);
+                fs.writeFileSync(config, '{}');
+                assert.match(show(), /CONTRACT: text-complete/);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('refreshes project config in a live MCP session', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'app.js': 'export function local() {}',
+            'lib/lib.js': 'export function local() {}',
+        });
+        const config = path.join(dir, '.ucn.json');
+        const mcp = new McpClient();
+        const ask = async command => (await mcp.callTool({ command, project_dir: dir, name: 'local' })).text;
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            assert.match(await ask('find'), /Found 2 match/);
+            fs.writeFileSync(config, '{"exclude":["lib"]}');
+            assert.match(await ask('find'), /Found 1 match/);
+            assert.match(await ask('show'), /unanalyzed source/);
+            fs.writeFileSync(config, '{');
+            assert.match(await ask('show'), /CONTRACT: degraded/);
+            fs.unlinkSync(config);
+            assert.match(await ask('show'), /CONTRACT: text-complete/);
+            assert.match(await ask('find'), /Found 2 match/);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+
+    it('discloses unusable settings without crashing or losing a valid project boundary', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            '.ucn.json': JSON.stringify({
+                aliases: { '@': 123 }, includePaths: {}, exclude: [false], maxFiles: 'many',
+                outsideProject: ['vendor'],
+            }),
+            'app.js': 'import { run } from "@/lib";\nexport function local() { run(); }',
+            'main.c': '#include <sys.h>\nvoid f() {}',
+            'vendor/lib.js': 'export function local() {}',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.config, { outsideProject: ['vendor'] });
+            assert.strictEqual(index.symbols.get('local').length, 1);
+            assert.match(index.configError, /aliases, includePaths, maxFiles/);
+            assert.match(runCli(dir, 'show', ['local']), /CONTRACT: degraded/);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('detects an added file during the burst window, even in a directory with no indexed files', () => {
+        const dir = tmp({ 'package.json': '{}', 'src/service.js': 'function work() {}', 'src/empty/.keep': '' });
+        try {
+            // Make the next write observable even on coarse timestamp filesystems.
+            fs.utimesSync(path.join(dir, 'src/empty'), 1, 1);
+            const index = idx(dir);
+            assert.strictEqual(index.isCacheStale(), false);
+            fs.writeFileSync(path.join(dir, 'src/empty/new.js'), 'function fresh() {}');
+            assert.strictEqual(index.isCacheStale(), true);
+            index.build(null, { quiet: true, forceRebuild: true });
+            assert.strictEqual(index.isCacheStale(), false);
+            assert.ok(index.symbols.has('fresh'));
+        } finally { rm(dir); }
+    });
+});
 
 describe('fix #415: persisted call-record names', () => {
     const plain = value => JSON.parse(JSON.stringify(value));

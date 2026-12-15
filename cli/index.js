@@ -941,7 +941,7 @@ Flags can be added per-command: show myFunc --sections=source,callers
             // appeared in neighbouring answers (UCN5-044).
             const requested = discoveryFlags(iflags);
             const changed = Object.keys(requested).some(key => requested[key] !== discovery[key]);
-            if (changed || index.isCacheStale(requested)) {
+            if (changed || index.isCacheStale()) {
                 console.log(changed ? 'Updating index for new discovery options...' : 'Source changed; rebuilding index...');
                 index = openProjectIndex(rootDir, requested);
                 discovery = requested;
