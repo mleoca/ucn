@@ -26,6 +26,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { setImmediate } = require('node:timers/promises');
 const { performance } = require('perf_hooks');
 
 const { ProjectIndex } = require('../core/project');
@@ -51,31 +52,9 @@ const {
     measureAnswerTax,
 } = require('./consistency-gate-policy');
 
-const argv = process.argv.slice(2);
 const REPORTS_DIR = path.resolve(
     process.env.UCN_EVAL_REPORTS_DIR || path.join(__dirname, 'reports'));
 const WITNESS_LIMIT = 100;
-
-function readArg(flag) {
-    const exact = argv.indexOf(flag);
-    if (exact !== -1) return argv[exact + 1] ?? null;
-    const prefix = `${flag}=`;
-    const matched = argv.find(arg => arg.startsWith(prefix));
-    return matched ? matched.slice(prefix.length) : null;
-}
-
-function positiveInteger(flag, fallback) {
-    const raw = readArg(flag);
-    if (!argv.includes(flag) && !argv.some(arg => arg.startsWith(`${flag}=`))) {
-        return fallback;
-    }
-    if (raw == null) throw new Error(`${flag} requires a value`);
-    const value = Number(raw);
-    if (!Number.isInteger(value) || value < 1) {
-        throw new Error(`${flag} must be a positive integer (got ${raw})`);
-    }
-    return value;
-}
 
 function normalizeRelativePath(index, file) {
     if (!file) return '';
@@ -230,7 +209,7 @@ function consistencyBoard(index, limit) {
     return { candidates: candidates.length, strata: groups.size, board };
 }
 
-function runCommands(index, handle) {
+async function runCommands(index, handle) {
     const specs = {
         find: { name: handle, exact: true },
         show: { name: handle, sections: 'summary,callers,source,tests', all: true },
@@ -244,6 +223,9 @@ function runCommands(index, handle) {
     const notes = {};
     const errors = [];
     for (const [command, params] of Object.entries(specs)) {
+        // Tree-sitter releases discarded native trees on the event loop.
+        // A synchronous board can hold every command's parses until exit.
+        await setImmediate();
         const response = execute(index, command, params);
         if (!response.ok) {
             errors.push({ command, error: response.error || 'unknown error' });
@@ -281,9 +263,9 @@ function auditedDead(index) {
     return index._consistencyDead;
 }
 
-function evaluateDefinition(index, row) {
+async function evaluateDefinition(index, row) {
     const { def, handle, stratum } = row;
-    const { results, errors, specs, notes } = runCommands(index, handle);
+    const { results, errors, specs, notes } = await runCommands(index, handle);
     // One deletion rule on two surfaces.
     const assessment = execute(index, 'plan', { name: handle, delete: true });
     if (!assessment.ok) errors.push({ command: 'plan --delete', error: assessment.error || 'unknown error' });
@@ -382,12 +364,13 @@ function evaluateDefinition(index, row) {
     };
 }
 
-function evaluateProject(projectPath, metadata = {}, sample = 40) {
+async function evaluateProject(projectPath, metadata = {}, sample = 40) {
     const started = performance.now();
     const index = new ProjectIndex(projectPath);
     index.build(null, { quiet: true });
     const selection = consistencyBoard(index, sample);
-    const rows = selection.board.map(row => evaluateDefinition(index, row));
+    const rows = [];
+    for (const row of selection.board) rows.push(await evaluateDefinition(index, row));
     const witnesses = [];
     const byCheck = {};
     let disagreements = 0;
@@ -539,7 +522,11 @@ function aggregate(results) {
             'commandErrors', 'parseFailures',
         ]) summary[key] += result[key] || 0;
     }
-    const verdict = evaluateConsistencySummary(summary);
+    // A project with zero symbols contributes zero to every total. Preserve
+    // each project's verdict, including the worker's original diagnostic.
+    const failures = results.length
+        ? results.flatMap(result => result.failures.map(reason => `${result.project}: ${reason}`))
+        : evaluateConsistencySummary(summary).failures;
     // Board-level answer tax over the projects that measured one.
     const answerTax = { answers: 0, chars: 0, taxChars: 0, share: null };
     for (const result of results) {
@@ -552,24 +539,21 @@ function aggregate(results) {
     if (answerTax.chars > 0) {
         answerTax.share = Number((answerTax.taxChars / answerTax.chars).toFixed(4));
     }
-    return {
-        summary, answerTax,
-        failures: verdict.failures, passed: verdict.failures.length === 0,
-    };
+    return { summary, answerTax, failures, passed: failures.length === 0 };
 }
 
-function workerMain() {
-    const project = readArg('--worker-project');
-    const resultPath = readArg('--worker-result');
+async function workerMain(options, sample) {
+    const project = options['worker-project'];
+    const resultPath = options['worker-result'];
     if (!project || !resultPath) {
         throw new Error('--worker-project and --worker-result are required');
     }
     const metadata = {
-        name: readArg('--worker-name'),
-        language: readArg('--worker-language'),
-        commit: readArg('--worker-commit'),
+        name: options['worker-name'],
+        language: options['worker-language'],
+        commit: options['worker-commit'],
     };
-    const result = evaluateProject(project, metadata, positiveInteger('--sample', 40));
+    const result = await evaluateProject(project, metadata, sample);
     fs.writeFileSync(resultPath, JSON.stringify(result));
 }
 
@@ -626,11 +610,39 @@ function runPinnedRepos(repos, sample) {
     return results;
 }
 
-function main() {
-    const sample = positiveInteger('--sample', 40);
-    const projectArg = readArg('--project');
-    const repoArg = readArg('--repo');
-    const release = argv.includes('--release');
+async function main() {
+    const { values } = require('node:util').parseArgs({
+        options: {
+            help: { type: 'boolean', short: 'h' },
+            gate: { type: 'boolean' },
+            release: { type: 'boolean' },
+            ...Object.fromEntries(['project', 'repo', 'sample', 'json', 'md', 'worker-project',
+                'worker-result', 'worker-name', 'worker-language', 'worker-commit']
+                .map(key => [key, { type: 'string' }])),
+        },
+    });
+    if (values.help) {
+        process.stdout.write(`Usage: node eval/run-consistency-eval.js [options]
+
+  --project PATH     evaluate a local project (default current directory)
+  --repo NAME[,NAME] select pinned repositories
+  --release          use the release repositories and enforce the gate
+  --sample N         sample up to N symbols per project (default 40)
+  --gate             exit with failure if any project fails
+  --json PATH        write the JSON report here
+  --md PATH          write the Markdown report here
+`);
+        return;
+    }
+    for (const [key, value] of Object.entries(values)) {
+        if (typeof value === 'string' && !value.trim()) throw new Error(`--${key} requires a value`);
+    }
+    const sample = Number(values.sample ?? 40);
+    if (!Number.isSafeInteger(sample) || sample < 1) {
+        throw new Error(`--sample must be a positive integer (got ${values.sample})`);
+    }
+    if (Object.keys(values).some(key => key.startsWith('worker-'))) return workerMain(values, sample);
+    const { project: projectArg, repo: repoArg, release } = values;
     if (projectArg && (repoArg || release)) {
         throw new Error('--project cannot be combined with --repo or --release');
     }
@@ -639,7 +651,7 @@ function main() {
     let mode;
     if (projectArg || (!repoArg && !release)) {
         const project = path.resolve(projectArg || process.cwd());
-        results = [evaluateProject(project, { name: path.basename(project) }, sample)];
+        results = [await evaluateProject(project, { name: path.basename(project) }, sample)];
         mode = 'project';
     } else {
         const names = repoArg
@@ -694,9 +706,9 @@ function main() {
     };
 
     fs.mkdirSync(REPORTS_DIR, { recursive: true });
-    const jsonPath = path.resolve(readArg('--json') ||
+    const jsonPath = path.resolve(values.json ||
         path.join(REPORTS_DIR, `consistency-eval-${date}.json`));
-    const mdPath = path.resolve(readArg('--md') ||
+    const mdPath = path.resolve(values.md ||
         path.join(REPORTS_DIR, `consistency-eval-${date}.md`));
     fs.mkdirSync(path.dirname(jsonPath), { recursive: true });
     fs.mkdirSync(path.dirname(mdPath), { recursive: true });
@@ -711,19 +723,16 @@ function main() {
     if (!report.passed) {
         for (const failure of report.failures) process.stdout.write(`  - ${failure}\n`);
     }
-    if (argv.includes('--gate') || release) {
+    if (values.gate || release) {
         process.exitCode = report.passed ? 0 : 1;
     }
 }
 
 if (require.main === module) {
-    const entry = readArg('--worker-project') ? workerMain : main;
-    try {
-        entry();
-    } catch (error) {
+    main().catch(error => {
         process.stderr.write(`${error.stack || error.message}\n`);
         process.exitCode = 1;
-    }
+    });
 }
 
 module.exports = {

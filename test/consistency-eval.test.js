@@ -13,6 +13,7 @@ const {
     measureAnswerTax,
 } = require('../eval/consistency-gate-policy');
 const {
+    aggregate,
     consistencyBoard,
     evaluateProject,
 } = require('../eval/run-consistency-eval');
@@ -51,6 +52,47 @@ describe('cross-command consistency gate policy', () => {
         assert.match(verdict.failures.join('\n'), /parse failure/);
         assert.match(verdict.failures.join('\n'), /execution error/);
         assert.match(verdict.failures.join('\n'), /disagreement/);
+    });
+});
+
+describe('fix #531: consistency gate coverage', () => {
+    it('keeps an empty project visible even when its neighbor passes', async () => {
+        const empty = tmp({ 'package.json': '{}' });
+        const populated = tmp({ 'api.js': 'export function read() {}' });
+        try {
+            const missing = await evaluateProject(empty, { name: 'empty' });
+            const good = await evaluateProject(populated, { name: 'populated' });
+            assert.strictEqual(missing.passed, false);
+            assert.strictEqual(aggregate([good]).passed, true);
+            const total = aggregate([good, missing]);
+            assert.strictEqual(total.passed, false);
+            assert.match(total.failures.join('\n'), /empty.*no symbols/);
+            assert.strictEqual(aggregate([]).passed, false);
+        } finally { rm(empty); rm(populated); }
+    });
+
+    it('rejects typos and missing option values before writing reports', () => {
+        const dir = tmp({ 'package.json': '{}' });
+        const run = (...args) => spawnSync(process.execPath, [
+            require.resolve('../eval/run-consistency-eval'), ...args,
+        ], { cwd: dir, env: { ...process.env, UCN_EVAL_REPORTS_DIR: dir }, encoding: 'utf8' });
+        try {
+            for (const [args, message] of [
+                [['--gaet'], /Unknown option.*--gaet/],
+                [['--repo'], /--repo.*argument/],
+                [['--project='], /--project.*value/],
+            ]) {
+                const result = run(...args);
+                assert.strictEqual(result.status, 1);
+                assert.match(result.stderr, message);
+            }
+            const help = run('--help');
+            assert.strictEqual(help.status, 0);
+            assert.match(help.stdout, /Usage: .*run-consistency-eval/);
+            assert.deepStrictEqual(require('fs').readdirSync(dir).filter(f => f.startsWith('consistency-eval-')), []);
+            assert.strictEqual(run('--gate').status, 1);
+            assert.strictEqual(run().status, 0);
+        } finally { rm(dir); }
     });
 });
 
@@ -105,7 +147,7 @@ describe('deterministic disagreement evaluation', () => {
         } finally { rm(dir); }
     });
 
-    it('pins same-name wrapper/module and same-file definitions', () => {
+    it('pins same-name wrapper/module and same-file definitions', async () => {
         const dir = tmp({
             'package.json': '{"name":"consistency-wrapper"}',
             'search.js': [
@@ -122,7 +164,7 @@ describe('deterministic disagreement evaluation', () => {
             ].join('\n'),
         });
         try {
-            const result = evaluateProject(dir, { name: 'wrapper-fixture' }, 20);
+            const result = await evaluateProject(dir, { name: 'wrapper-fixture' }, 20);
             assert.ok(result.sampledSymbols >= 2);
             assert.strictEqual(result.comparisons, result.sampledSymbols * 21);
             assert.deepStrictEqual(result.failures, [],
@@ -132,7 +174,7 @@ describe('deterministic disagreement evaluation', () => {
         } finally { rm(dir); }
     });
 
-    it('cross-checks every supported source family', () => {
+    it('cross-checks every supported source family', async () => {
         const dir = tmp({
             'package.json': '{"name":"consistency-languages"}',
             'javascript.js': [
@@ -198,7 +240,7 @@ describe('deterministic disagreement evaluation', () => {
                 'c', 'cpp', 'csharp', 'go', 'html', 'java', 'javascript',
                 'python', 'rust', 'tsx', 'typescript',
             ]);
-            const result = evaluateProject(dir, { name: 'language-fixture' }, 200);
+            const result = await evaluateProject(dir, { name: 'language-fixture' }, 200);
             assert.strictEqual(result.parseFailures, 0);
             assert.strictEqual(result.disagreements, 0,
                 JSON.stringify(result.witnesses, null, 2));
@@ -255,7 +297,7 @@ describe('answer tax (report only)', () => {
         assert.strictEqual(tax.answers, 2);
     });
 
-    it('evaluateProject reports the tax per command without touching the verdict', () => {
+    it('evaluateProject reports the tax per command without touching the verdict', async () => {
         const files = { 'package.json': '{"name":"tax-fixture"}' };
         const calls = [];
         for (let i = 0; i < 8; i++) {
@@ -266,7 +308,7 @@ describe('answer tax (report only)', () => {
         files['main.js'] = `${calls.join('\n')}\n`;
         const dir = tmp(files);
         try {
-            const result = evaluateProject(dir, { name: 'tax-fixture' }, 20);
+            const result = await evaluateProject(dir, { name: 'tax-fixture' }, 20);
             assert.deepStrictEqual(result.failures, [], JSON.stringify(result.witnesses, null, 2));
             const tax = result.answerTax;
             assert.ok(tax.byCommand.show.answers >= 5);

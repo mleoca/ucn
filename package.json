@@ -19,7 +19,7 @@
     "eval:deadcode": "node eval/run-deadcode-eval.js",
     "eval:performance": "node --expose-gc eval/run-performance-gate.js",
     "eval:host-calibration": "node eval/lib/host-calibration.js --pin",
-    "eval:consistency": "node eval/run-consistency-eval.js --project .",
+    "eval:consistency": "node eval/run-consistency-eval.js",
     "profile:callers": "node eval/profile-callers.js",
     "profile:check": "node eval/profile-check.js",
     "lint": "eslint core/ cli/ mcp/ languages/ eval/run-*.js eval/*-gate-policy.js eval/outcome-policy.js eval/outcome-mutations.js eval/check-replay-policy.js eval/check-replay-commits.js eval/deletion-matrix-cases.js eval/check-matrix-cases.js eval/check-outgoing-cases.js eval/check-call-settlement-cases.js eval/check-path-end-cases.js eval/check-call-shape-cases.js eval/check-binding-return-cases.js eval/check-receiver-parameter-cases.js eval/check-written-line-cases.js eval/check-scoring.js eval/test-unit-matrix-cases.js eval/profile-callers.js eval/profile-check.js eval/oracles/*.js",
