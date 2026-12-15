@@ -121,6 +121,7 @@ function formatDoctor(result, options = {}) {
                     lines.push(`    ${unsearchable} could not be searched: no caller account is complete until ` +
                         'they can be read (fix the path, raise the limit, or declare it in .ucn.json outsideProject).');
                 }
+                if (info.configError) lines.push(`    ${info.configError}`);
                 if (fileCount > unsearchable) {
                     lines.push(`    ${unsearchable > 0 ? 'The rest is searched' : 'Searched'} as text for each name: ` +
                         'an occurrence there is listed, not analyzed.');

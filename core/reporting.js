@@ -859,7 +859,12 @@ function doctor(index, options = {}) {
         noteSkipped(entry.relativePath, entry.reason);
     }
     for (const entry of sourceUniverse.opaque) {
-        if (noteSkipped(entry.relativePath, entry.reason || 'unknown')) unsearchablePaths++;
+        if (!noteSkipped(entry.relativePath, entry.reason || 'unknown')) continue;
+        unsearchablePaths++;
+        // The path alone does not say which setting could not be used.
+        if (entry.reason === 'invalid-config' && entry.detail) {
+            blindSpots.skippedSources.configError = entry.detail;
+        }
     }
     blindSpots.skippedSources.unsearchable = unsearchablePaths;
     fileCounts.skipped = blindSpots.skippedSources.fileCount;

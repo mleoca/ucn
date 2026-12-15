@@ -84,6 +84,26 @@ describe('fix #529: discovery changes between cached requests', () => {
             assert.strictEqual(index.symbols.get('local').length, 1);
             assert.match(index.configError, /aliases, includePaths, maxFiles/);
             assert.match(runCli(dir, 'show', ['local']), /CONTRACT: degraded/);
+            assert.match(runCli(dir, 'repo', ['--sections=health']),
+                /\.ucn\.json has invalid settings: exclude, aliases, includePaths, maxFiles/);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('reads a null setting as unset', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            '.ucn.json': JSON.stringify({
+                exclude: null, aliases: null, includePaths: null, maxFiles: null, outsideProject: ['vendor'],
+            }),
+            'app.js': 'export function local() {}',
+            'vendor/lib.js': 'export function local() {}',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.config, { outsideProject: ['vendor'] });
+            assert.strictEqual(index.configError, undefined);
+            assert.match(runCli(dir, 'show', ['local']), /CONTRACT: text-complete/);
+            assert.doesNotMatch(runCli(dir, 'repo', ['--sections=health']), /invalid/);
         } finally { clearProjectCache(dir); rm(dir); }
     });
 

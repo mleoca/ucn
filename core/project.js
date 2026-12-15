@@ -116,6 +116,10 @@ function readProjectConfig(root) {
         if (!config || typeof config !== 'object' || Array.isArray(config)) {
             return { config: {}, error: '.ucn.json must contain a JSON object.' };
         }
+        // A null setting is an unset one.
+        for (const key of Object.keys(CONFIG_CHECKS)) {
+            if (config[key] === null) delete config[key];
+        }
         // Keep valid settings (particularly outsideProject) if another key
         // cannot be used. Do not feed malformed paths to the import graph.
         const invalid = Object.keys(CONFIG_CHECKS).filter(key => Object.hasOwn(config, key) && !CONFIG_CHECKS[key](config[key]));
