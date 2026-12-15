@@ -2,6 +2,27 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.7.2 - 2026-12-15
+
+### Fixes
+
+- a null project setting is unset, and the health report names the settings it could not use (214f2ac)
+- fail consistency checks for empty projects and invalid options (8f964b9)
+- resolve source ranges consistently before MCP path validation (5c51126)
+- refresh discovery after configuration and directory changes (1622adf)
+- reject partial runs of the pinned outcome gate (77c6a4e)
+- honor project discovery options and targets across CLI, MCP and interactive mode (772b081)
+- recover incomplete Java oracle imports and validate outcome evaluation arguments (5031779)
+- a Rust method call reaches the impl of its receiver's type in any module of the crate, and a path that starts with a bracketed type inside a macro (an array or type head, a nested turbofish) is read as a path instead of a call of a bare name; smallvec joins the pinned board (3d49009)
+
+### Performance
+
+- reuse subprocess launch sites across test queries (36f1e82)
+
+### Tests
+
+- two CLI routing tests run on projects of their own, so no child process outlives a timeout (6f1e0ff)
+
 ## 5.7.1 - 2026-12-09
 
 ### Fixes
