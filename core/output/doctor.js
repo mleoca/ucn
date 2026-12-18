@@ -117,11 +117,13 @@ function formatDoctor(result, options = {}) {
                     .map(([reason, count]) => `${reason} ${count}`).join(', ');
                 lines.push(`  ${label}: ${fileCount} path${fileCount === 1 ? '' : 's'} not indexed${reasons ? ` (${reasons})` : ''}`);
                 const unsearchable = info.unsearchable || 0;
-                if (unsearchable > 0) {
-                    lines.push(`    ${unsearchable} could not be searched: no caller account is complete until ` +
-                        'they can be read (fix the path, raise the limit, or declare it in .ucn.json outsideProject).');
+                if (info.configError) {
+                    lines.push(`    ${info.configError}`);
+                    lines.push('    Fix .ucn.json inside the project root and rerun the query.');
                 }
-                if (info.configError) lines.push(`    ${info.configError}`);
+                if (unsearchable > (info.configError ? 1 : 0)) {
+                    lines.push('    For unreadable source, fix the path, raise the limit or declare it in .ucn.json outsideProject.');
+                }
                 if (fileCount > unsearchable) {
                     lines.push(`    ${unsearchable > 0 ? 'The rest is searched' : 'Searched'} as text for each name: ` +
                         'an occurrence there is listed, not analyzed.');
@@ -150,7 +152,8 @@ function formatDoctor(result, options = {}) {
             `searched as text for each name${scope.textOnly.count > 0 ? ` (${list(scope.textOnly.reasons)})` : ''}.`);
         if (scope.opaque.count > 0) {
             lines.push(`  Not searchable: ${scope.opaque.count} path${scope.opaque.count === 1 ? '' : 's'} ` +
-                `(${list(scope.opaque.reasons)}); every caller account is degraded until they are.`);
+                `(${list(scope.opaque.reasons)}).`);
+            lines.push('  CONTRACT: degraded for every name until all paths can be searched.');
         }
         if (scope.outside.count > 0) {
             const sample = scope.outside.sample.slice(0, 3).map(entry => entry.path).join(', ');
@@ -159,9 +162,11 @@ function formatDoctor(result, options = {}) {
                 `${scope.outside.count > 3 ? ', ...' : ''}`);
         }
     }
-    lines.push('  CONTRACT text-complete: every literal-name line in that scope was classified.');
-    lines.push('  It is never semantic completeness (aliases, indirect calls, generated code and');
-    lines.push('  runtime dispatch may exist), and a zero is never deletion proof.');
+    if (!scope?.opaque.count) {
+        lines.push('  For a given name, "text-complete" means UCN classified every line in scope containing that name.');
+    }
+    lines.push('  The contract covers text only. Aliases, indirect calls, generated code and');
+    lines.push('  runtime dispatch may hide uses. A zero is never deletion proof.');
 
     // Task-specific readiness. One scalar cannot honestly describe navigation,
     // refactoring, and deletion risk.

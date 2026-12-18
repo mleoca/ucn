@@ -894,10 +894,14 @@ function jsWrittenNames(tree) {
 }
 
 /**
- * Members of the name written in the scope (`m.main = ..`, `m[k] = ..`,
- * `delete m.main`, `Object.assign(m, ..)`, `Object.defineProperty(m, ..)`)?
+ * Collect member writes once per scope on this tree. A file with dynamic
+ * imports can ask about thousands of receiver sites during one repo query.
+ * The scan includes nested functions, just as the individual checks do.
  */
-function jsMembersWritten(scope, name) {
+function jsMembersWritten(scope, name, ctx) {
+    const key = `member-writes:${scope.type}:${scope.startIndex}:${scope.endIndex}`;
+    if (ctx.sites.has(key)) return ctx.sites.get(key).has(name);
+    const writes = new Set();
     const rootOf = node => {
         let current = jsUnwrap(node);
         while (current && (current.type === 'member_expression' || current.type === 'subscript_expression')) {
@@ -905,36 +909,37 @@ function jsMembersWritten(scope, name) {
         }
         return current;
     };
-    const isName = node => node?.type === 'identifier' && node.text === name;
+    const record = node => {
+        if (node?.type === 'identifier') writes.add(node.text);
+    };
     for (const node of scope.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
         'update_expression', 'unary_expression', 'call_expression'])) {
         if (node.type === 'call_expression') {
             const callee = jsUnwrap(node.childForFieldName('function'));
-            const first = node.childForFieldName('arguments')?.namedChildren?.[0];
             if (callee?.type === 'member_expression' && callee.childForFieldName('object')?.text === 'Object' &&
-                ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'].includes(callee.childForFieldName('property')?.text) &&
-                isName(jsUnwrap(first))) return true;
+                ['assign', 'defineProperty', 'defineProperties', 'setPrototypeOf'].includes(callee.childForFieldName('property')?.text)) {
+                record(jsUnwrap(node.childForFieldName('arguments')?.namedChild(0)));
+            }
             continue;
         }
         if (node.type === 'unary_expression') {
             if (node.child(0)?.type === 'delete') {
                 const target = jsUnwrap(node.childForFieldName('argument'));
-                if (target && target.type !== 'identifier' && isName(rootOf(target))) return true;
+                if (target && target.type !== 'identifier') record(rootOf(target));
             }
             continue;
         }
         const target = jsUnwrap(node.childForFieldName(node.type === 'update_expression' ? 'argument' : 'left'));
-        if (target && (target.type === 'member_expression' || target.type === 'subscript_expression') && isName(rootOf(target))) return true;
+        if (target?.type === 'member_expression' || target?.type === 'subscript_expression') record(rootOf(target));
     }
-    return false;
+    ctx.sites.set(key, writes);
+    return writes.has(name);
 }
 
 // A default import or a global may hold a mutable Node module object.
 // Share the file-wide member-write scan across builtin calls in this read.
 function jsObjectMembersWritten(identifier, ctx) {
-    const key = 'node-member-writes\0' + identifier.text;
-    if (!ctx.sites.has(key)) ctx.sites.set(key, jsMembersWritten(ctx.tree.rootNode, identifier.text));
-    return ctx.sites.get(key);
+    return jsMembersWritten(ctx.tree.rootNode, identifier.text, ctx);
 }
 
 /** Does a function stand between the node and the scope? */
@@ -991,7 +996,7 @@ function jsBoundDeclarator(identifier, ctx, destructured) {
         const body = scope.type === 'program' ? scope : scope.childForFieldName('body');
         if (!sameNode(statement.parent, body)) return null;
         if (!jsCrossesFunction(identifier, scope) && declarator.endIndex > identifier.startIndex) return null;
-        if (jsMembersWritten(scope, name)) return null;
+        if (jsMembersWritten(scope, name, ctx)) return null;
         return { value, member };
     }
     return null;

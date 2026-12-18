@@ -8,7 +8,7 @@
 'use strict';
 
 const fs = require('fs');
-const { codeUnitCompare, CALLABLE_SYMBOL_KINDS } = require('./shared');
+const { codeUnitCompare, CALLABLE_SYMBOL_KINDS, formatSymbolHandle } = require('./shared');
 const path = require('path');
 const { isTestFile } = require('./discovery');
 const { paramFact } = require('./registry');
@@ -33,6 +33,39 @@ function matchesReportingScope(index, relativePath, options = {}) {
         ...(exclude.length > 0 && { exclude }),
         ...(options.in && { in: options.in }),
     });
+}
+
+// Fix #539: HOT prunes candidates before it runs a pinned caller query.
+// An import rename is local, an export rename may reach other files. Only
+// widen the bound here. The exact pass still decides ownership and counts.
+function hotAliases(index) {
+    const locals = new Map();
+    const exported = new Map();
+    function add(map, alias, original) {
+        if (!alias || !original || alias === original) return;
+        if (!map.has(alias)) map.set(alias, new Set());
+        map.get(alias).add(original);
+    }
+    for (const [file, entry] of index.files) {
+        const local = new Map();
+        for (const a of entry.importAliases || []) add(local, a.local, a.original);
+        for (const binding of entry.importBindings || []) {
+            if (!binding.defaultLike) continue;
+            const rel = entry.moduleResolved?.[binding.module];
+            if (!rel) continue;
+            for (const e of index.files.get(path.join(index.root, rel))?.exportDetails || []) {
+                if (e.type === 'module.exports' && e.defaultLike) add(local, binding.alias || binding.name, e.localName || e.name);
+            }
+        }
+        if (local.size) locals.set(file, local);
+        for (const e of entry.exportDetails || []) {
+            add(exported, e.alias, e.name);
+            if (!e.source) {
+                for (const original of local.get(e.name) || []) add(exported, e.alias || e.name, original);
+            }
+        }
+    }
+    return { locals, exported };
 }
 
 /**
@@ -274,6 +307,7 @@ function getStats(index, options = {}) {
         // Call records per name in the countable files: what one exact
         // refinement of that name scans (the HOT work unit, fix #382).
         const recordsByName = new Map();
+        const { locals, exported } = hotAliases(index);
         // The bound must count calls macro expansions generate (fix #374).
         require('./rust-macro-expansion').materializeRustMacroCalls(index);
         for (const [filePath, entry] of index.callsCache) {
@@ -281,11 +315,20 @@ function getStats(index, options = {}) {
             const fileEntry = index.files.get(filePath);
             if (!entry || !Array.isArray(entry.calls)) continue;
             const seenInFile = new Set();
+            const local = locals.get(filePath);
+            const names = new Set();
             for (const c of entry.calls) {
                 if (!c || !c.name) continue;
-                recordsByName.set(c.name, (recordsByName.get(c.name) || 0) + 1);
-                if (c.resolvedName && c.resolvedName !== c.name) {
-                    recordsByName.set(c.resolvedName, (recordsByName.get(c.resolvedName) || 0) + 1);
+                names.clear();
+                names.add(c.name);
+                if (c.resolvedName) names.add(c.resolvedName);
+                for (const name of c.resolvedNames || []) if (name) names.add(name);
+                for (const original of local?.get(c.name) || []) names.add(original);
+                // Set iteration visits new entries once, including chained
+                // re-exports, and terminates on rename cycles.
+                for (const name of names) {
+                    for (const original of exported.get(name) || []) names.add(original);
+                    recordsByName.set(name, (recordsByName.get(name) || 0) + 1);
                 }
                 if (receiverProvablyExternal(filePath, fileEntry, c)) continue;
                 if (options.productionCallsOnly && inInlineTest(filePath, c.line)) continue;
@@ -295,17 +338,11 @@ function getStats(index, options = {}) {
                 // an upper bound; dropping a bucket can erase a true HOT item.
                 const bucket = c.isMethod && c.receiverType && !c.receiverTypeGuessed
                     ? normalizeTypeName(c.receiverType) : '';
-                const key = `${c.name}::${c.line || 0}::${bucket}`;
-                if (!seenInFile.has(key)) {
+                for (const name of names) {
+                    const key = `${name}::${c.line || 0}::${bucket}`;
+                    if (seenInFile.has(key)) continue;
                     seenInFile.add(key);
-                    chargeRecord(c.name, c);
-                }
-                if (c.resolvedName && c.resolvedName !== c.name) {
-                    const rkey = `${c.resolvedName}::${c.line || 0}::${bucket}`;
-                    if (!seenInFile.has(rkey)) {
-                        seenInFile.add(rkey);
-                        chargeRecord(c.resolvedName, c);
-                    }
+                    chargeRecord(name, c);
                 }
             }
         }
@@ -846,7 +883,8 @@ function doctor(index, options = {}) {
     const sourceUniverse = require('./source-universe').universe(index);
     let unsearchablePaths = 0;
     const noteSkipped = (rel, reason) => {
-        if (!matchInFilter(rel)) return false;
+        // The root configuration governs discovery even in a subdirectory.
+        if (reason !== 'invalid-config' && !matchInFilter(rel)) return false;
         const skipped = blindSpots.skippedSources;
         skipped.count++;
         skipped.fileCount++;
@@ -1262,6 +1300,12 @@ function orient(index, options = {}) {
     const production = prodHot.length > 0;
     const hotItems = (production ? prodHot : allHot).slice(0, top);
     const hottestProd = hotItems[0] || null;
+    let suggest = hottestProd?.name || null;
+    if (suggest && index.symbols.get(suggest)?.length > 1) {
+        const handle = formatSymbolHandle({ ...hottestProd, startLine: hottestProd.line });
+        // The recommendation is also pasted into a shell command.
+        if (handle && /^[a-zA-Z0-9_./:-]+$/.test(handle) && !handle.startsWith('-')) suggest = handle;
+    }
 
     return {
         root: stats.root,
@@ -1305,7 +1349,7 @@ function orient(index, options = {}) {
         unsupportedSources: health.blindSpots?.unsupportedSources ?? null,
         skippedSources: health.blindSpots?.skippedSources ?? null,
         projectLanguage: health.projectLanguage,
-        suggest: hottestProd ? hottestProd.name : null,
+        suggest,
     };
 }
 

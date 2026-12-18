@@ -787,8 +787,8 @@ describe('affected-tests: transitive test detection', () => {
         assert.ok(text.includes('affected-tests: fn'));
         assert.ok(text.includes('2 functions affected'));
         assert.ok(text.includes('Test files to run (1)'));
-        assert.ok(text.includes('Not statically linked (1): caller'));
-        assert.ok(text.includes('1/2 functions linked (50%)'));
+        assert.ok(text.includes('No confirmed direct test link (1): caller'));
+        assert.ok(text.includes('1/2 functions with direct test links (50%)'));
     });
 
     it('formatAffectedTestsJson returns valid JSON', () => {
@@ -5828,21 +5828,24 @@ describe('fix #251: G8 command surface', () => {
         fs.writeFileSync(secret, 'SECRET_TOKEN=must-not-leak\n');
         const absSecret = fs.realpathSync(secret);
         // A SUPPORTED-extension secret out of root, symlinked in as `leak.js`.
-        // Discovery follows the link and stores the in-root lexical path, so
-        // `leak.js` becomes an INDEXED candidate — the frame resolves through
-        // the candidate loop, not the unindexed fallback, exercising the
-        // defense-in-depth guard in createStackFrame (realpath escapes root).
+        // Start with an indexed file and replace it after discovery so the
+        // frame still exercises createStackFrame's realpath check (#533).
         const secretJs = path.join(dir, '..', `sec-secret-${process.pid}.js`);
         fs.writeFileSync(secretJs, 'const SECRET_TOKEN = "must-not-leak";\n');
         const absSecretJs = fs.realpathSync(secretJs);
         let indexedSymlink = false;
         try {
             fs.symlinkSync(absSecret, path.join(dir, 'link.txt'));
-            fs.symlinkSync(absSecretJs, path.join(dir, 'leak.js'));
+            fs.writeFileSync(path.join(dir, 'leak.js'), 'function placeholder() {}');
             indexedSymlink = true;
         } catch { /* symlink may be unavailable; the other vectors still run */ }
         try {
             const index = idx(dir);
+            if (indexedSymlink) {
+                assert.ok(index.files.has(path.join(dir, 'leak.js')));
+                fs.unlinkSync(path.join(dir, 'leak.js'));
+                fs.symlinkSync(absSecretJs, path.join(dir, 'leak.js'));
+            }
             const leaks = (r) => JSON.stringify(r).includes('SECRET_TOKEN');
 
             const vectors = ['/etc/passwd', absSecret, '../' + path.basename(secret), 'link.txt'];

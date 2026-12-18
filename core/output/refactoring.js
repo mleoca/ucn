@@ -359,12 +359,13 @@ function formatVerify(result, options = {}) {
     // Summary
     // A partial check is never a clean pass. Agents often consume the headline
     // and omit the counters, so any uncertain site must remain visible there.
+    const incomplete = result.account?.contract?.textComplete === false;
     let status;
     if (result.mismatches > 0) {
         status = `✗ ${result.mismatches} mismatch${result.mismatches === 1 ? '' : 'es'}` +
             (result.uncertain > 0 ? `; ${result.uncertain} uncertain` : '');
     } else if (result.totalCalls === 0) {
-        status = 'ℹ No calls found';
+        status = incomplete ? '⚠ No calls found in analyzed source (incomplete coverage)' : 'ℹ No calls found';
     } else if (result.valid === 0 && result.uncertain > 0) {
         status = '⚠ All calls uncertain (no resolved sites)';
     } else if (result.uncertain > 0) {
@@ -372,6 +373,8 @@ function formatVerify(result, options = {}) {
     } else if (result.unverifiedCount > 0) {
         status = `⚠ ${result.valid} confirmed call${result.valid === 1 ? '' : 's'} valid; ` +
             `${result.unverifiedCount} unverified site${result.unverifiedCount === 1 ? '' : 's'} not arg-checked`;
+    } else if (incomplete) {
+        status = '⚠ All observed calls valid (incomplete coverage)';
     } else {
         status = '✓ All calls valid';
     }

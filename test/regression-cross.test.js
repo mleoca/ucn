@@ -19905,11 +19905,11 @@ describe('fix #524: a function handed over as a value stays an edge of the trees
                 [['onTick', 1, 1], ['wire', 1, 0]]);
             assert.strictEqual(callee.meta.calleeAccount.referenceSites, 1);
             const calleeText = output.formatContext(callee).text;
-            assert.match(calleeText, /onTick \[utility\] - work\.mjs:1 \[callable reference: callback position to map\]/);
+            assert.match(calleeText, /onTick \[utility\] - work\.mjs:1:onTick \[callable reference: callback position to map\]/);
             assert.match(calleeText, /CALLEE ACCOUNT: 4 call sites = 2 confirmed \(1 callable reference\)/);
             const mixed = run(index, 'show', { name: 'both', sections: ['callees'] }).context;
             assert.deepStrictEqual(mixed.callees.map(c => [c.name, c.callCount, c.referenceSites]), [['onTick', 2, 1]]);
-            assert.match(output.formatContext(mixed).text, /onTick.* - work\.mjs:1 \(1 of 2 as a callable reference\)/);
+            assert.match(output.formatContext(mixed).text, /onTick.* - work\.mjs:1:onTick \(1 of 2 as a callable reference\)/);
             const callers = run(index, 'show', { name: 'onTick', sections: ['callers'] }).context;
             assert.deepStrictEqual(callers.callers.map(c => c.line), [11]);
             assert.deepStrictEqual(callers.callableReferences.map(site => site.line), [2, 4, 9, 11]);

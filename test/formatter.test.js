@@ -1177,7 +1177,8 @@ describe('New Formatter Coverage', () => {
             assert.ok(text.includes('src/app.js:20'), 'Should show caller location');
             assert.ok(text.includes('[startServer]'), 'Should show caller name');
             assert.ok(text.includes('CALLEES (2):'), 'Should show callees section');
-            assert.ok(text.includes('parseBody'), 'Should show callee name');
+            assert.ok(text.includes('src/parser.js:5:parseBody'), 'Should show a copyable callee handle');
+            assert.ok(output.formatContext(ctx, { compact: true }).text.includes('src/response.js:1:sendResponse'));
             assert.ok(text.includes('[core]'), 'Should show core weight');
             assert.ok(text.includes('[utility]'), 'Should show utility weight');
 
@@ -2887,6 +2888,33 @@ describe('formatDiffImpact caller truncation and --all bypass', () => {
         const text = output.formatDiffImpact(makeDiffResult(10));
         assert.ok(text.includes('Callers (10):'), 'should show total count');
         assert.ok(!text.includes('more callers'), 'should NOT show truncation note');
+    });
+});
+
+describe('fix #535: direct links in transitive test results', () => {
+    it('distinguishes a caller tested directly from the function it calls', () => {
+        const dir = tmp({
+            'lib.mjs': 'export function total() { return 3; }\nexport function checkout() { return total(); }',
+            'test/cart.test.mjs': [
+                "import { test } from 'node:test';",
+                "import { checkout } from '../lib.mjs';",
+                "test('adds prices', () => { checkout(); });",
+            ].join('\n'),
+        });
+        try {
+            const result = idx(dir).affectedTests('total', { depth: 3 });
+            const { data } = JSON.parse(output.formatPublicJson('tests', result));
+            assert.deepStrictEqual(data.testFiles[0].linkedFunctions, ['checkout']);
+            assert.deepStrictEqual(data.notStaticallyLinked, ['total']);
+            for (const surface of ['cli', 'mcp']) {
+                const text = output.formatPublicText('tests', result, {}, { surface });
+                assert.match(text, /test\/cart\.test\.mjs \(links: checkout\)/);
+                assert.match(text, /No confirmed direct test link \(1\): total/);
+                assert.match(text, /through callers.*runtime coverage/);
+                assert.match(text, /1 statically linked test file \(1 test\), 1\/2 functions with direct test links/);
+                assert.doesNotMatch(text, /No indexed test call\/reference path/);
+            }
+        } finally { rm(dir); }
     });
 });
 

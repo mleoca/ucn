@@ -5,6 +5,7 @@ const fs = require('fs');
 const path = require('path');
 const { langTraits } = require('../../languages');
 const { dynamicImportsNote, formatGitLine, unverifiedReasonLabel, referenceEdgeSuffix } = require('./shared');
+const { formatSymbolHandle } = require('../shared');
 const { paramFact } = require('../registry');
 const { provenanceReplacer } = require('./provenance');
 const { matchLabelCounts, reasonList } = require('../source-universe');
@@ -806,6 +807,7 @@ function formatContext(ctx, options = {}) {
     if (calleeEvidence) lines.push(calleeEvidence);
     const calleeReach = reachabilityDisplay(callees, hasEntrypoints, 'callee');
     for (const c of callees) {
+        const handle = formatSymbolHandle(c) || c.relativePath;
         const weight = c.weight && c.weight !== 'normal' ? ` [${c.weight}]` : '';
         const returnSuffix = c.returnType ? ` → ${c.returnType}` : '';
         const sideEffects = (c.sideEffects && c.sideEffects.length) ? ` {${c.sideEffects.join(',')}}` : '';
@@ -813,9 +815,9 @@ function formatContext(ctx, options = {}) {
         if (compact) {
             const snip = c.docstring ? calleeDocstringSnippet(c.docstring) : '';
             const docPart = snip ? `: ${snip}` : '';
-            lines.push(`  [${itemNum}] ${c.name}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${docPart}${unreachableMark}`);
+            lines.push(`  [${itemNum}] ${c.name}${returnSuffix}${sideEffects} - ${handle}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${docPart}${unreachableMark}`);
         } else {
-            lines.push(`  [${itemNum}] ${c.name}${weight}${returnSuffix}${sideEffects} - ${c.relativePath}:${c.startLine}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${unreachableMark}`);
+            lines.push(`  [${itemNum}] ${c.name}${weight}${returnSuffix}${sideEffects} - ${handle}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${unreachableMark}`);
             if (c.docstring) {
                 const snip = calleeDocstringSnippet(c.docstring);
                 if (snip) lines.push(`    "${snip}"`);

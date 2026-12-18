@@ -96,11 +96,13 @@ ucn [target] <command> [argument] [flags]
 
 Omit the target for the current project. A target may be a file, directory, or quoted glob such as `"src/**/*.py"`.
 
+Start `ucn [target] --interactive` for repeated queries. At the prompt, `show parse`, `ucn show parse` and `ucn . show parse` all query the open project. Use single or double quotes around the full argument or a flag value, as in `source "src/my file.js:10-20"`, `show parse --file='src/my file.js'` or `search 'log("hello")'`. Backslashes stay literal and the prompt does no shell expansion. Use `search -- --help` to search for text starting with a dash.
+
 Text and shell command errors exit 2. JSON command errors exit 1 with `meta.ok: false` and an `error` field; successful empty JSON results exit 0. Target-less `check` exits 1 for `TRUST: BLOCKED` (a break was observed), 0 for `REVIEW_REQUIRED` and `READY_FOR_TOOLCHAIN`, and 2 when the check could not run; `--strict` makes `REVIEW_REQUIRED` exit 1 too (JSON: `trust.passes`); `check <handle>` exits 1 when it reports a mismatch or an unverified call site. An exception inside UCN is an internal error: the message starts `Internal error:` on every surface and CLI JSON adds `meta.internalError: true`; the exit code is that of any command error.
 
 ## Stable symbol identity
 
-Symbol-listing commands emit handles such as `src/api.ts:42:handler`. Pass the full handle to symbol commands; `path:line` also works. Handles prevent same-named definitions from being silently combined. When a plain name selects more than one definition, `show`, `source`, `trace`, `impact`, `tests`, `check` and `plan` carry the same ambiguity warning; `show` lists the competing handles once above the sites.
+Symbol-listing commands emit handles such as `src/api.ts:42:handler`. Pass the full handle to symbol commands. `show src/api.ts:42` also selects the declaration at that line. `source src/api.ts:42` extracts only line 42, while `source src/api.ts:42:handler` extracts the declaration. Handles prevent same-named definitions from being silently combined. When a plain name selects more than one definition, `show`, `source`, `trace`, `impact`, `tests`, `check` and `plan` carry the same ambiguity warning; `show` lists the competing handles once above the sites.
 
 A stale line pin returns up to ten copyable replacement handles. CLI JSON lists the same candidates in `meta.suggestedHandles`.
 

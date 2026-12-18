@@ -227,6 +227,56 @@ describe('Interactive Mode', () => {
     });
 });
 
+describe('fix #537: copyable commands at the interactive prompt', () => {
+    it('keeps pasted commands, quoted handles and flag values in the open project', () => {
+        const dir = tmp({
+            'package.json': '{"name":"example"}',
+            'local db.js': 'export function save() { return 42; }\n',
+            'other.js': 'export function save() { return 17; }\n',
+        });
+        try {
+            const out = runInteractive(dir, [
+                'ucn find save',
+                'ucn . show "local db.js:1:save" --sections=summary',
+                "show save --file='local db.js' --sections=summary",
+                'show save --sections summary --file "local db.js"',
+                "source 'local db.js:1:save' --raw",
+                'source "local db.js" 1-1 --raw',
+                'source local db.js:1:save --raw',
+                'impact ""',
+            ]);
+            assert.match(out, /Found 2 match/);
+            assert.strictEqual(out.match(/handle: local db\.js:1:save/g)?.length, 3, out);
+            assert.strictEqual(out.match(/return 42;/g)?.length, 3, out);
+            assert.match(out, /Empty symbol target/);
+            assert.doesNotMatch(out, /Unknown command|Unknown flag|No files matched/);
+        } finally { rm(dir); }
+    });
+
+    it('keeps literal search text, quote characters inside code, backslashes and words after --', () => {
+        const dir = tmp({
+            'package.json': '{"name":"example"}',
+            'a.js': 'const label = "hello world";\nlog("hello");\n// --help --json\n// C:\\repo\\src\n// a  b\n',
+        });
+        try {
+            const out = runInteractive(dir, [
+                'search const label = "hello world" --lines',
+                "ucn search 'log(' --lines",
+                'search log("hello") --lines',
+                'search --lines -- --help --json',
+                'search "C:\\repo\\src" --lines',
+                "search 'a  b' --lines",
+                'search --bad-flag',
+            ]);
+            assert.match(out, /a\.js:1:const label/);
+            assert.strictEqual(out.match(/a\.js:2:log/g)?.length, 2, out);
+            for (const line of [3, 4, 5]) assert.ok(out.includes(`a.js:${line}:`), out);
+            assert.doesNotMatch(out, /one-shot|process controls/);
+            assert.match(out, /Unknown flag\(s\): --bad-flag/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #250: interactive flag discipline', () => {
     it('unknown flags error instead of folding values into the name', () => {
         const dir = tmp({

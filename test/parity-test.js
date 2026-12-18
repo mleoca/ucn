@@ -202,6 +202,7 @@ describe('fix #530: source range shorthand on every surface', () => {
             'package.json': '{}',
             'src/my module.js': 'export function task() {\n  return 42;\n}',
             'other.js': 'export function task() { return -1; }',
+            'consumer.js': 'import { task } from "./src/my module.js";\nexport function runTask() { return task(); }',
         });
         await mcp.start();
         await mcp.initialize();
@@ -228,6 +229,20 @@ describe('fix #530: source range shorthand on every surface', () => {
             assert.ok(direct.ok, direct.error);
             assert.strictEqual(formatPublicText('source', direct.result, params, direct), expected);
         }
+    });
+
+    it('fix #540: a callee handle from show retrieves the full declaration on every surface', async () => {
+        const handle = 'src/my module.js:1:task';
+        const expected = 'export function task() {\n  return 42;\n}';
+        const cli = runCli(dir, 'show', ['runTask'], ['--sections=callees']);
+        assert.ok(cli.includes(handle), cli);
+        assert.strictEqual(runCli(dir, 'source', [handle, '--raw']).trimEnd(), expected);
+        const shown = await mcp.callTool({ command: 'show', project_dir: dir, name: 'runTask', sections: 'callees' });
+        assert.ok(shown.text.includes(handle), shown.text);
+        const source = await mcp.callTool({ command: 'source', project_dir: dir, name: handle, raw: true });
+        assert.strictEqual(source.text.trimEnd(), expected);
+        const repl = runInteractive(dir, ['ucn show runTask --sections=callees', `ucn source "${handle}" --raw`]);
+        assert.ok(repl.includes(handle) && repl.includes(expected), repl);
     });
 
     it('keeps the path boundary for shorthand and refuses two different range targets', async () => {

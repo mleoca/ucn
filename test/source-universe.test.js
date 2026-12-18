@@ -283,6 +283,67 @@ describe('fix #533: discovery follows only links within the project', () => {
     });
 });
 
+describe('fix #536: health and symbol checks disclose incomplete coverage', () => {
+    function render(index, command, params) {
+        const { formatPublicText } = require('../core/output/public');
+        const response = execute(index, command, params);
+        assert.ok(response.ok, response.error);
+        return formatPublicText(command, response.result, params, response);
+    }
+
+    it('counts an external config once as opaque, including on a warm index', () => {
+        const dir = tmp({
+            'repo/package.json': '{}',
+            'repo/src/app.js': 'function save(id) {}\nsave(1);\nfunction unused() {}',
+            'external.json': '{}',
+        });
+        const root = path.join(dir, 'repo');
+        try {
+            fs.symlinkSync('../external.json', path.join(root, '.ucn.json'));
+            const live = idx(root);
+            const cache = path.join(dir, 'cache', 'index.json');
+            saveCache(live, cache);
+            const warm = new ProjectIndex(root);
+            assert.ok(loadCache(warm, cache));
+            for (const index of [live, warm]) {
+                assert.strictEqual(isCacheStale(index), false);
+                const scope = universe.scopeSummary(index);
+                assert.deepStrictEqual(scope.opaque.reasons, { 'invalid-config': 1 });
+                assert.strictEqual(scope.outside.count, 0);
+                const health = render(index, 'repo', { sections: ['health'] });
+                assert.match(health, /CONTRACT: degraded for every name/);
+                assert.match(health, /Fix \.ucn\.json inside the project root/);
+                assert.doesNotMatch(health, /text-complete|Outside the project:/);
+                const nested = render(index, 'repo', { in: 'src', sections: 'health' });
+                assert.match(nested, /navigation: PARTIAL/);
+                assert.match(nested, /Fix \.ucn\.json inside the project root/);
+                const checked = render(index, 'check', { name: 'save' });
+                assert.match(checked, /STATUS: ⚠ All observed calls valid \(incomplete coverage\)/);
+                assert.match(checked, /CONTRACT: degraded/);
+                assert.match(render(index, 'check', { name: 'unused' }),
+                    /STATUS: ⚠ No calls found in analyzed source \(incomplete coverage\)/);
+            }
+            fs.unlinkSync(path.join(root, '.ucn.json'));
+            assert.ok(isCacheStale(warm));
+            assert.match(render(idx(root), 'check', { name: 'save' }), /STATUS: ✓ All calls valid/);
+        } finally { rm(dir); }
+    });
+
+    it('limits the warning to names that also occur in unanalyzed source', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'app.js': 'function save(id) {}\nsave(1);\nfunction load(id) {}\nload(1);',
+            'vendor.min.js': 'save();',
+        });
+        try {
+            const index = idx(dir);
+            assert.match(render(index, 'check', { name: 'save' }),
+                /STATUS: ⚠ All observed calls valid \(incomplete coverage\)/);
+            assert.match(render(index, 'check', { name: 'load' }), /STATUS: ✓ All calls valid/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('source universe: classification and budget', () => {
     it('classifies every non-indexed path once, by what can be said about a name', () => {
         const dir = tmp({

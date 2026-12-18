@@ -816,6 +816,33 @@ Quick start:
 // INTERACTIVE MODE
 // ============================================================================
 
+// A pair of quotes can wrap the subject or a flag value. Keep the written
+// token too: quotes inside an unquoted search like const s = "hello" are
+// source text. There is no shell expansion, escaping or evaluation.
+function parseInteractiveInput(input) {
+    const words = /(--?[\w-]+=)?(?:"([^"]*)"|'([^']*)')(?=\s|$)|\S+/g;
+    const tokens = Array.from(input.matchAll(words), ([raw, flag, double, single]) => ({
+        raw, value: (flag || '') + (double ?? single ?? raw),
+    }));
+    const flagTokens = [];
+    const argTokens = [];
+    let positionalOnly = false;
+    for (let i = 1; i < tokens.length; i++) {
+        const { raw, value } = tokens[i];
+        if (!positionalOnly && raw === '--') {
+            positionalOnly = true;
+        } else if (!positionalOnly && raw.startsWith('-')) {
+            flagTokens.push(value);
+            if (VALUE_FLAGS.has(raw) && i + 1 < tokens.length && !tokens[i + 1].raw.startsWith('--')) {
+                flagTokens.push(tokens[++i].value);
+            }
+        } else {
+            argTokens.push(argTokens.length ? raw : value);
+        }
+    }
+    return { command: tokens[0].raw, flagTokens, arg: argTokens.length ? argTokens.join(' ') : undefined };
+}
+
 function runInteractive(rootDir) {
     const readline = require('readline');
 
@@ -835,7 +862,9 @@ function runInteractive(rootDir) {
     rl.prompt();
 
     rl.on('line', (line) => {
-        const input = line.trim();
+        // Suggestions are printed as shell commands. Both forms refer to
+        // the open project here, even when it differs from process.cwd().
+        const input = line.trim().replace(/^ucn\s+(?:\.\s+)?/, '');
         if (!input) {
             rl.prompt();
             return;
@@ -872,7 +901,10 @@ Commands:
   rebuild                Rebuild index
   quit                   Exit
 
+Paste a suggested ucn command or omit the ucn prefix.
+Quote arguments with spaces: source "src/my file.js:10-20"
 Flags can be added per-command: show myFunc --sections=source,callers
+Use -- before text starting with a dash: search -- --help
 `);
             rl.prompt();
             return;
@@ -887,28 +919,7 @@ Flags can be added per-command: show myFunc --sections=source,callers
             return;
         }
 
-        // Parse command, flags, and arg from interactive input
-        const tokens = input.split(/\s+/);
-        const command = tokens[0];
-        // Flags that take a space-separated value (--flag value)
-        const valueFlagNames = VALUE_FLAGS;
-        const flagTokens = [];
-        const argTokens = [];
-        const skipNext = new Set();
-        for (let i = 1; i < tokens.length; i++) {
-            if (skipNext.has(i)) { continue; }
-            if (tokens[i].startsWith('-')) {
-                flagTokens.push(tokens[i]);
-                // If it's a value-flag without = and next token exists and isn't a flag, consume it too
-                if (valueFlagNames.has(tokens[i]) && !tokens[i].includes('=') && i + 1 < tokens.length && !tokens[i + 1].startsWith('--')) {
-                    flagTokens.push(tokens[i + 1]);
-                    skipNext.add(i + 1);
-                }
-            } else {
-                argTokens.push(tokens[i]);
-            }
-        }
-        const arg = argTokens.length ? argTokens.join(' ') : undefined;
+        const { command, flagTokens, arg } = parseInteractiveInput(input);
 
         // Unknown flags error instead of folding their value into the symbol
         // name. Same vocabulary as one-shot mode.

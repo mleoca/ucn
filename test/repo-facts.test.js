@@ -879,3 +879,35 @@ describe('fix #505: a test double that patches a member by name is a reflective 
         });
     }
 });
+
+describe('fix #539: HOT considers renamed calls before pruning definitions', () => {
+    it('ranks the pinned target of direct and re-exported calls above a competing function', () => {
+        const dir = tmp({
+            'pricing.js': 'export function total() {}',
+            'unrelated.js': 'export function total() {}',
+            'api.js': 'export { total as gross } from "./pricing.js";',
+            'cart.js': 'import { total as getTotal } from "./pricing.js";\ngetTotal();\nfunction other() {}\nother();',
+            'order.js': 'import { gross as invoice } from "./api.js";\ninvoice();',
+        });
+        try {
+            const index = idx(dir);
+            const result = repo(index, { top: 1 }).summary;
+            assert.deepStrictEqual(result.hot.items.map(i => [i.file, i.name, i.callCount]), [['pricing.js', 'total', 2]]);
+            assert.strictEqual(result.suggest, 'pricing.js:1:total');
+            assert.deepStrictEqual(repo(index).summary.hot.items.map(i => i.name), ['total', 'other']);
+        } finally { rm(dir); }
+    });
+
+    it('includes Python import aliases and CommonJS default-like imports', () => {
+        const dir = tmp({
+            'tax.py': 'def compute(): pass',
+            'order.py': 'from tax import compute as tax_due\ntax_due()',
+            'pricing.js': 'function total() {}\nmodule.exports = total;',
+            'cart.js': 'const getTotal = require("./pricing");\ngetTotal();',
+        });
+        try {
+            const items = repo(idx(dir)).summary.hot.items;
+            assert.deepStrictEqual(items.map(i => i.name).sort(), ['compute', 'total']);
+        } finally { rm(dir); }
+    });
+});

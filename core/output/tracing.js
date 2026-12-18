@@ -668,8 +668,8 @@ function formatAffectedTests(result, options = {}) {
     const notStaticallyLinked = result.notStaticallyLinked || [];
     if (notStaticallyLinked.length > 0) {
         lines.push('');
-        lines.push(`Not statically linked (${notStaticallyLinked.length}): ${notStaticallyLinked.join(', ')}`);
-        lines.push('  ⚠ No indexed test call/reference path was found; this is not runtime coverage data');
+        lines.push(`No confirmed direct test link (${notStaticallyLinked.length}): ${notStaticallyLinked.join(', ')}`);
+        lines.push('  Tests may reach these functions through callers. UCN does not measure runtime coverage.');
     }
 
     lines.push('');
@@ -677,7 +677,8 @@ function formatAffectedTests(result, options = {}) {
         ? Math.round(summary.staticallyLinkedFunctions / summary.totalAffected * 100)
         : 0;
     const totalTests = testCountText(summary.totalTests, summary.moreTests, summary.conditionalTests);
-    let summaryLine = `Summary: ${summary.totalAffected} affected → ${summary.totalTestFiles} statically linked test files${totalTests ? ` (${totalTests})` : ''}, ${summary.staticallyLinkedFunctions}/${summary.totalAffected} functions linked (${pct}%)`;
+    const files = summary.totalTestFiles === 1 ? 'file' : 'files';
+    let summaryLine = `Summary: ${summary.totalAffected} affected → ${summary.totalTestFiles} statically linked test ${files}${totalTests ? ` (${totalTests})` : ''}, ${summary.staticallyLinkedFunctions}/${summary.totalAffected} functions with direct test links (${pct}%)`;
     if (summary.possiblyAffected > 0) {
         summaryLine += ` · ${summary.possiblyAffected} possibly affected (unverified chains)`;
     }

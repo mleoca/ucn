@@ -91,8 +91,14 @@ function universe(index) {
             label: file.language || file.extension || 'unknown',
         });
     }
-    for (const issue of index.discoveryIssues || []) {
+    // The staleness walk needs both raw facts about an external config link.
+    // In the scope report, the unusable config takes precedence: it affects
+    // every account and cannot also be declared outside the claim.
+    const issues = index.discoveryIssues || [];
+    const invalidConfig = issues.find(issue => issue.reason === 'invalid-config');
+    for (const issue of issues) {
         const relativePath = issue.relativePath || '.';
+        if (issue.reason === 'outside-project' && relativePath === invalidConfig?.relativePath) continue;
         if (issue.reason === 'outside-project' ||
             (issue.reason === 'bundled' && isSourceMap(relativePath))) {
             outside.push({

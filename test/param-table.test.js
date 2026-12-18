@@ -297,7 +297,8 @@ describe('parameter table: the CLI parser is the table', () => {
     it('takes the same flags as values in one-shot and interactive mode', () => {
         const source = fs.readFileSync(CLI, 'utf8');
         assert.match(source, /const VALUE_FLAGS = getCliValueFlags\(\);/);
-        assert.match(source, /const valueFlagNames = VALUE_FLAGS;/);
+        const interactive = source.slice(source.indexOf('function parseInteractiveInput('), source.indexOf('function runInteractive('));
+        assert.match(interactive, /VALUE_FLAGS\.has\(raw\)/);
         for (const param of params.filter(name => PARAMS[name].type !== 'boolean')) {
             for (const flag of cliSpellings(param).value) assert.ok(getCliValueFlags().has(flag), flag);
         }

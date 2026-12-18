@@ -4799,3 +4799,33 @@ describe('fix #508: dead-code facts read once per file, answers unchanged', () =
         }
     });
 });
+
+describe('fix #538: member writes are collected once per JavaScript scope', () => {
+    const { getParser, safeParse } = require('../languages');
+    const { jsObjectMembersWritten } = require('../core/loaded-modules');
+    for (const language of ['javascript', 'typescript']) {
+        it(`shares the scan across names without leaking to another ${language} tree`, () => {
+            const parser = getParser(language);
+            const tree = safeParse(parser, `
+                a.data.x = 1;
+                b[key]++;
+                function nested() { delete c.field; }
+                Object.assign(d, e);
+                Object.defineProperty(f, "field", {});
+            `);
+            const root = tree.rootNode;
+            let scans = 0;
+            const scope = {
+                type: root.type, startIndex: root.startIndex, endIndex: root.endIndex,
+                descendantsOfType(types) { scans++; return root.descendantsOfType(types); },
+            };
+            const ctx = { tree: { rootNode: scope }, sites: new Map() };
+            for (const text of ['a', 'b', 'c', 'd', 'f']) assert.ok(jsObjectMembersWritten({ text }, ctx), text);
+            assert.strictEqual(jsObjectMembersWritten({ text: 'e' }, ctx), false);
+            assert.strictEqual(scans, 1);
+            const fresh = { tree: safeParse(parser, 'e.x = a.data;'), sites: new Map() };
+            assert.strictEqual(jsObjectMembersWritten({ text: 'a' }, fresh), false);
+            assert.strictEqual(jsObjectMembersWritten({ text: 'e' }, fresh), true);
+        });
+    }
+});
