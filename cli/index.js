@@ -42,7 +42,7 @@ const {
     GLOBAL_PARAMS,
 } = require('../core/registry');
 const { FlagValidationError, parseFlags, parseProcessFlags, validateFlags, processInteger } = require('./flags');
-const { buildPublicParams, isPublicCommand, noOpNotes } = require('../core/public-command');
+const { scopeProjectPaths, buildPublicParams, isPublicCommand, noOpNotes } = require('../core/public-command');
 const { execute } = require('../core/execute');
 const { describeError } = require('../core/errors');
 const { applyOutputBudget } = require('../core/output-budget');
@@ -549,10 +549,13 @@ function discoveryFlags(overrides = {}) {
 
 // Directory targets scope the results, while cross-file resolution still
 // uses the project root. An explicit --in always takes precedence.
-function projectScopeFlags(rootDir, index, params) {
+function projectScopeFlags(rootDir, index, command, params) {
     const target = path.resolve(rootDir);
-    if (params.in || !target.startsWith(index.root + path.sep)) return params;
-    return { ...params, in: path.relative(index.root, target) };
+    if (!target.startsWith(index.root + path.sep)) return params;
+    const scope = path.relative(index.root, target);
+    const scoped = scopeProjectPaths(command, params, scope);
+    if (!scoped.in) scoped.in = scope;
+    return scoped;
 }
 
 function openProjectIndex(rootDir, discovery, clearCache = false) {
@@ -601,7 +604,7 @@ function runProjectCommand(rootDir, command, arg) {
     warnInapplicableFlags(canonical, flags, (message) => console.error(message));
 
     // Public commands share one argument builder, executor, and formatter.
-    const publicParams = buildPublicParams(canonical, arg, projectScopeFlags(rootDir, index, flags));
+    const publicParams = projectScopeFlags(rootDir, index, canonical, buildPublicParams(canonical, arg, flags));
     const publicExecution = execute(index, canonical, publicParams);
     if (!publicExecution.ok) {
         failExecution(publicExecution);
@@ -986,7 +989,7 @@ function executeInteractiveCommand(index, command, arg, iflags, rootDir) {
         console.log(unknownCommandMessage(command, { interactive: true }));
         return;
     }
-    const publicParams = buildPublicParams(command, arg, projectScopeFlags(rootDir, index, iflags));
+    const publicParams = projectScopeFlags(rootDir, index, command, buildPublicParams(command, arg, iflags));
     const publicExecution = execute(index, command, publicParams);
     if (!publicExecution.ok) {
         console.log(publicExecution.internalError ? publicExecution.error

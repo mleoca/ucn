@@ -260,6 +260,39 @@ describe('fix #530: source range shorthand on every surface', () => {
     });
 });
 
+describe('fix #545: explicit ./ paths use the selected subdirectory', () => {
+    it('selects the local namesake and keeps root-relative handles and search literals intact', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'math.js': 'export function scale() { return 1; }',
+            'src/math.js': 'export function scale() { return 2; }',
+            'src/app.js': 'import { scale } from "./math.js";\nscale();',
+        });
+        const sub = path.join(dir, 'src');
+        const mcp = new McpClient();
+        try {
+            const read = value => execFileSync(process.execPath, [CLI_PATH, 'source', value, '--raw'],
+                { cwd: sub, encoding: 'utf8' });
+            assert.match(read('./math.js:1-1'), /return 2/);
+            assert.match(read('./math.js:1:scale'), /return 2/);
+            assert.match(read('math.js:1:scale'), /return 1/);
+            assert.match(read('src/math.js:1:scale'), /return 2/);
+            assert.match(runCli(sub, 'deps', ['./math.js']), /graph for src\/math\.js/);
+            assert.match(runCli(sub, 'search', ['./math.js']), /src\/app\.js/);
+            const repl = runInteractive(sub, ['source ./math.js:1 --raw', 'deps ./math.js']);
+            assert.match(repl, /return 2/);
+            assert.match(repl, /graph for src\/math\.js/);
+            await mcp.start();
+            await mcp.initialize();
+            const call = params => mcp.callTool({ project_dir: sub, ...params });
+            assert.match((await call({ command: 'source', name: './math.js:1', raw: true })).text, /return 2/);
+            assert.match((await call({ command: 'deps', file: './math.js' })).text, /graph for src\/math\.js/);
+            assert.match((await call({ command: 'show', name: './math.js:1:scale' })).text, /src\/math\.js:1:scale/);
+            assert.match((await call({ command: 'search', term: './math.js' })).text, /src\/app\.js/);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('single-router architecture', () => {
     const cliCode = fs.readFileSync(path.join(ROOT, 'cli', 'index.js'), 'utf8');
     const mcpCode = fs.readFileSync(path.join(ROOT, 'mcp', 'server.js'), 'utf8');

@@ -40,7 +40,7 @@ const {
     formatSurfaceMessage,
 } = require('../core/registry');
 const { execute } = require('../core/execute');
-const { sourceRangeTarget, noOpNotes } = require('../core/public-command');
+const { scopeProjectPaths, sourceRangeTarget, noOpNotes } = require('../core/public-command');
 const { describeError, UcnError } = require('../core/errors');
 const { applyOutputBudget, MAX_OUTPUT_CHARS } = require('../core/output-budget');
 
@@ -322,6 +322,7 @@ server.registerTool(
                 const projectRoot = findProjectRoot(requestedDir);
                 if (requestedDir !== projectRoot && requestedDir.startsWith(projectRoot + path.sep)) {
                     const relativeScope = path.relative(projectRoot, requestedDir);
+                    Object.assign(ep, scopeProjectPaths(canonicalCommand, ep, relativeScope));
                     if (applicable?.includes('in')) {
                         if (!ep.in) ep.in = relativeScope;
                         projectScopeNote = `project_dir resolved to repository root; results scoped with in=${ep.in}.`;

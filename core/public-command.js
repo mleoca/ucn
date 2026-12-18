@@ -38,6 +38,23 @@ function sourceRangeTarget(params) {
     return target.range == null ? params : target;
 }
 
+// Handles copied from UCN stay relative to the repository. An explicit
+// ./ addresses the selected directory instead, even with a root namesake.
+// Leave search terms and ordinary symbol names alone.
+function scopeProjectPaths(command, params, scope) {
+    const scoped = { ...params };
+    const relative = value => typeof value === 'string' &&
+        (value.startsWith('./') || value.startsWith('.' + path.sep));
+    for (const key of ['file', 'in']) {
+        if (relative(scoped[key])) scoped[key] = path.join(scope, scoped[key]);
+    }
+    if (command !== 'search' && relative(scoped.name) &&
+        (command === 'source' || /:\d+(?::|$)/.test(scoped.name))) {
+        scoped.name = path.join(scope, scoped.name);
+    }
+    return scoped;
+}
+
 /** Build normalized execute() params from the shared CLI-style positional arg. */
 function buildPublicParams(command, arg, params = {}) {
     const clean = { ...params };
@@ -95,4 +112,4 @@ function isPublicCommand(command) {
     return CANONICAL_COMMANDS.includes(command);
 }
 
-module.exports = { buildPublicParams, isPublicCommand, noOpNotes, parseSourceTarget, sourceRangeTarget };
+module.exports = { scopeProjectPaths, buildPublicParams, isPublicCommand, noOpNotes, parseSourceTarget, sourceRangeTarget };

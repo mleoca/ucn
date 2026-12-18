@@ -94,7 +94,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 ucn [target] <command> [argument] [flags]
 ```
 
-Omit the target for the current project. A target may be a file, directory, or quoted glob such as `"src/**/*.py"`.
+Omit the target for the current project. From a subdirectory, use `./math.js` for a file in that directory. UCN always prints handles relative to the project root, so a copied `src/math.js:1:scale` works from any directory in the project. A target may be a file, directory, or quoted glob such as `"src/**/*.py"`.
 
 Start `ucn [target] --interactive` for repeated queries. At the prompt, `show parse`, `ucn show parse` and `ucn . show parse` all query the open project. Use single or double quotes around the full argument or a flag value, as in `source "src/my file.js:10-20"`, `show parse --file='src/my file.js'` or `search 'log("hello")'`. Backslashes stay literal and the prompt does no shell expansion. Use `search -- --help` to search for text starting with a dash.
 
