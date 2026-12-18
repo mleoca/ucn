@@ -2,6 +2,25 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.8.1 - 2026-12-18
+
+### Fixes
+
+- resolve Python aliases through dotted imports and long re-export chains (f06db43)
+- disclose skipped external symlinks in project answers and escape health paths (b0bf021)
+- categorize plain commit subjects and preserve reviewed release notes (a25dc88)
+- distinguish unsupported Node versions from vulnerable releases (eb773a4)
+
+### Documentation
+
+- keep migration details in the changelog and simplify the README (9fdacde)
+- explain 5.8 CLI migrations, dependency distances and release changes (05c3e4a)
+- cite the December 18 release rehearsal in README (d2b313b)
+
+### Maintenance
+
+- run Python deletion tests even when Publish reuses a rehearsal (13ba0c4)
+
 ## 5.8.0 - 2026-12-18
 
 ### Security
