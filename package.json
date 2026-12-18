@@ -4,6 +4,18 @@
   "mcpName": "io.github.mleoca/ucn",
   "description": "Auditable AST code intelligence for AI agents: 18 task-oriented commands through one MCP tool, CLI, or agent skill. Supports JS/TS, Python, Go, Rust, Java, C, C++, C#, and HTML.",
   "main": "index.js",
+  "files": [
+    "index.js",
+    "ucn.js",
+    "cli/**/*.js",
+    "mcp/**/*.js",
+    "core/**/*.js",
+    "core/evidence-bands.json",
+    "languages/**/*.js",
+    ".claude/skills/ucn/SKILL.md",
+    ".claude/skills/ucn/references/*.md",
+    "CHANGELOG.md"
+  ],
   "bin": {
     "ucn": "cli/index.js",
     "ucn-mcp": "mcp/server.js"
@@ -89,7 +101,7 @@
   "homepage": "https://github.com/mleoca/ucn#readme",
   "license": "MIT",
   "engines": {
-    "node": ">=20"
+    "node": ">=20 <26 || >=26.15.1"
   },
   "dependencies": {
     "node-addon-api": "8.9.2",

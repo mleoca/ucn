@@ -1546,7 +1546,7 @@ describe('Per-user cache placement', () => {
         }
     });
 
-    it('migrates a legacy project cache and removes project pollution', () => {
+    it('fix #533: leaves repository-supplied caches untouched and builds private state from source', () => {
         const dir = tmp({
             'package.json': '{"name":"legacy-cache"}',
             'index.js': 'function migrated() { return true; }',
@@ -1559,11 +1559,18 @@ describe('Per-user cache placement', () => {
             assert.ok(fs.existsSync(legacyPath));
             assert.ok(!fs.existsSync(getProjectCachePath(dir)));
 
-            const migrated = new ProjectIndex(dir);
-            assert.strictEqual(migrated.loadCache(), true);
-            assert.ok(migrated.symbols.has('migrated'));
+            const legacy = fs.readFileSync(legacyPath);
+            fs.writeFileSync(path.join(dir, 'index.js'), 'function current() {}');
+            const fresh = new ProjectIndex(dir);
+            assert.strictEqual(fresh.loadCache(), false);
+            fresh.build(null, { quiet: true });
+            fresh.saveCache();
             assert.ok(fs.existsSync(getProjectCachePath(dir)));
-            assert.ok(!fs.existsSync(getLegacyProjectCacheDir(dir)));
+            const warm = new ProjectIndex(dir);
+            assert.ok(warm.loadCache());
+            assert.ok(warm.symbols.has('current'));
+            assert.ok(!warm.symbols.has('migrated'));
+            assert.deepStrictEqual(fs.readFileSync(legacyPath), legacy);
         } finally {
             clearProjectCache(dir);
             rm(dir);

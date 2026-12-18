@@ -5,6 +5,8 @@
  * Reduces context usage by 90%+ when working with large codebases.
  */
 
+require('./core/runtime').checkRuntime();
+
 const parser = require('./core/parser');
 const { ProjectIndex } = require('./core/project');
 const discovery = require('./core/discovery');

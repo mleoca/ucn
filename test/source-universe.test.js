@@ -225,6 +225,64 @@ describe('source universe: a streamed file agrees across commands', () => {
     });
 });
 
+describe('fix #533: discovery follows only links within the project', () => {
+    it('keeps internal links under a symlinked root and excludes external files, directories and glob bases', () => {
+        const dir = tmp({
+            'repo/package.json': '{}',
+            'repo/local.js': 'export function local() {}',
+            'repo/.ucn.json': '{"exclude":["excluded.js"]}',
+            'repo-other/source.js': 'export function external() {}',
+            'repo-other/text.rb': 'local()',
+        });
+        const root = path.join(dir, 'alias');
+        try {
+            fs.symlinkSync('repo', root, 'dir');
+            fs.symlinkSync('local.js', path.join(root, 'internal.js'));
+            fs.symlinkSync('../repo-other', path.join(root, 'linked'), 'dir');
+            fs.symlinkSync('linked/source.js', path.join(root, 'outside.js'));
+            fs.symlinkSync('linked/source.js', path.join(root, 'excluded.js'));
+            fs.symlinkSync('linked/text.rb', path.join(root, 'text.rb'));
+            const index = idx(root);
+            assert.deepStrictEqual([...index.files.keys()].map(file => path.basename(file)), ['internal.js', 'local.js']);
+            assert.ok(!index.symbols.has('external'));
+            const model = universe.universe(index);
+            assert.deepStrictEqual(model.textOnly, []);
+            assert.deepStrictEqual(model.outside.map(row => row.relativePath),
+                ['excluded.js', 'linked', 'outside.js', 'text.rb']);
+            assert.strictEqual(idx(root, 'linked/**/*.js').files.size, 0);
+            const cache = path.join(dir, 'cache', 'index.json');
+            saveCache(index, cache);
+            const warm = new ProjectIndex(root);
+            assert.ok(loadCache(warm, cache));
+            assert.strictEqual(isCacheStale(warm), false);
+            fs.unlinkSync(path.join(root, 'internal.js'));
+            fs.symlinkSync('linked/source.js', path.join(root, 'internal.js'));
+            assert.ok(isCacheStale(warm));
+            warm.build(null, { quiet: true });
+            assert.ok(!warm.files.has(path.join(root, 'internal.js')));
+        } finally { rm(dir); }
+    });
+
+    it('does not use configuration or Git ignore rules from outside the root', () => {
+        const dir = tmp({
+            'repo/package.json': '{}',
+            'repo/local.js': 'export function local() {}',
+            'external.json': '{"outsideProject":["local.js"]}',
+            'rules': 'local.js',
+        });
+        const root = path.join(dir, 'repo');
+        try {
+            fs.symlinkSync('../external.json', path.join(root, '.ucn.json'));
+            const ignore = path.join(root, '.gitignore');
+            fs.symlinkSync('../rules', ignore);
+            const index = new ProjectIndex(root);
+            index.build(null, { quiet: true, gitListing: { gitignores: [ignore] } });
+            assert.match(index.configError, /outside the project root/);
+            assert.ok(index.symbols.has('local'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('source universe: classification and budget', () => {
     it('classifies every non-indexed path once, by what can be said about a name', () => {
         const dir = tmp({

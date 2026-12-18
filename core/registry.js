@@ -333,7 +333,7 @@ const PARAMS = {
         global: true,
         cli: { on: [], off: ['--no-follow-symlinks'] },
         defaults: { '*': true },
-        text: 'Follow symlinks during file discovery (omitted: {default}).',
+        text: 'Follow symlinks within the project root during file discovery (omitted: {default}).',
     },
     includeBundled: {
         type: 'boolean',

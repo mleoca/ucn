@@ -7,6 +7,8 @@
  * Keeps a per-project index cache for fast repeat queries.
  */
 
+require('../core/runtime').checkRuntime({ executable: true });
+
 // Reuse V8 code caches across processes (Node >= 22.1; fix #365): compiling
 // the engine's modules is a fixed cost of every command. Node validates each
 // entry against the source, and NODE_DISABLE_COMPILE_CACHE turns it off.

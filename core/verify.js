@@ -15,6 +15,7 @@ const { findAccessorReferences, isAccessorDefinition } = require('./accessors');
 const { csharpLocalBinding } = require('../languages/csharp-scope');
 const { validateCallMismatch, declarationIdentity } = require('./provenance');
 const { UcnError } = require('./errors');
+const { assertGitBaseRef } = require('./snapshot');
 const { execFileSync, spawn } = require('child_process');
 const path = require('path');
 const fs = require('fs');
@@ -1385,22 +1386,14 @@ function declaredSignatureKey(symbol) {
 }
 
 /**
- * The definition (and, for C/C++, its declarations elsewhere) whose declared
- * parameters differ at `base`: [{ def, before }] with `before` the base
- * declaration of the same name and owner, or [] (no git, untracked, file
- * unchanged, parameters unchanged, or a new overload).
- */
-const GIT_REF_FORMAT = /^[a-zA-Z0-9._\-~\/^@{}:]+$/;  // eslint-disable-line no-useless-escape
-
-/**
- * Start reading `file` at `base` in the background (a shell running `git
- * show` into a temporary file), so the read overlaps the caller sweep of the
+ * Start reading the base blob in the background (a shell running `git
+ * cat-file` into a temporary file), so the read overlaps the caller sweep of the
  * current declaration; null where that is not available.
  */
 let baseReadSerial = 0;
 
 function startBaseRead(file, base, repoFile = file) {
-    if (process.platform === 'win32' || !file || !GIT_REF_FORMAT.test(base)) return null;
+    if (process.platform === 'win32' || !file) return null;
     const out = path.join(os.tmpdir(),
         `ucn-base-${process.pid}-${++baseReadSerial}-${Math.random().toString(36).slice(2, 10)}`);
     let child;
@@ -1408,7 +1401,7 @@ function startBaseRead(file, base, repoFile = file) {
         // The content appears under `out` only once complete; `out.none`
         // marks a revision that does not hold the file.
         child = spawn('/bin/sh', ['-c',
-            'git show "$1" > "$2.part" 2>/dev/null && mv "$2.part" "$2" || { rm -f "$2.part"; : > "$2.none"; }',
+            'git cat-file blob "$1" > "$2.part" 2>/dev/null && mv "$2.part" "$2" || { rm -f "$2.part"; : > "$2.none"; }',
             'ucn-base', `${base}:./${path.basename(repoFile)}`, out],
         { cwd: path.dirname(repoFile), stdio: 'ignore' });
     } catch {
@@ -1460,10 +1453,14 @@ function finishBaseRead(handle, timeoutMs = 15000) {
     }
 }
 
+/**
+ * The definition (and, for C/C++, its declarations elsewhere) whose declared
+ * parameters differ at `base`: [{ def, before }] with `before` the base
+ * declaration of the same name and owner, or [] (no git, untracked, file
+ * unchanged, parameters unchanged, or a new overload).
+ */
 function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null) {
-    if (!GIT_REF_FORMAT.test(base)) {
-        throw new UcnError(`Invalid git ref format: ${base}`);
-    }
+    assertGitBaseRef(base);
     const language = index.files.get(def.file)?.language;
     let members = [def];
     if (language === 'c' || language === 'cpp') {
@@ -1486,7 +1483,7 @@ function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null
                 // The repository's copy of the file (a snapshot exported
                 // from the git index is not a repository).
                 const repoFile = index.repoPathOf ? index.repoPathOf(file) : file;
-                baseContent = execFileSync('git', ['show', `${base}:./${path.basename(repoFile)}`], {
+                baseContent = execFileSync('git', ['cat-file', 'blob', `${base}:./${path.basename(repoFile)}`], {
                     cwd: path.dirname(repoFile), encoding: 'utf-8', maxBuffer: 256 * 1024 * 1024,
                     stdio: ['ignore', 'pipe', 'ignore'],
                 });
@@ -2537,7 +2534,7 @@ function verify(index, name, options = {}, direct = null) {
     // the background while the current declaration is swept, and used only
     // when the sweep excludes a site by parameter fit or leaves one unverified.
     const baseRef = options.base || 'HEAD';
-    if (!GIT_REF_FORMAT.test(baseRef)) throw new UcnError(`Invalid git ref format: ${baseRef}`);
+    assertGitBaseRef(baseRef);
     // A base the user names must be a commit: a misspelled ref would read as
     // a file absent at base and check nothing against the old declaration
     // (the target-less check already resolved its base through the diff).

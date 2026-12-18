@@ -11,7 +11,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { paramDefault } = require('./registry');
 const { UcnError } = require('./errors');
-const { expandGlob, findProjectRoot, detectProjectPattern, isTestFile, parseGitignore, gitTrackedPaths, gitListing, compareNames, classifyUnsupportedSourceFile, projectDiscoveryOptions } = require('./discovery');
+const { expandGlob, findProjectRoot, detectProjectPattern, isTestFile, parseGitignore, gitTrackedPaths, gitListing, compareNames, classifyUnsupportedSourceFile, projectDiscoveryOptions, readProjectFile } = require('./discovery');
 const { cleanHtmlScriptTags } = require('./parser');
 const { detectLanguage, getParser, getLanguageAdapter, safeParse, langTraits, PARSE_OPTIONS } = require('../languages');
 const { validateFileIR } = require('./ir');
@@ -112,7 +112,7 @@ const CONFIG_CHECKS = {
 
 function readProjectConfig(root) {
     try {
-        const config = JSON.parse(fs.readFileSync(path.join(root, '.ucn.json'), 'utf8'));
+        const config = JSON.parse(readProjectFile(root, path.join(root, '.ucn.json')));
         if (!config || typeof config !== 'object' || Array.isArray(config)) {
             return { config: {}, error: '.ucn.json must contain a JSON object.' };
         }
@@ -783,8 +783,10 @@ class ProjectIndex {
         }
 
         let deletedInRebuild = 0;
-        if (options.forceRebuild) {
-            // Incremental rebuild: only remove files that no longer exist on disk.
+        if (options.forceRebuild || (implicitProjectDiscovery && this.files.size > 0)) {
+            // A whole-project walk is authoritative even for a library caller
+            // rebuilding without forceRebuild. A retained path could now be
+            // a symlink outside the project. Explicit partial builds can add files.
             // indexFile() already skips unchanged files and calls removeFileSymbols()
             // for changed files, so we don't need to clear everything.
             const currentFileSet = new Set(files);

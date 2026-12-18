@@ -159,6 +159,23 @@ const TEST_PATTERNS = {
     ]
 };
 
+// Compare resolved paths, including the separator boundary between siblings.
+function withinDirectory(root, target) {
+    const rel = path.relative(root, target);
+    return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+// Discovery inputs are read before the ordinary directory walk can filter
+// symlinks. Resolve the whole path, including any symlinked parent directory.
+function readProjectFile(root, file) {
+    const target = fs.realpathSync.native(file);
+    if (!withinDirectory(fs.realpathSync.native(root), target)) {
+        throw new Error('File resolves outside the project root.');
+    }
+    if (!fs.statSync(target).isFile()) throw new Error('Expected a regular file.');
+    return fs.readFileSync(target, 'utf8');
+}
+
 function fallbackGitignoreFiles(projectRoot) {
     const found = [];
     const visit = dir => {
@@ -270,9 +287,8 @@ function gitListing(projectRoot) {
  * git; without git metadata (or when git failed) the tree is walked for them.
  * @returns {IgnoreRules}
  */
-function parseGitignore(projectRoot, listing) {
+function parseGitignore(projectRoot, listing = gitListing(path.resolve(projectRoot))) {
     const root = path.resolve(projectRoot);
-    if (listing === undefined) listing = gitListing(root);
     const files = (listing?.gitignores ? [...listing.gitignores] : fallbackGitignoreFiles(root))
         .map(file => ({ file, base: path.relative(root, path.dirname(file)).split(path.sep).join('/') }))
         .sort((a, b) => {
@@ -283,7 +299,7 @@ function parseGitignore(projectRoot, listing) {
     const sources = [];
     for (const { file, base } of files) {
         let content;
-        try { content = fs.readFileSync(file, 'utf-8'); } catch { continue; }
+        try { content = readProjectFile(root, file); } catch { continue; }
         sources.push({ base, content });
     }
     return new IgnoreRules(sources);
@@ -565,7 +581,19 @@ function walkDir(dir, options, depth = 0, visited = new Set(), knownRealDir = nu
     let realDir = knownRealDir;
     if (!realDir) {
         try {
-            realDir = fs.realpathSync(dir);
+            realDir = fs.realpathSync.native(dir);
+            // An explicit glob outside cwd selects its own tree. A glob
+            // rooted within the project must also check its fixed prefix.
+            const anchor = options.anchorRoot || dir;
+            options.realRoot = dir === anchor || !withinDirectory(anchor, dir)
+                ? realDir : fs.realpathSync.native(anchor);
+            if (!withinDirectory(options.realRoot, realDir)) {
+                options.onDiscoveryIssue?.({
+                    path: dir, kind: 'directory', reason: 'outside-project',
+                    detail: 'glob base resolves outside the project root',
+                });
+                return;
+            }
         } catch (e) {
             options.onDiscoveryIssue?.({
                 path: dir, kind: 'directory', reason: 'unreadable-directory',
@@ -661,10 +689,18 @@ function walkDir(dir, options, depth = 0, visited = new Set(), knownRealDir = nu
         let isDir = entry.isDirectory();
         let isFile = entry.isFile();
 
-        // Follow symlinks if enabled
+        let linkTarget;
         if (followSymlinks && entry.isSymbolicLink()) {
             try {
-                const stat = fs.statSync(fullPath);
+                linkTarget = fs.realpathSync.native(fullPath);
+                if (!withinDirectory(options.realRoot, linkTarget)) {
+                    options.onDiscoveryIssue?.({
+                        path: fullPath, kind: 'symlink', reason: 'outside-project',
+                        detail: 'symlink resolves outside the project root',
+                    });
+                    continue;
+                }
+                const stat = fs.statSync(linkTarget);
                 isDir = stat.isDirectory();
                 isFile = stat.isFile();
             } catch (e) {
@@ -675,7 +711,7 @@ function walkDir(dir, options, depth = 0, visited = new Set(), knownRealDir = nu
         if (isDir) {
             if (options.recursive) {
                 walkDir(fullPath, options, depth + 1, visited,
-                    entry.isSymbolicLink() ? null : path.join(realDir, entry.name), {
+                    linkTarget || path.join(realDir, entry.name), {
                         rel: relative,
                         inside: context.inside,
                         segments: context.segments + 1,
@@ -1111,6 +1147,7 @@ function canShareProjectIndex({ maxFiles, followSymlinks, includeBundled }) {
 }
 
 module.exports = {
+    readProjectFile,
     expandGlob,
     projectDiscoveryOptions,
     canShareProjectIndex,

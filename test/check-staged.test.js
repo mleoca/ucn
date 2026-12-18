@@ -53,6 +53,53 @@ const verdicts = result => (result.changed || []).map(item =>
 const LIB = 'def widened(a):\n    return a\n';
 const USE = 'from lib import widened\n\n\ndef run():\n    return widened(1)\n';
 
+describe('fix #534: Git comparisons use revisions and source content', () => {
+    it('rejects short and long options as base refs while accepting hyphenated branches', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        try {
+            git(dir, 'branch', 'review-base');
+            write(dir, 'lib.py', 'def widened(a, b):\n    return a\n');
+            const index = idx(dir);
+            for (const base of ['-q', '--stat']) {
+                for (const [command, params] of [['impact', { base }], ['check', { name: 'widened', base }]]) {
+                    const done = execute(index, command, params);
+                    assert.strictEqual(done.ok, false);
+                    assert.match(done.error, /Invalid git ref format/);
+                }
+                const checked = execute(index, 'check', { base });
+                assert.strictEqual(checked.result.status, 'diff-failed');
+                assert.match(checked.result.error, /Invalid git ref format/);
+            }
+            const base = 'review-base';
+            assert.strictEqual(execute(index, 'check', { base }).result.trust.status, 'BLOCKED');
+            assert.strictEqual(execute(index, 'check', { name: 'widened', base }).result.mismatches, 1);
+        } finally { rm(dir); }
+    });
+
+    for (const setting of ['diff.external', 'diff.fixture.textconv']) {
+        it(`ignores ${setting} for both staged and worktree changes`, () => {
+            const dir = repo({ 'lib.py': LIB, 'use.py': USE, '.gitattributes': '*.py diff=fixture\n' });
+            try {
+                const marker = path.join(dir, '.git', 'helper-ran');
+                write(dir, '.git/helper.sh', 'echo called > .git/helper-ran\n');
+                git(dir, 'config', setting, 'sh .git/helper.sh');
+                write(dir, 'lib.py', 'def widened(a, b):\n    return a\n');
+                git(dir, 'add', 'lib.py');
+                const index = idx(dir);
+                for (const staged of [false, true]) {
+                    const checked = execute(index, 'check', { staged });
+                    assert.strictEqual(checked.result.trust.status, 'BLOCKED');
+                    const impact = execute(index, 'impact', { staged });
+                    assert.deepStrictEqual(impact.result.functions.map(fn => fn.name), ['widened']);
+                }
+                assert.strictEqual(fs.existsSync(marker), false);
+                git(dir, 'diff', 'HEAD'); // Control: plain Git does invoke the configured helper.
+                assert.strictEqual(fs.existsSync(marker), true);
+            } finally { rm(dir); }
+        });
+    }
+});
+
 describe('check --staged: the git index decides, the worktree does not', () => {
     it('a staged break with an unstaged repair is a break', () => {
         const dir = repo({ 'lib.py': LIB, 'use.py': USE });

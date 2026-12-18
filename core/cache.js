@@ -11,7 +11,7 @@ const os = require('os');
 const crypto = require('crypto');
 const {
     expandGlob, detectProjectPattern, parseGitignore, gitTrackedPaths, gitListing,
-    classifyUnsupportedSourceFile, projectDiscoveryOptions,
+    classifyUnsupportedSourceFile, projectDiscoveryOptions, readProjectFile,
 } = require('./discovery');
 const { codeUnitCompare } = require('./shared');
 const { syntaxWeightKind } = require('./source-memo');
@@ -148,54 +148,9 @@ function getLegacyProjectCacheDir(projectRoot) {
     return path.join(path.resolve(projectRoot), LEGACY_CACHE_DIRECTORY);
 }
 
-/**
- * Move a legacy project-local cache to the per-user location. Migration is
- * best-effort because cache availability must never block an analysis query.
- * Symlinks are left untouched to avoid following or deleting user-managed
- * paths outside the project.
- *
- * @param {string} projectRoot
- * @param {string} [targetDir]
- * @returns {boolean} True when a legacy directory was removed or migrated.
- */
-function migrateLegacyProjectCache(projectRoot, targetDir = getProjectCacheDir(projectRoot)) {
-    const legacyDir = getLegacyProjectCacheDir(projectRoot);
-    let legacyStat;
-    try {
-        legacyStat = fs.lstatSync(legacyDir);
-    } catch (_) {
-        return false;
-    }
-    if (!legacyStat.isDirectory() || legacyStat.isSymbolicLink()) return false;
-
-    try {
-        if (fs.existsSync(targetDir)) {
-            fs.rmSync(legacyDir, { recursive: true, force: true });
-            return true;
-        }
-
-        fs.mkdirSync(path.dirname(targetDir), { recursive: true });
-        try {
-            fs.renameSync(legacyDir, targetDir);
-            return true;
-        } catch (error) {
-            if (error.code !== 'EXDEV') throw error;
-        }
-
-        const tempDir = `${targetDir}.migrating-${process.pid}-${Date.now()}`;
-        try {
-            fs.cpSync(legacyDir, tempDir, { recursive: true, errorOnExist: true });
-            fs.renameSync(tempDir, targetDir);
-            fs.rmSync(legacyDir, { recursive: true, force: true });
-            return true;
-        } catch (_) {
-            fs.rmSync(tempDir, { recursive: true, force: true });
-            return false;
-        }
-    } catch (_) {
-        return false;
-    }
-}
+// A repository can supply arbitrary legacy cache contents. Never import or
+// delete them during normal reads and writes, even for a matching version.
+// Only an explicit cache clear removes the old project-local directory.
 
 /**
  * Remove both the current per-user cache and the obsolete project-local cache
@@ -1043,7 +998,8 @@ function clearAllCaches() {
 // `#[cfg(..)]` carry `conditions`, the predicates they are compiled under; a
 // conditional block binding lists the block's other bindings of the name as
 // `alternatives`.
-const CACHE_FORMAT_VERSION = 344;
+// v345 (fix #533): discard indexes that could include external symlink targets.
+const CACHE_FORMAT_VERSION = 345;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
@@ -1173,9 +1129,6 @@ function loadUsageCache(index, cacheFile) {
  * @returns {string} - Path to cache file
  */
 function saveCache(index, cachePath) {
-    if (!cachePath) {
-        migrateLegacyProjectCache(index.root);
-    }
     const cacheDir = cachePath
         ? path.dirname(cachePath)
         : getProjectCacheDir(index.root);
@@ -1455,9 +1408,6 @@ function saveCache(index, cachePath) {
  * @returns {boolean} - True if loaded successfully
  */
 function loadCache(index, cachePath) {
-    if (!cachePath) {
-        migrateLegacyProjectCache(index.root);
-    }
     const cacheFile = cachePath || getProjectCachePath(index.root);
 
     if (!fs.existsSync(cacheFile)) {
@@ -1779,7 +1729,7 @@ function isCacheStale(index) {
             }
 
             // mtime changed or not stored - verify with hash
-            const content = fs.readFileSync(filePath, 'utf-8');
+            const content = readProjectFile(index.root, filePath);
             const hash = crypto.createHash('md5').update(content).digest('hex');
             if (hash !== fileEntry.hash) {
                 return true;
@@ -2376,7 +2326,7 @@ module.exports = {
     getUsageResult, storeUsageResult,
     ensureCallsShardForFile,
     getUserCacheRoot, getProjectCacheDir, getProjectCachePath,
-    getLegacyProjectCacheDir, migrateLegacyProjectCache, clearProjectCache,
+    getLegacyProjectCacheDir, clearProjectCache,
     clearAllCaches, pruneUserCache,
     _computeReachabilityFingerprint, CACHE_FORMAT_VERSION, discoveryFingerprint,
 };

@@ -43,9 +43,30 @@ and HTML inline scripts.
 
 ## Install
 
+Use a fully patched [Node.js LTS release](https://nodejs.org/en/about/previous-releases).
+Check the Node version used by your shell and your MCP client before installing
+or running UCN. Node 26 requires **26.15.1 or later** because of
+[CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
+Restart MCP servers after updating Node. UCN rejects vulnerable Node 26
+versions and prerelease builds before reading project configuration or MCP input.
+
 ```bash
-npm install -g ucn                    # Node.js 20+
+node --version
+npm install -g ucn
 ```
+
+### Working with untrusted repositories
+
+Use an isolated checkout with limited permissions and no secrets. UCN reads
+project metadata, uses native parsers and invokes Git. Local Git settings
+can run programs. Only connect trusted clients to the stdio MCP server, since
+clients choose which directories it analyzes. Treat source text and suggested
+test commands as untrusted input.
+
+Automatic discovery follows symlinks within the project root. Use
+`--no-follow-symlinks` or MCP `follow_symlinks: false` to skip links during
+the walk. Keep the per-user cache private. UCN ignores repository-supplied
+`.ucn-cache` directories during normal indexing.
 
 ## In the shell
 

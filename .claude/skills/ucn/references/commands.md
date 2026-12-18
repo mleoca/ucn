@@ -84,7 +84,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `--git` | `show`: add last-modified, author and recent-change metadata to the summary. |
 | `--diverse` | `show --sections=example`: one example per distinct argument shape. |
 | `--max-files=N` | Files indexed at most (default 50000). |
-| `--no-follow-symlinks` | Do not follow symlinks during discovery (followed by default). |
+| `--no-follow-symlinks` | Skip symlinks during discovery. By default UCN follows links within the project root. |
 | `--interactive`, `--mcp`, `--verbose`, `--version`, `--help` | Process modes: the REPL, the MCP server on stdio, build and wait messages on stderr, the version, the full flag listing. |
 | Flag forms | A value flag is written `--flag=value` or `--flag value`, and is refused without a value. A boolean flag is `--flag`, `--flag=true` or `--flag=false`, including process controls such as `--json`. Negative spellings accept the same values: `--no-compact=false` enables compact output. A negative spelling wins over an affirmative spelling. Closed scalar values are exact strings; surrounding whitespace is refused. Value sets, numeric bounds and defaults are the same on the CLI and over MCP; `ucn --help` lists them all, and a value outside them is refused with the valid list. |
 

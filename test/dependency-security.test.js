@@ -3,12 +3,50 @@
 require('./helpers/cache-root'); // isolated cache root (fix #433)
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const { spawnSync } = require('node:child_process');
 const fs = require('fs');
 const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const manifest = require('../package.json');
 const lock = require('../package-lock.json');
+
+describe('fix #533: refuse vulnerable Node.js before consuming project or MCP input', () => {
+    // Test version boundaries without sending malformed JSON to any runtime.
+    function launch(version, program) {
+        return spawnSync(process.execPath, ['-e', `
+            Object.defineProperty(process.versions, 'node', { value: '${version}' });
+            ${program}
+        `], { cwd: ROOT, encoding: 'utf8', timeout: 10000 });
+    }
+
+    it('matches the release boundary in both manifests and at runtime', () => {
+        assert.strictEqual(manifest.engines.node, '>=20 <26 || >=26.15.1');
+        assert.deepStrictEqual(lock.packages[''].engines, manifest.engines);
+        for (const version of ['20.19.0', '22.24.0', '24.24.0', '26.15.1', '26.16.0', '27.0.0']) {
+            const result = launch(version, "require('./core/runtime').checkRuntime()");
+            assert.strictEqual(result.status, 0, result.stderr);
+        }
+        for (const version of ['18.20.0', '26.0.0', '26.14.99', '26.15.0', '26.15.1-rc.1', '27.0.0-alpha.0.3.0']) {
+            const result = launch(version, `
+                const assert = require('node:assert');
+                assert.throws(() => require('.'), { code: 'ERR_UCN_UNSUPPORTED_NODE' });
+                assert.ok(!require.cache[require.resolve('./core/project')]);
+                assert.ok(!require.cache[require.resolve('./core/parser')]);
+            `);
+            assert.strictEqual(result.status, 0, result.stderr);
+        }
+    });
+
+    it('stops both executables and the CLI wrapper before startup, keeping stdout clean', () => {
+        for (const entry of [...Object.values(manifest.bin), 'ucn.js']) {
+            const result = launch('26.15.0', `require('./${entry}')`);
+            assert.strictEqual(result.status, 2, result.stderr);
+            assert.strictEqual(result.stdout, '');
+            assert.match(result.stderr, /26\.15\.0.*26\.15\.1.*CVE-2026-143945/);
+        }
+    });
+});
 
 function resolveLockedDependency(from, name) {
     let cursor = from;

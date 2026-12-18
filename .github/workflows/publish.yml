@@ -27,6 +27,10 @@ jobs:
           node-version: 24
           cache: npm
 
+      # Advisories can change after a successful rehearsal.
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
+
       # The Eval workflow's release job runs the same `npm run trust:gate` as
       # this job. When it passed on the exact commit this tag names, the gate
       # and the toolchains only it needs are not run again; in every other

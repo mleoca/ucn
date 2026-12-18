@@ -355,6 +355,25 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         }
     });
 
+    it('tests patched Node 26 and audits production dependencies before installation, even on rehearsal reuse', () => {
+        const workflow = name => fs.readFileSync(path.join(ROOT, '.github/workflows', name + '.yml'), 'utf8');
+        const ci = workflow('ci');
+        assert.match(ci, /node-version: \[20, 22, 24, '\^26\.15\.1'\]/);
+        const checks = [
+            ['ci', workflowJobs(ci).get('test'), 'matrix.node-version == 24'],
+            ['eval', workflowJobs(workflow('eval')).get('eval'), "matrix.kind == 'release'"],
+            ['publish', workflowJobs(workflow('publish')).get('test'), null],
+        ];
+        for (const [label, job, condition] of checks) {
+            assertRequiredJob(label, job);
+            const install = job.steps.findIndex(step => step.commands.includes('npm ci'));
+            const audit = job.steps.findIndex(step => step.commands.includes('npm audit --omit=dev'));
+            assert.ok(audit >= 0 && audit < install, `${label} must audit the lockfile before npm ci`);
+            assert.strictEqual(job.steps[audit].condition, condition, label);
+            assert.strictEqual(job.steps[audit].continueOnError, null, label);
+        }
+    });
+
     it('release and weekly workflows execute semantic, deadcode, consistency, and performance gates', () => {
         const pkg = require('../package.json');
         assert.match(pkg.scripts['trust:gate'], /trust:gate:semantic/);

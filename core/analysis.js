@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
+const { assertGitBaseRef, SOURCE_DIFF_FLAGS } = require('./snapshot');
 const { paramFact } = require('./registry');
 const { parse } = require('./parser');
 const { detectLanguage, langTraits, getParser } = require('../languages');
@@ -2247,10 +2248,7 @@ function diffImpact(index, options = {}) {
     // for the repository's, and the repository is elsewhere.
     const repoRoot = options.repoRoot || index.repoRoot || index.root;
 
-    // Validate base ref format to prevent argument injection
-    if (base && !/^[a-zA-Z0-9._\-~\/^@{}:]+$/.test(base)) {  // eslint-disable-line no-useless-escape
-        throw new UcnError(`Invalid git ref format: ${base}`);
-    }
+    assertGitBaseRef(base);
 
     // Verify git repo
     let gitRoot;
@@ -2261,7 +2259,7 @@ function diffImpact(index, options = {}) {
     }
 
     // Build git diff command (use execFileSync to avoid shell expansion)
-    const diffArgs = ['diff', '--unified=0'];
+    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0'];
     if (staged) {
         diffArgs.push('--staged');
     } else {
@@ -2303,7 +2301,7 @@ function diffImpact(index, options = {}) {
 
     const rawChanges = parseDiff(diffText, gitRoot);
     // Filter to files under index.root and remap paths.
-    // Preserve gitRelativePath (repo-relative) for git show commands.
+    // Preserve gitRelativePath (repo-relative) for reading base blobs.
     const changes = [];
     for (const c of rawChanges) {
         if (projectPrefix && !c.relativePath.startsWith(projectPrefix + '/')) continue;
@@ -2407,7 +2405,7 @@ function diffImpact(index, options = {}) {
                 const ref = staged ? 'HEAD' : base;
                 try {
                     const oldContent = execFileSync(
-                        'git', ['show', `${ref}:${change.gitRelativePath}`],
+                        'git', ['cat-file', 'blob', `${ref}:${change.gitRelativePath}`],
                         { cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
                     );
                     const oldParsed = parse(oldContent, lang);
@@ -2422,7 +2420,7 @@ function diffImpact(index, options = {}) {
                         }, baseEntry, oldFn));
                     }
                 } catch (e) {
-                    // git show failed — skip
+                    // Base blob unavailable — skip
                 }
             }
             continue;
@@ -2446,7 +2444,7 @@ function diffImpact(index, options = {}) {
             const ref = staged ? 'HEAD' : base;
             try {
                 const oldContent = execFileSync(
-                    'git', ['show', `${ref}:${change.gitRelativePath}`],
+                    'git', ['cat-file', 'blob', `${ref}:${change.gitRelativePath}`],
                     { cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
                 );
                 const fileLang = index.languageOf(change.filePath);

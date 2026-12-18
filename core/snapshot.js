@@ -40,6 +40,18 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
 
+// Compare the source bytes UCN parses. Git's configured diff and textconv
+// helpers are external programs and can present different content.
+const SOURCE_DIFF_FLAGS = Object.freeze(['--no-ext-diff', '--no-textconv']);
+
+// An argv element beginning with '-' is still an option to Git even when
+// passed without a shell. Keep dashes inside branch names and revision syntax.
+function assertGitBaseRef(base) {
+    if (typeof base !== 'string' || base.startsWith('-') || !/^[a-zA-Z0-9._~/^@{}:-]+$/.test(base)) {
+        throw new UcnError(`Invalid git ref format: ${base}`);
+    }
+}
+
 // Files that are not source and that analysis reads: configuration, ignore
 // rules, package and build manifests. A reader of a new one adds it here;
 // test/check-staged.test.js fails when a file name of this kind appears in
@@ -117,7 +129,7 @@ function worktreeMatchesIndex(root, index = null) {
         try {
             // Submodules are compared whatever the configuration says to
             // ignore: the snapshot exports them at the staged commit.
-            git(root, ['diff', '--quiet', '--ignore-submodules=none', '--', '.']);
+            git(root, ['diff', ...SOURCE_DIFF_FLAGS, '--quiet', '--ignore-submodules=none', '--', '.']);
         } catch (error) {
             if (error.status === 1) return { same: false, why: 'tracked files have unstaged changes' };
             throw error;
@@ -345,6 +357,7 @@ function rebasePaths(value, fromRoot, toRoot, seen = new Set()) {
 }
 
 module.exports = {
+    assertGitBaseRef, SOURCE_DIFF_FLAGS,
     resolveTarget, rebasePaths, worktreeMatchesIndex, flaggedPaths, isAnalysisMetadata,
     ANALYSIS_METADATA, ANALYSIS_METADATA_SUFFIXES,
 };

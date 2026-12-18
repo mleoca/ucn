@@ -71,6 +71,10 @@ jobs:
           node-version: 24
           cache: npm
 
+      - name: Audit production dependencies
+        if: matrix.kind == 'release'
+        run: npm audit --omit=dev
+
       - uses: actions/setup-go@v6
         with:
           go-version: stable
