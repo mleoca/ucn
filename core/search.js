@@ -1038,6 +1038,7 @@ function structuralSearch(index, options = {}) {
                 }).filter(([, v]) => v !== undefined && v !== null)),
                 totalMatched: total,
                 shown: results.length,
+                limit: top,
                 filesSkipped: skippedTestFiles.size,
                 ...(unused && {
                     unusedScope: 'callable-symbols-only',

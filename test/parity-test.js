@@ -543,7 +543,10 @@ describe('18-command CLI/MCP/interactive parity', () => {
             .find(line => line.trimStart().startsWith('find:'));
         assert.match(findFlags, /\blimit\b/);
         assert.match(findFlags, /\bwith_source\b/);
-        assert.doesNotMatch(findFlags, /\btop\b|\bdepth\b|\ball\b/);
+        // The existing CLI --all lifts the defaults. Only limit sets a
+        // numeric cap, even when both options are present.
+        assert.match(findFlags, /\ball\b/);
+        assert.doesNotMatch(findFlags, /\btop\b|\bdepth\b/);
     });
 
     it('CLI and MCP reject the same ambiguous command modes', async () => {

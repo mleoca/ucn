@@ -798,12 +798,16 @@ describe('fix #500 review: HOT answers follow the current and saved index states
             const index = idx(dir);
             const plain = execute(index, 'repo', { sections: 'stats', hot: true, exclude: [] });
             assert.strictEqual(plain.result.stats.hot.items.length, 1);
-            const scoped = execute(index, 'repo', { sections: 'stats', hot: true, exclude: [''] });
+            const empty = execute(index, 'repo', { sections: 'stats', hot: true, exclude: [''] });
+            assert.notStrictEqual(hotSummary.keyOf({ exclude: [] }), hotSummary.keyOf({ exclude: [''] }));
+            assert.strictEqual(empty.ok, false);
+            assert.match(empty.error, /non-empty --exclude/);
+            const scoped = execute(index, 'repo', { sections: 'stats', hot: true, exclude: ['src'] });
             assert.strictEqual(scoped.result.stats.files, 0);
             assert.deepStrictEqual(scoped.result.stats.hot.items, []);
             hotSummary.reset(index);
             assert.deepStrictEqual(scoped.result.stats.hot,
-                execute(index, 'repo', { sections: 'stats', hot: true, exclude: [''] }).result.stats.hot);
+                execute(index, 'repo', { sections: 'stats', hot: true, exclude: ['src'] }).result.stats.hot);
         } finally { rm(dir); }
     });
 });

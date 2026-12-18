@@ -295,6 +295,12 @@ function formatGraph(graph, options = {}) {
                 lines.push(`${prefix}${relPath} (already shown)`);
                 return;
             }
+            // A longer path can appear first in the printed tree. Expand at
+            // the shortest path so the first encounter can't consume depth.
+            if (indent > fileEntry?.depth && Number.isFinite(maxDepth)) {
+                lines.push(`${prefix}${relPath} (shared)`);
+                return;
+            }
             visited.add(file);
 
             if (indent > maxDepth) {
@@ -326,6 +332,10 @@ function formatGraph(graph, options = {}) {
         return { truncatedNodes, depthLimited };
     }
 
+    if (maxDepth === 0) {
+        return `Dependency graph for ${rootRelPath}\nDepth limited to 0. Only the root is shown. ` +
+            (options.depthHint || 'Use --depth=N for deeper graph.');
+    }
     if (graph.direction === 'both' && graph.imports && graph.importers) {
         const importCount = graph.imports.edges.filter(e => e.from === graph.root).length;
         const importerCount = graph.importers.edges.filter(e => e.from === graph.root).length;

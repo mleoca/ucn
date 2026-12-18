@@ -2095,3 +2095,140 @@ describe('unverified rows: --top and --all set the rows of every unverified list
         } finally { rm(dir); }
     });
 });
+
+describe('fix #550: command flags bound the selected answer and its metadata', () => {
+    it('deps uses shortest depths and excludes entire paths, including detailed lists and resource reads', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'root.js': "require('./a'); require('./b'); require('./ignored');\nrequire('fs').readFileSync(__dirname + '/ignored.js');",
+            'a.js': "require('./b');",
+            'b.js': "require('./leaf');",
+            'leaf.js': 'module.exports = 1;',
+            'ignored.js': "require('./hidden'); require('./root');",
+            'hidden.js': 'module.exports = 2;',
+        });
+        try {
+            const index = idx(dir);
+            const params = { file: './root.js', detailed: true, depth: 2, exclude: 'ignored' };
+            const response = execute(index, 'deps', params);
+            assert.ok(response.ok, response.error);
+            const { graph, imports, importers, resourceReads } = response.result;
+            assert.deepStrictEqual(graph.nodes.map(n => [n.relativePath, n.depth]),
+                [['root.js', 0], ['a.js', 1], ['b.js', 1], ['leaf.js', 2]]);
+            assert.strictEqual(graph.depthTruncated, false);
+            assert.ok(!imports.some(row => row.resolved === 'ignored.js'));
+            assert.deepStrictEqual(importers, []);
+            assert.ok(!resourceReads);
+            const text = output.formatPublicText('deps', response.result, params, response);
+            assert.match(text, /leaf\.js/);
+            assert.doesNotMatch(text, /ignored|hidden|Depth limited/);
+            const cut = execute(index, 'deps', { file: 'b.js', direction: 'imports', depth: 0, exclude: 'leaf' });
+            assert.strictEqual(cut.result.graph.depthTruncated, false);
+            const zero = execute(index, 'deps', { file: 'root.js', detailed: true, depth: 0 });
+            assert.match(output.formatPublicText('deps', zero.result, { depth: 0 }, zero), /Only the root is shown/);
+        } finally { rm(dir); }
+    });
+
+    it('uses a single endpoint limit for inventory, bridges, and unmatched rows', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'server.js': "const express = require('express'); const app = express();\napp.get('/one', h);\napp.get('/two', h);\napp.get('/three', h);\napp.get('/four', h);\nfunction h() {}",
+            'client.js': "function get() { fetch('/one'); fetch('/two'); fetch('/missing'); }",
+            'other.js': "function possible(client) { client.get('/uncertain'); }",
+        });
+        try {
+            const index = idx(dir);
+            const request = params => {
+                const r = execute(index, 'endpoints', params);
+                assert.ok(r.ok, r.error);
+                return JSON.parse(output.formatPublicJson('endpoints', r.result, params, r));
+            };
+            const all = request({});
+            assert.strictEqual(all.data.routes.length, 4);
+            assert.strictEqual(all.data.requests.length, 3);
+            assert.strictEqual(all.data.uncertainRequests.length, 1);
+            const single = request({ limit: 1 });
+            assert.strictEqual(single.data.routes.length + single.data.requests.length + single.data.uncertainRequests.length, 1);
+            assert.strictEqual(single.meta.total, 8);
+            assert.strictEqual(single.meta.shown, 1);
+            assert.strictEqual(single.meta.truncated, true);
+            assert.strictEqual(request({ serverOnly: true, limit: 3 }).data.routes.length, 3);
+            const pair = request({ bridge: true, limit: 1 });
+            assert.strictEqual(pair.meta.total, 5);
+            assert.strictEqual(pair.data.bridges.length, 1);
+            assert.strictEqual(pair.data.unmatchedRequests.length + pair.data.unmatchedRoutes.length, 0);
+            assert.strictEqual(pair.data.routes.length, 1);
+            assert.strictEqual(pair.data.requests.length, 1);
+            const lone = request({ unmatched: true, serverOnly: true, method: 'get', limit: 1 });
+            assert.strictEqual(lone.meta.total, 2);
+            assert.deepStrictEqual(lone.data.routes, lone.data.unmatchedRoutes);
+            assert.deepStrictEqual(lone.data.requests, []);
+            assert.strictEqual(lone.data.routes[0].path, '/three');
+            assert.strictEqual(request({ bridge: true, exclude: 'client' }).data.unmatchedRoutes.length, 4);
+            assert.strictEqual(request({ bridge: true, file: 'client.js', framework: 'express' }).data.bridges.length, 0);
+            const empty = { clientOnly: true, prefix: '/nope' };
+            const r = execute(index, 'endpoints', empty);
+            assert.match(output.formatPublicText('endpoints', r.result, empty, r), /Client Requests: 0/);
+            for (const filter of [{ file: './server.js' }, { exclude: 'other' }, { framework: 'express' }]) {
+                assert.deepStrictEqual(request(filter).data.uncertainRequests, []);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('preserves a type handle, test defaults, and scoped search totals', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'src/types.ts': 'interface Item { x: number }\ninterface Item { y: string }\n',
+            'test/types.test.ts': 'interface Item { z: string }\n',
+        });
+        try {
+            const index = idx(dir);
+            const find = opts => execute(index, 'find', { name: 'Item', type: 'type', ...opts }).result;
+            assert.strictEqual(find({}).length, 3);
+            assert.strictEqual(find({ includeTests: false }).length, 2);
+            assert.deepStrictEqual(find({ name: './src/types.ts:2:Item' }).map(m => m.startLine), [2]);
+            const params = { type: 'interface', limit: 1, top: 3, in: './src', file: './src/types.ts' };
+            const r = execute(index, 'search', params);
+            assert.ok(r.ok, r.error);
+            const { meta } = JSON.parse(output.formatPublicJson('search', r.result, params, r));
+            assert.strictEqual(meta.totalMatches, 2);
+            assert.strictEqual(meta.shownMatches, 1);
+            assert.strictEqual(meta.truncatedMatches, 1);
+            assert.strictEqual(meta.truncated, true);
+            assert.strictEqual(meta.limit, 1);
+        } finally { rm(dir); }
+    });
+
+    it('explains omitted projections and applies explicit test exclusions to show', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'src/lib.js': 'export function save() {}',
+            'test/lib.test.js': "import {save} from '../src/lib';\nfunction testSave() { save(); }",
+        });
+        try {
+            const index = idx(dir);
+            const show = params => execute(index, 'show', { name: 'save', file: './src/lib.js', ...params });
+            assert.strictEqual(show({}).result.context.callers.length, 1);
+            assert.strictEqual(show({ includeTests: false }).result.context.callers.length, 0);
+            assert.match(show({ diverse: true }).note, /--sections=example/);
+            const repo = execute(index, 'repo', { hot: true, detailed: true });
+            assert.match(repo.note, /--sections=files/);
+            assert.match(repo.note, /--sections=stats/);
+        } finally { rm(dir); }
+    });
+
+    it('refuses inputs that would silently broaden scope or discard filters', () => {
+        for (const [command, p] of [
+            ['find', { name: 'x', file: '' }], ['repo', { in: ' ' }], ['repo', { exclude: [''] }],
+            ['trace', { name: 'x', expandUnverified: true }], ['source', { name: 'x.js:1', line: 2 }],
+            ['check', { name: 'x', strict: true }], ['impact', { line: 1 }], ['impact', { exclude: 'spec' }],
+            ['endpoints', { bridge: true, serverOnly: true }], ['search', { type: 'call', param: 'x' }],
+            ['search', { type: 'function', regex: true, term: '^x' }], ['search', { receiver: 'db', context: 1 }],
+        ]) {
+            const r = execute({}, command, p);
+            assert.strictEqual(r.ok, false, JSON.stringify(p));
+            assert.ok(!r.internalError, r.error);
+            assert.match(r.error, /--/);
+        }
+    });
+});

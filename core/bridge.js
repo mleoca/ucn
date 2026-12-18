@@ -3063,7 +3063,7 @@ function endpoints(index, options = {}) {
         }
         return { ...r, isTest };
     };
-    const inScope = r => (!options.in || index.matchesFilters(r.file, { in: options.in })) &&
+    const inScope = r => index.matchesFilters(r.file, { in: options.in, exclude: options.exclude }) &&
         !(options.excludeTests && r.isTest);
     let routes = (opts.clientOnly ? [] : extractServerRoutes(index)).map(label).filter(inScope);
     let requests = (opts.serverOnly ? [] : extractClientRequests(index)).map(label).filter(inScope);
@@ -3096,7 +3096,7 @@ function endpoints(index, options = {}) {
         bridges = bridges.filter(b => b.matchType !== 'uncertain');
     }
     // If user filtered routes/requests, also constrain bridges
-    if (opts.method || opts.prefix || options.in || options.excludeTests) {
+    if (opts.method || opts.prefix || options.in || options.excludeTests || options.exclude?.length) {
         const routeKeys = new Set(routes.map(r => `${r.absoluteFile}:${r.line}:${r.method}:${r.path}`));
         const reqKeys = new Set(requests.map(r => `${r.absoluteFile}:${r.line}:${r.method}:${r.path}`));
         bridges = bridges.filter(b =>

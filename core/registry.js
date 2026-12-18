@@ -160,7 +160,7 @@ const PARAMS = {
         text: 'Comma-separated projection. {valueSets}. Omitted: {defaults}.',
     },
     exclude: { type: 'string', cli: ['--exclude', '--not'], repeat: true, text: 'Comma-separated patterns to exclude (e.g. "test,mock,vendor")' },
-    includeTests: { type: 'boolean', text: 'Include test files in the requested view. find includes test definitions by default; set false to omit them.' },
+    includeTests: { type: 'boolean', text: 'Include test files in the requested view. find definitions and show relationships include tests by default. Set false to omit them.' },
     excludeTests: { type: 'boolean', text: 'Exclude test files: the default for entrypoints (include_tests=true lists them); usages and endpoints list test files unless exclude_tests=true.' },
     includeMethods: {
         type: 'boolean',
@@ -234,7 +234,7 @@ const PARAMS = {
     regex: {
         type: 'boolean',
         cli: { on: ['--regex'], off: ['--no-regex'] },
-        text: 'Treat search term as a regular expression; omitted, the term is literal. Ordinary patterns run in an RE2-compatible linear-time engine; unsafe nested repetition is rejected.',
+        text: 'Treat a text search term as a regular expression. Omitted, text search is literal. Structural search uses name wildcards instead. Unsafe nested repetition is rejected.',
     },
     functions: { type: 'boolean', text: 'repo stats: include per-function line counts sorted by size.' },
     hot: { type: 'boolean', text: 'repo stats: include the top N most-called functions.' },
@@ -340,7 +340,7 @@ const PARAMS = {
         global: true,
         text: 'Index *.min.js and *.bundle.js files; omitted, they are searched for each name and not indexed. Source maps remain disclosed but unindexed. Bypasses the shared cache.',
     },
-    bridge: { type: 'boolean', text: 'Match server routes to client requests (endpoints command).' },
+    bridge: { type: 'boolean', text: 'Match server routes to client requests. Each match counts once toward limit. Use unmatched to select only the server or client side of a bridge analysis.' },
     serverOnly: { type: 'boolean', text: 'Only list server routes (endpoints command).' },
     clientOnly: { type: 'boolean', text: 'Only list client requests (endpoints command).' },
     unmatched: { type: 'boolean', text: 'Only show unmatched routes/requests (endpoints command).' },
@@ -385,7 +385,7 @@ const FLAG_APPLICABILITY = {
     // summary, callers, callees, source, dependencies, tests, types, example,
     // related. Caller-bearing projections always preserve ACCOUNT/CONTRACT.
     show:         ['name', 'file', 'exclude', 'className', 'line', 'sections', 'includeMethods', 'includeTests', 'top', 'all', 'withTypes', 'minConfidence', 'showConfidence', 'unreachableOnly', 'compact', 'git', 'diverse', 'lines'],
-    find:         ['name', 'file', 'exclude', 'className', 'includeTests', 'limit', 'exact', 'in', 'compact', 'type', 'withSource', 'lines'],
+    find:         ['name', 'file', 'exclude', 'className', 'includeTests', 'limit', 'all', 'exact', 'in', 'compact', 'type', 'withSource', 'lines'],
     usages:       ['name', 'file', 'exclude', 'className', 'excludeTests', 'limit', 'codeOnly', 'context', 'in', 'compact', 'all', 'lines'],
     search:       ['term', 'file', 'exclude', 'includeTests', 'top', 'limit', 'codeOnly', 'caseSensitive', 'context', 'regex', 'in', 'type', 'param', 'receiver', 'returns', 'decorator', 'exported', 'unused', 'lines'],
     source:       ['name', 'file', 'className', 'line', 'range', 'all', 'maxLines', 'raw'],
@@ -588,7 +588,9 @@ function valueSetsText(param, surface = 'mcp') {
  */
 function defaultsText(param, surface = 'mcp') {
     const spec = PARAMS[param];
-    const text = value => (Array.isArray(value) ? value.join(',') : String(value));
+    // A CLI default describes the displayed flag, which may be a negation.
+    const negated = surface === 'cli' && spec.type === 'boolean' && !cliSpellings(param).on.length;
+    const text = value => (Array.isArray(value) ? value.join(',') : String(negated ? !value : value));
     const entries = Object.entries(spec.defaults);
     if (entries.length === 1 && entries[0][0] === '*') return [text(entries[0][1])];
     const groups = new Map();

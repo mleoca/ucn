@@ -232,7 +232,7 @@ function formatTrace(result, params = {}, hints = presentationHints()) {
 
 function formatImpact(result, params = {}, hints = presentationHints()) {
     // `--all` prints every unverified row, `--top` (or `--limit`) that many.
-    const top = Number(params.limit) > 0 ? Number(params.limit) : Number(params.top) > 0 ? Number(params.top) : undefined;
+    const top = Math.min(params.limit ?? Infinity, params.top ?? Infinity);
     const rows = { all: !!params.all, ...(Number.isInteger(top) && { top }), allHint: hints.all,
         evidenceBands: hints.evidenceBands };
     return modeOf('impact', result) === 'diff'
@@ -266,7 +266,7 @@ function formatDeps(result, params = {}, hints = presentationHints()) {
         return legacy.formatCircularDeps(result);
     }
     const parts = [legacy.formatGraph(result.graph, {
-        showAll: params.all || params.depth != null,
+        showAll: !!params.all,
         maxDepth: params.depth ?? 2,
         file: result.file,
         depthHint: hints.surface === 'mcp'
@@ -457,11 +457,12 @@ function formatPublicJson(command, result, params = {}, execution = {}) {
     }
     if (command === 'search' && result?.meta) {
         commandMeta.searchMode = result.meta.mode;
-        commandMeta.totalMatches = result.meta.totalMatches;
-        commandMeta.shownMatches = result.meta.shownMatches;
-        commandMeta.truncatedMatches = result.meta.truncatedMatches;
+        commandMeta.totalMatches = result.meta.totalMatches ?? result.meta.totalMatched;
+        commandMeta.shownMatches = result.meta.shownMatches ?? result.meta.shown;
+        commandMeta.truncatedMatches = result.meta.truncatedMatches ??
+            (commandMeta.totalMatches - commandMeta.shownMatches);
         commandMeta.limit = result.meta.limit;
-        if (result.meta.truncatedMatches > 0) commandMeta.truncated = true;
+        if (commandMeta.truncatedMatches > 0) commandMeta.truncated = true;
         if (result.unsupportedMatches) commandMeta.unsupportedMatches = result.unsupportedMatches;
     }
     if (command === 'api' && result?.apiInfo) {

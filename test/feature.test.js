@@ -2343,10 +2343,26 @@ describe('MCP parameter parity: all and top_level', () => {
             'MCP should not maintain a second command router');
     });
 
-    it('shared deps formatter respects all in showAll', () => {
-        const publicOutput = fs.readFileSync(path.join(__dirname, '..', 'core', 'output', 'public.js'), 'utf-8');
-        assert.ok(publicOutput.includes('showAll: params.all || params.depth != null'),
-            'deps graph presentation should include all in showAll');
+    it('deps lifts the child cap with all and keeps it with an explicit default depth', () => {
+        const files = { 'package.json': '{}', 'root.js': '' };
+        for (let i = 0; i < 10; i++) {
+            files['root.js'] += `require('./child${i}');\n`;
+            files[`child${i}.js`] = 'module.exports = 1;';
+        }
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const render = flags => {
+                const params = { file: 'root.js', direction: 'imports', ...flags };
+                const response = require('../core/execute').execute(index, 'deps', params);
+                assert.ok(response.ok, response.error);
+                return output.formatPublicText('deps', response.result, params, response);
+            };
+            const normal = render({});
+            assert.strictEqual(render({ depth: 2 }), normal);
+            assert.strictEqual(normal.match(/child\d\.js/g).length, 8);
+            assert.strictEqual(render({ all: true }).match(/child\d\.js/g).length, 10);
+        } finally { rm(dir); }
     });
 
     // Behavioral tests: verify all parameter works correctly in core

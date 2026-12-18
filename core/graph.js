@@ -666,7 +666,7 @@ function api(index, filePath, options = {}) {
  * Get dependency graph for a file
  * @param {object} index - ProjectIndex instance
  * @param {string} filePath - Starting file
- * @param {object} options - { direction: 'imports' | 'importers' | 'both', maxDepth }
+ * @param {object} options - { direction: 'imports' | 'importers' | 'both', maxDepth, exclude }
  * @returns {object} - Graph structure with root, nodes, edges
  */
 function graph(index, filePath, options = {}) {
@@ -696,56 +696,30 @@ function graph(index, filePath, options = {}) {
     const targetPath = resolved;
 
     const buildSubgraph = (dir) => {
-        const visited = new Set();
-        const nodes = [];
+        const adjacency = dir === 'imports' ? index.importGraph : index.exportGraph;
+        const relative = file => index.files.get(file)?.relativePath ?? path.relative(index.root, file);
+        const visited = new Set([targetPath]);
+        const nodes = [{ file: targetPath, relativePath: relative(targetPath), depth: 0 }];
         const edges = [];
         let truncated = false;
 
-        const cutNodes = [];
-
-        const traverse = (file, depth) => {
-            if (visited.has(file)) return;
-            visited.add(file);
-
-            const fileEntry = index.files.get(file);
-            const relPath = fileEntry ? fileEntry.relativePath : path.relative(index.root, file);
-            nodes.push({ file, relativePath: relPath, depth });
-
-            // Stop traversal at max depth but still register the node above.
-            // Edges from cut nodes are resolved in a post-pass (below) so the
-            // outcome never depends on visit order.
-            if (depth >= maxDepth) {
-                cutNodes.push(file);
-                return;
-            }
-
-            const neighbors = dir === 'imports'
-                ? (index.importGraph.get(file) || new Set())
-                : (index.exportGraph.get(file) || new Set());
-
-            for (const neighbor of neighbors) {
-                edges.push({ from: file, to: neighbor });
-                traverse(neighbor, depth + 1);
-            }
-        };
-
-        traverse(targetPath, 0);
-
-        // Deterministic cut-frontier pass (fix #245): a cut node's edge to a
-        // node ALREADY in the result needs no deeper traversal — emit it
-        // (the diamond b→a edge used to vanish); only neighbors genuinely
-        // outside the result mark the graph depth-truncated. The in-traversal
-        // peek made both outcomes depend on import order.
-        for (const file of cutNodes) {
-            const neighbors = dir === 'imports'
-                ? (index.importGraph.get(file) || new Set())
-                : (index.exportGraph.get(file) || new Set());
-            for (const neighbor of neighbors) {
-                if (visited.has(neighbor)) {
-                    edges.push({ from: file, to: neighbor });
-                } else {
-                    truncated = true;
+        // Breadth first: when a direct import is also reachable by a longer
+        // path, its shortest distance determines how far we can expand it.
+        // At the cut all in-budget nodes are known, so keep cross-edges
+        // without reporting excluded or already-reached nodes as truncated.
+        for (const { file, depth } of nodes) {
+            for (const neighbor of adjacency.get(file) || []) {
+                if (!visited.has(neighbor)) {
+                    const relativePath = relative(neighbor);
+                    if (options.exclude?.length && !index.matchesFilters(relativePath, options)) continue;
+                    if (depth >= maxDepth) {
+                        truncated = true;
+                        continue;
+                    }
+                    visited.add(neighbor);
+                    nodes.push({ file: neighbor, relativePath, depth: depth + 1 });
                 }
+                edges.push({ from: file, to: neighbor });
             }
         }
 

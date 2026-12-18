@@ -8518,6 +8518,12 @@ describe('fix #383: plan summary lines reconcile with its lists; find text shows
             assert.strictEqual((mcp.text.match(/^m\d\d\.js:1:load/gm) || []).length, 5, mcp.text);
             assert.match(mcp.text, /7 more result\(s\)\. Use limit=<n> to return and display more results\./);
             const mcpLimited = await client.callTool({ command: 'find', project_dir: dir, name: 'load', limit: 9 });
+            const mcpAll = await client.callTool({ command: 'find', project_dir: dir, name: 'load', all: true });
+            assert.strictEqual((mcpAll.text.match(/^m\d\d\.js:1:load/gm) || []).length, 12, mcpAll.text);
+            const mcpCapped = await client.callTool({ command: 'find', project_dir: dir, name: 'load', all: true, limit: 3 });
+            assert.strictEqual((mcpCapped.text.match(/^m\d\d\.js:1:load/gm) || []).length, 3, mcpCapped.text);
+            const cliCapped = runCli(dir, 'find', ['load'], ['--all', '--limit=3']);
+            assert.strictEqual((cliCapped.match(/^m\d\d\.js:1:load/gm) || []).length, 3, cliCapped);
             assert.strictEqual((mcpLimited.text.match(/^m\d\d\.js:1:load/gm) || []).length, 9, mcpLimited.text);
             assert.match(mcpLimited.text, /3 more result\(s\)\. Use limit=<n>/);
         } finally {

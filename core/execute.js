@@ -16,7 +16,7 @@ const { addTestExclusions, pickBestDefinition, parseSymbolHandle, formatSymbolHa
 const { cleanHtmlScriptTags, detectLanguage } = require('./parser');
 const { renderExpandItem } = require('./expand-cache');
 const { CANONICAL_COMMANDS, FLAG_APPLICABILITY, commandMode, paramDefault, paramTableError, toCliName } = require('./registry');
-const { sourceRangeTarget } = require('./public-command');
+const { sourceRangeTarget, scopeProjectPaths } = require('./public-command');
 const { isAccessorDefinition } = require('./accessors');
 const { describeError } = require('./errors');
 
@@ -191,7 +191,7 @@ function applyHandleSyntax(p) {
 /** Normalize exclude to an array (accepts string CSV, array, or falsy). */
 function toExcludeArray(exclude) {
     if (!exclude) return [];
-    if (Array.isArray(exclude)) return exclude.map(String);
+    if (Array.isArray(exclude)) return exclude.map(value => String(value).trim()).filter(Boolean);
     // Programmatic callers can pass anything — a number here used to
     // surface the raw "exclude.split is not a function" TypeError (fix #245).
     return String(exclude).split(',').map(s => s.trim()).filter(Boolean);
@@ -303,6 +303,12 @@ function num(val, fallback) {
  */
 function listingLimit(p, command) {
     return num(p.limit, undefined) || (p.lines || p.all ? undefined : paramDefault('limit', command));
+}
+
+// Where top and limit bound the same list, neither may widen the other.
+function rowLimit(p) {
+    if (p.top && p.limit) return Math.min(p.top, p.limit);
+    return num(p.top ?? p.limit, undefined);
 }
 
 /**
@@ -456,6 +462,34 @@ function combineNotes(notes) {
     return notes.filter(Boolean).join('\n') || undefined;
 }
 
+// A bridge is one result even though it refers to two inventory records.
+// Limit the visible rows once, then keep only their associated JSON records.
+function limitEndpoints(result, limit, bridge) {
+    if (!limit) return;
+    const groups = bridge ? ['bridges', 'unmatchedRoutes', 'unmatchedRequests']
+        : ['routes', 'requests', 'uncertainRequests'];
+    const total = groups.reduce((sum, key) => sum + result[key].length, 0);
+    if (total <= limit) return;
+    result.meta = { total, shown: limit, truncated: true,
+        availableRoutes: result.routes.length, availableRequests: result.requests.length };
+    let remaining = limit;
+    for (const key of groups) {
+        result[key] = result[key].slice(0, remaining);
+        remaining -= result[key].length;
+    }
+    if (bridge) {
+        const key = r => JSON.stringify([r.file, r.line, r.method, r.path]);
+        const retain = (rows, unmatched, side) => {
+            const kept = new Set([...unmatched.map(key), ...result.bridges.map(b => key(b[side]))]);
+            return rows.filter(r => kept.has(key(r)));
+        };
+        result.routes = retain(result.routes, result.unmatchedRoutes, 'route');
+        result.requests = retain(result.requests, result.unmatchedRequests, 'request');
+        result.uncertainRequests = [];
+    }
+    return limitNote(limit, total);
+}
+
 const PUBLIC_COMMAND_SET = new Set(CANONICAL_COMMANDS);
 
 /**
@@ -464,6 +498,14 @@ const PUBLIC_COMMAND_SET = new Set(CANONICAL_COMMANDS);
  * glob, file, and programmatic callers receive the same answer.
  */
 function validatePublicParams(command, p) {
+    for (const key of ['file', 'in', 'className', 'param', 'receiver', 'returns', 'decorator', 'framework', 'prefix', 'base']) {
+        if (typeof p[key] === 'string' && !p[key].trim() && FLAG_APPLICABILITY[command].includes(key)) {
+            return `${command} requires a non-empty value for --${toCliName(key)}.`;
+        }
+    }
+    if (p.exclude != null && (!Array.isArray(p.exclude) || p.exclude.length) && !toExcludeArray(p.exclude).length) {
+        return 'Supply a non-empty --exclude pattern.';
+    }
     // The shell modes change the shape of the whole answer: on a command
     // that has none they are refused, not ignored.
     for (const shape of ['raw', 'lines']) {
@@ -485,6 +527,15 @@ function validatePublicParams(command, p) {
     if (command === 'check' && hasName && p.staged) {
         return 'check accepts staged=true only without a symbol target; a symbol target compares with base.';
     }
+    if (command === 'check' && hasName && (p.strict || p.limit != null)) {
+        return 'check accepts --strict and --limit only without a symbol target.';
+    }
+    if ((command === 'check' || command === 'impact') && !hasName && (p.line || p.className)) {
+        return `${command} requires a symbol target for --line or --class-name.`;
+    }
+    if (command === 'impact' && !hasName && (p.unreachableOnly || toExcludeArray(p.exclude).length)) {
+        return 'impact requires a symbol target for --unreachable-only or --exclude. Use --file to scope a diff.';
+    }
     if ((command === 'impact' || command === 'check') && p.staged && p.base) {
         return `${command} accepts either staged=true or base, not both.`;
     }
@@ -496,8 +547,20 @@ function validatePublicParams(command, p) {
         typeof p.name === 'string' && p.name.trim()) {
         return 'source accepts either a symbol target or a file range, not both.';
     }
+    if (command === 'source' && p.range != null && (p.line || p.className || p.maxLines)) {
+        return 'source --line, --class-name and --max-lines require a declaration. Use the range itself to select lines.';
+    }
     if (command === 'search' && p.receiver && p.type && p.type !== 'call') {
         return 'search receiver filtering requires type=call (or omit type to select call mode).';
+    }
+    if (command === 'search' && commandMode(command, p) === 'structural') {
+        if (p.regex || p.context) return 'search --regex and --context require text search. Structural search matches names with * and ? wildcards.';
+        if ((p.type === 'call' || p.receiver) && (p.param || p.returns || p.decorator || p.exported || p.unused)) {
+            return 'search call sites cannot be filtered by declaration options --param, --returns, --decorator, --exported or --unused.';
+        }
+    }
+    if (command === 'trace' && p.expandUnverified && p.direction !== 'callers') {
+        return 'trace --expand-unverified requires --direction=callers.';
     }
     if (command === 'trace' && p.to === 'entrypoints' &&
         (p.direction || paramDefault('direction', 'trace')) !== 'callers') {
@@ -515,6 +578,9 @@ function validatePublicParams(command, p) {
     }
     if (command === 'endpoints' && p.serverOnly && p.clientOnly) {
         return 'endpoints serverOnly and clientOnly cannot both be true.';
+    }
+    if (command === 'endpoints' && p.bridge && !p.unmatched && (p.serverOnly || p.clientOnly)) {
+        return 'endpoints --bridge displays both sides. Use --unmatched to list one side without its matches.';
     }
     if (command === 'plan') {
         const operations = [p.addParam, p.removeParam, p.renameTo]
@@ -590,6 +656,8 @@ const HANDLERS = {
         const selected = new Set(parsed.sections);
         const result = { target: originalTarget, sections: parsed.sections };
         const notes = (resolved.warnings || []).map(warning => warning.message);
+        if (p.git && !selected.has('summary')) notes.push('--git applies to --sections=summary.');
+        if (p.diverse && !selected.has('example')) notes.push('--diverse applies to --sections=example.');
         if (resolved.warnings?.length) result.warnings = resolved.warnings;
         const run = (section, handler, params) => {
             const response = HANDLERS[handler](index, { ...params });
@@ -608,7 +676,10 @@ const HANDLERS = {
             if (response) result.summary = response.result;
         }
         if (selected.has('callers') || selected.has('callees')) {
-            const response = run('relationships', 'context', { ...targetParams, separateReferences: true });
+            const response = run('relationships', 'context', {
+                ...targetParams, separateReferences: true,
+                exclude: applyTestExclusions(p.exclude, p.includeTests !== false),
+            });
             if (response) {
             // Apply the projection in the engine result so text and JSON
             // expose the same sections. ACCOUNT/CONTRACT metadata stays
@@ -726,6 +797,7 @@ const HANDLERS = {
             file: p.file,
             direction,
             depth: p.depth,
+            exclude: p.exclude,
             all: p.all,
         });
         if (!graphResponse.ok) return graphResponse;
@@ -734,18 +806,21 @@ const HANDLERS = {
             direction,
             graph: graphResponse.result,
         };
+        const exclude = toExcludeArray(p.exclude);
+        const included = file => !file || !exclude.length || index.matchesFilters(file, { exclude });
         if (p.detailed && (direction === 'imports' || direction === 'both')) {
             const response = HANDLERS.imports(index, { file: p.file });
             if (!response.ok) return response;
-            result.imports = response.result;
+            result.imports = response.result.filter(row => included(row.resolved));
         }
         if (p.detailed && (direction === 'importers' || direction === 'both')) {
             const response = HANDLERS.exporters(index, { file: p.file });
             if (!response.ok) return response;
-            result.importers = response.result;
+            result.importers = response.result.filter(row => included(row.file));
         }
         const { resourceReads } = require('./resource-reads');
-        const reads = resourceReads(index, result.graph.root, result.graph.direction);
+        const reads = resourceReads(index, result.graph.root, result.graph.direction)
+            .filter(row => included(row.file) && included(row.resource));
         if (reads.length) result.resourceReads = reads;
         addMode(result, 'graph');
         return { ok: true, result };
@@ -760,6 +835,14 @@ const HANDLERS = {
         const selected = new Set(parsed.sections);
         const result = { sections: parsed.sections };
         const notes = [];
+        if (!selected.has('files') && (p.detailed || p.topLevel || p.limit)) {
+            notes.push('File listing options apply to --sections=files.');
+        }
+        if (!selected.has('stats') && (p.hot || p.functions)) {
+            notes.push('Function statistics options apply to --sections=stats.');
+        }
+        if (!selected.has('health') && p.deep) notes.push('--deep applies to --sections=health.');
+        if (selected.has('summary') && p.top > 100) notes.push('The summary lists at most 100 entries per group.');
         const collect = (key, handler, params) => {
             const response = HANDLERS[handler](index, { ...params });
             if (!response.ok) return response;
@@ -773,7 +856,7 @@ const HANDLERS = {
             ...p,
             // repo's public limit caps the file result set. Direct toc's
             // legacy symbol-list cap is intentionally not composed here.
-            top: p.top || listingLimit(p, 'repo'),
+            top: rowLimit(p) || listingLimit(p, 'repo'),
             limit: undefined,
         });
         if (!failure && selected.has('stats')) failure = collect('stats', 'stats', p);
@@ -869,7 +952,7 @@ const HANDLERS = {
             className: p.className,
             line: p.line,
             exclude: toExcludeArray(p.exclude),
-            top: num(p.limit, undefined) || num(p.top, undefined),
+            top: rowLimit(p),
             all: !!p.all,
             unreachableOnly: !!p.unreachableOnly,
             // BUG-H3: pass through user-supplied flags. impact defaults to including
@@ -1132,7 +1215,7 @@ const HANDLERS = {
         const inErr = validateInFilter(index, p.in);
         if (inErr) return { ok: false, error: inErr };
         if (p.type === 'type') {
-            const response = HANDLERS.typedef(index, { ...p });
+            const response = HANDLERS.typedef(index, { ...p, includeTests: p.includeTests !== false });
             if (response.ok) {
                 if (!p.withSource && Array.isArray(response.result)) {
                     response.result = response.result.map(({ code, ...item }) => item);
@@ -1453,7 +1536,7 @@ const HANDLERS = {
         // Detect structural search mode: any of these flags triggers index-based search
         const isStructural = commandMode('search', p) === 'structural';
         if (isStructural) {
-            const topVal = num(p.top, undefined) || num(p.limit, undefined);
+            const topVal = rowLimit(p);
             const result = index.structuralSearch({
                 term: p.term || p.name,
                 type: p.type,
@@ -1490,7 +1573,7 @@ const HANDLERS = {
         // text search needs a row bound of its own: the default limit, with
         // total/truncated metadata for controlled expansion by an explicit
         // top/limit.
-        const topVal = num(p.top, undefined) || num(p.limit, undefined);
+        const topVal = rowLimit(p);
         const effectiveLimit = topVal || (p.lines ? undefined : paramDefault('limit', 'search'));
         const result = index.search(p.term, {
             codeOnly: p.codeOnly || false,
@@ -1719,9 +1802,7 @@ const HANDLERS = {
         // explicit spelling of the default. Internal consumers (reachability
         // seeding, check's orphan detection) call detectEntrypoints directly
         // and always see the full universe.
-        const userExclude = Array.isArray(p.exclude)
-            ? p.exclude
-            : (p.exclude ? p.exclude.split(',').map(s => s.trim()).filter(Boolean) : []);
+        const userExclude = toExcludeArray(p.exclude);
         const exclude = p.includeTests === true
             ? userExclude
             : addTestExclusions(userExclude);
@@ -1792,8 +1873,10 @@ const HANDLERS = {
         const wantBridge = !!p.bridge || wantUnmatched;
         const result = endpoints(index, {
             bridge: wantBridge,
-            serverOnly: !!p.serverOnly,
-            clientOnly: !!p.clientOnly,
+            // Determine matches on both sides before projecting one side.
+            serverOnly: !wantBridge && !!p.serverOnly,
+            clientOnly: !wantBridge && !!p.clientOnly,
+            exclude: toExcludeArray(p.exclude),
             unmatched: wantUnmatched,
             method: normMethod,
             prefix: p.prefix || null,
@@ -1801,10 +1884,8 @@ const HANDLERS = {
             in: p.in,
             excludeTests: !!p.excludeTests,
         });
-        if (p.framework != null && String(p.framework).trim() !== '') {
-            const framework = String(p.framework).trim().toLowerCase();
-            // Known: a label the endpoint detectors declare, or one a row of
-            // this answer carries. A label the answer prints always filters.
+        const framework = p.framework && String(p.framework).trim().toLowerCase();
+        if (framework) {
             const present = [...result.routes, ...result.requests].map(row => row.framework).filter(Boolean);
             const known = [...new Set([...ENDPOINT_FRAMEWORKS, ...present])].sort();
             if (!known.includes(framework)) {
@@ -1813,53 +1894,31 @@ const HANDLERS = {
                     error: `Invalid endpoints framework "${p.framework}". Valid: ${known.join(', ')}.`,
                 };
             }
-            result.routes = result.routes.filter(route => route.framework === framework);
-            result.requests = result.requests.filter(request => request.framework === framework);
-            result.bridges = result.bridges.filter(bridge =>
-                bridge.route.framework === framework || bridge.request.framework === framework);
-            result.unmatchedRoutes = result.unmatchedRoutes.filter(route => route.framework === framework);
-            result.unmatchedRequests = result.unmatchedRequests.filter(request => request.framework === framework);
         }
-        // Apply --file pattern as an additional filter on routes/requests
-        if (p.file) {
-            const sub = String(p.file);
-            result.routes = result.routes.filter(r => r.file.includes(sub));
-            result.requests = result.requests.filter(r => r.file.includes(sub));
-            result.bridges = result.bridges.filter(b =>
-                b.route.file.includes(sub) || b.request.file.includes(sub)
-            );
-            result.unmatchedRoutes = result.unmatchedRoutes.filter(r => r.file.includes(sub));
-            result.unmatchedRequests = result.unmatchedRequests.filter(r => r.file.includes(sub));
-        }
-        // Apply --exclude patterns to route/request files (deadcode-style boundary matching)
-        const exclude = toExcludeArray(p.exclude);
-        if (exclude.length > 0) {
-            const matches = (file) => !index.matchesFilters(file, { exclude });
-            result.routes = result.routes.filter(r => !matches(r.file));
-            result.requests = result.requests.filter(r => !matches(r.file));
-            result.bridges = result.bridges.filter(b => !matches(b.route.file) && !matches(b.request.file));
-            result.unmatchedRoutes = result.unmatchedRoutes.filter(r => !matches(r.file));
-            result.unmatchedRequests = result.unmatchedRequests.filter(r => !matches(r.file));
-        }
-        // Apply --limit
-        const limit = num(p.limit, undefined);
-        let note;
-        if (limit && limit > 0) {
-            const totalListed = result.routes.length + result.requests.length;
-            if (totalListed > limit) {
-                // Limit each list proportionally — but simpler: hard-cap each.
-                const halfLim = Math.max(1, Math.floor(limit / 2));
-                if (result.routes.length > halfLim) {
-                    result.routes = result.routes.slice(0, halfLim);
-                }
-                if (result.requests.length > halfLim) {
-                    result.requests = result.requests.slice(0, halfLim);
-                }
-                note = limitNote(limit, totalListed);
+        // Select an endpoint on either side of a bridge. A combination of
+        // filters must hold on the same endpoint, not one on each side.
+        if (p.file || framework) {
+            const selected = row => (!p.file || row.file.includes(p.file)) &&
+                (!framework || row.framework === framework);
+            for (const key of ['routes', 'requests', 'unmatchedRoutes', 'unmatchedRequests', 'uncertainRequests']) {
+                result[key] = result[key].filter(selected);
             }
+            result.bridges = result.bridges.filter(b => selected(b.route) || selected(b.request));
         }
+        if (wantUnmatched) {
+            // Matched records must not leak back through the JSON inventory.
+            result.bridges = [];
+            if (p.serverOnly) result.unmatchedRequests = [];
+            if (p.clientOnly) result.unmatchedRoutes = [];
+            result.routes = result.unmatchedRoutes;
+            result.requests = result.unmatchedRequests;
+            result.uncertainRequests = [];
+        }
+        const note = limitEndpoints(result, num(p.limit, undefined), wantBridge);
         // Recompute meta after filtering
         result.meta = {
+            ...result.meta,
+            ...(wantBridge && (p.file || p.framework) && { filteredBridges: true }),
             totalRoutes: result.routes.length,
             testRoutes: result.routes.filter(r => r.isTest).length,
             totalRequests: result.requests.length,
@@ -1880,6 +1939,7 @@ const HANDLERS = {
         result._unmatched = wantUnmatched;
         result._serverOnly = !!p.serverOnly;
         result._clientOnly = !!p.clientOnly;
+        result._limit = p.limit;
         return { ok: true, result, note };
     },
 
@@ -2198,6 +2258,7 @@ const HANDLERS = {
         const result = index.graph(p.file, {
             direction: p.direction || paramDefault('direction', 'deps'),
             maxDepth: num(p.depth, paramDefault('depth', 'deps')),
+            exclude: toExcludeArray(p.exclude),
         });
         if (result && result.error === 'invalid-direction') {
             return { ok: false, error: result.message };
@@ -2323,7 +2384,7 @@ const HANDLERS = {
                 staged: p.staged || false,
                 file: p.file,
                 all: !!p.all,
-                top: num(p.limit, undefined) || num(p.top, undefined),
+                top: rowLimit(p),
                 ...(target && { repoRoot: target.repoRoot }),
             });
             // Paths of an exported snapshot are reported where the
@@ -2363,14 +2424,19 @@ const HANDLERS = {
         if (fileErr) return { ok: false, error: fileErr };
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
+        if (p.line) {
+            const pinErr = checkDefinitionPin(index, p);
+            if (pinErr) return pinErr;
+        }
         const result = index.typedef(p.name, {
-            exact: p.exact || false,
+            exact: !!p.line || p.exact || false,
             className: p.className,
             file: p.file,
             exclude: applyTestExclusions(p.exclude, p.includeTests),
             in: p.in,
         });
-        return { ok: true, result };
+        return { ok: true, result: p.line ? result.filter(item =>
+            item.startLine === Number(p.line) || item.nameLine === Number(p.line)) : result };
     },
 
     stacktrace: (index, p) => {
@@ -2550,7 +2616,7 @@ function execute(index, command, params = {}) {
     // 'Service.buildUrl' → 'buildUrl' + className, corrupting a reused or
     // logged params object; a frozen object silently no-oped the
     // normalizers and returned wrong not-found answers).
-    params = { ...params };
+    params = scopeProjectPaths(command, params, '.');
     if (command === 'source') params = sourceRangeTarget(params);
     // Listing completeness belongs to execution, including direct API calls.
     if (params.lines) params.all = true;

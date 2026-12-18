@@ -23,12 +23,13 @@ function pad(s, n) {
 function formatEndpoints(result, options = {}) {
     if (!result) return 'No endpoints data.';
     const { routes, requests, bridges, unmatchedRoutes, unmatchedRequests, meta } = result;
-    const showBridge = options.bridge;
+    const showBridge = options.bridge ?? result._bridge;
 
     if (!showBridge) {
         return formatRoutesAndRequests(routes, requests, meta, options, result.advisory, result);
     }
-    return formatBridges(bridges, unmatchedRoutes, unmatchedRequests, meta, options, result.advisory);
+    return formatBridges(bridges, unmatchedRoutes, unmatchedRequests, meta,
+        { unmatched: result._unmatched, ...options }, result.advisory);
 }
 
 /**
@@ -53,14 +54,14 @@ function formatUncertainRequests(result, options) {
     if (list.length === 0) return [];
     const lines = [];
     lines.push(`Possible client requests (${list.length}) — request-shaped call with a path literal, receiver or helper not proven to be an HTTP client:`);
-    const cap = options.all ? Infinity : 10;
+    const cap = options.all || result._limit ? Infinity : 10;
     for (const r of list.slice(0, cap)) {
         const callee = r.receiver ? `${r.receiver}.${r.method}` : r.method;
         const why = String(r.reason || '').startsWith('request-helper-unproven')
             ? ` [${r.reason.replace(/^request-helper-unproven:?/, 'helper not proven HTTP: ')}]` : '';
         lines.push(`  ${r.file}:${r.line} ${callee}(${JSON.stringify(r.path)}) in ${r.callerName}${r.isTest ? ' [test]' : ''}${why}`);
     }
-    if (list.length > cap) lines.push(`  (+${list.length - cap} more — use --all)`);
+    if (list.length > cap) lines.push(`  (+${list.length - cap} more — increase --limit)`);
     return lines;
 }
 
@@ -101,7 +102,8 @@ function formatRoutesAndRequests(routes, requests, meta, options, advisory = nul
 
     if (showClient) {
         if (requests.length === 0) {
-            if (showServer) lines.push('Client Requests: 0 — no static route literal found in any indexed file (wrapped or dynamically built request paths are invisible to this scan).');
+            if (meta.availableRequests) lines.push(`Client requests omitted by --limit: ${meta.availableRequests}`);
+            else lines.push('Client Requests: 0 — no static route literal found in the selected scope (wrapped or dynamically built request paths are invisible to this scan).');
         } else {
             if (showServer) lines.push('');
             lines.push(`Client Requests: ${requests.length}`);
@@ -144,12 +146,17 @@ function formatBridges(bridges, unmatchedRoutes, unmatchedRequests, meta, option
     lines.push(`================`);
     const brAdvisory = advisoryLine(advisory);
     if (brAdvisory) lines.push(brAdvisory);
+    if (meta.filteredBridges && !unmatchedOnly) {
+        lines.push('Counts cover the selected inventory. Matches include peers outside the file or framework filter.');
+    }
+    if (meta.truncated) lines.push('Counts describe the rows shown.');
     lines.push(`Server routes: ${meta.totalRoutes}    Client requests: ${meta.totalRequests}`);
     // HIGH-3: percentage = unique matched client requests / total client
     // requests. Counting bridges directly inflates >100% on many-to-many
     // matches (trailing-slash dups, wildcard overlap, etc.).
-    const pct = uniqueMatchPercent(bridges, meta.totalRequests);
-    lines.push(`Matched: ${matched} (${pct}%)    Unmatched routes: ${unmatchedRoutes.length}    Unmatched requests: ${unmatchedRequests.length}`);
+    const pct = meta.truncated || meta.filteredBridges ? '' : ` (${uniqueMatchPercent(bridges, meta.totalRequests)}%)`;
+    const prefix = unmatchedOnly ? '' : `Matched: ${matched}${pct}    `;
+    lines.push(`${prefix}Unmatched routes: ${unmatchedRoutes.length}    Unmatched requests: ${unmatchedRequests.length}`);
     lines.push('');
 
     // HIGH-2: in --unmatched mode, suppress the Matched section entirely.
