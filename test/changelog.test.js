@@ -269,12 +269,18 @@ describe('changelog: the release flow', () => {
         try {
             fs.mkdirSync(path.join(dir, 'scripts'));
             fs.copyFileSync(SCRIPT, path.join(dir, 'scripts', 'changelog.js'));
-            // The hook of this package, without the server.json step.
+            // Exercise the real version hook, including the files it stages.
+            const plugins = ['plugins/ucn/.claude-plugin/plugin.json', 'plugins/ucn/.codex-plugin/plugin.json'];
+            for (const file of ['scripts/sync-server-version.js', 'server.json', ...plugins, 'plugins/ucn/.mcp.json']) {
+                fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+                fs.copyFileSync(path.join(ROOT, file), path.join(dir, file));
+            }
             const hook = require('../package.json').scripts.version;
             assert.match(hook, /node scripts\/changelog\.js/);
             assert.match(hook, /git add [^&]*CHANGELOG\.md/);
             const manifest = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8'));
-            manifest.scripts = { version: 'node scripts/changelog.js && git add CHANGELOG.md' };
+            manifest.name = 'ucn';
+            manifest.scripts = { version: hook };
             fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(manifest));
             git(dir, 'add', '-A');
             git(dir, 'commit', '-q', '-m', 'chore: release tooling');
@@ -285,6 +291,10 @@ describe('changelog: the release flow', () => {
             const files = git(dir, 'show', '--stat', '--format=', 'HEAD');
             assert.match(files, /CHANGELOG\.md/);
             assert.match(files, /package\.json/);
+            const committed = file => JSON.parse(git(dir, 'show', `HEAD:${file}`));
+            for (const file of ['server.json', ...plugins]) assert.equal(committed(file).version, '1.1.0');
+            assert.equal(committed('server.json').packages[0].version, '1.1.0');
+            assert.deepEqual(committed('plugins/ucn/.mcp.json').mcpServers.ucn.args, ['-y', 'ucn@1.1.0', '--mcp']);
             const text = git(dir, 'show', 'HEAD:CHANGELOG.md');
             assert.deepEqual(changelog.splitSections(text).map(section => section.version), ['1.1.0']);
             assert.match(text, /### Fixes\n\n- one change \(/);

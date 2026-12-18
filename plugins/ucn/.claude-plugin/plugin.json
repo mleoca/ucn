@@ -1,0 +1,15 @@
+{
+  "name": "ucn",
+  "version": "5.7.2",
+  "description": "Find definitions, trace callers, assess changes and locate related tests with UCN's local MCP server.",
+  "author": {
+    "name": "Mihail Leoca"
+  },
+  "repository": "https://github.com/mleoca/ucn",
+  "network": {
+    "hosts": [
+      "registry.npmjs.org"
+    ]
+  },
+  "license": "MIT"
+}

@@ -48,7 +48,13 @@ eval/reports/post-355/
 eval/oracles/roslyn-helper/bin/
 eval/oracles/roslyn-helper/obj/
 
-/.claude-plugin/
-/.agents/
-/plugins/
+# Keep local client settings out of the public plugin marketplaces.
+/.claude-plugin/*
+!/.claude-plugin/marketplace.json
+/.agents/*
+!/.agents/plugins/
+/.agents/plugins/*
+!/.agents/plugins/marketplace.json
+/plugins/*
+!/plugins/ucn/
 /docs/skills-marketplace.md

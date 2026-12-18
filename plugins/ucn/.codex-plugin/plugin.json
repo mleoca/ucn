@@ -1,0 +1,12 @@
+{
+  "name": "ucn",
+  "version": "5.7.2",
+  "description": "Find definitions, trace callers, assess changes and locate related tests with UCN's local MCP server.",
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "UCN — Universal Code Navigator",
+    "category": "Developer Tools",
+    "shortDescription": "Find definitions, trace callers, assess changes and locate related tests with UCN's local MCP server."
+  }
+}

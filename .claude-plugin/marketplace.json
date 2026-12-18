@@ -1,0 +1,16 @@
+{
+  "name": "ucn",
+  "owner": {
+    "name": "Mihail Leoca"
+  },
+  "metadata": {
+    "description": "Local code navigation and change analysis with UCN."
+  },
+  "plugins": [
+    {
+      "name": "ucn",
+      "source": "./plugins/ucn",
+      "description": "Find definitions, trace callers, assess changes and locate related tests with UCN's local MCP server."
+    }
+  ]
+}

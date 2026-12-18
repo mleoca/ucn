@@ -6,7 +6,7 @@ Auditable answers, with every match counted, unsure ones marked and blind spots 
 [![tests](https://img.shields.io/endpoint?url=https://gist.githubusercontent.com/mleoca/0e10a790e16ab61ddd233e05645e203e/raw/ucn-tests.json)](https://github.com/mleoca/ucn/actions/workflows/ci.yml)
 [![license](https://img.shields.io/npm/l/ucn)](LICENSE)
 
-If you work with AI Agents, add UCN as a [Skill or MCP tool](#ai-setup). One tool
+For AI agents, [install the plugin, MCP server, or skill](#ai-setup). One tool
 gives the agent compact, source-linked answers to caller, impact, and test
 questions, with uncertainty labeled instead of guessed. The answer depends on
 the indexed source, not on who asks: a person at a terminal and an agent over
@@ -62,6 +62,11 @@ project metadata, uses native parsers and invokes Git. Local Git settings
 can run programs. Only connect trusted clients to the stdio MCP server, since
 clients choose which directories it analyzes. Treat source text and suggested
 test commands as untrusted input.
+
+For an untrusted checkout, disable the plugin and any `npx` entry. Configure
+your MCP client with the absolute path to a trusted installation of
+`ucn-mcp` and no arguments. Even with a pinned version,
+[`npx` can select a matching project dependency](https://docs.npmjs.com/cli/v11/commands/npm-exec/).
 
 Automatic discovery follows symlinks within the project root. Use
 `--no-follow-symlinks` or MCP `follow_symlinks: false` to skip links during
@@ -310,10 +315,42 @@ bundles while respecting user exclusions; it bypasses the shared cache.
 
 ## AI setup
 
-One tool, 18 commands, compact source-linked answers that keep their trust
-metadata even when truncated.
+Choose one setup. The plugin bundles the MCP server configuration and a short
+skill. Use manual MCP configuration for other clients or the standalone skill
+if you prefer the CLI.
+
+### Claude Code and Codex plugins
+
+For trusted projects, install a [patched Node.js release](#install) with
+`npx` on the client's PATH. The plugin runs a pinned UCN version locally.
+`npx` downloads it from npm if needed. You can skip the global npm install.
+If you already configured UCN manually, disable that entry before enabling
+the plugin to avoid two servers. See [untrusted repositories](#working-with-untrusted-repositories)
+for a setup that bypasses `npx`.
+
+**Claude Code**
+
+```bash
+claude plugin install ucn --marketplace mleoca/ucn
+```
+
+**Codex CLI**
+
+```bash
+codex plugin marketplace add mleoca/ucn
+codex plugin add ucn@ucn
+```
+
+For a local checkout, replace `mleoca/ucn` with its absolute path. Start a
+new session and ask the agent to use UCN to find a known function in your
+project. Installing from a checkout still runs the version in the plugin
+configuration. To test local source changes, run `node mcp/server.js`.
 
 ### MCP
+
+If a client shows CLI help or disconnects during setup, check the launch
+command. Use `npx -y ucn --mcp` with `--mcp` after the package name.
+With a global install, you can also run `ucn-mcp` directly.
 
 ```bash
 # Claude Code

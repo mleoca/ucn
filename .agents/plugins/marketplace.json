@@ -1,0 +1,20 @@
+{
+  "name": "ucn",
+  "interface": {
+    "displayName": "UCN — Universal Code Navigator"
+  },
+  "plugins": [
+    {
+      "name": "ucn",
+      "source": {
+        "source": "local",
+        "path": "./plugins/ucn"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

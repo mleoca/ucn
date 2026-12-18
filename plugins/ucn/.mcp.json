@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ucn": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "ucn@5.7.2",
+        "--mcp"
+      ]
+    }
+  }
+}

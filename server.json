@@ -14,7 +14,14 @@
       "version": "5.7.2",
       "transport": {
         "type": "stdio"
-      }
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "--mcp",
+          "isRequired": true
+        }
+      ]
     }
   ]
 }
