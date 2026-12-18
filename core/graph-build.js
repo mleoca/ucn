@@ -14,13 +14,13 @@ const JS_WORKSPACE_LANGUAGES = new Set(['javascript', 'typescript', 'tsx']);
  * The project's in-repository JS/TS packages by name (fix #397), computed
  * once per build and on first use after a cache load.
  */
-function jsWorkspacePackagesOf(index, refresh = false) {
+function jsWorkspacePackagesOf(index, refresh = false, observe = null) {
     if (!refresh && index._jsWorkspacePackages !== undefined) return index._jsWorkspacePackages;
     const dirs = new Set();
     for (const [fp, fe] of index.files) {
         if (JS_WORKSPACE_LANGUAGES.has(fe.language)) dirs.add(path.dirname(fp));
     }
-    index._jsWorkspacePackages = dirs.size > 0 ? jsWorkspacePackages(index.root, dirs) : null;
+    index._jsWorkspacePackages = dirs.size > 0 ? jsWorkspacePackages(index.root, dirs, observe) : null;
     return index._jsWorkspacePackages;
 }
 const { langTraits, getParser, safeParse } = require('../languages');
@@ -313,6 +313,10 @@ function _rustWalkUsePath(index, fromFile, spec) {
 }
 
 function buildImportGraph(index) {
+    const { resolutionSnapshot, resetResolutionCaches } = require('./imports');
+    resetResolutionCaches();
+    const inputs = resolutionSnapshot(index.root);
+    const compileDirs = new Set();
     index.importGraph.clear();
     index.exportGraph.clear();
 
@@ -324,6 +328,8 @@ function buildImportGraph(index) {
     const csharpNamespaceIndex = _buildCSharpNamespaceIndex(index);
     const csharpGlobalImports = new Set();
     for (const [fp, fe] of index.files) {
+        // Even a header with no includes can change language with the build flags.
+        if (fe.language === 'c' || fe.language === 'cpp') compileDirs.add(path.dirname(fp));
         if (langTraits(fe.language)?.packageScope === 'directory') {
             const dir = path.dirname(fp);
             if (!dirToGoFiles.has(dir)) dirToGoFiles.set(dir, []);
@@ -341,7 +347,11 @@ function buildImportGraph(index) {
 
     let cIncludeSuffixIndex = null;
     const includeProbeCache = new Map(); // include search results for this build (fix #365)
-    const workspacePackages = jsWorkspacePackagesOf(index, true);
+    if (compileDirs.size) {
+        const { findCompilationDatabase } = require('./compilation-database');
+        for (const dir of compileDirs) findCompilationDatabase(dir, index.root, inputs.observe);
+    }
+    const workspacePackages = jsWorkspacePackagesOf(index, true, inputs.observe);
     for (const [filePath, fileEntry] of index.files) {
         const importedFiles = new Set();
         const seenModules = new Set();
@@ -386,6 +396,7 @@ function buildImportGraph(index) {
                 root: index.root,
                 probeCache: includeProbeCache,
                 workspacePackages,
+                observe: inputs.observe,
             });
 
             // Java package imports: resolve by progressive suffix matching
@@ -539,6 +550,7 @@ function buildImportGraph(index) {
             delete fileEntry.includeFallback;
         }
     }
+    index.resolutionInputs = inputs.entries();
 }
 
 /**

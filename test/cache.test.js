@@ -4521,3 +4521,128 @@ describe('deps: persisted Node resource reads', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #541: import resolution follows configuration changes', () => {
+    it('moves an aliased caller in a live MCP session and a restarted CLI, including new and removed configs', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'tsconfig.json': '{"extends":"./paths"}',
+            'src/east.ts': 'export function price() { return 1; }',
+            'src/west.ts': 'export function price() { return 2; }',
+            'web/cart.ts': 'import { price } from "@api";\nexport function checkout() { return price(); }',
+        });
+        const config = path.join(dir, 'paths.json');
+        const pointAt = name => fs.writeFileSync(config, JSON.stringify({
+            compilerOptions: { baseUrl: '.', paths: { '@api': [`./src/${name}.ts`] } },
+        }));
+        const mcp = new McpClient();
+        const ask = async name => {
+            const response = await mcp.callTool({ command: 'show', project_dir: dir, name: `src/${name}.ts:1:price`, sections: 'callers' });
+            assert.strictEqual(response.isError, false, response.text);
+            return response.text;
+        };
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            assert.match(await ask('east'), /CONFIRMED \(0\)/);
+            pointAt('east');
+            assert.match(await ask('east'), /CONFIRMED \(1\)/);
+            pointAt('west');
+            assert.match(await ask('east'), /CONFIRMED \(0\)/);
+            assert.match(await ask('west'), /CONFIRMED \(1\)/);
+            assert.match(runCli(dir, 'deps', ['web/cart.ts']), /src\/west\.ts/);
+            pointAt('east');
+            assert.match(runCli(dir, 'deps', ['web/cart.ts']), /src\/east\.ts/);
+            assert.match(await ask('east'), /CONFIRMED \(1\)/);
+            fs.unlinkSync(config);
+            assert.match(await ask('east'), /CONFIRMED \(0\)/);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+
+    it('refreshes package main, Go replacements and C include paths after a cache reload', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'app.js': 'import { calculate } from "./lib"; calculate();',
+            'lib/east.js': 'export function calculate() {}',
+            'lib/west.js': 'export function calculate() {}',
+            'app.go': 'package main\nimport "example.com/tax"\nfunc main(){tax.Calculate()}\n',
+            'east/tax.go': 'package tax\nfunc Calculate(){}\n',
+            'west/tax.go': 'package tax\nfunc Calculate(){}\n',
+            'app.c': '#include <tax.h>\nint main() { return calculate(); }\n',
+            'east/tax.h': 'int calculate();\n',
+            'west/tax.h': 'int calculate();\n',
+        });
+        const pointAt = name => {
+            fs.writeFileSync(path.join(dir, 'lib/package.json'), JSON.stringify({ main: `./${name}.js` }));
+            fs.writeFileSync(path.join(dir, 'go.mod'), `module example.com/shop\nreplace example.com/tax => ./${name}\n`);
+            fs.writeFileSync(path.join(dir, 'compile_commands.json'), JSON.stringify([{
+                directory: dir, file: 'app.c', arguments: ['cc', '-I' + name, '-c', 'app.c'],
+            }]));
+        };
+        const check = (index, name) => {
+            for (const [file, target] of [['app.js', `lib/${name}.js`], ['app.go', `${name}/tax.go`], ['app.c', `${name}/tax.h`]]) {
+                assert.deepStrictEqual([...index.importGraph.get(path.join(dir, file))], [path.join(dir, target)], file);
+            }
+            assert.strictEqual(index.isCacheStale(), false);
+        };
+        try {
+            pointAt('east');
+            const built = idx(dir);
+            check(built, 'east');
+            built.saveCache();
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache());
+            check(loaded, 'east');
+            pointAt('west');
+            assert.ok(loaded.isCacheStale());
+            loaded.build(null, { quiet: true, forceRebuild: true });
+            check(loaded, 'west');
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
+describe('fix #541: installed tsconfig bases in a live server', () => {
+    it('observes a missing package subpath and follows a redirected JSON main', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'tsconfig.json': '{"extends":"@example/settings/first.json"}',
+            'app.ts': 'import { run } from "@api"; run();',
+            'east.ts': 'export function run() {}',
+            'west.ts': 'export function run() {}',
+        });
+        const base = path.join(dir, 'node_modules', '@example', 'settings');
+        const mcp = new McpClient();
+        const ask = async () => {
+            const res = await mcp.callTool({ command: 'deps', project_dir: dir, file: 'app.ts' });
+            assert.strictEqual(res.isError, false, res.text);
+            return res.text;
+        };
+        const target = name => JSON.stringify({
+            compilerOptions: { baseUrl: '../../..', paths: { '@api': [`./${name}.ts`] } },
+        });
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            assert.doesNotMatch(await ask(), /east\.ts|west\.ts/);
+            fs.mkdirSync(base, { recursive: true });
+            fs.writeFileSync(path.join(base, 'first.json'), target('east'));
+            assert.match(await ask(), /east\.ts/);
+            fs.writeFileSync(path.join(base, 'other.json'), target('west'));
+            fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{"extends":"@example/settings"}');
+            const main = file => fs.writeFileSync(path.join(base, 'package.json'), JSON.stringify({ main: './' + file }));
+            main('first.json');
+            assert.match(await ask(), /east\.ts/);
+            main('other.json');
+            assert.match(await ask(), /west\.ts/);
+            fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{"extends":"@example/settings/base"}');
+            const publishMap = entries => fs.writeFileSync(path.join(base, 'package.json'), JSON.stringify({ exports: entries }));
+            publishMap({ './base': './first.json' });
+            assert.match(await ask(), /east\.ts/);
+            publishMap({ './base': { import: './first.json', require: './other.json' } });
+            assert.match(await ask(), /west\.ts/);
+            fs.unlinkSync(path.join(base, 'other.json'));
+            publishMap({ './base': './first.json' });
+            assert.match(await ask(), /east\.ts/);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+});

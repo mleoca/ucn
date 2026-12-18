@@ -638,7 +638,10 @@ class ProjectIndex {
         const startTime = Date.now();
         const quiet = options.quiet !== false;
         const parsed = readProjectConfig(this.root);
-        if (this.configChanged(parsed)) this.config = this.loadConfig(parsed);
+        const configChanged = this.configChanged(parsed);
+        if (configChanged) this.config = this.loadConfig(parsed);
+        const changedInputs = require('./imports').changedResolutionInputs(this);
+        const flagsChanged = changedInputs.some(([file]) => path.basename(file) === 'compile_commands.json');
         this._loadedConfigHash = null;
         this._loadedDiscoveryHash = null;
         this._lastFreshAt = null;
@@ -791,7 +794,10 @@ class ProjectIndex {
             // for changed files, so we don't need to clear everything.
             const currentFileSet = new Set(files);
             for (const cachedPath of this.files.keys()) {
-                if (!currentFileSet.has(cachedPath)) {
+                // Compilation flags can change header language and macro recovery
+                // without changing the source bytes.
+                const entry = this.files.get(cachedPath);
+                if (!currentFileSet.has(cachedPath) || (flagsChanged && (entry.language === 'c' || entry.language === 'cpp'))) {
                     this.removeFileSymbols(cachedPath);
                     this.files.delete(cachedPath);
                     this.callsCache.delete(cachedPath);
@@ -981,7 +987,7 @@ class ProjectIndex {
             if (!macroRun?.results?.usesPool) buildPool?.dispose();
             try {
                 // Skip graph rebuild when incremental rebuild found no changes
-                if (changed > 0 || deletedInRebuild > 0 || manifestsChanged || !options.forceRebuild) {
+                if (changed > 0 || deletedInRebuild > 0 || manifestsChanged || changedInputs.length || configChanged || !options.forceRebuild) {
                     this.buildImportGraph();
                     const touched = rustMacroExpansion.applyRustMacroExpansion(this, pendingMacroFiles, macroOptions, macroRun);
                     if (touched) this._canonicalizeTouched(touched);

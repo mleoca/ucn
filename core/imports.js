@@ -53,6 +53,42 @@ function extractExports(content, language) {
     return { exports: [] };
 }
 
+// A graph depends on the configuration files the resolvers checked, including
+// failed lookups. A new, nearer file can override a previously selected one.
+// Keep only project-relative paths and stat data, never manifest contents.
+function resolutionStamp(file) {
+    try {
+        const stat = fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat) return null;
+        if (stat.isDirectory()) return 'directory';
+        return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+    } catch { return 'unreadable'; }
+}
+
+function resolutionSnapshot(root) {
+    const seen = new Map();
+    const observe = file => {
+        if (seen.has(file)) return;
+        const rel = path.relative(root, file);
+        if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return;
+        seen.set(file, [rel, resolutionStamp(file)]);
+    };
+    return { observe, entries: () => [...seen.values()] };
+}
+
+function changedResolutionInputs(index) {
+    return (index.resolutionInputs || []).filter(([rel, stamp]) =>
+        resolutionStamp(path.join(index.root, rel)) !== stamp);
+}
+
+// These lookup memos include negative answers. They must not carry a decision
+// from one graph generation into the next, even on an uncached MCP request.
+function resetResolutionCaches() {
+    tsconfigCache.clear();
+    goModuleCache.clear();
+    _pkgCache.clear();
+}
+
 // Cache for tsconfig lookups
 const tsconfigCache = new Map();
 
@@ -93,7 +129,7 @@ function resolveImport(importPath, fromFile, config = {}) {
 
         // Check tsconfig paths (JS/TS only)
         if (config.language === 'javascript' || config.language === 'typescript' || config.language === 'tsx') {
-            const tsconfig = findTsConfig(fromDir, config.root);
+            const tsconfig = findTsConfig(fromDir, config.root, config.observe);
             if (tsconfig) {
                 if (tsconfig.compiledPaths) {
                     // Use pre-compiled regex patterns from cache
@@ -131,7 +167,7 @@ function resolveImport(importPath, fromFile, config = {}) {
 
         // Check Go module imports
         if (config.language === 'go') {
-            const resolved = resolveGoImport(importPath, fromFile, config.root);
+            const resolved = resolveGoImport(importPath, fromFile, config.root, config.observe);
             if (resolved) return resolved;
         }
 
@@ -199,7 +235,7 @@ function resolveImport(importPath, fromFile, config = {}) {
     // directory resolution, fix #423), unless a file of that name exists.
     if (_isJsFamily(config.language) && _isDir(resolved) && !_isFile(resolved) &&
         !extensions.some(ext => _isFile(resolved + ext))) {
-        const manifest = _findPackageJson(resolved, resolved);
+        const manifest = _findPackageJson(resolved, resolved, config.observe);
         if (manifest && manifest.dir === resolved && typeof manifest.main === 'string' && manifest.main) {
             const main = resolveFilePath(path.resolve(resolved, manifest.main), extensions);
             if (main) return main;
@@ -264,7 +300,7 @@ const goModuleCache = new Map();
  * @param {string} startDir - Directory to start searching from
  * @returns {{modulePath: string, root: string}|null}
  */
-function findGoModule(startDir) {
+function findGoModule(startDir, observe = null) {
     // Check cache first
     if (goModuleCache.has(startDir)) {
         return goModuleCache.get(startDir);
@@ -273,6 +309,7 @@ function findGoModule(startDir) {
     let dir = startDir;
     while (dir !== path.dirname(dir)) {
         const goModPath = path.join(dir, 'go.mod');
+        observe?.(goModPath);
         if (fs.existsSync(goModPath)) {
             try {
                 const content = fs.readFileSync(goModPath, 'utf-8');
@@ -339,8 +376,8 @@ function findFirstGoFile(pkgDir) {
  * @param {string} projectRoot - Project root directory
  * @returns {string|null} - Directory path containing the package, or null if external
  */
-function resolveGoImport(importPath, fromFile, projectRoot) {
-    const goMod = findGoModule(path.dirname(fromFile));
+function resolveGoImport(importPath, fromFile, projectRoot, observe = null) {
+    const goMod = findGoModule(path.dirname(fromFile), observe);
     if (!goMod) return null;
 
     const { modulePath, root } = goMod;
@@ -932,11 +969,9 @@ function resolveRustModuleFile(modulePath, fromFile, projectRoot, inlineDepth = 
  * Try to resolve a path with various extensions
  */
 // package.json lookup cache for self-reference resolution (dir -> info|null).
-// Process-lifetime cache: package.json name/exports churn is rare enough that
-// long-lived servers (MCP) tolerate it.
 const _pkgCache = new Map();
 
-function _findPackageJson(fromDir, stopDir) {
+function _findPackageJson(fromDir, stopDir, observe = null) {
     let current = fromDir;
     for (let i = 0; i < 8; i++) {
         let info;
@@ -945,6 +980,7 @@ function _findPackageJson(fromDir, stopDir) {
         } else {
             info = null;
             const candidate = path.join(current, 'package.json');
+            observe?.(candidate);
             try {
                 if (fs.existsSync(candidate)) {
                     const pkg = JSON.parse(fs.readFileSync(candidate, 'utf-8'));
@@ -995,7 +1031,7 @@ function _collectExportTargets(entry, out = []) {
  * lands on a real file.
  */
 function resolveSelfReference(importPath, fromDir, config) {
-    const pkg = _findPackageJson(fromDir, config.root ? path.dirname(config.root) : null);
+    const pkg = _findPackageJson(fromDir, config.root ? path.dirname(config.root) : null, config.observe);
     if (!pkg || !pkg.name) return null;
     if (importPath !== pkg.name && !importPath.startsWith(pkg.name + '/')) return null;
     return _resolvePackageSpecifier(pkg, importPath, config);
@@ -1037,14 +1073,14 @@ function resolveWorkspacePackage(importPath, config) {
  * @param {string} root - project root
  * @param {Iterable<string>} dirs - directories of the project's JS/TS files
  */
-function jsWorkspacePackages(root, dirs) {
+function jsWorkspacePackages(root, dirs, observe = null) {
     const packages = new Map();
     const seenDirs = new Set();
     const seenManifests = new Set();
     for (const dir of dirs) {
         if (seenDirs.has(dir)) continue;
         seenDirs.add(dir);
-        const pkg = _findPackageJson(dir, root);
+        const pkg = _findPackageJson(dir, root, observe);
         if (!pkg || !pkg.name || seenManifests.has(pkg.dir)) continue;
         seenManifests.add(pkg.dir);
         if (pkg.dir !== root && !pkg.dir.startsWith(root + path.sep)) continue;
@@ -1295,8 +1331,8 @@ function getExtensions(language) {
 /**
  * Find and load tsconfig.json
  */
-function findTsConfig(fromDir, rootDir) {
-    const cacheKey = fromDir;
+function findTsConfig(fromDir, rootDir, observe = null) {
+    const cacheKey = (rootDir || '') + '\0' + fromDir;
     if (tsconfigCache.has(cacheKey)) {
         return tsconfigCache.get(cacheKey);
     }
@@ -1309,9 +1345,10 @@ function findTsConfig(fromDir, rootDir) {
         if (normalizedRoot && !currentDir.startsWith(normalizedRoot + path.sep) && currentDir !== normalizedRoot) break;
 
         const tsconfigPath = path.join(currentDir, 'tsconfig.json');
+        observe?.(tsconfigPath);
         if (fs.existsSync(tsconfigPath)) {
             try {
-                const result = loadTsConfig(tsconfigPath);
+                const result = loadTsConfig(tsconfigPath, new Set(), observe);
                 tsconfigCache.set(cacheKey, result);
                 return result;
             } catch (e) {
@@ -1328,11 +1365,64 @@ function findTsConfig(fromDir, rootDir) {
     return null;
 }
 
+// Resolve an exported config from the current manifest. Conditional entries
+// are ordered, and only the active require conditions may select a config.
+function configExport(exports, subpath) {
+    const conditions = new Set(['default', 'node', 'require', 'node-addons', 'module-sync']);
+    const select = entry => {
+        if (!entry || typeof entry !== 'object') return entry;
+        for (const [key, value] of Object.entries(entry)) {
+            if (!Array.isArray(entry) && !conditions.has(key)) continue;
+            const target = select(value);
+            if (target !== undefined) return target;
+        }
+    };
+    const keys = Object.keys(exports);
+    if (!keys.some(key => key.startsWith('.'))) return subpath === '.' ? select(exports) : null;
+    if (Object.hasOwn(exports, subpath)) return select(exports[subpath]);
+    const patterns = keys.filter(key => key.includes('*')).sort((a, b) =>
+        b.indexOf('*') - a.indexOf('*') || b.length - a.length);
+    for (const pattern of patterns) {
+        const [prefix, suffix] = pattern.split('*');
+        if (subpath.length <= prefix.length + suffix.length ||
+            !subpath.startsWith(prefix) || !subpath.endsWith(suffix)) continue;
+        const wildcard = subpath.slice(prefix.length, subpath.length - suffix.length);
+        const target = select(exports[pattern]);
+        if (typeof target === 'string') return target.replaceAll('*', () => wildcard);
+    }
+    return null;
+}
+
+// Node may retain a package's old main for the lifetime of an MCP server.
+// Read local JSON entry points from the same package snapshot as the graph.
+// Include missing candidates so installing a nearer package invalidates it.
+function extendedConfigPath(specifier, configFile, observe = null) {
+    const resolver = require('node:module').createRequire(configFile);
+    if (!path.isAbsolute(specifier)) {
+        const parts = specifier.split('/');
+        const name = parts.splice(0, specifier.startsWith('@') ? 2 : 1).join('/');
+        for (const base of resolver.resolve.paths(specifier) || []) {
+            const dir = path.join(base, name);
+            const manifest = _findPackageJson(dir, dir, observe);
+            let entry = parts.length ? parts.join('/') : manifest?.main || 'index.json';
+            if (manifest?.exports != null) {
+                entry = configExport(manifest.exports, parts.length ? './' + parts.join('/') : '.');
+                if (typeof entry !== 'string' || !entry.startsWith('./') || entry.split('/').includes('..')) return null;
+            }
+            if (typeof entry !== 'string') break;
+            const candidate = path.resolve(dir, entry.endsWith('.json') ? entry : entry + '.json');
+            observe?.(candidate);
+            if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile()) return candidate;
+            if (manifest) return null;
+        }
+    }
+    return resolver.resolve(specifier);
+}
+
 /**
  * Load and parse a tsconfig.json, following "extends" chains
  */
-function loadTsConfig(tsconfigPath, visited) {
-    if (!visited) visited = new Set();
+function loadTsConfig(tsconfigPath, visited, observe = null) {
     if (visited.has(tsconfigPath)) return null; // prevent circular extends
     visited.add(tsconfigPath);
 
@@ -1353,16 +1443,18 @@ function loadTsConfig(tsconfigPath, visited) {
             } else {
                 // node_modules package (e.g., "@tsconfig/node20/tsconfig.json")
                 try {
-                    basePath = require.resolve(ext, { paths: [configDir] });
+                    basePath = extendedConfigPath(ext, tsconfigPath, observe);
+                    if (!basePath) continue;
                 } catch {
                     continue;
                 }
             }
             // Add .json extension if not present
             if (!basePath.endsWith('.json')) basePath += '.json';
+            observe?.(basePath);
             if (fs.existsSync(basePath)) {
                 try {
-                    const baseResult = loadTsConfig(basePath, visited);
+                    const baseResult = loadTsConfig(basePath, visited, observe);
                     if (baseResult) {
                         basePaths = { ...basePaths, ...baseResult.paths };
                         if (baseResult.baseUrl) baseUrl = baseResult.baseUrl;
@@ -1381,14 +1473,16 @@ function loadTsConfig(tsconfigPath, visited) {
             if (!ref.path) continue;
             let refPath = path.resolve(configDir, ref.path);
             // If reference points to a directory, look for tsconfig.json inside it
+            observe?.(refPath);
             if (fs.existsSync(refPath) && fs.statSync(refPath).isDirectory()) {
                 refPath = path.join(refPath, 'tsconfig.json');
             }
             // Add .json extension if not present
             if (!refPath.endsWith('.json')) refPath += '.json';
+            observe?.(refPath);
             if (fs.existsSync(refPath)) {
                 try {
-                    const refResult = loadTsConfig(refPath, visited);
+                    const refResult = loadTsConfig(refPath, visited, observe);
                     if (refResult) {
                         basePaths = { ...basePaths, ...refResult.paths };
                         if (refResult.baseUrl && !baseUrl) baseUrl = refResult.baseUrl;
@@ -1553,6 +1647,7 @@ function rustModuleDeclarationsResolved(index, filePath, fileEntry) {
 }
 
 module.exports = {
+    resolutionSnapshot, changedResolutionInputs, resetResolutionCaches,
     extractImports,
     jsWorkspacePackages,
     rustModuleDeclarationsResolved,

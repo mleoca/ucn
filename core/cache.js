@@ -999,7 +999,8 @@ function clearAllCaches() {
 // conditional block binding lists the block's other bindings of the name as
 // `alternatives`.
 // v345 (fix #533): discard indexes that could include external symlink targets.
-const CACHE_FORMAT_VERSION = 345;
+// v346 (fix #541): track resolution inputs, including absent manifests.
+const CACHE_FORMAT_VERSION = 346;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
@@ -1128,7 +1129,7 @@ function loadUsageCache(index, cacheFile) {
  * @param {string} [cachePath] - Optional custom cache path
  * @returns {string} - Path to cache file
  */
-function saveCache(index, cachePath) {
+function saveCache(index, cachePath = null) {
     const cacheDir = cachePath
         ? path.dirname(cachePath)
         : getProjectCacheDir(index.root);
@@ -1280,6 +1281,7 @@ function saveCache(index, cachePath) {
         unsupportedFiles: Array.isArray(index.unsupportedFiles)
             ? index.unsupportedFiles
             : [],
+        resolutionInputs: index.resolutionInputs || [],
         ...(Array.isArray(index.cargoManifests) && {
             cargoManifests: index.cargoManifests,
             cargoManifestsSeen: index.cargoManifestsSeen || null,
@@ -1407,7 +1409,7 @@ function saveCache(index, cachePath) {
  * @param {string} [cachePath] - Optional custom cache path
  * @returns {boolean} - True if loaded successfully
  */
-function loadCache(index, cachePath) {
+function loadCache(index, cachePath = null) {
     const cacheFile = cachePath || getProjectCachePath(index.root);
 
     if (!fs.existsSync(cacheFile)) {
@@ -1570,6 +1572,8 @@ function loadCache(index, cachePath) {
         index.unsupportedFiles = Array.isArray(cacheData.unsupportedFiles)
             ? cacheData.unsupportedFiles
             : [];
+        index.resolutionInputs = cacheData.resolutionInputs || [];
+        require('./imports').resetResolutionCaches();
         // Cargo manifest snapshot (fix #372): seeds the workspace crate
         // registry so queries never walk the tree for it.
         index.cargoManifests = Array.isArray(cacheData.cargoManifests)
@@ -1685,6 +1689,7 @@ function isCacheStale(index) {
     // Both an absent config and a parse failure use {} as the effective
     // config. Only the latter withdraws completeness, even on a warm cache.
     if (index.configChanged()) return true;
+    if (require('./imports').changedResolutionInputs(index).length) return true;
     const configError = index.discoveryIssues?.find(issue => issue.reason === 'invalid-config')?.detail;
     if (configError !== index.configError) return true;
     const currentConfigHash = crypto.createHash('md5')

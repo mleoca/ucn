@@ -48,11 +48,12 @@ function splitCommandLine(command) {
     return args;
 }
 
-function findCompilationDatabase(startDir, stopDir = null) {
+function findCompilationDatabase(startDir, stopDir = null, observe = null) {
     let dir = path.resolve(startDir);
     const boundary = stopDir ? path.resolve(stopDir) : null;
     while (true) {
         const candidate = path.join(dir, 'compile_commands.json');
+        observe?.(candidate);
         try {
             if (fs.statSync(candidate).isFile()) return candidate;
         } catch { /* keep walking */ }
@@ -113,7 +114,7 @@ function loadCompilationDatabase(databasePath) {
     try { stat = fs.statSync(databasePath); }
     catch { return null; }
     const previous = cache.get(databasePath);
-    if (previous && previous.mtime === stat.mtimeMs && previous.size === stat.size) {
+    if (previous && previous.mtime === stat.mtimeMs && previous.ctime === stat.ctimeMs && previous.size === stat.size) {
         return previous.value;
     }
     try {
@@ -135,7 +136,7 @@ function loadCompilationDatabase(databasePath) {
             });
         }
         const value = { path: databasePath, root: path.dirname(databasePath), entries };
-        cache.set(databasePath, { mtime: stat.mtimeMs, size: stat.size, value });
+        cache.set(databasePath, { mtime: stat.mtimeMs, ctime: stat.ctimeMs, size: stat.size, value });
         return value;
     } catch {
         return null;
