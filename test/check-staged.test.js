@@ -53,6 +53,29 @@ const verdicts = result => (result.changed || []).map(item =>
 const LIB = 'def widened(a):\n    return a\n';
 const USE = 'from lib import widened\n\n\ndef run():\n    return widened(1)\n';
 
+describe('fix #555: staged answers disclose only symlinks in the analyzed tree', () => {
+    it('keeps the staged scope when the worktree has different links', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        const external = tmp({ 'private.py': 'widened(42)\n' });
+        try {
+            write(dir, 'lib.py', 'def widened(a, b=1):\n    return a + b\n');
+            fs.symlinkSync(external, path.join(dir, 'staged-link'), 'dir');
+            git(dir, 'add', 'lib.py', 'staged-link');
+            fs.unlinkSync(path.join(dir, 'staged-link'));
+            fs.symlinkSync(external, path.join(dir, 'live-link'), 'dir');
+            const index = idx(dir);
+            for (const command of ['check', 'impact']) {
+                for (const staged of [false, true]) {
+                    const answer = execute(index, command, { staged });
+                    assert.ok(answer.ok, answer.error);
+                    assert.deepStrictEqual(answer.externalSymlinks,
+                        { count: 1, sample: [staged ? 'staged-link' : 'live-link'] }, command);
+                }
+            }
+        } finally { rm(dir); rm(external); }
+    });
+});
+
 describe('fix #534: Git comparisons use revisions and source content', () => {
     it('rejects short and long options as base refs while accepting hyphenated branches', () => {
         const dir = repo({ 'lib.py': LIB, 'use.py': USE });

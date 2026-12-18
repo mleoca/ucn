@@ -13,6 +13,7 @@ const { COMMAND_TRUST_MATRIX } = require('../trust-matrix');
 const { toCliName, toMcpName, formatSurfaceMessage, paramDefault } = require('../registry');
 const { LINES_COMMANDS, formatPublicLines, formatPublicRaw } = require('./lines');
 const { provenanceReplacer } = require('./provenance');
+const { formatScopePath } = require('./shared');
 
 const { summarizeReasons } = require('../evidence-bands');
 
@@ -39,6 +40,19 @@ function block(title, text) {
 
 function appendNote(text, note) {
     return note ? `${text}\n\n${note}` : text;
+}
+
+// Quote link names as data, outside flag rewriting. Control characters
+// must never produce a second record, a terminal escape, or a fake verdict.
+function externalSymlinkWarning(links) {
+    if (!links) return '';
+    const { count, sample } = links;
+    const paths = sample.map(name => {
+        const quoted = formatScopePath(name, true);
+        return quoted.length > 100 ? Array.from(quoted).slice(0, 96).join('') + '…"' : quoted;
+    });
+    if (count > sample.length) paths.push(`+${count - sample.length} more`);
+    return `WARNING: Skipped ${count} symlink${count === 1 ? '' : 's'} pointing outside the project root (${paths.join(', ')}).`;
 }
 
 /** Canonicalize object keys so JSON bytes do not depend on index provenance. */
@@ -311,6 +325,7 @@ function formatRepo(result, params = {}, hints = presentationHints()) {
 }
 
 function formatPublicText(command, result, params = {}, execution = {}) {
+    const scope = externalSymlinkWarning(execution.externalSymlinks);
     // Grep-shaped and raw modes (fix #341): the agent-in-a-shell surface.
     if (params.raw && command === 'source') {
         return formatPublicRaw(result, {
@@ -323,7 +338,7 @@ function formatPublicText(command, result, params = {}, execution = {}) {
             ...execution,
             note: execution.note ? formatSurfaceMessage(execution.note, execution.surface) : undefined,
         });
-        if (shaped != null) return shaped;
+        if (shaped != null) return scope ? [shaped, '# ' + scope].filter(Boolean).join('\n') : shaped;
     }
     const hints = presentationHints(execution.surface);
     // Display only: another band table relabels the reason summaries.
@@ -401,13 +416,15 @@ function formatPublicText(command, result, params = {}, execution = {}) {
         case 'auditAsync': text = legacy.formatAuditAsync(result); break;
         default: throw new Error(`No public formatter for command: ${command}`);
     }
-    return appendNote(text, execution.note
+    const answer = appendNote(text, execution.note
         ? formatSurfaceMessage(execution.note, execution.surface)
         : execution.note);
+    return appendNote(answer, scope);
 }
 
 function formatPublicJson(command, result, params = {}, execution = {}) {
     let commandMeta = {};
+    if (execution.externalSymlinks) commandMeta.externalSymlinks = execution.externalSymlinks;
     let data = result;
     if (Array.isArray(result) && result.limitInfo) {
         commandMeta.total = result.limitInfo.total;

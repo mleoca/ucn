@@ -5,20 +5,21 @@
 'use strict';
 
 const { langTraits } = require('../../languages');
+const { formatScopePath } = require('./shared');
 
 function formatDoctor(result, options = {}) {
     if (!result) return 'No project to analyze.';
     const lines = [];
-    lines.push(`UCN Trust Report — ${result.root}`);
+    lines.push(`UCN Trust Report — ${formatScopePath(result.root)}`);
     lines.push('═'.repeat(60));
     if (result.version) lines.push(`Version: ucn ${result.version}`);
     lines.push(`Index: ${result.files.scanned} file${result.files.scanned === 1 ? '' : 's'}, ${result.symbols} symbol${result.symbols === 1 ? '' : 's'}`);
 
     if (result.filter) {
         const parts = [];
-        if (result.filter.file) parts.push(`file=${result.filter.file}`);
-        if (result.filter.in) parts.push(`in=${result.filter.in}`);
-        if (result.filter.exclude?.length) parts.push(`exclude=${result.filter.exclude.join(',')}`);
+        if (result.filter.file) parts.push(`file=${formatScopePath(result.filter.file)}`);
+        if (result.filter.in) parts.push(`in=${formatScopePath(result.filter.in)}`);
+        if (result.filter.exclude?.length) parts.push(`exclude=${result.filter.exclude.map(pattern => formatScopePath(pattern)).join(',')}`);
         if (parts.length > 0) lines.push(`Filter: ${parts.join(' · ')}`);
     }
 
@@ -132,7 +133,7 @@ function formatDoctor(result, options = {}) {
                 lines.push(`  ${label}: ${info.count} ${unit}${info.count === 1 ? '' : 's'} in ${fileCount} file${fileCount === 1 ? '' : 's'}`);
             }
             const shownFiles = info.files.slice(0, 3);
-            const sample = shownFiles.map(f => `    - ${f}`).join('\n');
+            const sample = shownFiles.map(f => `    - ${formatScopePath(f)}`).join('\n');
             const moreFiles = fileCount - shownFiles.length;
             const more = moreFiles > 0 ? `\n    ... and ${moreFiles} more file${moreFiles === 1 ? '' : 's'}` : '';
             if (sample) lines.push(sample + more);
@@ -156,7 +157,7 @@ function formatDoctor(result, options = {}) {
             lines.push('  CONTRACT: degraded for every name until all paths can be searched.');
         }
         if (scope.outside.count > 0) {
-            const sample = scope.outside.sample.slice(0, 3).map(entry => entry.path).join(', ');
+            const sample = scope.outside.sample.slice(0, 3).map(entry => formatScopePath(entry.path)).join(', ');
             lines.push(`  Outside the project: ${scope.outside.count} path${scope.outside.count === 1 ? '' : 's'} ` +
                 `(${list(scope.outside.reasons)}), no part of any claim: ${sample}` +
                 `${scope.outside.count > 3 ? ', ...' : ''}`);

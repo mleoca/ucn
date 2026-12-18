@@ -19,6 +19,7 @@ const { CANONICAL_COMMANDS, FLAG_APPLICABILITY, commandMode, paramDefault, param
 const { sourceRangeTarget, scopeProjectPaths } = require('./public-command');
 const { isAccessorDefinition } = require('./accessors');
 const { describeError } = require('./errors');
+const { externalSymlinkSummary } = require('./source-universe');
 
 // ============================================================================
 // HELPERS
@@ -201,6 +202,31 @@ function toExcludeArray(exclude) {
 function applyTestExclusions(exclude, includeTests) {
     const arr = toExcludeArray(exclude);
     return includeTests ? arr : addTestExclusions(arr);
+}
+
+// Name inventories scope the files searched. In a caller or dependency
+// query the file pins a target, but other files may still depend on it.
+const INVENTORIES = new Set(['find', 'search', 'usages', 'deadcode']);
+const RELATIONSHIPS = new Set([
+    'impact', 'check', 'plan', 'trace', 'tests', 'deps',
+    'about', 'context', 'smart', 'blast', 'reverseTrace', 'affectedTests',
+    'verify', 'diffImpact', 'graph', 'exporters', 'circularDeps',
+]);
+
+function externalLinksForQuery(index, command, p, result) {
+    // A staged answer must never inherit the worktree's discovery scope.
+    if (p.staged) return result?.externalSymlinks;
+    const inventory = INVENTORIES.has(command);
+    if (command === 'show') {
+        if (!result.context && !result.tests && !result.dependencies) return null;
+    } else if (!inventory && !RELATIONSHIPS.has(command)) return null;
+    if ((command === 'deps' || command === 'graph') && p.direction === 'imports') return null;
+    const file = inventory && !(command === 'usages' && p._fileFromHandle) ? p.file : null;
+    const hideTests = p.excludeTests || p.includeTests === false ||
+        (['search', 'deadcode'].includes(command) && !p.includeTests);
+    const filters = { in: inventory ? p.in : undefined, exclude: applyTestExclusions(p.exclude, !hideTests) };
+    return externalSymlinkSummary(index, relativePath =>
+        (!file || relativePath.includes(file)) && index.matchesFilters(relativePath, filters));
 }
 
 /**
@@ -2376,7 +2402,7 @@ const HANDLERS = {
                 return { ok: false, error: `The staged tree could not be exported and indexed (${e.message}); nothing was analyzed.` };
             }
         }
-        let result;
+        let result, stagedLinks;
         try {
             const view = target ? target.index : index;
             result = view.diffImpact({
@@ -2390,6 +2416,7 @@ const HANDLERS = {
             // Paths of an exported snapshot are reported where the
             // repository has them.
             if (target && target.ephemeral) rebasePaths(result, target.index.root, target.repoRoot);
+            if (p.staged) stagedLinks = externalSymlinkSummary(view);
         } finally {
             if (target) target.dispose();
         }
@@ -2411,6 +2438,7 @@ const HANDLERS = {
                 note = limitNote(limit, total);
             }
         }
+        if (stagedLinks && result) Object.defineProperty(result, 'externalSymlinks', { value: stagedLinks });
         return { ok: true, result, note };
     },
 
@@ -2674,6 +2702,10 @@ function execute(index, command, params = {}) {
         }
         const response = handler(index, params);
         response.projectRoot = index.root;
+        if (response.ok && response.result?.ok !== false) {
+            const links = externalLinksForQuery(index, command, params, response.result);
+            if (links) response.externalSymlinks = links;
+        }
         return response;
     } catch (e) {
         // A deliberate refusal keeps its message; an exception inside the

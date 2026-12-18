@@ -8,6 +8,15 @@
 const fs = require('fs');
 const { langTraits } = require('../../languages');
 
+// Keep a scope path on one physical line. JSON quoting escapes C0 controls;
+// also neutralize terminal, Unicode line and bidirectional controls.
+function formatScopePath(value, quote = false) {
+    const name = String(value);
+    const controls = /[\p{Cf}\p{Cc}\u2028\u2029]/gu;
+    if (!quote && !controls.test(name)) return name;
+    return JSON.stringify(name).replace(controls, ch => '\\u{' + ch.codePointAt(0).toString(16) + '}');
+}
+
 /**
  * Format dynamic imports note with language-appropriate terminology:
  * Go marks blank/dot imports, Rust marks glob imports (use foo::*) — both
@@ -421,6 +430,7 @@ function referenceEdgeSuffix(edge, total) {
 }
 
 module.exports = {
+    formatScopePath,
     advisoryLine,
     referenceEdgeSuffix,
     dynamicImportsNote,

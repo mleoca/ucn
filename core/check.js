@@ -54,7 +54,7 @@ const { assessDeletion, definiteDependentsOf, REASON_TEXT } = require('./deletio
 const { occurrencesOutsideChange, captureHazards, shapeChangeOf, literalsLackingMember, newOwnerUnreached,
     decoratorsRegisterNothing, HAZARD_TEXT } = require('./capture');
 const { isFrameworkEntrypoint } = require('./entrypoints');
-const { scanTextOnly } = require('./source-universe');
+const { scanTextOnly, externalSymlinkSummary } = require('./source-universe');
 const { reviewItemsOf } = require('./review-items');
 const { createTestModel, linkFiles, commandsFor, testSiteKey } = require('./test-units');
 // Reasons a file has no command that are about the file, not the runner.
@@ -798,6 +798,12 @@ function check(live, options = {}) {
             }
         }
         if (notes.length > 0 && result && result.ok !== false) result.notes = notes;
+        // The staged view can disappear on return. Retain its scope for the
+        // public envelope without changing the verdict or its serialized data.
+        if (options.staged && result && result.ok !== false) {
+            const links = externalSymlinkSummary(target.index);
+            if (links) Object.defineProperty(result, 'externalSymlinks', { value: links });
+        }
         return result;
     } finally {
         target.index._endOp();

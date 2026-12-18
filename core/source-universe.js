@@ -20,8 +20,9 @@
  *              withdraws the claim for every name.
  *   outside    not project source by declaration or by kind: the default
  *              ignores, .gitignore, `.ucn.json` `outsideProject`, source
- *              maps (data). It is no part of the claim and is stated in the
- *              repository's scope summary.
+ *              maps (data), symlinks pointing outside the root. It is no
+ *              part of the claim. External links are also disclosed where
+ *              a caller could reasonably expect their contents to count.
  *
  * Consumers (accounts, dead-code coverage, command notes, health, check)
  * read this model. None of them interprets raw discovery issues.
@@ -588,6 +589,23 @@ function opaqueSummary(index) {
     };
 }
 
+/** Only the in-project link names are in scope for disclosure. Never follow
+ *  a link here, or infer that its target contains a particular name. */
+function externalSymlinkSummary(index, includePath) {
+    // Avoid classifying every text-only file just to report no links.
+    if (!index.discoveryIssues?.some(issue => issue.kind === 'symlink')) return null;
+    const sample = [];
+    let count = 0;
+    // The universe owns sorting and suppresses duplicate config issues.
+    for (const entry of universe(index).outside) {
+        if (entry.kind !== 'symlink' || entry.reason !== 'outside-project') continue;
+        if (includePath && !includePath(entry.relativePath)) continue;
+        count++;
+        if (sample.length < 3) sample.push(entry.relativePath);
+    }
+    return count ? { count, sample } : null;
+}
+
 /** The repository's scope statement (repo / health): said once, in full. */
 function scopeSummary(index, sampleSize = 10) {
     const { textOnly, opaque, outside, budget } = universe(index);
@@ -714,6 +732,7 @@ module.exports = {
     scanTextOnlyNames,
     countNameLines,
     opaqueSummary,
+    externalSymlinkSummary,
     scopeSummary,
     refreshTextOnly,
 };

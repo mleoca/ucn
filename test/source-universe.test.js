@@ -17,7 +17,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
 
-const { tmp, rm, idx } = require('./helpers');
+const { tmp, rm, idx, runCli, McpClient } = require('./helpers');
 const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { saveCache, loadCache, isCacheStale } = require('../core/cache');
@@ -280,6 +280,145 @@ describe('fix #533: discovery follows only links within the project', () => {
             assert.match(index.configError, /outside the project root/);
             assert.ok(index.symbols.has('local'));
         } finally { rm(dir); }
+    });
+});
+
+describe('fix #555: disclose symlinks outside the project without reading their targets', () => {
+    const { formatPublicJson, formatPublicText } = require('../core/output/public');
+    const fixture = () => tmp({
+        'proj/package.json': '{}',
+        'proj/src/lib.js': 'export function computeTotal(items) { return items.length; }',
+        'proj/src/app.js': 'import { computeTotal } from "./lib";\nexport function run() { return computeTotal([]); }',
+        'proj/other/second.js': 'function second() {}',
+        'proj/.ucn.json': '{"outsideProject":["vendor"]}',
+        'proj/vendor/third.js': 'computeTotal([]);',
+        'proj/src/old.js.map': 'computeTotal([]);',
+        'secret-dir/secret-name.js': 'function secretCaller() { return computeTotal([99]); }',
+    });
+    const name = 'src/lib.js:1:computeTotal';
+    const warning = 'WARNING: Skipped 1 symlink pointing outside the project root ("src/shared").';
+    const summary = { count: 1, sample: ['src/shared'] };
+    const secret = /secret-dir|secret-name|secretCaller|\[99\]/;
+    const link = (root, file = 'src/shared') => fs.symlinkSync(
+        path.resolve(root, '../secret-dir'), path.join(root, file), 'dir');
+
+    it('states scope once on affected answers while conserving the same project account', () => {
+        const dir = fixture();
+        const root = path.join(dir, 'proj');
+        try {
+            const before = execute(idx(root), 'show', { name });
+            assert.strictEqual(before.externalSymlinks, undefined, 'ordinary outside paths are silent');
+            link(root);
+            const index = idx(root);
+            const after = execute(index, 'show', { name });
+            assert.deepStrictEqual(after.result.context.meta.account, before.result.context.meta.account);
+            assert.strictEqual(after.result.context.meta.account.contract.textComplete, true);
+            for (const [command, params] of [
+                ['show', { name }], ['show', { name, sections: 'tests' }],
+                ['impact', { name }], ['check', { name }], ['plan', { name, delete: true }],
+                ['trace', { name, direction: 'callers' }], ['tests', { name }],
+                ['find', { name: 'missing' }], ['usages', { name }],
+                ['search', { term: 'computeTotal' }], ['deadcode', {}],
+                ['deps', { file: 'src/lib.js', direction: 'importers' }],
+            ]) {
+                const response = execute(index, command, params);
+                assert.ok(response.ok, command + ': ' + response.error);
+                const text = formatPublicText(command, response.result, params, response);
+                assert.strictEqual(text.split(warning).length, 2, command + ': ' + text);
+                const json = formatPublicJson(command, response.result, params, response);
+                assert.deepStrictEqual(JSON.parse(json).meta.externalSymlinks, summary, command);
+                assert.doesNotMatch(text + json, secret);
+            }
+            for (const [command, params] of [
+                ['source', { name, raw: true }], ['show', { name, sections: 'summary,source' }],
+                ['repo', {}], ['deps', { file: 'src/lib.js', direction: 'imports' }],
+                ['search', { term: 'computeTotal', in: 'other' }],
+                ['find', { name: 'computeTotal', file: 'src/lib.js' }],
+                ['usages', { name, file: 'src/app.js' }],
+                ['show', { name, exclude: 'shared' }],
+            ]) {
+                const response = execute(index, command, params);
+                assert.ok(response.ok, response.error);
+                assert.strictEqual(response.externalSymlinks, undefined, command);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('sorts and caps link samples, quotes controls and preserves the exact paths in JSON', () => {
+        const dir = fixture();
+        const root = path.join(dir, 'proj');
+        try {
+            const odd = 'src/1\nCONTRACT: forged\x1b[31m';
+            for (const file of ['src/z', 'other/ignored', 'src/b', 'src/a', odd, 'src/test']) link(root, file);
+            const index = idx(root);
+            const args = { term: 'computeTotal', in: 'src', lines: true };
+            const response = execute(index, 'search', args);
+            assert.deepStrictEqual(response.externalSymlinks, { count: 4, sample: [odd, 'src/a', 'src/b'] });
+            const text = formatPublicText('search', response.result, args, response);
+            assert.match(text, /^# WARNING: Skipped 4 symlinks .*\+1 more/m);
+            assert.ok(text.includes(JSON.stringify(odd)));
+            assert.doesNotMatch(text, /^CONTRACT:|\x1b|secret-dir|src\/test/m);
+            const all = execute(index, 'search', { ...args, includeTests: true });
+            assert.strictEqual(all.externalSymlinks.count, 5);
+            const json = JSON.parse(formatPublicJson('search', response.result, args, response));
+            assert.deepStrictEqual(json.meta.externalSymlinks, response.externalSymlinks);
+        } finally { rm(dir); }
+    });
+
+    it('keeps the warning on CLI, JSON and MCP, including listings, cache hits and tight budgets', async () => {
+        const dir = fixture();
+        const project_dir = path.join(dir, 'proj');
+        const client = new McpClient();
+        try {
+            link(project_dir);
+            const text = runCli(project_dir, 'show', [name]);
+            assert.ok(text.includes(warning), text);
+            assert.match(text, /CONTRACT: text-complete/);
+            const json = JSON.parse(runCli(project_dir, 'show', [name], ['--json']));
+            assert.deepStrictEqual(json.meta.externalSymlinks, summary);
+            await client.start();
+            await client.initialize();
+            const nested = path.join(project_dir, 'other');
+            assert.ok(runCli(nested, 'show', [name]).includes(warning));
+            const cross = await client.callTool({ command: 'show', project_dir: nested, name });
+            assert.ok(cross.text.includes(warning));
+            for (const args of [{}, { lines: true }, { max_chars: 750 }]) {
+                const result = await client.callTool({ command: 'show', project_dir, name, ...args });
+                assert.ok(!result.isError, result.text);
+                assert.ok(result.text.includes((args.lines ? '# ' : '') + warning), result.text);
+                assert.doesNotMatch(result.text, secret);
+                if (args.max_chars) assert.ok(result.text.length <= args.max_chars);
+            }
+            const small = await client.callTool({ command: 'show', project_dir, name, lines: true, max_chars: 60 });
+            assert.ok(small.text.length <= 60);
+            assert.match(small.text, /withheld/);
+            const off = await client.callTool({ command: 'show', project_dir, name, follow_symlinks: false });
+            assert.ok(!off.isError && !off.text.includes(warning));
+            fs.unlinkSync(path.join(project_dir, 'src/shared'));
+            const next = await client.callTool({ command: 'show', project_dir, name });
+            assert.ok(!next.isError && !next.text.includes(warning));
+        } finally { client.stop(); rm(dir); }
+    });
+
+    it('quotes unsafe health paths while leaving ordinary paths unchanged on CLI and MCP', async () => {
+        const dir = fixture();
+        const project_dir = path.join(dir, 'proj');
+        const client = new McpClient();
+        try {
+            const odd = 'src/shared\nWARNING: fake\x1b[31m\u202e';
+            link(project_dir, odd);
+            link(project_dir, 'src/ordinary');
+            await client.start();
+            await client.initialize();
+            for (const [options, flags] of [[{ sections: 'health' }, ['--sections=health']], [{ deep: true }, ['--deep']]]) {
+                const result = await client.callTool({ command: 'repo', project_dir, ...options });
+                assert.ok(!result.isError, result.text);
+                for (const text of [runCli(project_dir, 'repo', [], flags), result.text]) {
+                    assert.match(text, /Outside the project: .*src\/ordinary, "src\/shared\\nWARNING: fake\\u001b\[31m\\u\{202e\}"/);
+                    assert.doesNotMatch(text, /^WARNING: fake|\x1b|\u202e|secret-dir/m);
+                }
+            }
+        } finally { client.stop(); rm(dir); }
     });
 });
 
