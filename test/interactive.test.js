@@ -326,6 +326,39 @@ describe('fix #548: interactive session options and targets', () => {
     });
 });
 
+describe('fix #554: drain piped output before exiting', () => {
+    it('preserves long JSON errors on stdout and diagnostics on stderr', () => {
+        const flag = '--unknown-' + 'x'.repeat(16000);
+        const result = spawnSync(process.execPath, [CLI_PATH, 'find', 'sample', '--json', flag], {
+            encoding: 'utf8', timeout: 30000,
+        });
+        assert.strictEqual(result.status, 1);
+        assert.strictEqual(JSON.parse(result.stdout).meta.ok, false);
+        assert.ok(result.stdout.includes(flag));
+        assert.ok(result.stderr.includes(flag));
+    });
+
+    it('prints every help footer at EOF and stops at quit even with buffered commands', () => {
+        const dir = tmp({ 'lib.js': 'function sample() {}' });
+        try {
+            const run = (args, input = '') => execFileSync(process.execPath, [CLI_PATH, ...args], {
+                cwd: dir, input, encoding: 'utf8', timeout: 30000,
+            });
+            const help = run(['--help']);
+            assert.match(help, /Exit codes?:/i);
+            assert.strictEqual(run([]), help);
+            const count = 40;
+            const queries = 'find sample -h\n'.repeat(count);
+            for (const ending of ['', 'quit\nfind sample --lines\n']) {
+                const text = run(['--interactive', '--no-cache'], queries + ending);
+                assert.strictEqual(text.split(help).length - 1, count);
+                assert.strictEqual(text.includes('Goodbye!'), Boolean(ending));
+                assert.doesNotMatch(text, /lib\.js:1:sample/);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #537: copyable commands at the interactive prompt', () => {
     it('keeps pasted commands, quoted handles and flag values in the open project', () => {
         const dir = tmp({

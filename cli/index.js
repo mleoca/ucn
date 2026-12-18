@@ -154,6 +154,8 @@ function emitCaughtError(e) {
 // ARGUMENT PARSING
 // ============================================================================
 
+// Return from the CommonJS entry point so Node drains piped output. An
+// immediate process.exit() can discard the end of help or a JSON refusal.
 const rawArgs = process.argv.slice(2);
 const processArgs = rawArgs.includes('--') ? rawArgs.slice(0, rawArgs.indexOf('--')) : rawArgs;
 const processFlags = parseProcessFlags(processArgs);
@@ -161,7 +163,8 @@ try {
     validateFlags(processFlags);
 } catch (e) {
     emitCliError(e.message);
-    process.exit(processFlags.json ? 1 : 2);
+    process.exitCode = processFlags.json ? 1 : 2;
+    return;
 }
 
 // MCP server mode — launch server and skip CLI
@@ -170,7 +173,8 @@ if (processFlags.mcp && !processFlags.help && !processFlags.version) {
     // Never start it after silently discarding a requested scope or budget.
     if (rawArgs.some(arg => arg !== '--mcp' && arg !== '--mcp=true')) {
         emitCliError('--mcp cannot be combined with CLI arguments. Supply project_dir and query options in the MCP tool call.');
-        process.exit(processFlags.json ? 1 : 2);
+        process.exitCode = processFlags.json ? 1 : 2;
+        return;
     }
     require('../mcp/server.js');
 } else {
@@ -196,13 +200,13 @@ const knownFlags = getCliAcceptedFlags();
 // Handle help flag
 if (processFlags.help) {
     printUsage();
-    process.exit(0);
+    return;
 }
 
 // Handle version flag — read from package.json (single source of truth, shared with MCP serverInfo)
 if (processFlags.version) {
     console.log(require('../package.json').version);
-    process.exit(0);
+    return;
 }
 
 // Validate flags
@@ -217,7 +221,8 @@ if (unknownFlags.length > 0) {
     emitCliError(
         `Unknown flag(s): ${unknownFlags.join(', ')}. Use --help to see available flags.`,
     );
-    process.exit(flags.json ? 1 : 2);
+    process.exitCode = flags.json ? 1 : 2;
+    return;
 }
 
 // Refuse a flag value the parameter table does not take before any index is
@@ -228,7 +233,8 @@ try {
 } catch (e) {
     if (e instanceof FlagValidationError) {
         emitCliError(e.message);
-        process.exit(flags.json ? 1 : 2);
+        process.exitCode = flags.json ? 1 : 2;
+        return;
     }
     throw e;
 }
@@ -360,18 +366,18 @@ function main() {
                 console.log(removed.length > 0
                     ? 'All UCN user caches cleared'
                     : 'No UCN user caches to clear');
-                process.exit(0);
+                return;
             }
             const index = new ProjectIndex('.');
             const removed = index.clearCache();
             console.log(removed.length > 0
                 ? `Cache cleared (${index.root})`
                 : `No cache to clear (${index.root})`);
-            process.exit(0);
+            return;
         }
         // No args: show help
         printUsage();
-        process.exit(0);
+        return;
     } else if (positionalArgs.length === 1) {
         // One arg: could be a command (use . as target) or a target (use repo as command)
         if (COMMANDS.has(positionalArgs[0])) {
@@ -905,7 +911,7 @@ function runInteractive() {
 
     rl.prompt();
 
-    rl.on('line', (line) => {
+    rl.on('line', function onLine(line) {
         // Suggestions are printed as shell commands. Both forms refer to
         // the open project here, even when it differs from process.cwd().
         const input = line.trim().replace(/^ucn\s+(?:\.\s+)?/, '');
@@ -916,8 +922,10 @@ function runInteractive() {
 
         if (input === 'quit' || input === 'exit' || input === 'q') {
             console.log('Goodbye!');
+            // readline may still dispatch lines buffered after quit.
+            rl.off('line', onLine);
             rl.close();
-            process.exit(0);
+            return;
         }
 
         if (input === 'help' || input === '--help' || input === '-h') {
@@ -1025,10 +1033,6 @@ A command can override those defaults for one query. Use <command> --help for al
         }
 
         rl.prompt();
-    });
-
-    rl.on('close', () => {
-        process.exit(0);
     });
 }
 
