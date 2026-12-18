@@ -76,14 +76,30 @@ describe('changelog: how a commit subject is filed', () => {
         }
     });
 
-    it('files a subject without a known prefix whole, under Other', () => {
+    it('fix #558: recognizes explicit actions without shortening the original subject', () => {
+        for (const [subject, type] of [
+            ['Fix audit regressions in query limits', 'fix'],
+            ['document the CLI options', 'docs'],
+            ['Optimize repository loading', 'perf'],
+            ['Refactor the import resolver', 'refactor'],
+            ['Test symbols with duplicate names', 'test'],
+            ['Revert "Update the default filter"', 'maintenance'],
+        ]) {
+            assert.deepEqual(changelog.classify(subject), { type, text: subject });
+        }
+    });
+
+    it('keeps ambiguous subjects whole under Changes without guessing from keywords', () => {
         for (const subject of [
-            'Fix audit regressions in query limits',
             'Eval CI: repin the language server',
             'usages keeps no default row cap: the listing shows every site',
             'unknownword: something',
+            'Guard Node startup and isolate project files',
+            'Add a test for parsing security advisories',
+            'Validate a proposed fix before release',
+            'Fixture updates',
         ]) {
-            assert.deepEqual(changelog.classify(subject), { type: 'other', text: subject });
+            assert.deepEqual(changelog.classify(subject), { type: 'changes', text: subject });
         }
     });
 
@@ -124,6 +140,23 @@ describe('changelog: sections', () => {
             /^## 1\.0\.1 - 2026-01-03\n\nNo recorded changes\.\n$/);
     });
 
+    it('fix #558: lists explicitly declared security work first and keeps plain subjects actionable', () => {
+        const section = changelog.renderSection('1.2.3', '2026-01-02', [
+            { hash: 'aaa', subject: 'Document security checks' },
+            { hash: 'bbb', subject: 'Respect filters in traces' },
+            { hash: 'ccc', subject: 'Fix startup #42' },
+            { hash: 'ddd', subject: 'security(runtime): reject vulnerable releases' },
+        ]);
+        assert.equal(section, [
+            '## 1.2.3 - 2026-01-02',
+            '',
+            '### Security', '', '- reject vulnerable releases (ddd)', '',
+            '### Fixes', '', '- Fix startup \\#42 (ccc)', '',
+            '### Changes', '', '- Respect filters in traces (bbb)', '',
+            '### Documentation', '', '- Document security checks (aaa)', '',
+        ].join('\n'));
+    });
+
     it('adds a section newest first and replaces the section of a version written before', () => {
         const one = changelog.upsertSection('', '1.0.0', changelog.renderSection('1.0.0', '2026-01-01', [commits[2]]));
         const two = changelog.upsertSection(one, '1.1.0', changelog.renderSection('1.1.0', '2026-01-02', commits.slice(0, 2)));
@@ -161,7 +194,7 @@ describe('changelog: written from the history of a repository', () => {
             assert.deepEqual(changelog.splitSections(text).map(section => section.version), ['1.1.0']);
             assert.match(text, /### Fixes\n\n- after the first version \([0-9a-f]{7,}\)\n/);
             assert.match(text, /### Documentation\n\n- a guide \(/);
-            assert.match(text, /### Other\n\n- Reworked the layout \(/);
+            assert.match(text, /### Changes\n\n- Reworked the layout \(/);
             assert.doesNotMatch(text, /the beginning|an early fix/);
             assert.match(text, new RegExp(`^## 1\\.1\\.0 - ${new Date().toISOString().slice(0, 10)}$`, 'm'));
             // Cutting the same version again writes the same file.
@@ -186,6 +219,19 @@ describe('changelog: written from the history of a repository', () => {
             run(dir, '--all', '--from', 'v1.1.0');
             assert.deepEqual(changelog.splitSections(read(dir)).map(section => section.version), ['1.1.0']);
             assert.throws(() => run(dir, '--all', '--from', 'v9.9.9'), /not a version tag/);
+        } finally { rm(dir); }
+    });
+
+    it('fix #558: publishing preserves reviewed notes with full history until an explicit rebuild', () => {
+        const dir = repository(['Fix the first issue', '1.0.0', '@v1.0.0'], '1.0.0');
+        try {
+            const reviewed = '# Changelog\n\n## 1.0.0 - 2026-01-01\n\n### Other\n\n- Reviewed release wording.\n';
+            fs.writeFileSync(path.join(dir, 'CHANGELOG.md'), reviewed);
+            run(dir);
+            assert.equal(read(dir), reviewed);
+            assert.equal(run(dir, '--notes', 'v1.0.0'), '### Other\n\n- Reviewed release wording.\n');
+            run(dir, '--all');
+            assert.match(read(dir), /### Fixes\n\n- Fix the first issue \(/);
         } finally { rm(dir); }
     });
 

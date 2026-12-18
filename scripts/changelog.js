@@ -11,27 +11,38 @@
 // the new section with the version. The publish workflow reads the notes of
 // the tagged version for the GitHub release.
 //
-// A subject is filed by its prefix (`fix: ...`, `perf: ...`, also the older
-// `fix #123: ...`); a subject without one goes under Other. A version commit
-// (its subject is the version) is not an entry.
+// Prefer explicit prefixes (`fix: ...`, `perf: ...`, also `fix #123: ...`).
+// Plain subjects keep their wording. A version commit is not an entry.
 
 const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 
 const SECTIONS = [
+    ['security', 'Security'],
     ['feat', 'Features'],
     ['fix', 'Fixes'],
     ['perf', 'Performance'],
+    ['changes', 'Changes'],
     ['refactor', 'Refactoring'],
     ['docs', 'Documentation'],
     ['test', 'Tests'],
     ['eval', 'Evaluation'],
     ['maintenance', 'Maintenance'],
-    ['other', 'Other'],
 ];
 const MAINTENANCE = new Set(['build', 'ci', 'chore', 'revert', 'style']);
 const KNOWN = new Set(SECTIONS.map(([type]) => type));
+// Only infer a category when the opening verb names the work. For example,
+// "Add" might introduce a feature, a regression test or a documentation page.
+// A security claim always requires an explicit security: prefix.
+const ACTIONS = new Map([
+    ['fix', 'fix'],
+    ['document', 'docs'],
+    ['optimize', 'perf'],
+    ['refactor', 'refactor'],
+    ['test', 'test'],
+    ['revert', 'maintenance'],
+]);
 
 const HEADER = [
     '# Changelog',
@@ -90,12 +101,13 @@ function classify(subject) {
     const line = String(subject).split('\n')[0].trim();
     if (line === '' || versionParts(line)) return null;
     const match = /^([A-Za-z]+)(?:\([^)]*\))?!?(?:\s+#[^:]*)?:\s+(.+)$/.exec(line);
-    if (!match) return { type: 'other', text: line };
-    const word = match[1].toLowerCase();
-    const type = MAINTENANCE.has(word) ? 'maintenance' : KNOWN.has(word) ? word : null;
-    // A colon after an ordinary first word ("Eval CI: ...") is not a prefix.
-    if (!type || type === 'other') return { type: 'other', text: line };
-    return { type, text: match[2].trim() };
+    if (match) {
+        const word = match[1].toLowerCase();
+        const type = MAINTENANCE.has(word) ? 'maintenance' : word;
+        if (KNOWN.has(type)) return { type, text: match[2].trim() };
+    }
+    const action = /^([A-Za-z]+)\s+/.exec(line);
+    return { type: (action && ACTIONS.get(action[1].toLowerCase())) || 'changes', text: line };
 }
 
 /** `#123` would link to an unrelated issue where the notes are rendered. */
@@ -264,15 +276,16 @@ function main(argv, cwd = path.join(__dirname, '..')) {
     }
 
     const version = require(path.join(cwd, 'package.json')).version;
+    // Publishing may repeat npm version on a checkout with complete history.
+    // Keep the reviewed section, even if the classifier or commit range has
+    // changed. Only an explicit --all rebuild regenerates recorded notes.
+    if (notesOf(existing, version) !== null) {
+        console.log(`CHANGELOG.md left as it is: already records ${version}`);
+        return;
+    }
     const section = sectionFromHistory(cwd, version, today);
     if (section === null) {
-        // A shallow clone (the publish job sets the version from the tag):
-        // only a section already committed with THIS version can be reused.
-        if (notesOf(existing, version) === null) {
-            throw new Error(`the history needed for ${version} is not in this clone and CHANGELOG.md has no section for it; fetch the missing history and tags (git fetch --unshallow --tags), then retry`);
-        }
-        console.log(`CHANGELOG.md left as it is: the history needed for ${version} is not in this clone`);
-        return;
+        throw new Error(`the history needed for ${version} is not in this clone and CHANGELOG.md has no section for it; fetch the missing history and tags (git fetch --unshallow --tags), then retry`);
     }
     fs.writeFileSync(file, upsertSection(existing, version, section));
     console.log(`CHANGELOG.md section -> ${version}`);
