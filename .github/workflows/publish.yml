@@ -88,6 +88,9 @@ jobs:
       - uses: ./.github/actions/matrix-toolchains
         if: steps.rehearsal.outputs.reuse != 'true'
 
+      # npm test runs even when a successful rehearsal supplies the gate.
+      - uses: ./.github/actions/python-witnesses
+
       - run: npm ci
       - run: npm run lint
       - run: npm test

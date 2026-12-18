@@ -374,6 +374,24 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         }
     });
 
+    it('fix #559: CI and Publish run the Python witnesses even when reusing a rehearsal', () => {
+        const action = './.github/actions/python-witnesses';
+        const setup = fs.readFileSync(path.join(ROOT, action, 'action.yml'), 'utf8');
+        assert.match(setup, /uses: actions\/setup-python@v\d+/);
+        assert.match(setup, /pip install .*pytest==\d+\.\d+\.\d+ pytest-mock==\d+\.\d+\.\d+/);
+        assert.match(setup, /import pytest, pytest_mock/);
+        assert.match(setup, /PYTHON=.*sys\.executable.*GITHUB_ENV/);
+        for (const name of ['ci', 'publish']) {
+            const text = fs.readFileSync(path.join(ROOT, '.github/workflows', name + '.yml'), 'utf8');
+            const { steps } = workflowJobs(text).get('test');
+            const install = steps.findIndex(step => step.uses === action);
+            const test = steps.findIndex(step => step.commands.some(cmd => /^npm test\b/.test(cmd)));
+            assert.ok(install >= 0 && install < test, name);
+            assert.strictEqual(steps[install].condition, null, name);
+            assert.strictEqual(steps[install].continueOnError, null, name);
+        }
+    });
+
     it('release and weekly workflows execute semantic, deadcode, consistency, and performance gates', () => {
         const pkg = require('../package.json');
         assert.match(pkg.scripts['trust:gate'], /trust:gate:semantic/);
