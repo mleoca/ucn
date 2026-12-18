@@ -2,6 +2,34 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.8.0 - 2026-12-18
+
+### Fixes
+
+- drain piped CLI and interactive output before exiting (187c3ce)
+
+### Documentation
+
+- the README cites the December 15 release dry run (0ae623f)
+
+### Other
+
+- Document supported options and output limits across UCN clients (3d6e32e)
+- Honor interactive file scopes and session defaults (b60974f)
+- Validate CLI arguments and keep ignored flags out of results (e8cfded)
+- Respect MCP file scopes and output budgets for errors and raw source (02e0a55)
+- Align command filters, limits and result counts across UCN (2855f83)
+- Keep public reachability labels independent of earlier queries (2438f15)
+- Respect trace exclusions and avoid entry-point claims for hidden callers (096bd17)
+- Fix MCP registry startup and package UCN plugins for Claude Code and Codex (3c1c94e)
+- Preserve pinned definitions when a file filter matches multiple locations (84d1600)
+- Resolve explicit dot-relative paths from the selected directory (720855a)
+- Follow Python re-export aliases through verified module bindings (bb6bf94)
+- Honor search scope and case across indexed and text-only files (76dbc70)
+- Refresh dependency graphs when local build settings and manifests change (f9828d9)
+- Improve interactive navigation, coverage reporting and repository ranking (f85257c)
+- Guard Node startup and isolate project files, caches and Git operations (5e5ac6f)
+
 ## 5.7.2 - 2026-12-15
 
 ### Fixes
