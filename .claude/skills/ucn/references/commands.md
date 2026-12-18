@@ -9,7 +9,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | Command | Purpose |
 |---|---|
 | `show <handle>` | Symbol summary, callers, and callees. `--sections=summary,callers,callees,source,dependencies,tests,types,example,related` selects projections. |
-| `find <name>` | Locate definitions and their stable handles. Text shows the top 5 in detail and counts the rest; JSON returns up to 500; `--limit=N` raises both. `--type=type`, `--with-source`, `--compact`, `--exact`. |
+| `find <name>` | Locate definitions and their stable handles. Text shows the top 5 in detail and counts the rest. JSON returns up to 500. `--limit=N` sets both caps and `--all` lifts the defaults. `--type=type`, `--with-source`, `--compact`, `--exact`. |
 | `usages <name>` | Every line where the name occurs: definitions, calls, imports, type references, and comment/string/docstring text (`OTHER TEXT`), test files included. `--code-only`, `--exclude-tests`, `--context=N`. |
 | `search [term]` | Literal text by default; `--regex` for RE2-compatible linear-time regular expressions; structural filters `--type` (`function`, `class`, `call`, `method`, `type`, `constructor`, `state`, `field`, `constant`, `macro`, `variable`, `interface`, `enum`, `struct`, `trait`, `record`, `namespace`), `--param`, `--receiver`, `--returns`, `--decorator`, `--exported`, `--unused`. |
 | `source <handle\|file:range>` | Extract a function, class-like declaration, or exact line range (`src/a.js:10-30`, `src/a.js --range=10-30`, or `--file=PATH --range=N-M`; MCP `name` or `file` with `range`). `--raw`, `--max-lines=N`. |
@@ -55,9 +55,9 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `--in=<directory>` | Limit query scope to a directory. |
 | `--exclude=<patterns>` | Exclude matching paths (`--not` is an alias). |
 | `--limit=N` | Default maximum of 500 results for `find`, text `search`, `deadcode`, `api`, and `repo` files; structural `search` defaults to 50. Explicit limits override these caps and disclose omissions; `usages` and `--lines` are uncapped by default. |
-| `--top=N` | Cap listed callers/callees and ranked results; the header discloses the cut (`3 shown of 21`). Caller lists have no default cap. Also the rows of each unverified list (10 by default; `impact` takes `--limit` the same way). On `search` it bounds matches as `--limit` does. |
-| `--context=N` | Lines of context around `search`/`usages` matches. |
-| `--include-tests` / `--exclude-tests` | Lift or apply the language's test-file exclusions where a command filters them (`--exclude-tests`: `usages`, `endpoints`, `entrypoints`). `usages` ignores `--include-tests` (tests are listed by default) and says so. |
+| `--top=N` | Cap listed callers/callees and ranked results; the header discloses the cut (`3 shown of 21`). Caller lists have no default cap. Also the rows of each unverified list (10 by default; `impact` takes `--limit` the same way). On `search` it bounds matches as `--limit` does. When both options cap the same list, the smaller bound wins. |
+| `--context=N` | Lines of context around text `search` and `usages` matches. |
+| `--include-tests` / `--exclude-tests` | `find` and `show` relationships include tests by default. Set `--include-tests=false` to hide them. Lift or apply the language's test-file exclusions where a command filters them (`--exclude-tests`: `usages`, `endpoints`, `entrypoints`). `usages` ignores `--include-tests` (tests are listed by default) and says so. |
 | `--include-bundled` | Index `*.min.js` and `*.bundle.js`, respecting user exclusions and bypassing the shared cache. By default they are searched for each name and listed only when the name occurs in them. `*.map` files are data and stay unindexed. MCP: `include_bundled=true`. |
 | `--depth=N` | Trace, dependency, or test traversal depth, 0 to 100. Omitted: `trace` 3, `trace --to=entrypoints` 5, `deps` 2, `tests` 0 (direct links only). |
 | `--direction=<value>` | Trace (`callees`/`callers`) or dependency (`imports`/`importers`/`both`) direction. |
@@ -67,7 +67,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `--range=N-M` | Explicit line range with `source <file>` or `source --file=<path>`. |
 | `--json` | Stable `{ meta, data }` envelope; `meta.contract` carries the truth boundary, decision safety, and next actions. |
 | `--lines` | `find`/`usages`/`search`/`show`/`impact`: uncapped `path:line:text` records with tier tags after a tab. `show` accepts the callers/callees sections (default callers). Accounting and notes go to stderr. Exit 0 for records, 1 for none, 2 for errors. Under an explicit `--max-chars` (over MCP, under its budget) the rows that fit are printed whole, every accounting line is kept, and one `# truncated: X of Y rows omitted` line counts the rest; a budget no row fits in is a CLI error. MCP may omit every row while keeping all accounting; if the accounting cannot fit, it explicitly withholds the answer. The CLI budget includes emitted newlines. |
-| `--raw` | `source`: code only, including full large classes. Notes and `--max-lines` truncation travel on stderr (in the REPL, after the source). Source, terminal newline and mandatory notes all count toward the budget. CLI raw source is never cut by a character budget: an explicit `--max-chars` it exceeds fails before stdout. MCP raw output retains its transport budget and reports truncation explicitly; raise `max_chars` or narrow the extraction for complete source. |
+| `--raw` | `source`: code only, including full large classes. Notes and `--max-lines` truncation travel on stderr (in the REPL, after the source). Source, terminal newline and mandatory notes all count toward the budget. CLI raw source is never cut by a character budget: an explicit `--max-chars` it exceeds fails before stdout. MCP withholds oversized raw source and sets `isError`. A tiny budget can leave the error text empty. Raise `max_chars` or narrow the extraction. |
 | `--expand-unverified` | `trace --direction=callers`: follow possible edges; descendants stay marked possible. |
 | `--base=<ref>` / `--staged` | Git scope for target-less `impact` and `check`. `check <handle> --base=<ref>` reads the old declaration at that ref. `impact <handle>` takes neither; `check <handle>` does not take `--staged`. |
 | `--strict` | Target-less `check`: `REVIEW_REQUIRED` fails too (exit 1, `trust.passes: false`), not only `BLOCKED`. |
@@ -86,7 +86,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `--max-files=N` | Files indexed at most (default 50000). |
 | `--no-follow-symlinks` | Skip symlinks during discovery. By default UCN follows links within the project root. |
 | `--interactive`, `--mcp`, `--verbose`, `--version`, `--help` | Process modes: the REPL, the MCP server on stdio, build and wait messages on stderr, the version, the full flag listing. |
-| Flag forms | A value flag is written `--flag=value` or `--flag value`, and is refused without a value. A boolean flag is `--flag`, `--flag=true` or `--flag=false`, including process controls such as `--json`. Negative spellings accept the same values: `--no-compact=false` enables compact output. A negative spelling wins over an affirmative spelling. Closed scalar values are exact strings; surrounding whitespace is refused. Value sets, numeric bounds and defaults are the same on the CLI and over MCP; `ucn --help` lists them all, and a value outside them is refused with the valid list. |
+| Flag forms | Write a value flag as `--flag=value` or `--flag value`. Missing values and conflicting repeats are refused. Repeat `--exclude` or its alias `--not` to combine patterns. A boolean flag is `--flag`, `--flag=true` or `--flag=false`, including process controls such as `--json`. Negative spellings accept the same values: `--no-compact=false` enables compact output. A negative spelling wins over an affirmative spelling. Closed scalar values are exact strings; surrounding whitespace is refused. Value sets, numeric bounds and defaults are the same on the CLI and over MCP; `ucn --help` lists them all, and a value outside them is refused with the valid list. |
 
 ## Target forms and exit codes
 
@@ -96,7 +96,9 @@ ucn [target] <command> [argument] [flags]
 
 Omit the target for the current project. From a subdirectory, use `./math.js` for a file in that directory. UCN always prints handles relative to the project root, so a copied `src/math.js:1:scale` works from any directory in the project. A target may be a file, directory, or quoted glob such as `"src/**/*.py"`.
 
-Start `ucn [target] --interactive` for repeated queries. At the prompt, `show parse`, `ucn show parse` and `ucn . show parse` all query the open project. Use single or double quotes around the full argument or a flag value, as in `source "src/my file.js:10-20"`, `show parse --file='src/my file.js'` or `search 'log("hello")'`. Backslashes stay literal and the prompt does no shell expansion. Use `search -- --help` to search for text starting with a dash.
+Start `ucn [directory|file] --interactive` for repeated queries. Use one-shot commands for globs and JSON. A file session uses its file as the default filter and resolves `./` from its directory. Startup `--max-chars`, `--max-files`, `--include-bundled` and `--no-follow-symlinks` set defaults that a single query can override. Put command options at the prompt.
+
+At the prompt, `show parse`, `ucn show parse` and `ucn . show parse` all query the open project. Use single or double quotes around the full argument or a flag value, as in `source "src/my file.js:10-20"`, `show parse --file='src/my file.js'` or `search 'log("hello")'`. Backslashes stay literal and the prompt does no shell expansion. Use `search -- --help` to search for text starting with a dash.
 
 Text and shell command errors exit 2. JSON command errors exit 1 with `meta.ok: false` and an `error` field; successful empty JSON results exit 0. Target-less `check` exits 1 for `TRUST: BLOCKED` (a break was observed), 0 for `REVIEW_REQUIRED` and `READY_FOR_TOOLCHAIN`, and 2 when the check could not run; `--strict` makes `REVIEW_REQUIRED` exit 1 too (JSON: `trust.passes`); `check <handle>` exits 1 when it reports a mismatch or an unverified call site. An exception inside UCN is an internal error: the message starts `Internal error:` on every surface and CLI JSON adds `meta.internalError: true`; the exit code is that of any command error.
 
@@ -117,6 +119,10 @@ Caller traces count affected caller nodes. A node may represent a named function
 `trace` and the callees in `show` keep an edge whose sites hand the function over as a value and label it `[callable reference: …]`, or `(N of M as a callable reference)` when the edge also has invocations. The walk continues through such an edge. A caller trace counts the nodes reached only through one apart from the affected nodes, and the tree and callee accounts name the reference sites beside the confirmed ones. JSON carries `referenceSites` and `referenceUses` on the edge, `summary.referenceReached` and `treeAccount.referenceEdges` on a caller trace, `treeAccount.callSites.references` on a callee trace, and `referenceSites` in a callee account.
 
 ## Command notes
+
+Text `search` accepts `--regex` and `--context`. Structural searches use name wildcards (`*`, `?`). Call-site searches (`--type=call` or `--receiver`) reject declaration filters such as `--returns` or `--unused`. The JSON envelope reports total, shown and omitted matches for both search modes.
+
+Use `--line`, `--class-name` and `--max-lines` with declaration targets for `source`. A file range chooses its own lines. For `check`, `--strict` and `--limit` require diff mode. For `impact`, `--exclude` and `--unreachable-only` require a symbol. Use `--file` to narrow a diff.
 
 ### find
 
@@ -220,11 +226,15 @@ Summary/stats `buildTime` is the duration of the last index build (discovery, pa
 
 ### deps
 
+`--depth` measures shortest import distance. At zero the graph contains only the root. `--detailed` lists direct declarations and importers separately. `--all` lifts the display width cap. `--exclude` removes matching paths from traversal, detail rows and resource reads.
+
 `LOADED AS A RESOURCE` lists Node filesystem reads of indexed files whose path can be resolved from source. Each row gives the reader, its location, the resource path and the line that constructs the path. The importer count covers module imports. Use `--direction=importers` on the resource or `--direction=imports` on the reader. JSON exposes the reads in `data.resourceReads`.
 
 In JS/TS and Python, where an import runs the imported module, cycles distinguish eager edges from deferred ones. `eager` means every edge executes at module scope. `deferred` means at least one edge does not: a function-local import (Python `def`/`lambda` bodies; JS/TS `require()`/`import()` inside any function, including `() => require()` thunks), a Python `if TYPE_CHECKING:` import, or a TypeScript type-only import. Each deferred edge names its reason. A deferred chain is not an unconditional import-time cycle; function-local chains stay visible because invoking that function during initialization can still matter. Cycles are enumerated completely and independently of build history (capped at 500 with a disclosed truncation; groups above 2000 files skip enumeration); `CYCLE GROUPS` and the files-in-cycles count remain complete even when the enumerated cycle counts are lower bounds. `CYCLE GROUPS` lists each strongly connected file set, the unit a refactor has to break. A cycle of Go, Rust, Java, C#, C or C++ files, whose imports and includes run no module code, is `static` (`STATIC CYCLES`, JSON `classification: "static"`), neither eager nor deferred.
 
 ### endpoints
+
+`--limit` applies once across the listing. Inventory order is routes, requests, then possible requests. Bridge mode counts each match once, followed by unmatched routes and requests. `--file` and `--framework` must select the same side of a match. The paired endpoint can be outside that selection. Use `--unmatched --server-only` or `--unmatched --client-only` for a single side after matching.
 
 `endpoints` labels test routes and requests with `[test]` (JSON `isTest`). Use `--exclude-tests` for a production inventory or `--in=api/` for a directory. `--bridge` matches server routes to client requests; the matching is advisory.
 

@@ -293,6 +293,17 @@ test files included, unless a limit or `--exclude-tests` is given. Broad `find` 
 totals before calculating definition-pinned caller activity, and disclose
 that selection when limited.
 
+For repeated queries, start `ucn . --interactive` or select a file with
+`ucn src/app.js --interactive`. A file session uses that file by default.
+Set `--max-chars` or discovery options at startup to give the session a
+default. Enter command-specific flags at the prompt. Use a one-shot command
+for JSON or a glob target.
+
+Text searches accept `--regex` and `--context`. Structural searches use
+name wildcards, for example `ucn search 'load*' --type=function`. Their
+default limit is 50. When `--top` and `--limit` bound the same list, the
+smaller value applies.
+
 Some source is read without being analyzed: files named `*.min.js` and
 `*.bundle.js`, paths excluded in `.ucn.json`, files over the size limit, and
 unsupported languages. It is searched for each name. An answer lists such an
