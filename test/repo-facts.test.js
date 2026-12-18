@@ -901,7 +901,8 @@ describe('fix #539: HOT considers renamed calls before pruning definitions', () 
     it('includes Python import aliases and CommonJS default-like imports', () => {
         const dir = tmp({
             'tax.py': 'def compute(): pass',
-            'order.py': 'from tax import compute as tax_due\ntax_due()',
+            'exports.py': 'from tax import compute as tax_due',
+            'order.py': 'from exports import tax_due as due\ndue()',
             'pricing.js': 'function total() {}\nmodule.exports = total;',
             'cart.js': 'const getTotal = require("./pricing");\ngetTotal();',
         });

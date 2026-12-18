@@ -16,6 +16,70 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #543: a module-level from-import exposes its alias to callers', () => {
+    it('agrees with the callee handle through an aliased package export and selects the indirect test', () => {
+        const dir = tmp({
+            'pyproject.toml': '[project]\nname = "shop"\n',
+            'shop/orders.py': 'from functools import lru_cache\n\n@lru_cache(maxsize=256)\n' +
+                'def normalize(value: str) -> str:\n    return value.strip().lower()\n',
+            'shop/__init__.py': 'from .orders import normalize as clean\n',
+            'shop/cart.py': 'from shop import clean as trim\n\ndef checkout(value):\n    return trim(value)\n',
+            'tests/test_shop.py': 'from shop.cart import checkout\nfrom shop.orders import normalize as fix\n\n' +
+                'def test_checkout():\n    assert checkout(" A ") == "a"\n\n' +
+                'def test_fix():\n    assert fix(" B ") == "b"\n',
+        });
+        try {
+            const index = idx(dir);
+            const callees = execute(index, 'show', { name: 'checkout' }).result.context.callees;
+            const handles = callees.map(c => `${c.relativePath}:${c.startLine}:${c.name}`);
+            assert.deepStrictEqual(handles, ['shop/orders.py:3:normalize']);
+            const [name] = handles;
+            const callers = execute(index, 'show', { name }).result.context.callers;
+            assert.deepStrictEqual(callers.map(c => `${c.relativePath}:${c.line}`),
+                ['shop/cart.py:4', 'tests/test_shop.py:8']);
+            const impact = execute(index, 'impact', { name }).result;
+            assert.strictEqual(impact.totalCallSites, 2);
+            assert.strictEqual(impact.account.beyondText.count, 2);
+            assert.strictEqual(impact.account.conserved, true);
+            const tests = execute(index, 'tests', { name, depth: 3 }).result;
+            assert.deepStrictEqual(tests.testFiles.flatMap(f => f.units.map(u => u.name)),
+                ['test_checkout', 'test_fix']);
+        } finally { rm(dir); }
+    });
+
+    it('follows the exact module and local spelling through re-exports, guarding shadows and unrelated namesakes', () => {
+        const dir = tmp({
+            'requirements.txt': '',
+            'orders.py': 'def normalize(value): return value.lower()\n',
+            'other.py': 'def normalize(value): return value.upper()\n',
+            'public.py': 'from orders import normalize as clean\n',
+            'other_public.py': 'from orders import normalize\nfrom other import normalize as clean\n',
+            'forward.py': 'from public import clean as prepare\n',
+            'nested.py': 'from forward import prepare as run\ndef via_chain(s): return run(s)\n',
+            'direct.py': 'from public import clean\ndef direct(s): return clean(s)\n' +
+                'def unrelated(obj): return obj.clean(42)\ndef shadow(clean): return clean(42)\n',
+            'qualified.py': 'import public as api\ndef qualified(s): return api.clean(s)\n' +
+                'def shadow(api): return api.clean(42)\n',
+            'private.py': 'def helper():\n    from public import clean\n    return clean("local")\n',
+            'rebound.py': 'from public import clean\ndef clean(s): return s\n',
+            'consumer.py': 'import public\nfrom other_public import clean\ndef unrelated(s): return clean(s)\n',
+            'hidden.py': 'from private import clean as hidden\nfrom rebound import clean as local\n' +
+                'def unrelated(s): return hidden(s) + local(s)\n',
+        });
+        try {
+            const index = idx(dir);
+            const sites = name => {
+                const context = execute(index, 'show', { name }).result.context;
+                assert.deepStrictEqual(context.unverifiedCallers, []);
+                return context.callers.map(c => `${c.relativePath}:${c.line}`);
+            };
+            assert.deepStrictEqual(sites('orders.py:1:normalize'),
+                ['direct.py:2', 'nested.py:2', 'private.py:3', 'qualified.py:2']);
+            assert.deepStrictEqual(sites('other.py:1:normalize'), ['consumer.py:3']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #467: instance wrappers preserve possible method calls', () => {
     it('keeps wrapped inherited calls visible on both sides without borrowing unrelated owners', () => {
         const dir = tmp({ 'a.py': [

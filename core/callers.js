@@ -727,6 +727,63 @@ function _renameSurfaceIndex(index) {
     return view;
 }
 
+// A module-level from-import exposes its local spelling even without an
+// export statement (fix #543). Follow only importers of that exact name.
+// Keep the exporting module beside each spelling for the site check below.
+function _implicitModuleAliases(index, importAliasLocals, aliasNames, name, targetFiles) {
+    const aliases = new Map();
+    const expose = (fp, local, next) => {
+        const fe = index.files.get(fp);
+        if (!langTraits(fe.language)?.moduleNamesImportable || aliases.get(local)?.has(fe.relativePath)) return;
+        const bindings = _moduleImportBindings(fe).filter(b => (b.alias || b.name) === local);
+        if (bindings.length !== 1 || bindings[0].kind === 'import' ||
+            _moduleValueBindings(index, fe, fp, local, new Set(), true).length) return;
+        if (_nameBindingReaches(index, fp, local, targetFiles(), 4, { targetName: name }) !== 'yes') return;
+        if (!aliases.has(local)) aliases.set(local, new Set());
+        aliases.get(local).add(fe.relativePath);
+        next.push({ fp, local });
+    };
+    let frontier = [];
+    for (const [fp, locals] of importAliasLocals) {
+        for (const local of locals) expose(fp, local, frontier);
+    }
+    for (let depth = 0; depth < 4 && frontier.length; depth++) {
+        const next = [];
+        for (const { fp, local } of frontier) {
+            const source = index.files.get(fp).relativePath;
+            for (const importer of index.exportGraph.get(fp) || []) {
+                const fe = index.files.get(importer);
+                for (const b of fe?.importBindings || []) {
+                    if (b.name !== local || b.kind === 'import' || fe.moduleResolved?.[b.module] !== source) continue;
+                    const imported = b.alias || b.name;
+                    aliasNames.add(imported);
+                    expose(importer, imported, next);
+                }
+            }
+        }
+        frontier = next;
+    }
+    return aliases;
+}
+
+// Match both `from pkg import exposed as local; local()` and `pkg.exposed()`
+// before the usual caller proof. An unrelated object's method, a shadowed
+// receiver, or a binding to a different source cannot borrow this spelling.
+function _callsModuleAlias(index, fe, call, aliases) {
+    if (call.localShadow || !langTraits(fe.language)?.moduleNamesImportable) return false;
+    const local = call.isMethod ? call.receiver : call.name;
+    if (!local) return false;
+    const bindings = (fe.importBindings || []).filter(b => (b.alias || b.name) === local);
+    const scoped = _scopeImportBindings(fe, bindings, call.line);
+    if (scoped.length !== 1) return false;
+    const [b] = scoped;
+    if (call.receiverLocalBinding && !b.deferred) return false;
+    if (!call.isMethod && b.kind === 'import') return false;
+    const rel = call.isMethod && b.kind !== 'import'
+        ? _submoduleOfImportBinding(index, fe, b) : fe.moduleResolved?.[b.module];
+    return rel && aliases.get(call.isMethod ? call.name : b.name)?.has(rel);
+}
+
 /** File paths in the index's canonical order (discovery's compareNames, as
  * `_canonicalizeOrder` sorts the files map), sorted in place only when a
  * pair is out of order (fix #407). */
@@ -1218,6 +1275,7 @@ function findCallers(index, name, options = {}) {
     for (const locals of importAliasLocals.values()) {
         for (const local of locals) aliasNames.add(local);
     }
+    const moduleAliases = _implicitModuleAliases(index, importAliasLocals, aliasNames, name, moduleNameTargetFiles);
     // Module value aliases of a target class (fix #392): `Alias = Box` /
     // `const Alias = Box` make `Alias(...)` / `new Alias(...)` construct Box
     // wherever the alias resolves to it (the #389 identity rules).
@@ -1697,6 +1755,8 @@ function findCallers(index, name, options = {}) {
                         const reach = aliasReachers.get(call.name);
                         if (reach && reach.has(filePath)) calledAs = call.name;
                     }
+                    if (!calledAs && moduleAliases.size && aliasNames.has(call.name) &&
+                        _callsModuleAlias(index, fileEntry, call, moduleAliases)) calledAs = call.name;
                     if (!calledAs && valueAliasSurfaces.has(call.name) && !call.isMethod &&
                         !call.localShadow && !call.isFunctionReference) {
                         const aliased = _moduleValueAliasType(index, filePath, call.name);

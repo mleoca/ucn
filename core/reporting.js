@@ -48,7 +48,12 @@ function hotAliases(index) {
     }
     for (const [file, entry] of index.files) {
         const local = new Map();
-        for (const a of entry.importAliases || []) add(local, a.local, a.original);
+        for (const a of entry.importAliases || []) {
+            add(local, a.local, a.original);
+            // Module-level imports can expose a new name without an explicit
+            // export. The pinned pass verifies scope and module ownership.
+            if (langTraits(entry.language)?.moduleNamesImportable) add(exported, a.local, a.original);
+        }
         for (const binding of entry.importBindings || []) {
             if (!binding.defaultLike) continue;
             const rel = entry.moduleResolved?.[binding.module];
