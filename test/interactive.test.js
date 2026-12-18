@@ -7,7 +7,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -224,6 +224,105 @@ describe('Interactive Mode', () => {
         });
         assert.ok(result.includes('Invalid --limit'),
             `interactive should reject --limit=0, got: ${result.slice(0, 500)}`);
+    });
+});
+
+describe('fix #548: interactive session options and targets', () => {
+    const start = (...args) => spawnSync(process.execPath, [CLI_PATH, '-i', ...args], {
+        input: 'quit\n', encoding: 'utf8', timeout: 30000,
+    });
+
+    it('refuses missing targets, globs and extra positionals before indexing', () => {
+        const dir = tmp({ 'a.js': 'function sample() {}' });
+        try {
+            for (const [args, reason] of [
+                [[path.join(dir, 'missing')], /not found/],
+                [[path.join(dir, '*.js')], /one-shot command for a glob/],
+                [[dir, 'repo'], /Enter commands at the prompt/],
+            ]) {
+                const result = start(...args);
+                assert.strictEqual(result.status, 2, result.stderr);
+                assert.match(result.stderr, reason);
+                assert.doesNotMatch(result.stdout, /Building index|ucn>/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('refuses command flags at startup and keeps the CLI JSON error envelope', () => {
+        const dir = tmp({ 'a.js': 'function sample() {}' });
+        try {
+            const text = start(dir, '--file=a.js', '--not', 'test', '--lines', '--no-compact');
+            assert.strictEqual(text.status, 2);
+            assert.match(text.stderr, /--file, --not, --lines, --no-compact.*interactive prompt/);
+            assert.doesNotMatch(text.stdout, /Building index/);
+            const json = start(dir, '--json=true');
+            assert.strictEqual(json.status, 1);
+            const error = JSON.parse(json.stdout);
+            assert.strictEqual(error.meta.ok, false);
+            assert.match(error.error, /--json requires a one-shot command/);
+        } finally { rm(dir); }
+    });
+
+    it('uses the session output budget unless a query overrides it', () => {
+        const dir = tmp({ 'a.js': 'function sample() { return 1; }' });
+        try {
+            const out = runInteractive(dir, [
+                'find sample', 'find sample --max-chars 1000', 'find sample',
+                'source sample --raw', 'find sample --lines',
+            ], ['--max-chars=90', '--json=false', '--no-cache']);
+            assert.strictEqual((out.match(/OUTPUT TRUNCATED/g) || []).length, 2, out);
+            assert.strictEqual((out.match(/a\.js:1:sample /g) || []).length, 1, out);
+            assert.match(out, /function sample\(\) \{ return 1; \}/);
+            assert.match(out, /a\.js:1:sample\(\)/);
+        } finally { rm(dir); }
+    });
+
+    it('honors --verbose on initial builds and rebuilds, keeping diagnostics on stderr', () => {
+        const dir = tmp({ 'a.js': 'function sample() {}' });
+        try {
+            const result = spawnSync(process.execPath, [CLI_PATH, dir, '-i', '--verbose', '--no-cache'], {
+                input: 'rebuild\nquit\n', encoding: 'utf8', timeout: 30000,
+            });
+            assert.strictEqual(result.status, 0, result.stderr);
+            assert.strictEqual((result.stderr.match(/Index complete:/g) || []).length, 2, result.stderr);
+            assert.doesNotMatch(result.stdout, /Index complete:/);
+        } finally { rm(dir); }
+    });
+
+    it('defaults to the target file, resolves ./ from its directory and follows copied handles', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'entry.js': 'function work() { return 1; }',
+            'src/entry.js': 'function work() { return 2; }',
+            'src/other.js': 'function work() { return 3; }',
+        });
+        try {
+            const out = runInteractive(path.join(dir, 'src', 'entry.js'), [
+                'show work --sections=summary', 'source 1 --raw', 'source ./other.js:1 --raw',
+                'source entry.js:1:work --raw', 'find work --file=./other.js --lines', 'deps --cycles',
+                'source 1 --range=2', 'find work --file=',
+            ], ['--no-cache']);
+            assert.match(out, /handle: src\/entry\.js:1:work/);
+            assert.match(out, /return 2;[\s\S]*return 3;[\s\S]*return 1;/);
+            assert.match(out, /src\/other\.js:1:work\(\)/);
+            assert.match(out, /Circular dependencies/);
+            assert.match(out, /Conflicting source ranges/);
+            assert.match(out, /non-empty value for --file/);
+        } finally { rm(dir); }
+    });
+
+    it('accepts help and version aliases without running the requested query or leaving the session', () => {
+        const dir = tmp({ 'a.js': 'function sample() {}' });
+        try {
+            const out = runInteractive(dir, [
+                'ucn --help', 'find sample -h', 'ucn -v', 'find sample --version', 'find sample --lines',
+            ], ['--no-cache']);
+            assert.match(out, /Session defaults/);
+            assert.match(out, /Accepted flags by command/);
+            assert.strictEqual(out.split(require('../package.json').version).length - 1, 2);
+            assert.doesNotMatch(out, /Unknown command|Found 1 match/);
+            assert.match(out, /a\.js:1:sample\(\)/);
+        } finally { rm(dir); }
     });
 });
 

@@ -835,6 +835,8 @@ Quick start:
 // INTERACTIVE MODE
 // ============================================================================
 
+const { looksLikeHandle } = require('../core/shared');
+
 // A pair of quotes can wrap the subject or a flag value. Keep the written
 // token too: quotes inside an unquoted search like const s = "hello" are
 // source text. There is no shell expansion, escaping or evaluation.
@@ -862,12 +864,35 @@ function parseInteractiveInput(input) {
     return { command: tokens[0].raw, flagTokens, arg: argTokens.length ? argTokens.join(' ') : undefined };
 }
 
-function runInteractive(rootDir) {
+function runInteractive() {
     const readline = require('readline');
 
+    // Validate before opening a project or clearing its cache. A positional
+    // command or a filter here used to be silently dropped on every query.
+    if (flags.json) fail('--json requires a one-shot command. Interactive mode prints text.');
+    const commandFlags = new Set([...COMMANDS].flatMap(getCliFlagsForCommand));
+    const misplaced = args.map(token => token.split('=')[0]).filter(flag => commandFlags.has(flag));
+    if (misplaced.length) {
+        fail(`Use ${misplaced.join(', ')} on a command at the interactive prompt.`);
+    }
+    if (positionalArgs.length > 1) {
+        fail('Usage: ucn [directory|file] --interactive. Enter commands at the prompt.');
+    }
+    const target = positionalArgs[0] ?? '.';
+    const stat = fs.statSync(target, { throwIfNoEntry: false });
+    if (!stat) {
+        if (target.includes('*') || target.includes('{')) {
+            fail('Interactive mode needs a directory or file. Use a one-shot command for a glob.');
+        }
+        fail(`Error: "${target}" not found`);
+    }
+    if (!stat.isDirectory() && !stat.isFile()) fail('Interactive mode needs a directory or file.');
+    if (stat.isFile() && !detectLanguage(target)) fail(`Unsupported file type: ${target}`);
+    const rootDir = stat.isFile() ? path.dirname(target) : target;
     console.log('Building index...');
     let discovery = discoveryFlags();
     let index = openProjectIndex(rootDir, discovery, flags.clearCache);
+    const sessionFile = stat.isFile() ? path.relative(index.root, path.resolve(target)) : null;
     console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
     console.log('Type commands (e.g., "find parseFile", "show main", "repo")');
     console.log('Type "help" for commands, "quit" to exit\n');
@@ -895,7 +920,7 @@ function runInteractive(rootDir) {
             process.exit(0);
         }
 
-        if (input === 'help') {
+        if (input === 'help' || input === '--help' || input === '-h') {
             console.log(`
 Commands:
   repo                   Repository overview (--sections=${paramValues('sections', 'repo').join(',')})
@@ -903,7 +928,7 @@ Commands:
   find <name>            Find definitions (--type=type, --with-source; top ${paramFact('limit', 'findDetail')} shown, --limit=N)
   usages <name>          All usages grouped by type
   source <target>        Extract a symbol or file:line-range
-  trace <name>           Call tree (--direction=${paramValues('direction', 'trace').join('|')}, --to=${paramValues('to', 'trace').join('|')})
+  trace <name>           Call tree (--direction=${paramValues('direction', 'trace').join('|')}, --direction=callers --to=${paramValues('to', 'trace').join('|')})
   impact [name]          Symbol impact, or Git diff impact without a name
   tests <name>           Direct tests; --depth=N includes transitive impact
   deps <file>            File graph (--direction=, --depth=, --detailed, --cycles)
@@ -915,25 +940,19 @@ Commands:
   check [name]           Symbol signature check, or pre-commit check without a name
   plan <name>            Preview refactoring (--add-param=, --remove-param=, --rename-to=, --default-value=, --delete)
   stacktrace <text>      Parse a stack trace
-  api                    Show public symbols
-  audit-async            Find likely missing-await calls (JS/TS/Python/C#)
+  api [file]             Show public symbols
+  audit-async            Missing awaits and unpolled futures (JS/TS/HTML/Python/C#/Rust)
   rebuild                Rebuild index
-  quit                   Exit
+  quit                   Exit (also q or exit)
 
 Paste a suggested ucn command or omit the ucn prefix.
 Quote arguments with spaces: source "src/my file.js:10-20"
 Flags can be added per-command: show myFunc --sections=source,callers
 Use -- before text starting with a dash: search -- --help
+Use --lines for listings and source --raw for code. Use one-shot commands for JSON.
+Session defaults: --max-chars, --max-files, --include-bundled, --no-follow-symlinks
+A command can override those defaults for one query. Use <command> --help for all flags.
 `);
-            rl.prompt();
-            return;
-        }
-
-        if (input === 'rebuild') {
-            console.log('Rebuilding index...');
-            discovery = discoveryFlags();
-            index.build(null, { ...discovery, quiet: true, forceRebuild: true, workers: flags.workers });
-            console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             rl.prompt();
             return;
         }
@@ -950,13 +969,28 @@ Use -- before text starting with a dash: search -- --help
             return;
         }
         const iflags = parseFlags(flagTokens);
-        const iprocess = parseProcessFlags(flagTokens);
+        const iprocess = parseProcessFlags([command, ...flagTokens]);
 
         try {
             // The same value rules as one-shot mode: a bad value is refused
             // with a message, never silently coerced.
             validateFlags(iflags);
             validateFlags(iprocess);
+            if (iprocess.help || iprocess.version) {
+                if (iprocess.help) printUsage();
+                else console.log(require('../package.json').version);
+                rl.prompt();
+                return;
+            }
+            if (input === 'rebuild') {
+                console.log('Rebuilding index...');
+                discovery = discoveryFlags();
+                index.build(null, { ...discovery, quiet: flags.quiet, forceRebuild: true, workers: flags.workers });
+                console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
+                rl.prompt();
+                return;
+            }
+            iflags.maxChars ??= flags.maxChars;
             if (iprocess.json) {
                 console.log('Note: interactive mode prints text output — run `ucn . <command> --json` one-shot for JSON.');
             }
@@ -980,7 +1014,7 @@ Use -- before text starting with a dash: search -- --help
                 console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             }
             const iCanonical = resolveCommand(command, 'cli') || command;
-            executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir);
+            executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir, sessionFile);
         } catch (e) {
             if (e instanceof FlagValidationError) {
                 console.log(e.message);
@@ -998,14 +1032,30 @@ Use -- before text starting with a dash: search -- --help
     });
 }
 
-function executeInteractiveCommand(index, command, arg, iflags, rootDir) {
-    warnInapplicableFlags(command, iflags, (message) => console.log(message));
-
+function executeInteractiveCommand(index, command, arg, iflags, rootDir, sessionFile) {
     if (!isPublicCommand(command)) {
         console.log(unknownCommandMessage(command, { interactive: true }));
         return;
     }
-    const publicParams = projectScopeFlags(rootDir, index, command, buildPublicParams(command, arg, iflags));
+    warnInapplicableFlags(command, iflags, (message) => console.log(message));
+    if (sessionFile && command === 'source' && /^\d+(?:-\d+)?$/.test(arg || '')) {
+        if (iflags.range != null && iflags.range !== arg) {
+            console.log('Conflicting source ranges. Supply a range positionally or with --range.');
+            return;
+        }
+        iflags.range = arg;
+        arg = undefined;
+    }
+    const params = buildPublicParams(command, arg, iflags);
+    const publicParams = sessionFile
+        ? scopeProjectPaths(command, params, path.dirname(sessionFile))
+        : projectScopeFlags(rootDir, index, command, params);
+    // A file session defaults to its selected file but still permits following
+    // a copied handle into another file in the same project.
+    if (sessionFile && FLAG_APPLICABILITY[command].includes('file') &&
+        !publicParams.cycles && publicParams.file == null && publicParams.in == null && !looksLikeHandle(publicParams.name)) {
+        publicParams.file = sessionFile;
+    }
     const publicExecution = execute(index, command, publicParams);
     if (!publicExecution.ok) {
         console.log(publicExecution.internalError ? publicExecution.error
@@ -1034,9 +1084,12 @@ function executeInteractiveCommand(index, command, arg, iflags, rootDir) {
 // ============================================================================
 
 if (flags.interactive) {
-    let target = positionalArgs[0] || '.';
-    if (COMMANDS.has(target)) target = '.';
-    runInteractive(target);
+    try {
+        runInteractive();
+    } catch (e) {
+        if (!(e instanceof CommandError)) emitCaughtError(e);
+        process.exitCode = flags.json ? 1 : 2;
+    }
 } else {
     main();
 }
