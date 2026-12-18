@@ -153,7 +153,7 @@ needs the compiler and tests.
 ## Accuracy and validation
 
 UCN checks caller and callee answers against independent compilers and
-language servers. In a [ten-repository sample from December 18, 2026](https://github.com/mleoca/ucn/actions/runs/50281766411),
+language servers. In a [ten-repository sample from December 18, 2026](https://github.com/mleoca/ucn/actions/runs/50365306759),
 all 9,616 scored caller links were correct. Another 23 were unscored.
 
 Dynamic calls can escape static analysis. In particular, `check` can report
