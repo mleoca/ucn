@@ -90,7 +90,7 @@ function treeAccountLine(ta) {
         line += ` · ${ta.recursiveEdges} self-recursive edge${ta.recursiveEdges === 1 ? '' : 's'} (not external impact)`;
     }
     if (ta.filteredEdges > 0) line += ` · ${ta.filteredEdges} hidden by --exclude`;
-    if (ta.depthLimitNodes > 0) line += ` · ${ta.depthLimitNodes} node${ta.depthLimitNodes === 1 ? '' : 's'} at depth limit (callers not searched)`;
+    if (ta.depthLimitNodes > 0) line += ` · ${ta.depthLimitNodes} node${ta.depthLimitNodes === 1 ? '' : 's'} at depth limit (callers not expanded)`;
     if (ta.truncatedChildren > 0) {
         line += ` · ${ta.truncatedChildren} child branch${ta.truncatedChildren === 1 ? '' : 'es'} not expanded (account covers the displayed subtree only)`;
     }
@@ -110,7 +110,24 @@ function calleeAccountLine(ta) {
         `${cs.unverified} unverified${reasons ? ` (${reasons})` : ''} + ` +
         `${cs.external} external/builtin + ${cs.excluded} excluded`;
     if (cs.filtered > 0) line += ` + ${cs.filtered} filtered`;
+    if (ta.filteredByReason?.exclude) line += ` (${ta.filteredByReason.exclude} by path)`;
     return line;
+}
+
+// Older accounts carried only a total. A path filter never indicates that
+// turning method display back on would restore those edges.
+function hiddenMethods(account) {
+    if (account?.filteredByReason) return account.filteredByReason['method-calls-excluded'] || 0;
+    return account?.callSites?.filtered ?? account?.filteredEdges ?? 0;
+}
+
+// A deliberately limited view cannot establish that the root has no callers.
+function limitedCallerSummary(result) {
+    if (result.maxDepth === 0) return 'Summary: Callers were not searched at depth 0.';
+    if (result.account?.filtered?.total) {
+        return 'Summary: Caller sites hidden by the path filter. Entry-point status is unknown.';
+    }
+    return null;
 }
 
 /**
@@ -231,9 +248,9 @@ function formatTrace(trace, options = {}) {
 
     // Only claim filtering when the account actually filtered edges — the
     // flag is a no-op for languages where method callees are always analyzed.
-    const traceFiltered = (trace.treeAccount?.callSites?.filtered ?? trace.treeAccount?.filteredEdges ?? 0);
+    const traceFiltered = hiddenMethods(trace.treeAccount);
     if (trace.includeMethods === false && traceFiltered > 0) {
-        const methodsHint = options.methodsHint || `Note: ${traceFiltered} obj.method() callee edge(s) hidden (counted as filtered in the account). Use --include-methods to show them.`;
+        const methodsHint = options.methodsHint || `Note: ${traceFiltered} obj.method() callee edge(s) hidden (counted as filtered in the account). ${options.includeMethodsHint || 'Use --include-methods to show them.'}`;
         lines.push(`\n${methodsHint}`);
     }
 
@@ -334,6 +351,7 @@ function formatBlast(blast, options = {}) {
     if (blast.summary) {
         lines.push('');
         const { totalAffected, totalFiles, unverifiedEdges, possiblyAffected, referenceReached = 0 } = blast.summary;
+        const limited = limitedCallerSummary(blast);
         if (totalAffected > 0 || referenceReached > 0) {
             // A node behind a callable reference runs when its consumer runs
             // it: listed and walked, never counted as an invocation.
@@ -348,6 +366,8 @@ function formatBlast(blast, options = {}) {
                     : ` · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} (${options.expandUnverifiedHint || '--expand-unverified'} to follow them)`;
             }
             lines.push(s);
+        } else if (limited) {
+            lines.push(limited);
         } else if (unverifiedEdges > 0) {
             lines.push(blast.expandUnverified
                 ? `Summary: no confirmed callers · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
@@ -373,7 +393,7 @@ function formatBlast(blast, options = {}) {
         lines.push(`\nSome results truncated. ${allHint}`);
     }
 
-    const blastFiltered = (blast.treeAccount?.filteredEdges ?? 0);
+    const blastFiltered = hiddenMethods(blast.treeAccount);
     if (blast.includeMethods === false && blastFiltered > 0) {
         lines.push(`\nNote: ${blastFiltered} obj.method() caller edge(s) hidden (counted as filtered in the account). ${options.includeMethodsHint || 'Use --include-methods to show them.'}`);
     }
@@ -437,6 +457,8 @@ function formatReverseTrace(result, options = {}) {
         }
         if (node.entryPoint) {
             label += ' ★ entry point';
+        } else if (node.filteredCallerCount && !node.children?.length) {
+            label += ` (${node.filteredCallerCount} caller site${node.filteredCallerCount === 1 ? '' : 's'} hidden by path)`;
         } else if (node.selfRecursive && (!node.children || node.children.length === 0)) {
             label += ' ↻ self-recursive (no external caller proven)';
         } else if (node.unverifiedCallerCount > 0 && (!node.children || node.children.length === 0)) {
@@ -465,6 +487,8 @@ function formatReverseTrace(result, options = {}) {
     let rootLabel = result.root;
     if (result.tree && result.tree.entryPoint) {
         rootLabel += ' ★ entry point (no callers)';
+    } else if (result.tree?.filteredCallerCount && !result.tree.children.length) {
+        rootLabel += ' (caller sites hidden by path)';
     } else if (result.tree && result.tree.selfRecursive && result.tree.children.length === 0) {
         rootLabel += ' ↻ self-recursive (no external caller proven)';
     } else if (result.tree && result.tree.unverifiedCallerCount > 0 && result.tree.children.length === 0) {
@@ -504,9 +528,14 @@ function formatReverseTrace(result, options = {}) {
         // points reach X through 6 intermediate functions' counted the 4
         // entry points among the 6).
         const intermediates = Math.max(0, totalFunctions - (totalEntryPoints || 0));
+        const limited = limitedCallerSummary(result);
         let s;
-        if (totalFunctions > 0) {
+        if (totalFunctions > 0 && !totalEntryPoints) {
+            s = 'Summary: No entry points established within this trace.';
+        } else if (totalFunctions > 0) {
             s = `Summary: ${totalEntryPoints} entry point${totalEntryPoints !== 1 ? 's' : ''} reach${totalEntryPoints === 1 ? 'es' : ''} ${result.root}${intermediates > 0 ? ` through ${intermediates} intermediate function${intermediates !== 1 ? 's' : ''}` : ' directly'}`;
+        } else if (limited) {
+            s = limited;
         } else if (unverifiedEdges > 0) {
             s = `Summary: no confirmed callers — ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} (not an entry-point claim)`;
         } else if (result.summary.selfRecursive) {
@@ -534,7 +563,7 @@ function formatReverseTrace(result, options = {}) {
         lines.push(`\nSome results truncated. ${allHint}`);
     }
 
-    const rtFiltered = (result.treeAccount?.filteredEdges ?? 0);
+    const rtFiltered = hiddenMethods(result.treeAccount);
     if (result.includeMethods === false && rtFiltered > 0) {
         lines.push(`\nNote: ${rtFiltered} obj.method() caller edge(s) hidden (counted as filtered in the account). ${options.includeMethodsHint || 'Use --include-methods to show them.'}`);
     }

@@ -16,6 +16,129 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #551: trace filters by callee path at every depth', () => {
+    const files = {
+        'package.json': '{}',
+        'out.js': [
+            'export function hidden() { return 1; }',
+            'export class Box { constructor() { hidden(); } }',
+        ].join('\n'),
+        'in.js': [
+            "import {hidden, Box} from './out.js';",
+            'function keep() { hidden(); }',
+            'function work() { hidden(); hidden(); keep(); setTimeout(hidden, 0); setTimeout(keep, 0); new Box(); }',
+            'class Worker {',
+            '    run() { this.step(); hidden(); }',
+            '    step() { return 1; }',
+            '}',
+        ].join('\n'),
+    };
+
+    it('counts sites once across constructor edges and retains only visible callback references', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const full = index.trace('work');
+            assert.strictEqual(full.tree.calleeAccount.referenceSites, 2);
+            assert.ok(full.tree.children.some(c => c.constructs === 'Box'));
+            const result = index.trace('work', { exclude: ['out.js'] });
+            const { tree, treeAccount } = result;
+            assert.deepStrictEqual(tree.children.map(c => c.name), ['keep']);
+            assert.strictEqual(tree.children[0].referenceSites, 1);
+            assert.strictEqual(tree.children[0].children.length, 0);
+            assert.strictEqual(tree.calleeAccount.filtered.byReason.exclude, 4);
+            assert.strictEqual(tree.children[0].calleeAccount.filtered.byReason.exclude, 1);
+            for (const { calleeAccount: a } of [tree, tree.children[0]]) {
+                assert.strictEqual(a.totalSites, a.confirmed + a.unverified + a.external.count + a.excluded.total + a.filtered.count);
+            }
+            assert.strictEqual(treeAccount.nodesExpanded, 2);
+            assert.strictEqual(treeAccount.filteredByReason.exclude, 5);
+            const sites = treeAccount.callSites;
+            assert.strictEqual(sites.references, 1);
+            assert.strictEqual(sites.total, sites.confirmed + sites.unverified + sites.external + sites.excluded + sites.filtered);
+            const text = output.formatTrace(result);
+            assert.match(text, /5 filtered \(5 by path\)/);
+            assert.doesNotMatch(text, /out\.js/);
+            assert.deepStrictEqual(index.trace('work'), full);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes hidden method calls from path filters in both directions', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const result = index.trace('run', { exclude: ['out.js'], includeMethods: false });
+            assert.deepStrictEqual(result.treeAccount.filteredByReason, { exclude: 1, 'method-calls-excluded': 1 });
+            assert.match(output.formatTrace(result), /1 obj\.method\(\) callee/);
+            const options = { exclude: ['in.js'], includeMethods: false };
+            for (const text of [output.formatBlast(index.blast('hidden', options)),
+                output.formatReverseTrace(index.reverseTrace('hidden', options))]) {
+                assert.match(text, /hidden by --exclude/);
+                assert.doesNotMatch(text, /obj\.method\(\) caller/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('never promotes an unsearched or fully filtered root to an entry point', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const options of [{ depth: 0 }, { exclude: ['in.js'] }]) {
+                const blast = index.blast('keep', options);
+                const reverse = index.reverseTrace('keep', options);
+                assert.deepStrictEqual(reverse.entryPoints, []);
+                assert.ok(!reverse.tree.entryPoint);
+                for (const text of [output.formatBlast(blast), output.formatReverseTrace(reverse)]) {
+                    assert.doesNotMatch(text, /No callers found|★ entry point|root\/entry point/);
+                    assert.match(text, options.exclude ? /hidden by the path filter/ : /not searched at depth 0/);
+                }
+                if (options.exclude) {
+                    assert.strictEqual(reverse.account.filtered.total, 2);
+                    assert.strictEqual(blast.account.filtered.total, 2);
+                }
+            }
+            assert.ok(index.reverseTrace('work').tree.entryPoint);
+        } finally { rm(dir); }
+    });
+
+    it('checks caller evidence before path filters at intermediate nodes and depth and width limits', () => {
+        const names = Array.from({ length: 11 }, (_, i) => 'branch' + i);
+        const dir = tmp({
+            'package.json': '{}',
+            'lib.js': ['export function target() {}',
+                ...names.map(name => `export function ${name}() { target(); }`)].join('\n'),
+            'app.js': `import { ${names.join(', ')} } from './lib.js';\nfunction app() { ${names.join('(); ')}(); }`,
+        });
+        try {
+            const index = idx(dir);
+            for (const depth of [1, 3]) {
+                const result = index.reverseTrace('target', { depth, exclude: ['app.js'] });
+                assert.strictEqual(result.tree.truncatedChildren, 1);
+                assert.deepStrictEqual(result.entryPoints, []);
+                assert.ok(result.tree.children.every(child => !child.entryPoint && child.filteredCallerCount === 1));
+                assert.match(output.formatReverseTrace(result), /1 caller site hidden by path/);
+            }
+            assert.deepStrictEqual(index.reverseTrace('target').entryPoints.map(e => e.name), ['app']);
+        } finally { rm(dir); }
+    });
+
+    it('filtered unverified callers also prevent an entry-point claim', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/m\n',
+            'lib.go': 'package m\ntype Runner interface { Run() }\ntype A struct{}\nfunc (a A) Run() {}\n',
+            'use.go': 'package m\nfunc Dispatch(r Runner) { r.Run() }\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.strictEqual(index.reverseTrace('Run', { line: 4 }).tree.unverifiedCallerCount, 1);
+            const result = index.reverseTrace('Run', { line: 4, exclude: ['use.go'] });
+            assert.strictEqual(result.tree.filteredCallerCount, 1);
+            assert.deepStrictEqual(result.entryPoints, []);
+            assert.doesNotMatch(output.formatReverseTrace(result), /No callers found|★ entry point/);
+        } finally { rm(dir); }
+    });
+});
+
 // ============================================================================
 // FEATURE TESTS: file-exports, deadcode, graph
 // ============================================================================

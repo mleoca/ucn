@@ -70,6 +70,32 @@ function _sortFrontier(frontier) {
     return frontier;
 }
 
+// Both caller trees reconcile the root before interpreting an empty display.
+// Include unresolved ground lines in the frontier or the hidden count, just
+// like candidates the caller engine supplied directly.
+function rootCallerAccount(index, name, def, raw, filtered, options, treeAccount, frontier) {
+    if (!raw) return;
+    const { composeAccount, callNotResolvedEntries } = require('./analysis');
+    const account = composeAccount(index, name, raw);
+    const unresolved = callNotResolvedEntries(index, account, options);
+    const hidden = account.callNotResolved.length - unresolved.length;
+    treeAccount.filteredEdges += hidden;
+    if (filtered + hidden) {
+        account.filtered = { total: filtered + hidden, byFlag: { exclude: filtered + hidden } };
+    }
+    for (const e of unresolved) {
+        treeAccount.unverifiedEdges++;
+        treeAccount.unverifiedByReason['call-not-resolved'] =
+            (treeAccount.unverifiedByReason['call-not-resolved'] || 0) + 1;
+        frontier.push({
+            atNode: { name: def.name, file: def.relativePath, line: def.startLine },
+            hop: 1,
+            ...e,
+        });
+    }
+    return account;
+}
+
 /** Aggregate one node's excluded-with-reason candidates into the tree account. */
 function _aggregateExcluded(treeAccount, raw) {
     const entries = (raw.accountRaw && raw.accountRaw.excludedEntries) || [];
@@ -128,12 +154,45 @@ function _resolveCallerEntries(index, callers, exclude) {
         codeUnitCompare(declarationKey(a.def), declarationKey(b.def)));
 }
 
+// One construction may have both a class and an initializer edge, and one
+// call can have several configuration-dependent targets. Hide a confirmed
+// site only when none of its targets survives the file filter. Unresolved
+// callees have no proven target file and remain visible.
+function filterTraceCallees(index, callees, exclude) {
+    const visible = callees.filter(c => index.matchesFilters(c.relativePath, { exclude }));
+    if (visible.length === callees.length) return callees;
+    const hiddenSites = new Set();
+    for (const callee of callees) {
+        for (const site of callee.siteProvenance) hiddenSites.add(site.siteId);
+    }
+    for (const callee of visible) {
+        for (const site of callee.siteProvenance) hiddenSites.delete(site.siteId);
+    }
+    const account = callees.calleeAccount;
+    visible.calleeAccount = hiddenSites.size ? {
+        ...account,
+        confirmed: account.confirmed - hiddenSites.size,
+        filtered: {
+            count: account.filtered.count + hiddenSites.size,
+            byReason: { ...account.filtered.byReason, exclude: hiddenSites.size },
+        },
+    } : account;
+    visible.unverifiedCallees = callees.unverifiedCallees;
+    visible.initializerReviews = callees.initializerReviews.flatMap(review => {
+        const kept = review.siteProvenance.filter(site => !hiddenSites.has(site.siteId));
+        if (!kept.length) return [];
+        return [{ ...review, siteProvenance: kept, callCount: kept.length,
+            sites: kept.map(site => site.line).sort((a, b) => a - b) }];
+    });
+    return visible;
+}
+
 /**
  * Trace execution flow — build a tree of callees (down), callers (up), or both.
  *
  * @param {object} index - ProjectIndex instance
  * @param {string} name - Function name
- * @param {object} options - { depth, direction, file, className, all, includeMethods, expandUnverified }
+ * @param {object} options - { depth, direction, file, className, exclude, all, includeMethods, expandUnverified }
  * @returns {object|null} Trace tree with callers/callees
  */
 function trace(index, name, options = {}) {
@@ -146,6 +205,7 @@ function trace(index, name, options = {}) {
     const maxChildren = options.all ? Infinity : 10;
     // trace defaults to includeMethods=true (execution flow should show method calls)
     const includeMethods = options.includeMethods ?? true;
+    const exclude = typeof options.exclude === 'string' ? [options.exclude] : options.exclude || [];
 
     const { def, definitions, warnings } = index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line });
     if (!def) {
@@ -203,6 +263,7 @@ function trace(index, name, options = {}) {
             let callees = calleeCache.get(key);
             if (!callees) {
                 callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });
+                if (exclude.length) callees = filterTraceCallees(index, callees, exclude);
                 calleeCache.set(key, callees);
             }
             // A function handed over as a value stays an edge of the tree,
@@ -222,6 +283,12 @@ function trace(index, name, options = {}) {
                 downAccount.callSites.external += acct.external.count;
                 downAccount.callSites.excluded += acct.excluded.total;
                 downAccount.callSites.filtered += acct.filtered.count;
+                if (acct.filtered.count) {
+                    downAccount.filteredByReason ??= {};
+                    for (const [reason, count] of Object.entries(acct.filtered.byReason)) {
+                        downAccount.filteredByReason[reason] = (downAccount.filteredByReason[reason] || 0) + count;
+                    }
+                }
             }
             if (callees.unverifiedCallees && callees.unverifiedCallees.length > 0) {
                 node.unverifiedCallees = callees.unverifiedCallees;
@@ -306,7 +373,7 @@ function trace(index, name, options = {}) {
             warnings.push({
                 message: `depth=0: showing root function only. Increase depth to see callees.`
             });
-        } else if (definitions.length > 1 && !options.file) {
+        } else if (definitions.length > 1 && !options.file && !tree.calleeAccount?.filtered.count) {
             warnings.push({
                 message: `Resolved to ${def.relativePath}:${def.startLine} which has no callees. ${definitions.length - 1} other definition(s) exist — specify a file to pick a different one.`
             });
@@ -544,25 +611,7 @@ function blast(index, name, options = {}) {
             return { root: name, file: def.relativePath, line: def.startLine, maxDepth };
         }
 
-        // Root text-ground account (the context/impact contract at hop 1).
-        // Ground call-lines no candidate claimed are frontier entries too —
-        // counted in the account's unverified total, listed here.
-        let account;
-        if (rootRaw) {
-            const { composeAccount, callNotResolvedEntries } = require('./analysis');
-            account = composeAccount(index, name, rootRaw,
-                rootFiltered > 0 ? { total: rootFiltered, byFlag: { exclude: rootFiltered } } : undefined);
-            for (const e of callNotResolvedEntries(index, account, options)) {
-                treeAccount.unverifiedEdges++;
-                treeAccount.unverifiedByReason['call-not-resolved'] =
-                    (treeAccount.unverifiedByReason['call-not-resolved'] || 0) + 1;
-                frontier.push({
-                    atNode: { name: def.name, file: def.relativePath, line: def.startLine },
-                    hop: 1,
-                    ...e,
-                });
-            }
-        }
+        const account = rootCallerAccount(index, name, def, rootRaw, rootFiltered, options, treeAccount, frontier);
         _sortFrontier(frontier);
 
         // A caller node counts as affected when a chain of invocations
@@ -581,11 +630,13 @@ function blast(index, name, options = {}) {
             if (!invoked.has(key)) referenceReached++;
         }
 
+        if (treeAccount.filteredEdges) treeAccount.filteredByReason = { exclude: treeAccount.filteredEdges };
         // Smart hints
         if (tree && tree.children.length === 0) {
             if (maxDepth === 0) {
                 warnings.push({ message: 'depth=0: showing root function only. Increase depth to see callers.' });
-            } else if (definitions.length > 1 && !options.file) {
+            } else if (definitions.length > 1 && !options.file && !treeAccount.filteredEdges &&
+                !treeAccount.unverifiedEdges && !tree.selfRecursive) {
                 warnings.push({
                     message: `Resolved to ${def.relativePath}:${def.startLine} which has no callers. ${definitions.length - 1} other definition(s) exist — specify a file to pick a different one.`
                 });
@@ -652,7 +703,6 @@ function reverseTrace(index, name, options = {}) {
         let maxDepthReached = 0;
         let rootRaw = null;
         let rootFiltered = 0;
-        let rootUnverifiedCount = 0;
         const treeAccount = {
             nodesExpanded: 0,
             confirmedEdges: 0,
@@ -670,11 +720,13 @@ function reverseTrace(index, name, options = {}) {
             const { confirmed, unverified, raw } = _contractCallers(index, funcDef, { includeMethods, callerCache });
             let conf = confirmed;
             let unv = unverified;
+            let filtered = 0;
             if (exclude.length > 0) {
                 const before = conf.length + unv.length;
                 conf = conf.filter(c => index.matchesFilters(c.relativePath, { exclude }));
                 unv = unv.filter(c => index.matchesFilters(c.relativePath, { exclude }));
-                if (isExpansion) treeAccount.filteredEdges += before - conf.length - unv.length;
+                filtered = before - conf.length - unv.length;
+                if (isExpansion) treeAccount.filteredEdges += filtered;
             }
             const recursive = conf.filter(c =>
                 declarationKey(callerDefinition(index, c) || {}) === declarationKey(funcDef));
@@ -682,7 +734,10 @@ function reverseTrace(index, name, options = {}) {
                 conf = conf.filter(c => !recursive.includes(c));
                 if (isExpansion) treeAccount.recursiveEdges += recursive.length;
             }
-            return { confirmed: conf, unverified: unv, recursive, raw };
+            // Entry status concerns all candidates, including callers hidden
+            // by the path filter and recursive edges omitted from the tree.
+            return { confirmed: conf, unverified: unv, recursive, raw, filtered,
+                hasCallers: confirmed.length > 0 || unverified.length > 0 };
         };
 
         const buildCallerTree = (funcDef, currentDepth, chainUnverified) => {
@@ -711,13 +766,14 @@ function reverseTrace(index, name, options = {}) {
             };
 
             if (currentDepth < maxDepth) {
-                const { confirmed, unverified, recursive, raw } = nodeCallers(funcDef, true);
+                const { confirmed, unverified, recursive, raw, filtered, hasCallers } = nodeCallers(funcDef, true);
                 if (recursive.length > 0) node.selfRecursive = true;
+                if (filtered) node.filteredCallerCount = filtered;
                 treeAccount.nodesExpanded++;
                 _aggregateExcluded(treeAccount, raw);
                 if (currentDepth === 0) {
                     rootRaw = raw;
-                    rootUnverifiedCount = unverified.length;
+                    rootFiltered = filtered;
                 }
                 const referenceEdges = confirmed.filter(c => c.referenceUse).length;
                 treeAccount.confirmedEdges += confirmed.length - referenceEdges;
@@ -752,8 +808,7 @@ function reverseTrace(index, name, options = {}) {
                         const cKey = declarationKey(cDef);
                         if (!visited.has(cKey)) {
                             const tiers = nodeCallers(cDef, false);
-                            if (tiers.confirmed.length === 0 && tiers.unverified.length === 0 &&
-                                tiers.recursive.length === 0) {
+                            if (!tiers.hasCallers) {
                                 entryPoints.push({ name: cDef.name, file: cDef.relativePath || path.relative(index.root, cDef.file), line: cDef.startLine });
                             }
                         }
@@ -775,12 +830,12 @@ function reverseTrace(index, name, options = {}) {
                 // Entry point only when BOTH tiers are empty; unverified-only
                 // nodes are visibly not-confirmed instead.
                 if (callerEntries.length === 0 && currentDepth > 0) {
-                    if (unverified.length === 0 && recursive.length === 0) {
+                    if (!hasCallers) {
                         node.entryPoint = true;
                         entryPoints.push({ name: funcDef.name, file: funcDef.relativePath, line: funcDef.startLine });
                     } else if (recursive.length > 0) {
                         node.selfRecursive = true;
-                    } else {
+                    } else if (unverified.length) {
                         node.unverifiedCallerCount = unverified.length;
                     }
                 }
@@ -788,13 +843,14 @@ function reverseTrace(index, name, options = {}) {
                 // At depth limit: check if this node is an entry point
                 treeAccount.depthLimitNodes++;
                 const tiers = nodeCallers(funcDef, false);
+                if (tiers.filtered) node.filteredCallerCount = tiers.filtered;
                 if (tiers.confirmed.length === 0) {
-                    if (tiers.unverified.length === 0 && tiers.recursive.length === 0) {
+                    if (!tiers.hasCallers) {
                         node.entryPoint = true;
                         entryPoints.push({ name: funcDef.name, file: funcDef.relativePath, line: funcDef.startLine });
                     } else if (tiers.recursive.length > 0) {
                         node.selfRecursive = true;
-                    } else {
+                    } else if (tiers.unverified.length) {
                         node.unverifiedCallerCount = tiers.unverified.length;
                     }
                 }
@@ -805,43 +861,25 @@ function reverseTrace(index, name, options = {}) {
 
         const tree = buildCallerTree(def, 0, false);
 
-        // Also mark root as entry point if it has no callers in either tier
-        if (tree && tree.children.length === 0 && maxDepth > 0) {
-            const rootConfirmedCount = rootRaw
-                ? rootRaw.filter(c => c.tier !== 'unverified').length
-                : 0;
-            if (rootConfirmedCount === 0 && rootUnverifiedCount === 0 && !tree.selfRecursive) {
+        const account = rootCallerAccount(index, name, def, rootRaw, rootFiltered, options, treeAccount, frontier);
+        // A depth-zero query did not examine the root's callers at all.
+        if (tree && tree.children.length === 0 && account) {
+            if (account.filtered) tree.filteredCallerCount = account.filtered.total;
+            if (!tree.filteredCallerCount && !tree.selfRecursive && !frontier.length && !rootRaw.length) {
                 tree.entryPoint = true;
                 entryPoints.push({ name: def.name, file: def.relativePath, line: def.startLine });
-            } else {
-                tree.unverifiedCallerCount = rootUnverifiedCount;
-            }
-        }
-
-        // Root text-ground account + unclaimed ground call-lines
-        let account;
-        if (rootRaw) {
-            const { composeAccount, callNotResolvedEntries } = require('./analysis');
-            account = composeAccount(index, name, rootRaw,
-                rootFiltered > 0 ? { total: rootFiltered, byFlag: { exclude: rootFiltered } } : undefined);
-            for (const e of callNotResolvedEntries(index, account, options)) {
-                treeAccount.unverifiedEdges++;
-                treeAccount.unverifiedByReason['call-not-resolved'] =
-                    (treeAccount.unverifiedByReason['call-not-resolved'] || 0) + 1;
-                frontier.push({
-                    atNode: { name: def.name, file: def.relativePath, line: def.startLine },
-                    hop: 1,
-                    ...e,
-                });
+            } else if (frontier.length) {
+                tree.unverifiedCallerCount = frontier.length;
             }
         }
         _sortFrontier(frontier);
 
+        if (treeAccount.filteredEdges) treeAccount.filteredByReason = { exclude: treeAccount.filteredEdges };
         // Smart hints
         if (tree && tree.children.length === 0) {
             if (maxDepth === 0) {
                 warnings.push({ message: 'depth=0: showing root function only. Increase depth to see callers.' });
-            } else if (definitions.length > 1 && !options.file) {
+            } else if (definitions.length > 1 && !options.file && tree.entryPoint) {
                 warnings.push({
                     message: `Resolved to ${def.relativePath}:${def.startLine} which has no callers. ${definitions.length - 1} other definition(s) exist — specify a file to pick a different one.`
                 });
