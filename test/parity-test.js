@@ -293,6 +293,37 @@ describe('fix #545: explicit ./ paths use the selected subdirectory', () => {
     });
 });
 
+describe('fix #546: file filters preserve a handle across same-line namesakes', () => {
+    it('keeps the pin in source, show and check, and refuses a conflicting file', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'lib/alpha.js': 'export function make() { return 1; }\nmake();\nmake();',
+            'lib/beta.js': 'export function make() { return 2; }\nmake();',
+        });
+        const mcp = new McpClient();
+        const name = 'lib/beta.js:1:make';
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            for (const command of ['source', 'show', 'check']) {
+                const cli = runCli(dir, command, [name], ['--file=lib']);
+                assert.match(cli, /lib\/beta\.js/);
+                assert.strictEqual(cli, runCli(dir, command, [name]));
+                const ask = file => mcp.callTool({ command, project_dir: dir, name, file });
+                const scoped = await ask('lib');
+                assert.strictEqual(scoped.isError, false, scoped.text);
+                assert.strictEqual(scoped.text, (await ask(undefined)).text);
+                const conflict = await ask('lib/alpha.js');
+                assert.strictEqual(conflict.isError, true, conflict.text);
+                assert.match(conflict.text, /conflicts with handle/);
+            }
+            const result = runInteractive(dir, ['source lib/beta.js:1:make --file=lib --raw', 'show lib/beta.js:1 --file=lib']);
+            assert.match(result, /return 2/);
+            assert.match(result, /handle: lib\/beta\.js:1:make/);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('single-router architecture', () => {
     const cliCode = fs.readFileSync(path.join(ROOT, 'cli', 'index.js'), 'utf8');
     const mcpCode = fs.readFileSync(path.join(ROOT, 'mcp', 'server.js'), 'utf8');

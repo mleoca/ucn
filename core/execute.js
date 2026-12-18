@@ -2579,17 +2579,31 @@ function execute(index, command, params = {}) {
         if (absoluteHandle && path.isAbsolute(absoluteHandle.file)) {
             params.name = relativeIndexedFile(absoluteHandle.file) + params.name.slice(absoluteHandle.file.length);
         }
+        // A matching file filter may narrow a search, but cannot broaden
+        // a handle to other files with a definition on the same line.
+        // For usages the explicit file scopes the listed sites independently.
+        const pin = parseSymbolHandle(params.name);
+        if (pin && command !== 'usages' && command !== 'search') {
+            if (params.file) {
+                const resolved = index.resolveFilePathForQuery(pin.file);
+                const target = typeof resolved === 'string' ? index.files.get(resolved).relativePath : pin.file;
+                if (!target.includes(path.normalize(params.file))) {
+                    return { ok: false, error: `File filter "${params.file}" conflicts with handle "${params.name}".` };
+                }
+                params.file = target;
+            }
+            if (params.line && Number(params.line) !== pin.line) {
+                return { ok: false, error: `Line ${params.line} conflicts with handle "${params.name}".` };
+            }
+        }
         // Resolve name-less handles (e.g. `lib.js:42`) via index lookup before dispatch.
         // Handles WITH a name suffix are handled later by applyClassMethodSyntax.
-        if (params && params.name && looksLikeHandle(params.name)) {
-            const h = parseSymbolHandle(params.name);
-            if (h && !h.name && h.file && h.line) {
-                const sym = lookupByLocation(index, h.file, h.line);
-                if (sym) {
-                    params.name = sym.name;
-                    if (!params.file) params.file = h.file;
-                    if (!params.line) params.line = h.line;
-                }
+        if (pin && !pin.name) {
+            const sym = lookupByLocation(index, pin.file, pin.line);
+            if (sym) {
+                params.name = sym.name;
+                if (!params.file) params.file = pin.file;
+                if (!params.line) params.line = pin.line;
             }
         }
         const response = handler(index, params);
@@ -2612,6 +2626,8 @@ function execute(index, command, params = {}) {
  */
 function lookupByLocation(index, file, line) {
     if (!index || !index.symbols || !file || !line) return null;
+    const exact = index.files?.get(path.resolve(index.root, file));
+    if (exact) return exact.symbols.find(sym => sym.startLine === line) || null;
     for (const arr of index.symbols.values()) {
         for (const sym of arr) {
             if (sym.startLine !== line) continue;
