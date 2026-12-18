@@ -165,7 +165,13 @@ try {
 }
 
 // MCP server mode — launch server and skip CLI
-if (processFlags.mcp) {
+if (processFlags.mcp && !processFlags.help && !processFlags.version) {
+    // The stdio server receives its project and options with each tool call.
+    // Never start it after silently discarding a requested scope or budget.
+    if (rawArgs.some(arg => arg !== '--mcp' && arg !== '--mcp=true')) {
+        emitCliError('--mcp cannot be combined with CLI arguments. Supply project_dir and query options in the MCP tool call.');
+        process.exit(processFlags.json ? 1 : 2);
+    }
     require('../mcp/server.js');
 } else {
 // Support -- to separate flags from positional arguments
@@ -295,7 +301,7 @@ function formatCliText(command, result, params, execution, displayFlags) {
     return applyOutputBudget(text, {
         command,
         maxChars: displayFlags?.maxChars,
-        all: !!displayFlags?.all,
+        all: !!params.all,
         surface: 'cli',
         params,
         trailingChars: 1, // emitCliText appends the terminal newline.
@@ -389,16 +395,21 @@ function main() {
         arg = positionalArgs[2];
     }
 
-    // source accepts `<file> <range>` with or without an explicit project.
-    if (command === 'source' && arg !== undefined) {
-        arg = positionalArgs.slice(COMMANDS.has(positionalArgs[0]) ? 1 : 2).join(' ');
-    }
-
     // Determine mode: single file, glob pattern, or project.
     // CommandError is the fail() control-flow signal — project mode catches
     // it internally, but file/glob mode errors used to escape main() and
     // dump a raw stack trace after the message (fix #249).
     try {
+        // Keep a text query or pasted stack intact, as at the prompt. A
+        // second symbol argument must not silently disappear from a query.
+        const subjects = positionalArgs.slice(COMMANDS.has(positionalArgs[0]) ? 1 : 2);
+        if (subjects.length > 1 && COMMANDS.has(command)) {
+            if (['source', 'search', 'stacktrace'].includes(command)) arg = subjects.join(' ');
+            // An identical repeat still selects one target (fix #101).
+            else if (subjects.some(subject => subject !== arg)) {
+                fail(`Unexpected extra argument for ${command}. Quote a target containing spaces.`, command);
+            }
+        }
         if (target === '.' || (fs.existsSync(target) && fs.statSync(target).isDirectory())) {
             // Project mode
             runProjectCommand(target, command, arg);
@@ -449,9 +460,11 @@ function warnInapplicableFlags(canonical, parsedFlags, print) {
     const flagToCli = (flag) => '--' + flag.replace(/([a-z])([A-Z])/g, '$1-$2').toLowerCase();
     for (const [key, value] of Object.entries(parsedFlags)) {
         if (GLOBAL_FLAG_KEYS.has(key)) continue;
-        if (value === undefined || value === null || value === 0 ||
+        if (value === undefined || value === null ||
             (Array.isArray(value) && value.length === 0)) continue;
         if (key === 'file' && parsedFlags._fileFromFileMode) continue;
+        // An unsupported output mode is a hard refusal in execute().
+        if ((key === 'raw' || key === 'lines') && value) continue;
         if (!applicableFlags.includes(key)) {
             print(`Warning: ${flagToCli(key)} has no effect on '${toCliName(canonical)}'.`);
         }
@@ -478,17 +491,17 @@ function runFileCommand(filePath, command, arg) {
     if (!fileLocalCommands.has(canonical)) {
         // Auto-detect project root and route to project mode
         const projectRoot = findProjectRoot(path.dirname(filePath));
-        let effectiveArg = arg;
-        if (canonical === 'deps' && !arg) {
-            effectiveArg = filePath;
+        if (canonical === 'deps' && flags.file &&
+            path.resolve(projectRoot, flags.file) !== path.resolve(filePath)) {
+            fail('Conflicting file targets for deps. Supply a file target or use --file.');
         }
         // Scope to the target file unless an explicit --file was provided
-        if (!flags.file) {
+        if (flags.file == null) {
             const relPath = path.relative(projectRoot, path.resolve(filePath));
             flags.file = relPath;
             flags._fileFromFileMode = true; // suppress inapplicable-flag warning
         }
-        runProjectCommand(projectRoot, command, effectiveArg);
+        runProjectCommand(projectRoot, command, arg);
         return;
     }
 
@@ -516,10 +529,13 @@ function runFileCommand(filePath, command, arg) {
     const relativePath = path.relative(index.root, path.resolve(filePath));
 
     const scopedFlags = { ...flags };
-    if (['show', 'find', 'usages', 'source', 'api'].includes(canonical) && !scopedFlags.file) {
+    if (['show', 'find', 'usages', 'source', 'api'].includes(canonical) && scopedFlags.file == null) {
         scopedFlags.file = relativePath;
     }
     if (canonical === 'source' && /^\d+(?:-\d+)?$/.test(String(arg || ''))) {
+        if (scopedFlags.range != null && scopedFlags.range !== arg) {
+            fail('Conflicting source ranges. Supply a range positionally or with --range.');
+        }
         scopedFlags.range = arg;
         arg = undefined;
     }
@@ -554,7 +570,7 @@ function projectScopeFlags(rootDir, index, command, params) {
     if (!target.startsWith(index.root + path.sep)) return params;
     const scope = path.relative(index.root, target);
     const scoped = scopeProjectPaths(command, params, scope);
-    if (!scoped.in) scoped.in = scope;
+    if (scoped.in == null) scoped.in = scope;
     return scoped;
 }
 
@@ -564,7 +580,7 @@ function openProjectIndex(rootDir, discovery, clearCache = false) {
         const removed = index.clearCache();
         if (removed.length > 0 && !flags.quiet) console.error('Cache cleared');
     }
-    const quiet = flags.interactive || flags.quiet;
+    const quiet = flags.quiet;
     const buildOpts = { ...discovery, quiet, workers: flags.workers };
     if (!flags.cache || !canShareProjectIndex(discovery)) {
         index.build(null, buildOpts);
@@ -737,7 +753,7 @@ Commands:
   source <symbol|file:range>      Exact function, class, or line extraction
   trace <symbol>                  Call graph
     --direction=${values('direction', 'trace')}   Downstream or upstream (default: ${paramDefault('direction', 'trace')})
-    --to=${values('to', 'trace')}              Follow callers toward entry points
+    --direction=callers --to=${values('to', 'trace')}  Follow callers toward entry points
   impact [symbol]                 Symbol impact; without symbol, Git-diff impact
   tests <symbol>                  Direct tests; --depth=N adds transitive impact
   deps <file>                     File graph; --direction=${values('direction', 'deps')}

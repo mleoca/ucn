@@ -1,12 +1,14 @@
 'use strict';
 
 const path = require('node:path');
-const { CANONICAL_COMMANDS, GLOBAL_PARAMS } = require('./registry');
+const { CANONICAL_COMMANDS, FLAG_APPLICABILITY } = require('./registry');
+const { UcnError } = require('./errors');
 
 const NAME_COMMANDS = new Set(['show', 'find', 'usages', 'trace', 'tests', 'plan']);
 
 function parseSourceTarget(arg, params) {
     const value = String(arg || '').trim();
+    if (typeof params.file === 'string' && !params.file.trim()) return { ...params, name: arg };
     // `source <file> --range=N-M`: the positional is the file (fix #433). A
     // positional beside an explicit file stays a name, which the handler
     // refuses with the range.
@@ -57,12 +59,13 @@ function scopeProjectPaths(command, params, scope) {
 
 /** Build normalized execute() params from the shared CLI-style positional arg. */
 function buildPublicParams(command, arg, params = {}) {
-    const clean = { ...params };
-    // Process flags and the build/transport parameters every command accepts
-    // never belong in execute params: the surface applies them itself.
-    for (const key of ['json', 'quiet', 'cache', 'clearCache', 'interactive', 'workers', '_fileFromFileMode',
-        ...GLOBAL_PARAMS]) delete clean[key];
-
+    // A flag we warned has no effect must not reach the engine or formatter.
+    // Forward unsupported shell modes for validatePublicParams to refuse.
+    const accepted = FLAG_APPLICABILITY[command] || [];
+    const clean = {};
+    for (const [key, value] of Object.entries(params)) {
+        if (accepted.includes(key) || ((key === 'raw' || key === 'lines') && value)) clean[key] = value;
+    }
     return withoutUnset(subjectParams(command, arg, clean));
 }
 
@@ -76,11 +79,21 @@ function subjectParams(command, arg, clean) {
         // rejects it) instead of silently selecting diff mode — `arg ? ...`
         // made `impact ""` indistinguishable from `impact`.
         case 'impact': return { ...clean, ...(arg != null ? { name: arg } : {}) };
-        case 'deps': return { ...clean, file: arg || clean.file };
-        case 'api': return { ...clean, file: arg || clean.file };
+        case 'deps':
+        case 'api':
+            if (arg != null && clean.file != null && arg !== clean.file) {
+                throw new UcnError(`Conflicting file targets for ${command}. Supply a file positionally or with --file.`);
+            }
+            return { ...clean, file: arg ?? clean.file };
         case 'check': return { ...clean, ...(arg != null ? { name: arg } : {}) };
-        case 'stacktrace': return { ...clean, stack: clean.stack || arg };
-        default: return clean;
+        case 'stacktrace':
+            if (arg != null && clean.stack != null && arg !== clean.stack) {
+                throw new UcnError('Conflicting stack traces. Supply a trace positionally or with --stack.');
+            }
+            return { ...clean, stack: arg ?? clean.stack };
+        default:
+            if (arg != null) throw new UcnError(`${command} takes no positional argument. Put a project path before the command.`);
+            return clean;
     }
 }
 
@@ -98,11 +111,15 @@ function withoutUnset(params) {
  * spelling: the surface renders it with formatSurfaceMessage.
  */
 function noOpNotes(command, params = {}) {
-    if (!params.includeMethods) return [];
+    if (params.includeMethods == null) return [];
+    if (command === 'trace' && params.direction !== 'callers') {
+        return params.includeMethods ? ['--include-methods is already enabled for tracing callees.'] : [];
+    }
     if (['impact', 'trace', 'tests', 'check'].includes(command)) {
+        if (!params.includeMethods) return ["Disabling method callees does not remove caller sites. Caller evidence is always tiered."];
         return [`--include-methods has no effect on '${command}' — method calls are always tiered by receiver evidence.`];
     }
-    if (command === 'show') {
+    if (command === 'show' && params.includeMethods) {
         return [`--include-methods on '${command}' affects only method-callee display for standalone-function targets — caller tiers are always evidence-based, and method targets analyze method calls by default.`];
     }
     return [];

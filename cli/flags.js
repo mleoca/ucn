@@ -22,18 +22,27 @@ class FlagValidationError extends Error {
 }
 
 /**
- * The value written for a value flag, or undefined when the flag is absent:
- * `--flag=value` first, else `--flag value` when the next token is not a
- * flag. `{ missing: true }` when the flag is written with no value.
+ * Read all spellings of a scalar flag together. A valid --flag=value must
+ * never hide a missing or conflicting --flag value (or an alias), in either
+ * order. Repeating the same value is harmless.
  */
-function writtenValue(tokens, flag) {
-    const prefix = `${flag}=`;
-    const equals = tokens.find(token => token.startsWith(prefix));
-    if (equals !== undefined) return equals.slice(prefix.length);
-    const at = tokens.indexOf(flag);
-    if (at === -1) return undefined;
-    if (at + 1 < tokens.length && !tokens[at + 1].startsWith('-')) return tokens[at + 1];
-    return { missing: true };
+function writtenValue(tokens, flags) {
+    let written;
+    for (let i = 0; i < tokens.length; i++) {
+        const token = tokens[i];
+        const flag = token.split('=', 1)[0];
+        if (!flags.includes(flag)) continue;
+        if (token === flag && (i + 1 === tokens.length || tokens[i + 1].startsWith('-'))) {
+            return { problem: `${flag} requires a value.` };
+        }
+        const value = token === flag ? tokens[i + 1] : token.slice(flag.length + 1);
+        if (written && written.value !== value) {
+            const names = written.flag === flag ? flag : `${written.flag} and ${flag}`;
+            return { problem: `Conflicting values for ${names}. Supply a single value.` };
+        }
+        written = { flag, value };
+    }
+    return written;
 }
 
 /** Every value of a repeatable flag, comma-separated values split: the `=` forms first, then the spaced ones. */
@@ -94,6 +103,7 @@ function parseProcessFlags(tokens) {
         const value = writtenBoolean(tokens, names, problems);
         if (value !== undefined) flags[name] = value;
     }
+    if (flags.mcp && flags.interactive) problems.push('--mcp and --interactive cannot be combined.');
     Object.defineProperty(flags, 'problems', { value: problems, enumerable: false });
     return flags;
 }
@@ -125,21 +135,16 @@ function parseFlags(tokens) {
             }
             continue;
         }
-        for (const flag of spellings.value) {
-            const written = writtenValue(tokens, flag);
-            if (written === undefined) continue;
-            if (written.missing) {
-                problems.push(`${flag} requires a value.`);
-                break;
-            }
-            if (spec.type === 'integer' || spec.type === 'number') {
-                const problem = numberProblem(param, spec, written, flag);
-                if (problem) problems.push(problem);
-                else flags[param] = Number(written.trim());
-            } else {
-                flags[param] = written;
-            }
-            break;
+        const written = writtenValue(tokens, spellings.value);
+        if (!written) continue;
+        if (written.problem) {
+            problems.push(written.problem);
+        } else if (spec.type === 'integer' || spec.type === 'number') {
+            const problem = numberProblem(param, spec, written.value, written.flag);
+            if (problem) problems.push(problem);
+            else flags[param] = Number(written.value.trim());
+        } else {
+            flags[param] = written.value;
         }
     }
     Object.defineProperty(flags, 'problems', { value: problems, enumerable: false });
@@ -170,9 +175,10 @@ function validateFlags(flags) {
  * the flag is absent.
  */
 function processInteger(tokens, flag, { max = 10000000 } = {}) {
-    const written = writtenValue(tokens, flag);
-    if (written === undefined) return undefined;
-    if (written.missing) throw new FlagValidationError(`${flag} requires a value.`);
+    const entry = writtenValue(tokens, [flag]);
+    if (!entry) return undefined;
+    if (entry.problem) throw new FlagValidationError(entry.problem);
+    const written = entry.value;
     if (!/^\d+$/.test(written.trim())) {
         throw new FlagValidationError(`Invalid ${flag} value: must be a non-negative integer (got "${written}")`);
     }

@@ -25,7 +25,7 @@ const { formatPublicText, formatPublicJson } = require('../core/output');
 const { buildPublicParams } = require('../core/public-command');
 const { applyOutputBudget } = require('../core/output-budget');
 const { projectDiscoveryOptions } = require('../core/discovery');
-const { parseFlags, validateFlags, FlagValidationError } = require('../cli/flags');
+const { parseFlags, validateFlags, FlagValidationError, processInteger } = require('../cli/flags');
 const { validateToolArguments } = require('../mcp/stdio-server');
 const { tmp, rm, idx, McpClient } = require('./helpers');
 
@@ -326,6 +326,100 @@ describe('parameter table: the CLI parser is the table', () => {
                 assert.ok(help.includes(`${spec.min} to ${spec.max}`), `--help omits the bounds of ${param}`);
             }
         }
+    });
+});
+
+describe('fix #547: CLI flags and positional subjects', () => {
+    let dir;
+    before(() => {
+        dir = tmp({
+            'package.json': '{}',
+            'lib.js': 'export function save() { return true; }\n',
+            'a.js': "import { save } from './lib.js';\nexport function run() { return save(); }\n",
+            // Enough API rows to exceed the default text budget, so a leaked
+            // --all changes the answer even if it only reaches the formatter.
+            'large.js': Array.from({ length: 300 }, (_, i) =>
+                `export function operationWithOptions${i}(arg) { return arg; }`).join('\n'),
+        });
+    });
+    after(() => rm(dir));
+    const cli = (...args) => spawnSync(process.execPath, [CLI, ...args], { cwd: dir, encoding: 'utf8', input: '' });
+
+    it('never hides an invalid repeat, including another spelling or an alias', () => {
+        for (const tokens of [
+            ['--line=1', '--line=bad'], ['--line', 'bad', '--line=1'], ['--limit=1', '--limit'],
+            ['--default', '0', '--default-value=1'], ['--file=a.js', '--file', 'lib.js'],
+        ]) {
+            assert.throws(() => validateFlags(parseFlags(tokens)), FlagValidationError, tokens.join(' '));
+        }
+        assert.throws(() => processInteger(['--workers=0', '--workers=-1'], '--workers'), FlagValidationError);
+        const repeated = parseFlags(['--line=1', '--line', '1', '--exclude=a,b', '--not', 'c', '--exclude=d']);
+        validateFlags(repeated);
+        assert.equal(repeated.line, 1);
+        assert.deepEqual(repeated.exclude, ['a', 'b', 'd', 'c']);
+    });
+
+    it('refuses conflicting subjects and process modes with an input error', () => {
+        for (const args of [
+            ['api', 'lib.js', '--file=a.js'], ['deps', 'lib.js', '--file=a.js'],
+            ['a.js', 'deps', '--file=lib.js'], ['a.js', 'source', '1', '--range=2'],
+            ['stacktrace', 'at save (lib.js:1:1)', '--stack=at run (a.js:2:1)'],
+            ['--mcp', '--interactive'], ['--mcp', '-i'],
+            ['--mcp', '--no-follow-symlinks'], ['--mcp', '--max-chars=50'],
+        ]) {
+            const result = cli(...args, '--json');
+            assert.equal(result.status, 1, args.join(' '));
+            const response = JSON.parse(result.stdout);
+            assert.equal(response.meta.ok, false);
+            assert.ok(!response.meta.internalError);
+            assert.match(result.stderr, /conflicting|cannot be combined/i);
+        }
+        for (const file of ['a.js', path.join(dir, 'a.js')]) {
+            const deps = cli(file, 'deps');
+            assert.equal(deps.status, 0, deps.stderr);
+            assert.match(deps.stdout, /lib\.js/);
+        }
+    });
+
+    it('never drops a positional argument or part of a text query', () => {
+        for (const args of [['show', 'run', 'save'], ['repo', 'mistyped'], ['endpoints', 'src']]) {
+            const result = cli(...args);
+            assert.equal(result.status, 2, args.join(' '));
+            assert.match(result.stderr, /argument/);
+        }
+        const phrase = cli('search', 'function', 'run');
+        assert.equal(phrase.status, 0);
+        assert.equal(phrase.stdout, cli('search', 'function run').stdout);
+        assert.doesNotMatch(phrase.stdout, /function save/);
+    });
+
+    it('warns even at zero and removes inapplicable parameters before execution and display', () => {
+        for (const command of CANONICAL_COMMANDS) {
+            for (const param of params) {
+                if (FLAG_APPLICABILITY[command].includes(param) || ['raw', 'lines'].includes(param)) continue;
+                assert.deepEqual(buildPublicParams(command, undefined, { [param]: true }), {}, `${command} ${param}`);
+            }
+        }
+        for (const [command, arg, flag] of [
+            ['show', 'run', '--depth=0'], ['trace', 'run', '--min-confidence=1'], ['api', 'large.js', '--all'],
+        ]) {
+            const actual = cli(command, arg, flag);
+            assert.equal(actual.status, 0, actual.stderr);
+            assert.match(actual.stderr, /has no effect/);
+            assert.equal(actual.stdout, cli(command, arg).stdout);
+        }
+        for (const mode of ['--raw', '--lines']) {
+            const refusal = cli('repo', mode);
+            assert.equal(refusal.status, 2);
+            assert.match(refusal.stderr, /is supported/);
+            assert.doesNotMatch(refusal.stderr, /has no effect/);
+        }
+    });
+
+    it('shows the default of the written flag and a complete entry-point query', () => {
+        const help = cli('--help').stdout;
+        assert.match(help, /--no-follow-symlinks\s+default: false/);
+        assert.match(help, /--direction=callers --to=entrypoints/);
     });
 });
 
