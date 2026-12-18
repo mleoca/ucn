@@ -46,6 +46,30 @@ describe('fix #533: refuse vulnerable Node.js before consuming project or MCP in
             assert.match(result.stderr, /26\.15\.0.*26\.15\.1.*CVE-2026-143945/);
         }
     });
+
+    it('fix #557: distinguishes affected runtimes from unsupported versions before MCP startup', () => {
+        for (const [version, reason, affected] of [
+            ['18.20.0', /requires Node\.js 20 or later/, false],
+            ['26.15.0', /26\.15\.1 fixes/, true],
+            ['26.15.1-rc.1', /prerelease/, false],
+            ['27.0.0-alpha.0.2.0', /prerelease/, true],
+            ['27.0.0-alpha.0.3.0', /prerelease/, true],
+            ['27.0.0-alpha.0.4.0', /prerelease/, false],
+            ['27.0.0-rc.1', /prerelease/, false],
+        ]) {
+            const result = launch(version, `
+                JSON.parse = () => { throw new Error('unexpected JSON input'); };
+                require('./mcp/server');
+            `);
+            assert.strictEqual(result.status, 2, result.stderr);
+            assert.strictEqual(result.stdout, '');
+            assert.ok(result.stderr.includes(version));
+            assert.match(result.stderr, reason);
+            assert.match(result.stderr, /patched Node\.js LTS/);
+            if (affected) assert.match(result.stderr, /JSON\.parse.*CVE-2026-143945/);
+            else assert.doesNotMatch(result.stderr, /CVE-|JSON\.parse|vulnerab/i);
+        }
+    });
 });
 
 function resolveLockedDependency(from, name) {
