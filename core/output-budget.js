@@ -365,6 +365,33 @@ function applyOutputBudget(text, {
         resolveCommand(command, 'mcp') || resolveCommand(command, 'cli') || command);
     const requested = maxChars || (all ? MAX_OUTPUT_CHARS : defaultLimit);
     const hardLimit = Math.min(requested, MAX_OUTPUT_CHARS);
+    // Raw source and its notes are one indivisible answer (#552). Never
+    // interpret code as metadata, clip a line, or replace a blank source
+    // line with "(no output)". The CLI checks its separate streams itself.
+    if (command === 'source' && params.raw) {
+        const fullChars = text?.length || 0;
+        const limit = Math.max(0, hardLimit - trailingChars);
+        const truncated = fullChars > limit;
+        let body = text || '';
+        if (truncated) {
+            const needed = fullChars + trailingChars;
+            const flag = surface === 'mcp' ? 'max_chars' : '--max-chars';
+            const advice = needed > MAX_OUTPUT_CHARS ? 'Request a smaller range.' : `Use ${flag}=${needed}.`;
+            body = [
+                `# Raw source withheld: ${needed} chars including notes. ${advice}`,
+                `# Withheld. ${advice}`,
+                '# Withheld',
+            ].find(notice => notice.length <= limit) || '';
+        }
+        return {
+            text: body,
+            truncated,
+            fullChars,
+            requestedLimit: hardLimit,
+            contractMetadata: [],
+            contractMetadataComplete: !truncated,
+        };
+    }
     // Native CLI/MCP guidance has different lengths. Both presentations
     // select the same semantic lines using the larger cost at each source
     // line, including room for the CLI's terminal newline. Rendered text

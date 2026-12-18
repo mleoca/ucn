@@ -36,11 +36,12 @@ function isRequestId(value) {
         (typeof value === 'number' && Number.isFinite(value));
 }
 
-function toolError(message) {
-    return {
-        content: [{ type: 'text', text: `Error: ${message}` }],
-        isError: true,
-    };
+function toolError(message, maxChars, internal = false) {
+    // Keep the failure reason and its refusal/internal prefix (#394). Normal
+    // results can spend a small budget entirely on guidance for narrowing.
+    const full = internal ? message : `Error: ${message}`;
+    const text = maxChars && full.length > maxChars ? full.slice(0, maxChars - 1) + '…' : full;
+    return { content: [{ type: 'text', text }], isError: true };
 }
 
 function validateValue(key, value, rule) {
@@ -260,16 +261,21 @@ class StdioMcpServer {
             this._sendError(id, ERROR.INVALID_PARAMS, `Unknown tool: ${params.name}`);
             return;
         }
-        const validationError = validateToolArguments(params.arguments, tool.definition.inputSchema);
+        const schema = tool.definition.inputSchema;
+        // A valid caller ceiling applies even when another argument is invalid.
+        const ceiling = params.arguments?.max_chars;
+        const rule = schema.properties?.max_chars;
+        const maxChars = rule && !validateValue('max_chars', ceiling, rule) ? ceiling : undefined;
+        const validationError = validateToolArguments(params.arguments, schema);
         if (validationError) {
-            this._sendResult(id, toolError(`Input validation error: ${validationError}`));
+            this._sendResult(id, toolError(`Input validation error: ${validationError}`, maxChars));
             return;
         }
         try {
             const result = await tool.handler(params.arguments);
             this._sendResult(id, result);
         } catch (error) {
-            this._sendResult(id, toolError(error?.message || 'Tool execution failed.'));
+            this._sendResult(id, toolError(error?.message || 'Tool execution failed.', maxChars));
         }
     }
 
@@ -292,5 +298,6 @@ module.exports = {
     MAX_MESSAGE_CHARS,
     StdioMcpServer,
     SUPPORTED_PROTOCOL_VERSIONS,
+    toolError,
     validateToolArguments,
 };

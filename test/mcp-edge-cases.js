@@ -304,6 +304,47 @@ const tests = [
         args: { command: 'source', project_dir: PROJECT_DIR, file: 'core/discovery.js', range: '1-3' },
         assert: (res, text, isError) => isError === false || 'Expected success for unique partial file'
     },
+    // fix #549: a symbol accepts a file filter; a range needs a concrete path.
+    {
+        category: 'Correctness',
+        tool: 'ucn',
+        desc: 'subdirectory preserves explicit empty in for validation',
+        args: { command: 'find', project_dir: path.join(PROJECT_DIR, 'core'), name: 'defaultPolicy', in: '' },
+        assert: (res, text, isError) => (isError && /non-empty value for in/.test(text) && !text.includes('results scoped')) || 'Expected empty filter refusal'
+    },
+    {
+        category: 'Correctness',
+        tool: 'ucn',
+        desc: 'source accepts a directory as a symbol filter',
+        args: { command: 'source', project_dir: PROJECT_DIR, file: 'core', name: 'defaultPolicy' },
+        assert: (res, text, isError) => (!isError && text.includes('function defaultPolicy(')) || 'Expected core/discovery.js definition'
+    },
+    {
+        category: 'Correctness',
+        tool: 'ucn',
+        desc: 'source raw appends parameter notes as comments',
+        args: { command: 'source', project_dir: PROJECT_DIR, name: 'defaultPolicy', raw: true, maxLines: 5 },
+        assert: (res, text, isError) => (!isError && /^# Note: maxLines .*max_lines/m.test(text)) || 'Expected commented spelling guidance'
+    },
+    {
+        category: 'Correctness',
+        tool: 'ucn',
+        desc: 'source path errors retain parameter notes',
+        args: { command: 'source', project_dir: PROJECT_DIR, file: 'missing.js', range: '1-2', typo: true },
+        assert: (res, text, isError) => (isError && /File not found/.test(text) && /unknown parameter typo/.test(text)) || 'Expected path error and typo note'
+    },
+    ...[
+        { command: 'source', file: 'missing.js', range: '1-2' },
+        { command: 'show' },
+        { command: 'show', name: 7 },
+        { command: 'sow' },
+    ].map(args => ({
+        category: 'Correctness',
+        tool: 'ucn',
+        desc: 'error respects max_chars',
+        args: { ...args, project_dir: PROJECT_DIR, max_chars: 12 },
+        assert: (res, text, isError) => (isError && text.startsWith('Error:') && text.length <= 12) || 'Expected a bounded error'
+    })),
     {
         category: 'Correctness',
         tool: 'ucn',

@@ -16,7 +16,7 @@ try { require('module').enableCompileCache?.(); } catch (_) { /* optional */ }
 
 const fs = require('fs');
 const path = require('path');
-const { StdioMcpServer } = require('./stdio-server');
+const { StdioMcpServer, toolError } = require('./stdio-server');
 
 // ============================================================================
 // UCN CORE IMPORTS
@@ -32,6 +32,7 @@ const {
     REVERSE_PARAM_MAP,
     generateMcpParamSection,
     mcpParamProperties,
+    paramDefault,
     paramValues,
     GLOBAL_PARAMS,
     resolveCommand,
@@ -131,16 +132,12 @@ function toolResult(text, command, maxChars, suffixNote, params = {}, peerText) 
     // narrowing hints; preserved contract lines follow). A structuredContent
     // side-channel is rendered INSTEAD of content by MCP clients that prefer
     // structured results, which discards the entire answer (fix #284).
-    return { content: [{ type: 'text', text: budget.text }] };
-}
-
-function toolError(message) {
-    return { content: [{ type: 'text', text: `Error: ${message}` }], isError: true };
-}
-
-/** An exception inside UCN: marked internal, never rendered as a refusal (fix #394). */
-function internalToolError(message) {
-    return { content: [{ type: 'text', text: message }], isError: true };
+    return {
+        content: [{ type: 'text', text: budget.text }],
+        // Even when the budget cannot hold a notice, distinguish withheld
+        // raw source from the successful extraction of an empty line.
+        ...(params.raw && budget.truncated && { isError: true }),
+    };
 }
 
 function paramEditDistance(a, b) {
@@ -198,25 +195,26 @@ function collectUnknownParamNotes(rawParams) {
 
 /**
  * Resolve a file path via index and validate it's within the project root.
- * Returns the resolved absolute path string, or a toolError response.
+ * Raise a refusal so path errors use the same notes and budget as execution errors.
  */
 function resolveAndValidatePath(index, file) {
     const resolved = index.resolveFilePathForQuery(file);
     if (typeof resolved !== 'string') {
         if (resolved.error === 'file-ambiguous') {
-            return toolError(`Ambiguous file "${file}". Candidates:\n${resolved.candidates.map(c => '  ' + c).join('\n')}`);
+            throw new UcnError(`Ambiguous file "${file}". Candidates:\n${resolved.candidates.map(c => '  ' + c).join('\n')}`);
         }
-        return toolError(`File not found: ${file}`);
+        throw new UcnError(`File not found: ${file}`);
     }
     // Path boundary check: ensure resolved path is within the project root
+    let realPath, realRoot;
     try {
-        const realPath = fs.realpathSync(resolved);
-        const realRoot = fs.realpathSync(index.root);
-        if (realPath !== realRoot && !realPath.startsWith(realRoot + path.sep)) {
-            return toolError(`File is outside project root: ${file}`);
-        }
+        realPath = fs.realpathSync(resolved);
+        realRoot = fs.realpathSync(index.root);
     } catch (e) {
-        return toolError(`Cannot resolve file path: ${file}`);
+        throw new UcnError(`Cannot resolve file path: ${file}`);
+    }
+    if (realPath !== realRoot && !realPath.startsWith(realRoot + path.sep)) {
+        throw new UcnError(`File is outside project root: ${file}`);
     }
     return resolved;
 }
@@ -285,15 +283,15 @@ server.registerTool(
     async (args) => {
         const { command, project_dir, ...rawParams } = args;
 
-        // Defensive validation for direct/internal handler calls. MCP clients
-        // normally fail at the strict command enum before reaching this path.
+        // The transport lets unknown commands reach migration guidance.
         if (!resolveCommand(command, 'mcp')) {
+            const maxChars = rawParams.max_chars ?? paramDefault('maxChars');
             const migration = v4MigrationHint(command, 'mcp');
-            if (migration) return toolError(`Unknown command: ${command}. ${migration}`);
+            if (migration) return toolError(`Unknown command: ${command}. ${migration}`, maxChars);
             const suggestion = suggestCommand(command, 'mcp');
             return toolError(`Unknown command: ${command}.` +
                 (suggestion ? ` Did you mean "${suggestion}"?` : '') +
-                ` Valid commands: ${getMcpCommandEnum().join(', ')}.`);
+                ` Valid commands: ${getMcpCommandEnum().join(', ')}.`, maxChars);
         }
 
         // Unknown, typo'd, or camelCase-spelled parameters must never
@@ -325,8 +323,11 @@ server.registerTool(
                     const relativeScope = path.relative(projectRoot, requestedDir);
                     Object.assign(ep, scopeProjectPaths(canonicalCommand, ep, relativeScope));
                     if (applicable?.includes('in')) {
-                        if (!ep.in) ep.in = relativeScope;
-                        projectScopeNote = `project_dir resolved to repository root; results scoped with in=${ep.in}.`;
+                        // Keep an explicit empty filter for shared validation.
+                        if (ep.in == null) ep.in = relativeScope;
+                        if (ep.in.trim()) {
+                            projectScopeNote = `project_dir resolved to repository root; results scoped with in=${ep.in}.`;
+                        }
                     } else {
                         projectScopeNote = `project_dir resolved to repository root ${projectRoot}; '${command}' has no in parameter, so results cover the repository root.`;
                     }
@@ -362,20 +363,17 @@ server.registerTool(
         for (const note of noOpNotes(canonicalCommand, ep)) noteParts.push(formatSurfaceMessage(note, 'mcp'));
         if (projectScopeNote) noteParts.push(projectScopeNote);
         noteParts.push(...unknownParamNotes);
-        const strippedNote = noteParts.length > 0
-            ? '\n\n' + noteParts.map(part => `Note: ${part}`).join('\n')
-            : '';
-        // In a line listing everything that is not a record is a "# " line.
-        const listingNote = noteParts.length > 0
-            ? '\n' + noteParts.map(part => `# Note: ${part}`).join('\n')
-            : '';
+        const notes = noteParts.map(part => `Note: ${part}`).join('\n');
+        const strippedNote = notes ? '\n\n' + notes : '';
+        // Both raw source and line listings carry notes as comment lines.
+        const suffix = (ep.lines || ep.raw) && notes
+            ? '\n# ' + notes.replace(/\r\n?|\n/g, '\n# ')
+            : strippedNote;
 
         // Wrap toolResult to auto-inject command + maxChars + stripping note
-        const tr = (text, peerText) => toolResult(text, command, maxChars, ep.lines ? listingNote : strippedNote, ep, peerText);
-        // Wrap toolError to include stripping note on error paths too
-        const te = strippedNote
-            ? (msg) => toolError(msg + strippedNote)
-            : toolError;
+        const tr = (text, peerText) => toolResult(text, command, maxChars, suffix, ep, peerText);
+        const te = (msg, internal) => toolError(msg + strippedNote,
+            maxChars ?? paramDefault('maxChars', canonicalCommand), internal);
         let index = null; // Track for post-command cache save
         try {
             // Public v5 has one MCP dispatch path. The canonical registry,
@@ -395,42 +393,36 @@ server.registerTool(
                     ep.file = target.file;
                     ep.range = target.range;
                 }
-            }
-            if (canonicalCommand === 'source' && ep.file) {
-                // A named handle carries the source path. An accompanying
-                // file filter can be a directory, checked in execute().
-                const pin = parseSymbolHandle(ep.name);
-                const sourcePath = resolveAndValidatePath(index, pin?.file || ep.file);
-                if (typeof sourcePath !== 'string') return sourcePath;
-                if (!pin) ep.file = path.relative(index.root, sourcePath);
+                // Ranges name a concrete file. For a symbol, file is a filter
+                // (possibly a directory); only a handle names a concrete path.
+                if (ep.range != null && ep.file) {
+                    ep.file = path.relative(index.root, resolveAndValidatePath(index, ep.file));
+                } else if (ep.file) {
+                    const pin = parseSymbolHandle(ep.name);
+                    if (pin) resolveAndValidatePath(index, pin.file);
+                }
             }
             const execution = execute(index, canonicalCommand, ep);
             if (!execution.ok) {
-                if (execution.internalError) return internalToolError(execution.error + strippedNote);
+                if (execution.internalError) return te(execution.error, true);
                 return te(formatSurfaceMessage(execution.error, 'mcp'));
             }
 
             // Preserve MCP's path-boundary guarantee for source-bearing
             // results after consolidating fn/class/lines into source/show.
             const validateSource = (sourceResult) => {
-                if (!sourceResult) return null;
+                if (!sourceResult) return;
                 if (Array.isArray(sourceResult.entries)) {
                     for (const entry of sourceResult.entries) {
                         const file = entry.match?.relativePath || (entry.match?.file && path.relative(index.root, entry.match.file));
-                        if (!file) continue;
-                        const check = resolveAndValidatePath(index, file);
-                        if (typeof check !== 'string') return check;
+                        if (file) resolveAndValidatePath(index, file);
                     }
                 } else if (sourceResult.relativePath) {
-                    const check = resolveAndValidatePath(index, sourceResult.relativePath);
-                    if (typeof check !== 'string') return check;
+                    resolveAndValidatePath(index, sourceResult.relativePath);
                 }
-                return null;
             };
-            const sourceError = canonicalCommand === 'source'
-                ? validateSource(execution.result)
-                : (canonicalCommand === 'show' ? validateSource(execution.result.source) : null);
-            if (sourceError) return sourceError;
+            if (canonicalCommand === 'source') validateSource(execution.result);
+            if (canonicalCommand === 'show') validateSource(execution.result.source);
 
             const presentationExecution = {
                 ...execution,
@@ -450,8 +442,7 @@ server.registerTool(
 
         } catch (e) {
             const described = describeError(e);
-            if (described.internalError) return internalToolError(described.error + strippedNote);
-            return te(described.error);
+            return te(described.error, described.internalError);
         } finally {
             // Persist calls cache after command execution.
             // getIndex() only saves after build (when callsCache is empty).

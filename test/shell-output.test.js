@@ -513,6 +513,56 @@ describe('fix #499: budgeted output keeps its accounting and semantic lines', ()
 });
 
 
+describe('fix #552: MCP raw source is delivered whole or withheld', () => {
+    it('counts source and notes together without clipping code or inventing content for blank lines', async () => {
+        const { McpClient } = require('./helpers');
+        const client = new McpClient();
+        const dir = tmp({ 'lib.js': 'function target() {\n  const value = 1;\n\n  return value;\n}\n' });
+        const raw = args => client.callTool({ command: 'source', project_dir: dir, raw: true, ...args });
+        try {
+            await client.start();
+            await client.initialize();
+            for (const args of [
+                { name: 'target' },
+                { name: 'target', max_lines: 2, typo: true },
+                { file: 'lib.js', range: '1-4' },
+            ]) {
+                const full = await raw(args);
+                assert.equal(full.isError, false);
+                assert.match(full.text, /^function target/);
+                if (args.max_lines) {
+                    assert.match(full.text, /^# Source truncated:/m);
+                    assert.match(full.text, /^# Note: unknown parameter typo/m);
+                }
+                const needed = full.text.length;
+                for (const max_chars of [1, 5, 20, needed - 1]) {
+                    const cut = await raw({ ...args, max_chars });
+                    assert.equal(cut.isError, true, cut.text);
+                    assert.ok(cut.text.length <= max_chars);
+                    assert.doesNotMatch(cut.text, /function target|const value|OUTPUT TRUNCATED/);
+                    if (max_chars >= 20) assert.match(cut.text, /^# .*withheld/i);
+                }
+                assert.deepEqual(await raw({ ...args, max_chars: needed }), full);
+            }
+            assert.deepEqual(await raw({ file: 'lib.js', range: '3', max_chars: 1 }), { text: '', isError: false });
+        } finally { client.stop(); rm(dir); }
+    });
+
+    it('applies the default and hard ceilings, without advising an impossible budget', () => {
+        const { applyOutputBudget, DEFAULT_OUTPUT_CHARS, MAX_OUTPUT_CHARS } = require('../core/output-budget');
+        const raw = (text, all = false) => applyOutputBudget(text, {
+            command: 'source', surface: 'mcp', params: { raw: true }, all,
+        });
+        const large = 'x'.repeat(DEFAULT_OUTPUT_CHARS + 1);
+        assert.match(raw(large).text, new RegExp('max_chars=' + large.length));
+        assert.equal(raw(large, true).text, large);
+        const oversize = raw('x'.repeat(MAX_OUTPUT_CHARS + 1), true);
+        assert.equal(oversize.truncated, true);
+        assert.match(oversize.text, /smaller range/);
+        assert.doesNotMatch(oversize.text, /max_chars=/);
+    });
+});
+
 describe('fix #499: CLI shell budgets count the emitted newline', () => {
     it('interactive raw extraction prints its mandatory note and refuses a budget that cannot carry it', () => {
         const dir = tmp({ 'lib.js': 'function target() {\n  const value = 1;\n  return value;\n}\n' });
