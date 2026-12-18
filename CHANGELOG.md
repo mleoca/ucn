@@ -14,7 +14,17 @@ One section per released version, written from the commit subjects by `scripts/c
 
 ### CLI and interactive compatibility
 
-Scripts that rely on extra arguments, conflicting flags or an empty file filter may now exit with status 2. See [Updating scripts from 5.7.x](README.md#updating-scripts-from-57x).
+These inputs now exit with status 2. When updating scripts from 5.7.x,
+choose the intended scope explicitly.
+
+| Previously accepted | Replacement |
+|---|---|
+| `ucn show X extra` | `ucn show X` for one symbol. Quote a target containing spaces. |
+| `ucn trace X --expand-unverified` | `ucn trace X --direction=callers --expand-unverified` for callers. Omit the expansion flag for callees. |
+| `ucn find X --limit=1 --limit=2` | Pass one limit, such as `ucn find X --limit=2`. |
+| `ucn find X --file=` | Omit an empty filter or supply a path, such as `ucn find X --file=src/app.js`. |
+| `ucn repo src` | `ucn src repo` to select the directory, or `ucn repo` for the current project. |
+| `ucn . --mcp` | Start `ucn --mcp` or `npx -y ucn --mcp`. Pass `project_dir` with each tool call. |
 
 - Validate CLI arguments and keep ignored flags out of results (e8cfded)
 - Honor interactive file scopes and session defaults (b60974f)

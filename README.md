@@ -68,12 +68,11 @@ your MCP client with the absolute path to a trusted installation of
 `ucn-mcp` and no arguments. Even with a pinned version,
 [`npx` can select a matching project dependency](https://docs.npmjs.com/cli/v11/commands/npm-exec/).
 
-Automatic discovery follows symlinks within the project root. When a link
-points outside the root, UCN skips it. Caller reports warn about these links
-even when every in-project occurrence is accounted for. The warning shows
-the link's relative path and keeps its destination private. Use
-`--no-follow-symlinks` or MCP `follow_symlinks: false` to skip links during
-the walk. Keep the per-user cache private. UCN ignores repository-supplied
+UCN follows symlinks within the project root. Caller reports identify
+skipped external links by their relative paths without revealing their
+destinations. To skip all symlinks during discovery, use
+`--no-follow-symlinks` or MCP `follow_symlinks: false`.
+Keep the per-user cache private. UCN ignores repository-supplied
 `.ucn-cache` directories during normal indexing.
 
 ## In the shell
@@ -99,24 +98,6 @@ Both fit an agent's existing scripts without parsing a human-readable report.
 Text search remains useful for comments, configuration, strings, and code
 outside the supported languages. `usages` provides the literal-name inventory
 when the task needs every occurrence, including those that are not calls.
-
-### Updating scripts from 5.7.x
-
-Starting with 5.8.0, the following inputs exit with status 2. Choose the
-intended scope explicitly when updating scripts.
-
-| Previously accepted | Replacement |
-|---|---|
-| `ucn show X extra` | `ucn show X` for one symbol. Quote a target containing spaces. |
-| `ucn trace X --expand-unverified` | `ucn trace X --direction=callers --expand-unverified` for callers. Omit the expansion flag for callees. |
-| `ucn find X --limit=1 --limit=2` | Pass one limit, such as `ucn find X --limit=2`. |
-| `ucn find X --file=` | Omit an empty filter or supply a path, such as `ucn find X --file=src/app.js`. |
-| `ucn repo src` | `ucn src repo` to select the directory, or `ucn repo` for the current project. |
-| `ucn . --mcp` | Start `ucn --mcp` or `npx -y ucn --mcp`. Pass `project_dir` with each tool call. |
-
-`deps` now uses the shortest import distance. A direct importer stays at
-depth 1 even when a longer path reaches it first. Scripts using `--depth`
-may therefore see additional files within the requested distance.
 
 ## Code navigation and change analysis
 
@@ -171,72 +152,36 @@ needs the compiler and tests.
 
 ## Accuracy and validation
 
-Release gates compare UCN's answers with independent compilers and language
-servers on a ten-repository board of pinned production codebases. The
-[December 18, 2026 release dry run](https://github.com/mleoca/ucn/actions/runs/50281766411)
-on GitHub Actions, using clangd 18.1.8 for C/C++ and .NET 11.0.101 for
-Roslyn, recorded these sampled caller results:
+UCN checks caller and callee answers against independent compilers and
+language servers. In a [ten-repository sample from December 18, 2026](https://github.com/mleoca/ucn/actions/runs/50281766411),
+all 9,616 scored caller links were correct. Another 23 were unscored.
 
-| Repository | Pinned commit | Oracle | Symbols sampled | Confirmed precision | In-scope recall |
-|---|---|---|---:|---:|---:|
-| preact-signals | `e0ce9fdf` | ts-morph | 27 | 100% | 100% |
-| httpx | `b5addb64` | Pyright | 50 | 100% | 100% |
-| cobra | `ad460ea8` | gopls | 50 | 100% | 100% |
-| viper | `528f7416` | gopls | 50 | 100% | 100% |
-| ripgrep | `82313cf9` | rust-analyzer | 42 | 100% | 100% |
-| clap | `d3e59a9a` | rust-analyzer | 50 | 100% | 100% |
-| javapoet | `b9017a95` | JDT LS | 50 | 100% | 100% |
-| newtonsoft-json | `4f73e743` | Roslyn | 50 | 100% | 100% |
-| cjson | `c859b25d` | clangd | 50 | 100% | 100% |
-| fmt | `e424e3f2` | clangd | 50 | 100% | 100% |
+Dynamic calls can escape static analysis. In particular, `check` can report
+`READY` for changes a compiler rejects. Verify changes and deletions with
+the project's own compiler and tests.
 
-That evaluation scored 9,616 confirmed caller edges, all correct;
-23 further edges were unscored. It reported zero missing in-scope
-oracle edges in both caller and callee answers. The separate value-reference
-sample scored 1,307 confirmed sites, all correct, with 4 unscored and zero
-missing in-scope sites.
-All 8,400 cross-command comparisons agreed.
-The default dead-code audit found zero false-dead results among 7 scored
-claims; 4 additional claims could not be pinned by the oracle and were unscored.
+<details>
+<summary>Projects and validation methods</summary>
 
-The release gate also runs three matrices of small projects written by the
-evaluation, each judged by the language's own compiler or test runner. In the
-same run, across 68 deletions, `plan --delete` reported `no-static-dependents`
-for none that a compiler rejects. Across 861 single changes, `check` called
-none ready that a compiler rejects on a line the change did not write, apart
-from 10 known gaps the matrix names case by case, and blocked none that it
-accepts. Of 344 test projects, 339 were judged by their own test runners, with
-zero failures in the matrix's test-discovery and command-selection checks.
-These checks account for skipped and conditional tests and each runner's
-selection scope; five projects were not runner-judged.
+The release sample covers preact-signals, httpx, cobra, viper, ripgrep,
+clap, javapoet, newtonsoft-json, cjson and fmt. UCN samples symbols at
+different levels of reference activity. Separate checks compare deletion
+and change predictions with compiler results and test selection with
+native test runners.
 
-The samples are deterministic and stratified by reference activity. Confirmed
-precision applies to scored claims; recall counts in-scope oracle edges found
-in either the confirmed or unverified band. Unverified candidates, oracle
-abstentions, and unscored findings remain separate. These measurements do not
-establish complete runtime knowledge.
-
-The scheduled board covers 47 pinned repositories: the ten above plus zod,
+The [scheduled evaluation](https://github.com/mleoca/ucn/actions/workflows/eval.yml)
+covers 47 pinned repositories. Alongside the ten above it checks zod,
 express, hono, zustand, fastify, dayjs, rich, click, attrs, grpc-go, chi, cursive,
 itertools, rayon, rand, gson, jsoup, pino, tanstack-form, tqdm, zap, nom, guice,
 dapper, lz4, pugixml, stateless, luxon, arrow, more-itertools, rust-url,
-indicatif, cachetools, python-dateutil, semver, smallvec, and djangoproject. A rotating fresh-repository arm checks 13 untuned codebases.
-Repositories used to repair a finding move to the pinned board and receive
-untuned replacements. A fresh failure fails the weekly run; independent
-checks still run and upload their reports.
+indicatif, cachetools, python-dateutil, semver, smallvec, and djangoproject.
+A rotating sample adds codebases that UCN has never been tuned against.
 
-The [repository manifest](eval/lib/repos.js) records the full commits.
-The [Publish workflow](https://github.com/mleoca/ucn/actions/workflows/publish.yml)
-gates releases, and the [Eval workflow](https://github.com/mleoca/ucn/actions/workflows/eval.yml)
-runs the checks on schedule and on demand. A release whose exact commit already
-passed the Eval workflow's release job is not gated a second time. Their run
-pages provide CI results and evaluation artifacts. Reproduce the checks locally with the oracle
-dependencies and the matrices' test runners installed:
+The [repository manifest](eval/lib/repos.js) records the exact revisions.
+To reproduce the checks with the required toolchains installed, run
+`npm run verify` and `npm run trust:gate`.
 
-```bash
-npm run verify
-npm run trust:gate
-```
+</details>
 
 ## Commands
 
