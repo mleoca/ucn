@@ -136,8 +136,8 @@ function searchRecords(result) {
         }
     }
     const meta = result && result.meta;
-    if (meta && meta.filesSkipped > 0) {
-        notes.push(`# ${meta.filesSkipped} test file(s) hidden by default (--include-tests)`);
+    if (meta?.hiddenTestFiles > 0) {
+        notes.push(`# ${meta.hiddenTestFiles} test file(s) hidden by default (--include-tests)`);
     }
     if (meta && meta.truncatedMatches > 0) {
         notes.push(`# ${meta.truncatedMatches} more match(es) omitted by --top/--limit`);

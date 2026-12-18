@@ -1441,11 +1441,18 @@ const HANDLERS = {
 
     search: (index, p) => {
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        // A text-only path exists even though it has no indexed symbols.
+        // Keep the search disclosure available for an explicit file filter.
+        if (fileErr && !require('./source-universe').universe(index).textOnly
+            .some(entry => entry.relativePath.includes(p.file))) return { ok: false, error: fileErr };
+        const fileNote = fileErr ? 'Only unanalyzed files match the file filter. Verify with grep/ripgrep.' : undefined;
+        const { unsupportedSearchMatches } = require('./search');
+        const scope = {
+            caseSensitive: p.caseSensitive || false, in: p.in, file: p.file, exclude: toExcludeArray(p.exclude), hideTests: !p.includeTests,
+        };
         // Detect structural search mode: any of these flags triggers index-based search
         const isStructural = commandMode('search', p) === 'structural';
         if (isStructural) {
-            const exclude = applyTestExclusions(p.exclude, p.includeTests);
             const topVal = num(p.top, undefined) || num(p.limit, undefined);
             const result = index.structuralSearch({
                 term: p.term || p.name,
@@ -1456,16 +1463,12 @@ const HANDLERS = {
                 decorator: p.decorator,
                 exported: p.exported || false,
                 unused: p.unused || false,
-                caseSensitive: p.caseSensitive || false,
-                exclude,
-                testExclude: p.includeTests ? undefined : ['test files'],
-                in: p.in,
-                file: p.file,
+                ...scope,
                 top: topVal || (p.lines ? undefined : paramDefault('limit', 'search', 'structural')),
             });
             if (result.meta.error) return { ok: false, error: result.meta.error };
             const unsupported = (!p.regex && (p.term || p.name))
-                ? require('./account').scanUnsupportedFiles(index, p.term || p.name)
+                ? unsupportedSearchMatches(index, p.term || p.name, scope, true)
                 : null;
             let note = result.meta.filesSkipped > 0
                 ? `${result.meta.filesSkipped} test file(s) hidden by default (--include-tests).`
@@ -1477,13 +1480,12 @@ const HANDLERS = {
                 });
                 note = combineNotes([note, `${unsupported.lines} matching line(s) in ${unsupported.fileCount} unanalyzed file(s) were not structurally analyzed; verify with grep/ripgrep.`]);
             }
+            if (fileNote && !unsupported?.lines) note = combineNotes([note, fileNote]);
             return { ok: true, result, structural: true, note };
         }
 
         const err = requireTerm(p.term);
         if (err) return { ok: false, error: err };
-        const testsExcluded = !p.includeTests;
-        const exclude = applyTestExclusions(p.exclude, p.includeTests);
         // JSON is intentionally structured rather than byte-truncated, so
         // text search needs a row bound of its own: the default limit, with
         // total/truncated metadata for controlled expansion by an explicit
@@ -1493,17 +1495,16 @@ const HANDLERS = {
         const result = index.search(p.term, {
             codeOnly: p.codeOnly || false,
             context: num(p.context, paramDefault('context')),
-            caseSensitive: p.caseSensitive || false,
-            exclude,
-            in: p.in,
+            ...scope,
             regex: p.regex,
             top: effectiveLimit,
-            file: p.file,
         });
-        if (result.meta) result.meta.testsExcluded = testsExcluded;
+        if (result.meta) result.meta.testsExcluded = scope.hideTests;
         const notes = [];
+        if (p.regex && fileNote) notes.push(fileNote);
         if (!p.regex) {
-            const unsupported = require('./account').scanUnsupportedFiles(index, p.term);
+            const unsupported = unsupportedSearchMatches(index, p.term, scope);
+            if (fileNote && !unsupported.lines) notes.push(fileNote);
             if (unsupported.lines > 0) {
                 Object.defineProperty(result, 'unsupportedMatches', {
                     value: unsupported,

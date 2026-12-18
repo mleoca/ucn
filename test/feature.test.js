@@ -1020,6 +1020,115 @@ function doStuff() { return 42; }
     });
 });
 
+describe('fix #542: search disclosures follow the requested file scope', () => {
+    const { execute } = require('../core/execute');
+    const { formatPublicJson, formatPublicText } = require('../core/output/public');
+    const search = (index, options) => {
+        const params = { term: 'save', in: 'src', ...options };
+        const response = execute(index, 'search', params);
+        assert.ok(response.ok, response.error);
+        return {
+            text: formatPublicText('search', response.result, params, response),
+            meta: JSON.parse(formatPublicJson('search', response.result, params, response)).meta,
+        };
+    };
+
+    for (const type of [undefined, 'function']) {
+        it(`${type || 'literal'} search counts only tests that --include-tests would restore`, () => {
+            const dir = tmp({
+                'package.json': '{}',
+                'src/app.js': 'export function save() {}',
+                'src/app.test.js': 'function save() {}',
+                'src/ignored.test.js': 'function save() {}',
+                'other/app.test.js': 'function save() {}',
+                'other/app.js': 'function save() {}',
+                'other/app.rb': 'save()\n'.repeat(60),
+                'src/app.rb': 'save()',
+                'src/app.test.rb': 'save()',
+                'src/ignored.rb': 'save()',
+            });
+            try {
+                const index = idx(dir);
+                for (const lines of [false, true]) {
+                    const params = { type, lines, exclude: ['ignored'] };
+                    const scoped = search(index, params);
+                    assert.match(scoped.text, /1 test file(?:\(s\))? hidden by default/);
+                    assert.deepStrictEqual(scoped.meta.unsupportedMatches.files, ['src/app.rb']);
+                    assert.deepStrictEqual(scoped.meta.unsupportedMatches.sites.map(s => s.file), ['src/app.rb']);
+                    const included = search(index, { ...params, includeTests: true });
+                    assert.doesNotMatch(included.text, /hidden by default/);
+                    assert.deepStrictEqual(included.meta.unsupportedMatches.files, ['src/app.rb', 'src/app.test.rb']);
+                    const pinned = search(index, { ...params, file: 'app.js' });
+                    assert.doesNotMatch(pinned.text, /hidden by default|unanalyzed/);
+                    assert.strictEqual(pinned.meta.unsupportedMatches, undefined);
+                    const textOnly = search(index, { ...params, file: 'src/app.rb' });
+                    assert.deepStrictEqual(textOnly.meta.unsupportedMatches.files, ['src/app.rb']);
+                    const noHits = search(index, { ...params, file: 'src/app.rb', term: 'missing' });
+                    assert.match(noHits.text, /Only unanalyzed files/);
+                    assert.strictEqual(execute(index, 'search', { term: 'save', file: 'absent.rb' }).ok, false);
+                }
+                // Search filters do not narrow caller accounting for a later command.
+                const impact = execute(index, 'impact', { name: 'src/app.js:1:save' });
+                assert.strictEqual(impact.result.account.unsupported.lines, 63);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('counts explicit filters accurately even without tests or matches', () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'src/app.js': 'save()',
+            'other/app.js': 'save()',
+            'other/lib.js': 'save()',
+        });
+        try {
+            const index = idx(dir);
+            assert.doesNotMatch(search(index, {}).text, /test file/);
+            assert.match(search(index, { term: 'missing', file: 'app.js' }).text,
+                /Searched 1 of 3 files \(2 excluded by filters\)/);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #544: structural call search respects the requested case', () => {
+    it('matches every spelling across files and languages, filtering each call once', () => {
+        const { execute } = require('../core/execute');
+        const dir = tmp({
+            'go.mod': 'module example.com/shop\n',
+            'client/bridge.rb': 'Checkout(0)\ncheckoutExtra(1)\n',
+            'cart/order.go': 'package cart\nfunc Checkout(n int) int { return n }\nfunc Total() int { return Checkout(0) }',
+            'cart/order_test.go': 'package cart\nfunc TestCheckout() { Checkout(1) }',
+            'client/app.py': 'def pay():\n    checkout(2)\n    Checkout(3)\n    checkoutExtra(4)\n',
+        });
+        try {
+            const index = idx(dir);
+            const calls = (term, options = {}) => {
+                const response = execute(index, 'search', { term, type: 'call', ...options });
+                assert.ok(response.ok, response.error);
+                return response.result.results.map(row => `${row.file}:${row.line}:${row.name}`);
+            };
+            const textOnly = options => execute(index, 'search', { term: 'checkout', ...options }).result.unsupportedMatches;
+            assert.strictEqual(textOnly({}).lines, 2);
+            assert.strictEqual(textOnly({ caseSensitive: true }).lines, 1);
+            assert.strictEqual(textOnly({ type: 'call' }).lines, 1);
+            assert.strictEqual(textOnly({ type: 'call', caseSensitive: true }), undefined);
+            const go = 'cart/order.go:3:Checkout';
+            const lower = 'client/app.py:2:checkout';
+            const upper = 'client/app.py:3:Checkout';
+            for (const term of ['checkout', 'Checkout', 'CHECKOUT', 'checkou?']) {
+                assert.deepStrictEqual(calls(term), [go, lower, upper]);
+                assert.deepStrictEqual(calls(term, { in: 'cart' }), [go]);
+            }
+            assert.deepStrictEqual(calls('CHECK*'), [go, lower, upper, 'client/app.py:4:checkoutExtra']);
+            assert.deepStrictEqual(calls('checkout', { caseSensitive: true }), [lower]);
+            assert.deepStrictEqual(calls('Checkout', { caseSensitive: true }), [go, upper]);
+            assert.deepStrictEqual(calls('CHECKOUT', { caseSensitive: true }), []);
+            assert.deepStrictEqual(calls('checkout', { file: 'order', includeTests: true }),
+                [go, 'cart/order_test.go:2:Checkout']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('Feature: search with exclude and in filters', () => {
     it('search --exclude filters out matching files', () => {
         const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-search-excl-'));

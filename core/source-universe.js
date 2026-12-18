@@ -294,10 +294,10 @@ function detached(piece) {
  * get null): a caller that lists fifty sites of a million matching lines
  * must not have a million strings built for it.
  */
-function scanChunksForName(chunks, name, onMatch, { texts = Infinity } = {}) {
+function scanChunksForName(chunks, name, onMatch, { texts = Infinity, matcher } = {}) {
     if (!name || name.includes('\n')) return;
     let textsLeft = texts;
-    const wordRe = literalNameRegex(name, 'y');
+    const wordRe = matcher ? null : literalNameRegex(name, 'y');
     // Post-context held back: the match, one boundary character (two code
     // units for an astral one) and the rest of a short line for the site.
     const hold = name.length + SITE_TEXT_MAX + 96;
@@ -329,10 +329,13 @@ function scanChunksForName(chunks, name, onMatch, { texts = Infinity } = {}) {
                 skipLine = false;
                 continue;
             }
-            const at = text.indexOf(name, cursor);
+            // Only literal search supplies its own escaped matcher. Caller
+            // accounts always use the exact, case-sensitive word path.
+            if (matcher) matcher.lastIndex = cursor;
+            const at = matcher ? (matcher.exec(text)?.index ?? -1) : text.indexOf(name, cursor);
             if (at === -1 || at >= limit) { cursor = limit; break; }
-            wordRe.lastIndex = at;
-            if (!wordRe.test(text)) {
+            if (wordRe) wordRe.lastIndex = at;
+            if (wordRe && !wordRe.test(text)) {
                 // A rejected candidate can overlap a later valid occurrence.
                 cursor = at + 1;
                 continue;
@@ -452,9 +455,11 @@ function scanChunksForNames(makeChunks, names) {
  *
  * @param {object} index - ProjectIndex
  * @param {string} name
+ * @param {function} [includePath] - search scope only. Caller accounts always scan the whole project.
+ * @param {RegExp} [matcher] - global, escaped literal matcher for search only.
  * @returns {{fileCount, lines, files, languages, reasons, sites, sitesTruncated}}
  */
-function scanTextOnly(index, name) {
+function scanTextOnly(index, name, includePath = null, matcher = null) {
     const bucket = {
         fileCount: 0, lines: 0, files: [], languages: {}, reasons: {},
         sites: [], sitesTruncated: false,
@@ -464,6 +469,7 @@ function scanTextOnly(index, name) {
     const languages = new Map();
     const reasons = new Map();
     for (const entry of [...textOnly]) {
+        if (includePath && !includePath(entry.relativePath)) continue;
         const absolutePath = path.join(index.root, entry.relativePath);
         let matched = 0;
         // Count every matching line; keep only as many sites as the listing
@@ -475,7 +481,7 @@ function scanTextOnly(index, name) {
             scanChunksForName(textOnlyChunks(index, absolutePath, entry.size), name, (line, text) => {
                 matched++;
                 if (sample.length < room) sample.push({ file: entry.relativePath, line, text });
-            }, { texts: room });
+            }, { texts: room, matcher });
         } catch (error) {
             // Not searched: the path becomes opaque, the one channel every
             // consumer of this model reports (accounts, lookups, health).

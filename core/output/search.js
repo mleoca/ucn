@@ -15,8 +15,9 @@ function formatSearch(results, term, options = {}) {
     const totalMatches = meta?.totalMatches ?? shownMatches;
     if (totalMatches === 0) {
         if (meta) {
-            const scope = meta.filesSkipped > 0
-                ? `Searched ${meta.filesScanned} of ${meta.totalFiles} file${meta.totalFiles === 1 ? '' : 's'} (${meta.filesSkipped} excluded by filters).`
+            const excluded = (meta.filesSkipped || 0) + (meta.filesFilteredByFlag || 0);
+            const scope = excluded > 0
+                ? `Searched ${meta.filesScanned} of ${meta.totalFiles} file${meta.totalFiles === 1 ? '' : 's'} (${excluded} excluded by filters).`
                 : `Searched ${meta.filesScanned} file${meta.filesScanned === 1 ? '' : 's'}.`;
             const escapingHint = detectDoubleEscaping(term);
             return `No matches found for "${term}". ${scope}${escapingHint}`;
@@ -52,8 +53,8 @@ function formatSearch(results, term, options = {}) {
         lines.push(`\n${shownMatches} shown of ${meta.totalMatches} total matches. ${options.topHint || 'Use --top=N to see more.'}`);
     }
 
-    if (meta && meta.testsExcluded && meta.filesSkipped > 0) {
-        lines.push(`\nNote: ${meta.filesSkipped} test file${meta.filesSkipped === 1 ? '' : 's'} hidden by default (${options.includeTestsHint || 'use --include-tests to include'}).`);
+    if (meta?.hiddenTestFiles > 0) {
+        lines.push(`\nNote: ${meta.hiddenTestFiles} test file${meta.hiddenTestFiles === 1 ? '' : 's'} hidden by default (${options.includeTestsHint || 'use --include-tests to include'}).`);
     }
 
     return lines.join('\n');

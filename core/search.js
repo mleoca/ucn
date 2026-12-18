@@ -8,7 +8,7 @@
 'use strict';
 
 const path = require('path');
-const { escapeRegExp, codeUnitCompare, inlineTestRanges, lineInRanges, classDispatchNames, CALLABLE_SYMBOL_KINDS, literalNameRegex } = require('./shared');
+const { escapeRegExp, codeUnitCompare, inlineTestRanges, lineInRanges, classDispatchNames, CALLABLE_SYMBOL_KINDS, literalNameRegex, isTestPath } = require('./shared');
 const { isTestFile } = require('./discovery');
 const { detectLanguage, getParser, getLanguageAdapter, langTraits } = require('../languages');
 const { getCachedCalls } = require('./callers');
@@ -537,6 +537,22 @@ function usages(index, name, options = {}) {
     } finally { index._endOp(); }
 }
 
+// Apply explicit scope first. Only the remaining test files can be brought
+// back by --include-tests. Use this same scope before sampling text-only hits.
+function searchOmission(index, relativePath, options) {
+    if (options.file && !relativePath.includes(options.file)) return 'file';
+    if (!index.matchesFilters(relativePath, options)) return 'scope';
+    if (options.hideTests && isTestPath(relativePath)) return 'test';
+    return null;
+}
+
+function unsupportedSearchMatches(index, term, options, structural = false) {
+    const flags = options.caseSensitive ? 'g' : 'gi';
+    const matcher = structural ? literalNameRegex(term, flags) : new RegExp(escapeRegExp(term), flags);
+    return require('./source-universe').scanTextOnly(index, term,
+        relativePath => !searchOmission(index, relativePath, options), matcher);
+}
+
 /**
  * Text/regex search across all project files
  *
@@ -551,6 +567,7 @@ function search(index, term, options = {}) {
     const results = [];
     let filesScanned = 0;
     let filesSkipped = 0;
+    let hiddenTestFiles = 0;
     let filesFilteredByFlag = 0;
     const regexFlags = options.caseSensitive ? 'g' : 'gi';
     const useRegex = options.regex === true; // Safe default: literal text
@@ -592,20 +609,12 @@ function search(index, term, options = {}) {
     }
 
     for (const [filePath, fileEntry] of index.files) {
-        // Apply --file filter
-        if (options.file) {
-            const fp = fileEntry.relativePath;
-            if (!fp.includes(options.file) && !fp.endsWith(options.file)) {
-                filesFilteredByFlag++;
-                continue;
-            }
-        }
-        // Apply exclude/in filters
-        if ((options.exclude && options.exclude.length > 0) || options.in) {
-            if (!index.matchesFilters(fileEntry.relativePath, { exclude: options.exclude, in: options.in })) {
-                filesSkipped++;
-                continue;
-            }
+        const omission = searchOmission(index, fileEntry.relativePath, options);
+        if (omission) {
+            if (omission === 'file') filesFilteredByFlag++;
+            else filesSkipped++;
+            if (omission === 'test') hiddenTestFiles++;
+            continue;
         }
         filesScanned++;
         try {
@@ -731,6 +740,7 @@ function search(index, term, options = {}) {
     results.meta = {
         filesScanned,
         filesSkipped,
+        hiddenTestFiles,
         filesFilteredByFlag,
         totalFiles: index.files.size,
         mode: useRegex ? 'regex' : 'literal',
@@ -797,20 +807,9 @@ function structuralSearch(index, options = {}) {
         // Helper: check if file passes filters
         const passesFileFilter = (fileEntry) => {
             if (!fileEntry) return false;
-            if (options.file) {
-                const rp = fileEntry.relativePath;
-                if (!rp.includes(options.file) && !rp.endsWith(options.file)) return false;
-            }
-            if ((options.exclude && options.exclude.length > 0) || options.in) {
-                if (!index.matchesFilters(fileEntry.relativePath, { in: options.in })) return false;
-                if (!index.matchesFilters(fileEntry.relativePath, { exclude: options.exclude })) {
-                    if (options.testExclude && !index.matchesFilters(fileEntry.relativePath, { exclude: options.testExclude })) {
-                        skippedTestFiles.add(fileEntry.relativePath);
-                    }
-                    return false;
-                }
-            }
-            return true;
+            const omission = searchOmission(index, fileEntry.relativePath, options);
+            if (omission === 'test') skippedTestFiles.add(fileEntry.relativePath);
+            return !omission;
         };
 
         if (type === 'call') {
@@ -818,12 +817,18 @@ function structuralSearch(index, options = {}) {
             const { getCachedCalls } = require('./callers');
             const seenFiles = new Set();
 
-            // If term is given, only scan files that might contain that call
+            // Index keys preserve source spelling. An insensitive query may
+            // match several keys, even when the exact spelling also exists.
             if (term && !term.includes('*') && !term.includes('?')) {
-                // Exact or substring — use callee index for fast lookup
-                index.buildCalleeIndex();
-                const files = index.calleeIndex.get(term);
-                if (files) for (const f of files) seenFiles.add(f);
+                if (!index.calleeIndex) index.buildCalleeIndex();
+                if (options.caseSensitive) {
+                    for (const file of index.calleeIndex.get(term) || []) seenFiles.add(file);
+                } else {
+                    for (const [name, files] of index.calleeIndex) {
+                        if (!nameMatcher(name)) continue;
+                        for (const file of files) seenFiles.add(file);
+                    }
+                }
             } else {
                 // Scan all files
                 for (const fp of index.files.keys()) seenFiles.add(fp);
@@ -2327,4 +2332,4 @@ function _deduplicateMatches(matches) {
     return [...byLine.values()].sort((a, b) => a.line - b.line);
 }
 
-module.exports = { find, _applyFindFilters, usages, search, structuralSearch, example, typedef, tests, isUnverifiedTestRow, linkedTestFiles };
+module.exports = { find, _applyFindFilters, usages, search, structuralSearch, unsupportedSearchMatches, example, typedef, tests, isUnverifiedTestRow, linkedTestFiles };
