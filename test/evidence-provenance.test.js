@@ -23,6 +23,42 @@ function contextOf(index, target) {
     return JSON.parse(formatContextJson(result.result));
 }
 
+describe('fix #556: module aliases keep their own import evidence', () => {
+    it('does not use a namesake bare import as evidence for a qualified member', () => {
+        const dir = tmp({
+            'pkg/__init__.py': '',
+            'pkg/core.py': 'def compute_total(items): return sum(items)\n',
+            'pkg/api.py': 'from .core import compute_total as total\n',
+            'other.py': 'def total(items): return 42\n',
+            'app.py': [
+                'import pkg.api as api', 'from pkg import api as short', 'import pkg.api',
+                'from other import total', 'def use():',
+                '    api.total([])', '    short.total([])', '    pkg.api.total([])', '    total([])',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const sites = name => index.findCallers(name, {
+                targetDefinitions: index.symbols.get(name), collectAccount: true,
+            });
+            const qualified = sites('compute_total');
+            assert.deepEqual(qualified.map(s => s.line), [6, 7, 8]);
+            assert.deepEqual(qualified.map(s => s.provenance.facts.importChain[0].localName),
+                ['api.total', 'short.total', 'pkg.api.total']);
+            for (const [i, site] of qualified.entries()) {
+                const { rule, validation, facts } = site.provenance;
+                assert.equal(rule, 'module-owned');
+                assert.equal(validation, 'establishes-target');
+                assert.equal(facts.importChain[0].line, i + 1);
+                assert.deepEqual(facts.importChain.map(hop => hop.toFile), ['pkg/api.py', 'pkg/core.py']);
+            }
+            const bare = sites('total');
+            assert.deepEqual(bare.map(s => s.line), [9]);
+            assert.equal(bare[0].provenance.facts.importChain[0].toFile, 'other.py');
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #355 release recovery: external factory fields', () => {
     it('keeps external factory values visible and replays their import and assignment evidence', () => {
         const source = require('fs').readFileSync(path.join(__dirname, 'fixtures/python/external-field-flow.py'), 'utf8');

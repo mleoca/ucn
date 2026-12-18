@@ -727,41 +727,65 @@ function _renameSurfaceIndex(index) {
     return view;
 }
 
-// A module-level from-import exposes its local spelling even without an
-// export statement (fix #543). Follow only importers of that exact name.
-// Keep the exporting module beside each spelling for the site check below.
-function _implicitModuleAliases(index, importAliasLocals, aliasNames, name, targetFiles) {
+// A module cannot expose one imported name unambiguously when another
+// import, wildcard or value may supply it. Configuration items have their
+// own alternative-aware routing in the forward walk.
+function _competingModuleBinding(index, fe, name, bindings) {
+    return bindings.length !== 1 || (fe.importNames || []).includes('*') ||
+        (fe.moduleAssignedNames || []).includes(name) ||
+        _moduleValueBindings(index, fe, fe.path, name, new Set(), true).length > 0;
+}
+
+// The name at the head of a rename chain must itself have one owner.
+// An import or a later assignment can replace a same-named declaration.
+function _uniqueModuleOwner(index, fe, name) {
+    if (_moduleImportBindings(fe).some(b => (b.alias || b.name) === name) ||
+        (fe.moduleAssignedNames || []).includes(name)) return false;
+    const definitions = _moduleValueBindings(index, fe, fe.path, name, new Set(), false);
+    if (definitions.length === 1) return true;
+    // Platform-specific definitions in exclusive branches bind one item (#398F).
+    const item = fe.configurationItems && moduleItemNamed(index, fe.path, name);
+    return !!item && item.sites.length === definitions.length &&
+        item.sites.every(site => CONFIGURATION_DEFINITION_KINDS.has(site.kind));
+}
+
+// A module-level from-import exposes its local spelling (fixes #543, #556).
+// Start with an owned declaration. Each new (file, spelling) needs just one
+// proof: its unique, unshadowed import reads the preceding pair. The map is
+// also the visited set, including when a cycle changes the spelling.
+function _implicitModuleAliases(index, renamers, aliasNames, name, targetFiles) {
     const aliases = new Map();
-    const expose = (fp, local, next) => {
-        const fe = index.files.get(fp);
-        if (!langTraits(fe.language)?.moduleNamesImportable || aliases.get(local)?.has(fe.relativePath)) return;
-        const bindings = _moduleImportBindings(fe).filter(b => (b.alias || b.name) === local);
-        if (bindings.length !== 1 || bindings[0].kind === 'import' ||
-            _moduleValueBindings(index, fe, fp, local, new Set(), true).length) return;
-        if (_nameBindingReaches(index, fp, local, targetFiles(), 4, { targetName: name }) !== 'yes') return;
+    if (!renamers?.some(fp => langTraits(index.files.get(fp)?.language)?.moduleNamesImportable)) return aliases;
+    const queue = [];
+    const expose = (fp, local) => {
+        const source = index.files.get(fp).relativePath;
         if (!aliases.has(local)) aliases.set(local, new Set());
-        aliases.get(local).add(fe.relativePath);
-        next.push({ fp, local });
+        aliases.get(local).add(source);
+        queue.push({ fp, local, source });
     };
-    let frontier = [];
-    for (const [fp, locals] of importAliasLocals) {
-        for (const local of locals) expose(fp, local, frontier);
+    for (const fp of targetFiles()) {
+        const fe = index.files.get(fp);
+        if (fe && langTraits(fe.language)?.moduleNamesImportable &&
+            definitionsInFile(index, name, fp).some(d => !d.className && !d.receiver && !d.lexicalScopeStartLine)) {
+            if (!aliases.has(name)) aliases.set(name, new Set());
+            if (_uniqueModuleOwner(index, fe, name)) expose(fp, name);
+        }
     }
-    for (let depth = 0; depth < 4 && frontier.length; depth++) {
-        const next = [];
-        for (const { fp, local } of frontier) {
-            const source = index.files.get(fp).relativePath;
-            for (const importer of index.exportGraph.get(fp) || []) {
-                const fe = index.files.get(importer);
-                for (const b of fe?.importBindings || []) {
-                    if (b.name !== local || b.kind === 'import' || fe.moduleResolved?.[b.module] !== source) continue;
-                    const imported = b.alias || b.name;
-                    aliasNames.add(imported);
-                    expose(importer, imported, next);
-                }
+    for (const { fp, local, source } of queue) {
+        for (const importer of index.exportGraph.get(fp) || []) {
+            const fe = index.files.get(importer);
+            if (!fe || !langTraits(fe.language)?.moduleNamesImportable) continue;
+            for (const b of fe.importBindings || []) {
+                if (b.name !== local || b.kind === 'import' || fe.moduleResolved?.[b.module] !== source) continue;
+                const imported = b.alias || b.name;
+                // A function-local import can be called, never re-exported.
+                if (imported !== name) aliasNames.add(imported);
+                if (aliases.get(imported)?.has(fe.relativePath)) continue;
+                const bindings = _moduleImportBindings(fe).filter(item => (item.alias || item.name) === imported);
+                if (bindings[0] !== b || _competingModuleBinding(index, fe, imported, bindings)) continue;
+                expose(importer, imported);
             }
         }
-        frontier = next;
     }
     return aliases;
 }
@@ -771,17 +795,21 @@ function _implicitModuleAliases(index, importAliasLocals, aliasNames, name, targ
 // receiver, or a binding to a different source cannot borrow this spelling.
 function _callsModuleAlias(index, fe, call, aliases) {
     if (call.localShadow || !langTraits(fe.language)?.moduleNamesImportable) return false;
-    const local = call.isMethod ? call.receiver : call.name;
-    if (!local) return false;
-    const bindings = (fe.importBindings || []).filter(b => (b.alias || b.name) === local);
+    if (call.isMethod) {
+        const owners = aliases.get(call.name);
+        if (!owners || !(call.receiverModuleSpecifier || call.receiver)) return false;
+        const binding = lazyLoadedModules().pythonModuleAliasImport(index, fe.path, call);
+        if (!binding || !owners.has(binding.relative)) return false;
+        return !!call.receiverModuleSpecifier || !!call.receiverIsModule ||
+            _submoduleReceiverAt(index, fe, call) === binding.relative;
+    }
+    const bindings = (fe.importBindings || []).filter(b => (b.alias || b.name) === call.name);
     const scoped = _scopeImportBindings(fe, bindings, call.line);
     if (scoped.length !== 1) return false;
     const [b] = scoped;
-    if (call.receiverLocalBinding && !b.deferred) return false;
-    if (!call.isMethod && b.kind === 'import') return false;
-    const rel = call.isMethod && b.kind !== 'import'
-        ? _submoduleOfImportBinding(index, fe, b) : fe.moduleResolved?.[b.module];
-    return rel && aliases.get(call.isMethod ? call.name : b.name)?.has(rel);
+    if (b.kind === 'import' || !aliases.get(b.name)?.has(fe.moduleResolved?.[b.module])) return false;
+    if (!b.deferred && _competingModuleBinding(index, fe, call.name, scoped)) return false;
+    return lazyLoadedModules().pythonBareAliasInScope(index, fe, call);
 }
 
 /** File paths in the index's canonical order (discovery's compareNames, as
@@ -1275,7 +1303,8 @@ function findCallers(index, name, options = {}) {
     for (const locals of importAliasLocals.values()) {
         for (const local of locals) aliasNames.add(local);
     }
-    const moduleAliases = _implicitModuleAliases(index, importAliasLocals, aliasNames, name, moduleNameTargetFiles);
+    const moduleAliases = _implicitModuleAliases(index, renameSurfaces.renamingFiles.get(name),
+        aliasNames, name, moduleNameTargetFiles);
     // Module value aliases of a target class (fix #392): `Alias = Box` /
     // `const Alias = Box` make `Alias(...)` / `new Alias(...)` construct Box
     // wherever the alias resolves to it (the #389 identity rules).
@@ -1750,6 +1779,15 @@ function findCallers(index, name, options = {}) {
                     if (!hasAliasSurfaces) continue;
                     const locals = importAliasLocals.get(filePath);
                     if (locals && locals.has(call.name)) {
+                        if (moduleAliases.has(name) && langTraits(fileEntry.language)?.moduleNamesImportable &&
+                            !_callsModuleAlias(index, fileEntry, call, moduleAliases)) {
+                            if (!call.isMethod && !call.localShadow && collectAccount) {
+                                const named = _scopeImportBindings(fileEntry, fileEntry.importBindings.filter(b =>
+                                    (b.alias || b.name) === call.name), call.line);
+                                if (named.length > 1) routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', call.name);
+                            }
+                            continue;
+                        }
                         calledAs = call.name;
                     } else {
                         const reach = aliasReachers.get(call.name);
@@ -5381,6 +5419,7 @@ function findCallers(index, name, options = {}) {
                                 ? _defaultBindingReaches(index, resolvedAbs, moduleNameTargetFiles())
                                 : b.kind === 'default' && _esmDefaultImportIsAnonymous(index, resolvedAbs, name)
                                 ? 'no'
+                                : calledAs && moduleAliases.get(b.name)?.has(rel) ? 'yes'
                                 : _nameBindingReaches(index, resolvedAbs, b.name, moduleNameTargetFiles(),
                                     4, { targetName: name, valueVerdict: true, configurationVerdict: true });
                             if (verdict === 'yes') { reaches = true; break; }
@@ -5867,6 +5906,7 @@ function findCallers(index, name, options = {}) {
                             // through the module's other import edges.
                             const verdict = ambiguousCjsMember
                                 ? 'unknown'
+                                : calledAs && moduleAliases.get(call.name)?.has(rel) ? 'yes'
                                 : _nameBindingReaches(index, resolvedAbs, call.name, tFiles,
                                     4, { targetName: name, valueVerdict: true, configurationVerdict: true });
                             if (verdict === 'configuration') {
@@ -9731,6 +9771,11 @@ function findCallees(index, definition, options = {}) {
                 if (submoduleRel) {
                     const routed = _calleeExportDefinitions(index, path.join(index.root, submoduleRel),
                         call.name, language, call, {});
+                    if (routed.matches.some(d => d.name !== call.name) &&
+                        lazyLoadedModules().pythonModuleAliasImport(index, def.file, call)?.relative !== submoduleRel) {
+                        noteUnverified(siteId, call, 'ambiguous-binding');
+                        continue;
+                    }
                     if (routed.matches.length > 0 && !routed.configuration) {
                         const record = siteEvidence.get(siteId);
                         record.call = { ...call, moduleOwnedPath: true };
@@ -19547,14 +19592,27 @@ function _calleeStructuralModuleRoute(index, fileEntry, call, language) {
         ? _structuralCompositeModuleOwnership(index, fileEntry, call)
         : null;
     if (composite && composite.verdict !== 'yes') return { unknown: true };
-    const bindings = composite
+    let bindings = composite
         ? [composite.binding] : _structuralModuleBindings(fileEntry, call);
+    if (langTraits(language)?.moduleNamesImportable) bindings = _scopeImportBindings(fileEntry, bindings, call.line);
     if (bindings.length === 0) return { unknown: true };
-    return _calleeStructuralBindingRoute(index, fileEntry, call, language, bindings, call.name, false);
+    const route = _calleeStructuralBindingRoute(index, fileEntry, call, language, bindings, call.name, false);
+    if (langTraits(language)?.moduleNamesImportable && route.matches?.some(d => d.name !== call.name)) {
+        const binding = lazyLoadedModules().pythonModuleAliasImport(index, fileEntry.path, call);
+        if (!binding || !bindings.every(b => fileEntry.moduleResolved?.[b.module] === binding.relative)) {
+            return { unknown: true };
+        }
+    }
+    return route;
 }
 
 function _calleeStructuralImportedNameRoute(index, fileEntry, call, language) {
     let lookupName = call.resolvedName || call.name;
+    if (langTraits(language)?.moduleNamesImportable && !call.resolvedName) {
+        const local = _scopeImportBindings(fileEntry, (fileEntry.importBindings || []).filter(b =>
+            (b.alias || b.name) === call.name), call.line);
+        if (local.length > 1 && local.some(b => b.alias)) return { unknown: true };
+    }
     // An aliased import binds its local name only (fix #397): `import { g
     // as f }` never binds `g` in the file.
     let bindings = (fileEntry?.importBindings || []).filter(b => b.name === lookupName &&
@@ -19577,7 +19635,13 @@ function _calleeStructuralImportedNameRoute(index, fileEntry, call, language) {
     if (bindings.length === 0) return null;
     bindings = _scopeImportBindings(fileEntry, bindings, call.line);
     if (bindings.length === 0) return null;
-    return _calleeStructuralBindingRoute(index, fileEntry, call, language, bindings, lookupName, true);
+    const route = _calleeStructuralBindingRoute(index, fileEntry, call, language, bindings, lookupName, true);
+    if (langTraits(language)?.moduleNamesImportable && route.matches?.some(d => d.name !== call.name) &&
+        ((!bindings[0].deferred && _competingModuleBinding(index, fileEntry, call.name, bindings)) ||
+        !lazyLoadedModules().pythonBareAliasInScope(index, fileEntry, call))) {
+        return { unknown: true };
+    }
+    return route;
 }
 
 function _calleeStructuralBindingRoute(index, fileEntry, call, language, bindings, exportName, allowDefaultExport) {
@@ -19665,7 +19729,10 @@ function _calleeExportDefinitions(index, startAbs, exposedName, language, call, 
             (langTraits(language)?.classesCallableWithoutNew && d.type === 'class')) &&
         _calleeLanguageCompatible(index, d, language);
 
-    for (let depth = 0; depth <= 4 && frontier.length > 0; depth++) {
+    // A module-level named import has a finite (file, spelling) space.
+    // The visited set stops cycles even when every hop renames the symbol.
+    const maxDepth = langTraits(language)?.moduleNamesImportable ? Infinity : 4;
+    for (let depth = 0; depth <= maxDepth && frontier.length > 0; depth++) {
         const next = [];
         for (const [abs, attr, viaAlternative] of frontier) {
             const stateKey = `${abs}\x00${attr}`;
@@ -19675,6 +19742,17 @@ function _calleeExportDefinitions(index, startAbs, exposedName, language, call, 
             if (!fe) { unknown = true; continue; }
             const hopAlternative = viaAlternative ||
                 (!!fe.configurationItems && !!moduleItemNamed(index, abs, attr));
+            if (maxDepth === Infinity && !hopAlternative) {
+                const imports = _moduleImportBindings(fe).filter(b => (b.alias || b.name) === attr);
+                // Preserve normal same-name routing (including a self-import
+                // or a re-export wrapped in a deprecation decorator).
+                const renamed = attr !== call.name || imports.some(b => b.name !== attr);
+                if (renamed && (imports.length ? _competingModuleBinding(index, fe, attr, imports) :
+                    !_uniqueModuleOwner(index, fe, attr))) {
+                    unknown = true;
+                    continue;
+                }
+            }
             const matchesBefore = matches.size;
 
             const enqueue = (module, nextAttr) => {

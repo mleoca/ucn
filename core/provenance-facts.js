@@ -266,9 +266,11 @@ function confirmationFacts(index, file, call, targets, options = {}) {
     if (facts.receiverTypeSource === 'fixture' || facts.receiverOrigin?.externalFactory) facts.receiverPath = call.receiverRoot
         ? [call.receiverRoot, ...(call.receiverFields || [call.receiverField])]
         : [call.receiver];
+    const moduleAlias = call.moduleOwnedPath && call.isMethod && langTraits(language)?.moduleNamesImportable &&
+        targets.some(d => d.name !== call.name);
     const methodReceiver = call.isMethod && !call.moduleOwnedPath;
     // Method-name bindings cannot establish the identity of a value receiver.
-    if (options.bindingId && !methodReceiver) {
+    if (options.bindingId && !methodReceiver && !moduleAlias) {
         const bound = (index.symbols.get(call.resolvedName || call.name) || [])
             .filter(d => d.bindingId === options.bindingId);
         if (bound.length === 1) facts.binding = {
@@ -280,9 +282,25 @@ function confirmationFacts(index, file, call, targets, options = {}) {
         // declarations are members, not competing import bindings.
         const constructsType = (call.isConstructor || langTraits(language)?.classesCallableWithoutNew) && targets.length > 0 &&
             targets.every(target => TYPE_KINDS.has(target.type));
-        const result = namedDeclaration(index, file, call.resolvedName || call.name,
-            d => constructsType ? TYPE_KINDS.has(d.type)
-                : !NON_CALLABLE_TYPES.has(d.type) || call.isConstructor, call.line);
+        const accepts = d => constructsType ? TYPE_KINDS.has(d.type)
+            : !NON_CALLABLE_TYPES.has(d.type) || call.isConstructor;
+        // A module attribute is read in its module. An unrelated bare import
+        // of the member spelling in the caller is no witness (fix #556).
+        let result;
+        if (moduleAlias) {
+            const receiver = require('./loaded-modules').pythonModuleAliasImport(index, file, call);
+            if (receiver) {
+                result = namedDeclaration(index, path.resolve(index.root, receiver.relative), call.name, accepts);
+                if (result) result.chain.unshift({
+                    fromFile: entry.relativePath, toFile: receiver.relative,
+                    localName: `${call.receiverModuleSpecifier || call.receiver}.${call.name}`,
+                    importedName: call.name, module: receiver.module, line: receiver.line,
+                    ...(!result.chain.length && { declaration: declarationIdentity(result.declaration) }),
+                });
+            }
+        } else {
+            result = namedDeclaration(index, file, call.resolvedName || call.name, accepts, call.line);
+        }
         // Rust binds a bare name by its own item and `use` scopes (fix
         // #422): an import chain naming another item than the language's
         // lookup is no witness of it (fix #428).

@@ -31,7 +31,7 @@
 const path = require('path');
 const { langTraits, getParser, safeParse } = require('../languages');
 const { sameNode } = require('../languages/utils');
-const { referenceScopeNode, pythonScopeBindingTable } = require('../languages/lexical-scope');
+const { referenceScopeNode, pythonClassBodyOrder, pythonScopeBindingTable } = require('../languages/lexical-scope');
 const { pythonPossibleIdentities, pythonSourceName } = require('./python-binding-identity');
 
 const MAX_DEPTH = 12;
@@ -126,6 +126,84 @@ function withTree(index, filePath, content, language, read) {
     } finally {
         owned?.delete?.();
     }
+}
+
+// Class bodies resolve names in execution order. Methods and comprehension
+// bodies skip that namespace, but the first iterable runs in it (#556).
+function pythonBareAliasInScope(index, entry, call) {
+    const site = call.callSite;
+    if (site?.start == null || site.end == null || !entry.symbols?.some(s =>
+        s.type === 'class' && s.startLine <= call.line && s.endLine >= call.line)) return true;
+    let content;
+    try { content = index._readFile(entry.path); } catch { return false; }
+    return withTree(index, entry.path, content, 'python', tree => {
+        const token = tree.rootNode.descendantForIndex(site.start, site.end);
+        if (token?.type !== 'identifier') return false;
+        if (referenceScopeNode(token, call.name, new Map())) return true;
+        for (let cursor = token.parent; cursor; cursor = cursor.parent) {
+            if (cursor.type === 'class_definition') return pythonClassBodyOrder(cursor, token, call.name) === 'outer';
+        }
+        return false;
+    });
+}
+
+/**
+ * A module import is recorded file-wide. Find the import this receiver
+ * sees, with no competing root binding or member write (fix #556).
+ * Keep only data in the operation memo, never nodes of the borrowed tree.
+ */
+function pythonModuleAliasImport(index, file, call) {
+    const site = call.callSite;
+    const rootName = call.receiverModuleSpecifier ? call.receiverRoot : call.receiver;
+    if (site?.start == null || site.end == null || !rootName) return null;
+    const memo = index._opMemo?.('pythonModuleAliasImports');
+    const key = `${file}\0${site.start}`;
+    if (memo?.has(key)) return memo.get(key);
+    let content;
+    try { content = index._readFile(file); } catch { return null; }
+    const result = withTree(index, file, content, 'python', tree => {
+        const token = tree.rootNode.descendantForIndex(site.start, site.end);
+        if (token?.parent?.type !== 'attribute') return null;
+        let root = token.parent;
+        while (root?.type === 'attribute') root = unwrap(root.childForFieldName('object'));
+        if (root?.type !== 'identifier' || root.text !== rootName) return null;
+        const scope = referenceScopeNode(root, rootName, new Map());
+        if (!scope || !SCOPES.has(scope.type) || escapes(tree, rootName) ||
+            (scope.type === 'module' && index.files.get(file).importNames?.includes('*'))) return null;
+        const member = (call.receiverModuleSpecifier || rootName) + '.' + call.name;
+        const scopeKey = `${file}\0${scope.startIndex}:${scope.endIndex}\0${member}`;
+        let imports = memo?.get(scopeKey);
+        if (!imports) {
+            const sites = pythonScopeBindingTable(scope).get(rootName) || [];
+            imports = sites.some(site => site.kind !== 'import') ||
+                membersWritten(tree.rootNode, rootName, { scope, member })
+                ? [] : sites.map(({ node }) => ({
+                    dotted: node.parent?.type === 'dotted_name' && node.parent.parent?.type === 'import_statement'
+                        ? node.parent.text : null,
+                    end: node.endIndex, line: node.startPosition.row + 1,
+                }));
+            memo?.set(scopeKey, imports);
+        }
+        // Several imports of siblings bind the same package root.
+        const spec = call.receiverModuleSpecifier;
+        if (spec ? imports.some(item => !item.dotted) : imports.length !== 1) return null;
+        const siteImport = imports.find(item => (!spec || item.dotted === spec) &&
+            (item.end <= site.start || crossesFunction(root, scope)));
+        if (!siteImport) return null;
+        const entry = index.files.get(file);
+        let module = spec;
+        if (!module) {
+            const binding = entry.importBindings?.find(b => b.line === siteImport.line &&
+                (b.alias || b.name) === rootName);
+            if (!binding?.module) return null;
+            module = binding.kind === 'import' ? binding.module :
+                binding.module + (binding.module.endsWith('.') ? '' : '.') + binding.name;
+        }
+        const relative = entry.moduleResolved?.[module];
+        return relative ? { module, relative, line: siteImport.line } : null;
+    });
+    memo?.set(key, result);
+    return result;
 }
 
 /** The identifier `mod` of `mod.name(..)` at the record's site. */
@@ -286,34 +364,51 @@ function namespaceWritten(tree) {
  * mod.main`, `setattr(mod, ..)`, `mod.__dict__`, `vars(mod)`)? Then a call
  * of a member may not reach what the loaded file binds.
  */
-function membersWritten(scope, name) {
+function membersWritten(scope, name, binding = null) {
     const root = scope;
-    const isName = node => node?.type === 'identifier' && node.text === name;
+    const isName = node => node?.type === 'identifier' && node.text === name &&
+        (!binding || sameNode(referenceScopeNode(node, name, new Map()), binding.scope));
+    // A write to pkg.api or pkg.api.total invalidates pkg.api.total, but a
+    // write to pkg.aux or pkg.api.other does not. Match the root's scope.
+    const writes = (node, key = null) => {
+        let written = key ? '.' + key : '';
+        node = unwrap(node);
+        while (node?.type === 'attribute' || node?.type === 'subscript') {
+            if (binding && node.type === 'attribute') written = '.' + node.childForFieldName('attribute')?.text + written;
+            node = unwrap(node.childForFieldName(node.type === 'attribute' ? 'object' : 'value'));
+        }
+        return (!binding || (binding.member + '.').startsWith(name + written + '.')) && isName(node);
+    };
     for (const node of root.descendantsOfType(['assignment', 'augmented_assignment', 'delete_statement', 'attribute', 'call'])) {
         if (node.type === 'attribute') {
-            if (isName(node.childForFieldName('object')) &&
+            if (!binding && isName(node.childForFieldName('object')) &&
                 ['__dict__', '__setattr__', '__delattr__'].includes(node.childForFieldName('attribute')?.text)) return true;
             continue;
         }
         if (node.type === 'call') {
             const callee = node.childForFieldName('function');
-            const first = node.childForFieldName('arguments')?.namedChildren?.[0];
-            if (callee?.type === 'identifier' && ['setattr', 'delattr', 'vars'].includes(callee.text) && isName(first)) return true;
+            if (callee?.type === 'identifier' && ['setattr', 'delattr', 'vars'].includes(callee.text)) {
+                const [owner, key] = node.childForFieldName('arguments')?.namedChildren || [];
+                if (!binding ? isName(owner) : callee.text !== 'vars' && writes(owner, literalString(key))) return true;
+            }
+            if (binding && callee?.type === 'attribute' &&
+                ['__setattr__', '__delattr__'].includes(callee.childForFieldName('attribute')?.text) &&
+                writes(callee.childForFieldName('object'), literalString(node.childForFieldName('arguments')?.namedChild(0)))) return true;
             continue;
         }
         const targets = node.type === 'delete_statement' ? node.namedChildren : [node.childForFieldName('left')];
         const stack = targets.filter(Boolean);
-        // The name at the root of a written member chain (`mod.main = ..`,
-        // `importlib.util.module_from_spec = ..`, `mod.table[k] = ..`).
-        const rootOf = node => {
-            while (node?.type === 'attribute' || node?.type === 'subscript') {
-                node = unwrap(node.childForFieldName(node.type === 'attribute' ? 'object' : 'value'));
-            }
-            return node;
-        };
         while (stack.length > 0) {
             const target = stack.pop();
-            if ((target.type === 'attribute' || target.type === 'subscript') && isName(rootOf(target))) return true;
+            if (binding && target.type === 'subscript') {
+                const value = unwrap(target.childForFieldName('value'));
+                const vars = value?.type === 'call' && value.childForFieldName('function')?.text === 'vars';
+                const dict = value?.type === 'attribute' && value.childForFieldName('attribute')?.text === '__dict__';
+                const owner = vars ? value.childForFieldName('arguments')?.namedChild(0) :
+                    dict && value.childForFieldName('object');
+                if (owner && writes(owner, literalString(target.childForFieldName('subscript')))) return true;
+            }
+            if ((target.type === 'attribute' || target.type === 'subscript') && writes(target)) return true;
             if (['pattern_list', 'tuple_pattern', 'list_pattern', 'expression_list', 'tuple', 'list',
                 'parenthesized_expression'].includes(target.type)) stack.push(...target.namedChildren);
         }
@@ -1269,7 +1364,7 @@ function jsPatternTail(body, rest) {
 }
 
 module.exports = {
-    loadedModuleOfReceiver, pythonLoadedModule, javascriptLoadedModule,
+    loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
     jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
     jsRequiredSpecifier, jsRequiredMember, jsPathOf, jsUnwrap, isExact,
     jsIsParameter, jsWrittenNames,

@@ -16,6 +16,251 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #556: exact Python module aliases through dotted imports and long re-export chains', () => {
+    const base = {
+        'pyproject.toml': '',
+        'pkg/__init__.py': '',
+        'pkg/core.py': 'def compute_total(items): return sum(items)\n',
+        'pkg/api.py': 'from .core import compute_total as total\n',
+        'other.py': 'def total(items): return 0\ndef unrelated(): return total([])\n',
+    };
+    const target = 'pkg/core.py:1:compute_total';
+    const callers = index => {
+        const response = execute(index, 'show', { name: target, sections: 'callers' });
+        assert.ok(response.ok, response.error);
+        assert.strictEqual(response.result.context.meta.account.conserved, true);
+        return response.result.context.callers;
+    };
+    const callees = (index, name) => {
+        const [owner] = index.symbols.get(name);
+        const rows = index.findCallees(owner, { collectAccount: true, includeMethods: true });
+        assert.strictEqual(rows.calleeAccount.conserved, true);
+        return rows;
+    };
+
+    it('agrees in both directions for nine calls and preserves evidence on the pinned declaration', () => {
+        const files = {
+            ...base,
+            'pkg/facade.py': 'from .api import total as grand_total\n',
+            'pkg/h3.py': 'from .facade import grand_total as t3\n',
+            'app.py': [
+                'from pkg.api import total', 'from pkg.facade import grand_total', 'from pkg.h6 import t6',
+                'import pkg.api', 'import pkg.core', 'def run():', '    total([1])', '    grand_total([2])',
+                '    pkg.api.total([3])', '    t6([4])', 'def shadowed(total): return total([])',
+            ].join('\n'),
+            'app2.py': [
+                'import pkg.api as api', 'from pkg import api as api2', 'from pkg.h3 import t3',
+                'from pkg.h4 import t4', 'from pkg.h5 import t5', 'def run2():',
+                '    api.total([1])', '    api2.total([2])', '    t3([3])', '    t4([4])', '    t5([5])',
+            ].join('\n'),
+        };
+        for (let n = 4; n <= 6; n++) files[`pkg/h${n}.py`] = `from .h${n - 1} import t${n - 1} as t${n}\n`;
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const sites = callers(index);
+            assert.deepStrictEqual(sites.map(s => `${s.relativePath}:${s.line}`), [
+                'app.py:7', 'app.py:8', 'app.py:9', 'app.py:10',
+                'app2.py:7', 'app2.py:8', 'app2.py:9', 'app2.py:10', 'app2.py:11',
+            ]);
+            assert.strictEqual(sites[2].provenance.rule, 'module-owned');
+            assert.strictEqual(sites[3].provenance.rule, 'import-chain');
+            assert.strictEqual(sites[3].provenance.validation, 'establishes-target');
+            for (const [name, count] of [['run', 4], ['run2', 5]]) {
+                const rows = callees(index, name);
+                assert.deepStrictEqual(rows.map(row => [row.relativePath, row.name, row.callCount]),
+                    [['pkg/core.py', 'compute_total', count]]);
+            }
+            const impact = execute(index, 'impact', { name: target }).result;
+            assert.strictEqual(impact.totalCallSites, 9);
+            assert.strictEqual(impact.account.beyondText.count, 9);
+            assert.strictEqual(impact.account.conserved, true);
+        } finally { rm(dir); }
+    });
+
+    it('follows a late rename, revisits a module under a new name, and terminates on an alias cycle', () => {
+        const files = { ...base };
+        let source = 'pkg.core', local = 'compute_total';
+        for (let i = 0; i < 48; i++) {
+            const next = i < 8 ? local : `public${i}`;
+            files[`hop${i}.py`] = `from ${source} import ${local}${next === local ? '' : ' as ' + next}\n`;
+            source = `hop${i}`;
+            local = next;
+        }
+        files['first.py'] = 'from hop47 import public47 as alias\nfrom second import middle as end\n';
+        files['second.py'] = 'from first import alias as middle\n';
+        files['loop1.py'] = 'from loop2 import second as end\n';
+        files['loop2.py'] = 'from loop1 import end as second\n';
+        files['use.py'] = 'from first import end\nfrom loop1 import end as loop\n' +
+            'def valid(): return end([])\ndef cycle(): return loop([])\n';
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callers(index).map(s => s.callerName), ['valid']);
+            assert.deepStrictEqual(callees(index, 'valid').map(d => d.name), ['compute_total']);
+            const cycle = callees(index, 'cycle');
+            assert.strictEqual(cycle.length, 0);
+            assert.ok(cycle.unverifiedCallees.some(c => c.reason === 'ambiguous-binding'));
+        } finally { rm(dir); }
+    });
+
+    it('checks a dotted import at the call site and rejects shadowed, rebound and written receivers', () => {
+        const dir = tmp({
+            ...base,
+            'use.py': 'def local():\n    import pkg.api\n    return pkg.api.total([])\n' +
+                'def unrelated_scope(): return pkg.api.total([])\n',
+            'shadow.py': 'import pkg.api\ndef shadow(pkg): return pkg.api.total([])\n',
+            'owner.py': 'class Owner:\n    import pkg.api\n    def member(self): return pkg.api.total([])\n',
+            'conflict.py': 'import pkg.api\nimport other as pkg\ndef conflict(): return pkg.api.total([])\n',
+            'rebound.py': 'import pkg.api\npkg = other\ndef rebound(): return pkg.api.total([])\n',
+            'written.py': 'import pkg.api\npkg.api.total = other\ndef written(): return pkg.api.total([])\n',
+            'simple.py': 'import pkg.api as api\ndef shadow_alias(api): return api.total([])\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callers(index).map(s => s.callerName), ['local']);
+            for (const name of ['unrelated_scope', 'shadow', 'member', 'conflict', 'rebound', 'written', 'shadow_alias']) {
+                const rows = callees(index, name);
+                assert.ok(!rows.some(d => d.name === 'compute_total'), name);
+                assert.ok(rows.unverifiedCallees.length, name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('confines package writes and competing imports to the affected receiver', () => {
+        const dir = tmp({
+            ...base,
+            'pkg/aux.py': 'def total(items): return 0\n',
+            'app.py': 'import pkg.api\nimport pkg.aux\npkg.aux.total = replacement\n' +
+                'def helper(pkg): pkg.api = 42\ndef clean(): return pkg.api.total([])\n',
+            'siblings.py': 'import pkg.api as api\ndef right(): return api.total([])\n' +
+                'def other_owner():\n    import pkg.aux as api\n    return api.total([])\n',
+            'exports.py': 'import other as pkg\n',
+            'star.py': 'import pkg.api\nfrom exports import *\ndef star(): return pkg.api.total([])\n',
+            'global.py': 'import pkg.api\nimport other\ndef replace():\n    global pkg\n    pkg = other\n' +
+                'replace()\ndef changed(): return pkg.api.total([])\n',
+            'local.py': 'import other\ndef local():\n    import pkg.api as api\n    api = other\n    return api.total([])\n',
+            'simple.py': 'import pkg.api as api\napi.total = replacement\ndef simple(): return api.total([])\n',
+            'sub.py': 'from pkg import api\napi.total = replacement\ndef sub(): return api.total([])\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callers(index).map(s => s.callerName), ['clean', 'right']);
+            for (const name of ['clean', 'right']) {
+                assert.deepStrictEqual(callees(index, name).map(d => d.relativePath), ['pkg/core.py']);
+            }
+            assert.deepStrictEqual(callees(index, 'other_owner').map(d => d.relativePath), ['pkg/aux.py']);
+            for (const name of ['star', 'changed', 'local', 'simple', 'sub']) {
+                const rows = callees(index, name);
+                assert.strictEqual(rows.length, 0, name);
+                assert.ok(rows.unverifiedCallees.length, name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps both platform alternatives reachable through a function-local rename', () => {
+        const dir = tmp({
+            ...base,
+            'platform_api.py': 'if windows:\n    def configure(): return 1\nelse:\n    def configure(): return 2\n',
+            'use.py': 'def configure():\n    from platform_api import configure as setup\n    return setup()\n',
+        });
+        try {
+            const index = idx(dir);
+            for (const line of [2, 4]) {
+                const context = execute(index, 'show', { name: `platform_api.py:${line}:configure` }).result.context;
+                assert.deepStrictEqual(context.callers.map(s => [s.relativePath, s.line]), [['use.py', 3]]);
+                assert.strictEqual(context.meta.account.conserved, true);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('preserves same-name callee resolution for self-imports and wrapped re-exports', () => {
+        const dir = tmp({
+            ...base,
+            'pkg/client.py': 'class Client: pass\nif __name__ == "__main__":\n    from .client import Client as Client\n',
+            'pkg/compat.py': 'from .core import compute_total\ncompute_total = deprecated(compute_total)\n',
+            'use.py': 'from pkg.client import Client\nfrom pkg.compat import compute_total\n' +
+                'def build(): return Client()\ndef legacy(): return compute_total([])\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callees(index, 'build').map(s => s.relativePath), ['pkg/client.py']);
+            assert.deepStrictEqual(callees(index, 'legacy').map(s => s.relativePath), ['pkg/core.py']);
+        } finally { rm(dir); }
+    });
+
+    it('respects class body order, wildcard imports and global writes at bare alias sites', () => {
+        const dir = tmp({
+            ...base,
+            'app.py': 'from pkg.api import total\nclass Owner:\n    first = total([])\n' +
+                '    def total(items): return 42\n    second = total([])\n    def good(self): return total([])\n' +
+                '    values = [total(v) for v in rows]\n    items = [v for v in total([])]\n',
+            'star.py': 'from pkg.api import total\nfrom other import *\ndef star(): return total([])\n',
+            'global.py': 'from pkg.api import total\nimport other\ndef replace():\n    global total\n' +
+                '    total = other.total\nreplace()\ndef changed(): return total([])\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callers(index).map(s => [s.relativePath, s.line]),
+                [['app.py', 3], ['app.py', 6], ['app.py', 7]]);
+            assert.deepStrictEqual(callees(index, 'good').map(s => s.relativePath), ['pkg/core.py']);
+            for (const name of ['star', 'changed']) {
+                const rows = callees(index, name);
+                assert.strictEqual(rows.length, 0, name);
+                assert.ok(rows.unverifiedCallees.length, name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('recognizes literal member writes through a dotted receiver without losing sibling calls', () => {
+        const files = { ...base };
+        const writes = {
+            builtin: 'setattr(pkg.api, "total", other.total)',
+            method: 'pkg.api.__setattr__("total", other.total)',
+            namespace: 'vars(pkg.api)["total"] = other.total',
+            dictionary: 'pkg.api.__dict__["total"] = other.total',
+            sibling: 'setattr(pkg.api, "other", other.total)\npkg.api.unrelated = other.total',
+        };
+        for (const [name, write] of Object.entries(writes)) {
+            files[name + '.py'] = `import pkg.api\nimport other\n${write}\ndef ${name}(): return pkg.api.total([])\n`;
+        }
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(callers(index).map(s => s.callerName), ['sibling']);
+            for (const name of Object.keys(writes)) {
+                const rows = callees(index, name);
+                assert.deepStrictEqual(rows.map(s => s.relativePath), name === 'sibling' ? ['pkg/core.py'] : [], name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not forward an ambiguous alias, or an import whose source declaration was rebound', () => {
+        for (const [file, write] of [
+            ['pkg/api.py', 'from other import total'],
+            ['pkg/api.py', 'total = replacement'],
+            ['pkg/core.py', 'compute_total = replacement'],
+            ['pkg/core.py', 'from other import total as compute_total'],
+            ['pkg/core.py', 'def compute_total(items): return 0'],
+        ]) {
+            const dir = tmp({
+                ...base, [file]: base[file] + write + '\n',
+                'use.py': 'from pkg.api import total\nimport pkg.api\n' +
+                    'def bare(): return total([])\ndef dotted(): return pkg.api.total([])\n',
+            });
+            try {
+                const index = idx(dir);
+                assert.deepStrictEqual(callers(index), [], write);
+                for (const name of ['bare', 'dotted']) {
+                    const rows = callees(index, name);
+                    assert.strictEqual(rows.length, 0, write);
+                    assert.ok(rows.unverifiedCallees.length, write);
+                }
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #543: a module-level from-import exposes its alias to callers', () => {
     it('agrees with the callee handle through an aliased package export and selects the indirect test', () => {
         const dir = tmp({
