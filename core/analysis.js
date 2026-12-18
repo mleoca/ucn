@@ -22,6 +22,13 @@ const { isTestFile } = require('./discovery');
 let entrypointsModule = null;
 const entrypoints = () => (entrypointsModule ||= require('./entrypoints'));
 const computeReachability = index => entrypoints().computeReachability(index);
+// Public handlers always pass a boolean. A false filter must give the same
+// answer before and after a filtered query warms the cache. Direct index
+// callers that omit the option can still precompute tags for all sites.
+function relationshipReachability(index, options) {
+    return (options.unreachableOnly ?? index._reachableSymbols) ? computeReachability(index) : null;
+}
+
 const symbolKey = (file, line) => entrypoints().symbolKey(file, line);
 const { getLanguageAdapter } = require('../languages');
 const { parseOpenCallShape } = require('../languages/rust-value-flow');
@@ -532,12 +539,7 @@ function context(index, name, options = {}) {
         return (a.startLine || 0) - (b.startLine || 0);
     });
 
-    // Reachability is a whole-project BFS. Keep the default symbol query
-    // targeted; compute the enrichment only for the explicit unreachable
-    // filter, or validate/reuse an already available cache.
-    const reachableSet = (options.unreachableOnly || index._reachableSymbols)
-        ? computeReachability(index)
-        : null;
+    const reachableSet = relationshipReachability(index, options);
     if (reachableSet) {
         tagCallersReachable(callers, reachableSet);
         tagCalleesReachable(callees, reachableSet);
@@ -1415,14 +1417,7 @@ function impact(index, name, options = {}) {
         impactFilteredByFlag.exclude += beforeUnverified - unverifiedSites.length;
     }
 
-    // Reachability is a whole-project BFS and can dominate an otherwise
-    // targeted impact query. Compute it only when the caller requested the
-    // unreachable filter, or validate/reuse an already available cache.
-    // Default impact still returns the complete evidence-tiered call-site
-    // answer; `reachable` remains an optional enrichment.
-    const impactReachable = (options.unreachableOnly || index._reachableSymbols)
-        ? computeReachability(index)
-        : null;
+    const impactReachable = relationshipReachability(index, options);
     if (impactReachable) {
         for (const site of filteredSites) {
             if (site.callerFile && site.callerStartLine != null) {
@@ -1816,11 +1811,7 @@ function about(index, name, options = {}) {
         }
         const unverifiedShadowCount = shadowSurvivors.filter(s => s.tier === 'unverified').length;
         shadowSurvivors = shadowSurvivors.filter(s => s.tier !== 'unverified');
-        // Whole-project reachability is optional enrichment. Compute it only
-        // for the explicit filter, or validate/reuse an existing cache.
-        aboutReachable = (options.unreachableOnly || index._reachableSymbols)
-            ? computeReachability(index)
-            : null;
+        aboutReachable = relationshipReachability(index, options);
         if (aboutReachable) {
             tagCallersReachable(allCallers, aboutReachable);
         }

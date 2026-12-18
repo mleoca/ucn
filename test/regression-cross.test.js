@@ -10556,6 +10556,31 @@ func helper() {}
 });
 
 describe('feature: --unreachable-only flag', () => {
+    it('fix #553: a filtered query never changes later default show or impact answers', () => {
+        const dir = tmp({
+            'main.go': 'package main\nfunc main() { helper() }\nfunc helper() {}\nfunc unused() { helper() }\n',
+        });
+        try {
+            const index = idx(dir);
+            const render = (command, extra = {}) => {
+                const params = { name: 'helper', ...extra };
+                const answer = execute(index, command, params);
+                assert.ok(answer.ok, answer.error);
+                return [
+                    output.formatPublicText(command, answer.result, params, answer),
+                    output.formatPublicJson(command, answer.result, params, answer),
+                ];
+            };
+            const plain = () => [render('show'), render('impact')];
+            const before = plain();
+            const filtered = render('show', { unreachableOnly: true });
+            assert.match(filtered[0], /unused/);
+            assert.ok(index._reachableSymbols instanceof Set);
+            assert.deepStrictEqual(plain(), before);
+            assert.deepStrictEqual(render('show', { unreachableOnly: true }), filtered);
+        } finally { rm(dir); }
+    });
+
     it('CLI: --unreachable-only filters show callers', () => {
         const dir = tmp({
             'main.go': `package main
