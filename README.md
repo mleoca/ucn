@@ -152,8 +152,9 @@ needs the compiler and tests.
 
 Release gates compare UCN's answers with independent compilers and language
 servers on a ten-repository board of pinned production codebases. The
-December 15, 2026 release dry run on GitHub Actions, using clangd 18.1.8 for
-C/C++ and .NET 11.0.100 for Roslyn, recorded these sampled caller results:
+[December 18, 2026 release dry run](https://github.com/mleoca/ucn/actions/runs/50281766411)
+on GitHub Actions, using clangd 18.1.8 for C/C++ and .NET 11.0.101 for
+Roslyn, recorded these sampled caller results:
 
 | Repository | Pinned commit | Oracle | Symbols sampled | Confirmed precision | In-scope recall |
 |---|---|---|---:|---:|---:|
