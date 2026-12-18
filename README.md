@@ -68,7 +68,10 @@ your MCP client with the absolute path to a trusted installation of
 `ucn-mcp` and no arguments. Even with a pinned version,
 [`npx` can select a matching project dependency](https://docs.npmjs.com/cli/v11/commands/npm-exec/).
 
-Automatic discovery follows symlinks within the project root. Use
+Automatic discovery follows symlinks within the project root. When a link
+points outside the root, UCN skips it. Caller reports warn about these links
+even when every in-project occurrence is accounted for. The warning shows
+the link's relative path and keeps its destination private. Use
 `--no-follow-symlinks` or MCP `follow_symlinks: false` to skip links during
 the walk. Keep the per-user cache private. UCN ignores repository-supplied
 `.ucn-cache` directories during normal indexing.
@@ -96,6 +99,24 @@ Both fit an agent's existing scripts without parsing a human-readable report.
 Text search remains useful for comments, configuration, strings, and code
 outside the supported languages. `usages` provides the literal-name inventory
 when the task needs every occurrence, including those that are not calls.
+
+### Updating scripts from 5.7.x
+
+Starting with 5.8.0, the following inputs exit with status 2. Choose the
+intended scope explicitly when updating scripts.
+
+| Previously accepted | Replacement |
+|---|---|
+| `ucn show X extra` | `ucn show X` for one symbol. Quote a target containing spaces. |
+| `ucn trace X --expand-unverified` | `ucn trace X --direction=callers --expand-unverified` for callers. Omit the expansion flag for callees. |
+| `ucn find X --limit=1 --limit=2` | Pass one limit, such as `ucn find X --limit=2`. |
+| `ucn find X --file=` | Omit an empty filter or supply a path, such as `ucn find X --file=src/app.js`. |
+| `ucn repo src` | `ucn src repo` to select the directory, or `ucn repo` for the current project. |
+| `ucn . --mcp` | Start `ucn --mcp` or `npx -y ucn --mcp`. Pass `project_dir` with each tool call. |
+
+`deps` now uses the shortest import distance. A direct importer stays at
+depth 1 even when a longer path reaches it first. Scripts using `--depth`
+may therefore see additional files within the requested distance.
 
 ## Code navigation and change analysis
 
