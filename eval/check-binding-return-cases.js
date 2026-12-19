@@ -664,6 +664,7 @@ module.exports = [
         ['string-result', 'string', '"a"', '"b"', 'string', true],
         ['wrong-result', 'string', '"a"', '42', 'string', false],
         ['legacy-escape', 'string', '"a"', '"\\8"', 'string', false],
+        ['return-line-break', 'number', '1', '/*\n*/ 2', 'number', false],
         ['legacy-number', 'number', '1', '008', 'number', false],
         ['boolean-caller', 'boolean', 'true', 'false', 'true', false],
     ].map(([id, type, before, after, seen, ready]) => {

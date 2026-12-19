@@ -2027,6 +2027,13 @@ describe('fix #637: literal results under a single TypeScript satisfies check', 
                     .includes('inferred-return-contract'), escape);
             }
             const number = 'const h = (() => { return 1; }) satisfies () => number;';
+            for (const newline of ['\n', '\r', '\u2028', '\u2029']) {
+                const broken = number.replace('return 1;', 'return /*' + newline + '*/ 2;');
+                assert.ok(change(number, broken).reasons.includes('inferred-return-contract'), JSON.stringify(newline));
+            }
+            const throwing = number.replace('return 1;', 'if (true) throw 0; return 1;');
+            assert.ok(change(throwing, throwing.replace('throw 0;', 'throw\n0;').replace('return 1;', 'return 2;'))
+                .reasons.includes('inferred-return-contract'));
             for (const literal of ['00', '008', '010', '0_9', '1n']) {
                 assert.ok(change(number, number.replace('return 1;', 'return ' + literal + ';')).reasons
                     .includes('inferred-return-contract'), literal);

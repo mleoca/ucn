@@ -770,7 +770,13 @@ function boundReturnOf(node, derivation, traits, readType) {
         const returned = signature?.childForFieldName('return_type');
         if (!rules.keywordTypes.includes(returned?.type) || returned.text !== type ||
             signature.childForFieldName('type_parameters')) return null;
-        wrapper = JSON.stringify([tokensOf(signature), tokensOf(wrapped.holder, literal)]);
+        // Trivia can change how TypeScript parses a return, a throw or
+        // an arrow. A multiline comment can cause semicolon insertion
+        // even when tree-sitter reports identical tokens around a result.
+        const { holder } = wrapped;
+        const text = holder.text;
+        wrapper = JSON.stringify([signature.text, text.slice(0, literal.startIndex - holder.startIndex),
+            text.slice(literal.endIndex - holder.startIndex)]);
     }
     return {
         type,
