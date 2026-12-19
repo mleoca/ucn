@@ -468,8 +468,14 @@ function objectPropertyName(nameNode) {
 // literal. Class constructor identity uses that value, including escapes.
 function classMethodName(node) {
     const raw = objectPropertyName(node);
+    return decodeJsSpelling(raw, node?.type === 'string');
+}
+
+// Decode an identifier or the contents of a string token. A caller that
+// also needs possible values in non-strict scripts can supply a record to
+// receive the legacy flag. Those escapes are invalid in strict mode.
+function decodeJsSpelling(raw, string, status = null) {
     if (raw == null || !raw.includes('\\')) return raw;
-    const string = node.type === 'string';
     const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
     let value = '';
     for (let at = 0; at < raw.length; at++) {
@@ -498,7 +504,20 @@ function classMethodName(node) {
             if (escape === '\r' && raw[at + 1] === '\n') at++;
         } else {
             if (escape >= '0' && escape <= '9' &&
-                (escape !== '0' || raw[at + 1] >= '0' && raw[at + 1] <= '9')) return null;
+                (escape !== '0' || raw[at + 1] >= '0' && raw[at + 1] <= '9')) {
+                if (!status) return null;
+                status.legacy = true;
+                // Annex B: 8 and 9 quote themselves. An octal escape
+                // consumes at most three digits and never exceeds 255.
+                if (escape < '8') {
+                    let code = Number(escape);
+                    for (let left = escape < '4' ? 2 : 1; left && raw[at + 1] >= '0' && raw[at + 1] < '8'; left--) {
+                        code = code * 8 + Number(raw[++at]);
+                    }
+                    value += String.fromCodePoint(code);
+                    continue;
+                }
+            }
             value += Object.hasOwn(escapes, escape) ? escapes[escape] : escape;
         }
     }
@@ -6631,16 +6650,39 @@ function testApiCall(node, resolve) {
     };
 }
 
-/** The value of a title written as a literal, or null. */
+/** The cooked title used by the runner, or null for a computed or broken token. */
 function literalTitle(node) {
-    if (!node) return null;
-    if (node.type !== 'string' && node.type !== 'template_string') return null;
-    if (node.namedChildren.some(child => child.type === 'template_substitution')) return null;
-    const body = node.text.slice(1, -1);
-    if (!body.includes('\\')) return body;
-    // Escapes that only quote a character; anything else is not read.
-    if (/\\(?!['"\x60\\])/.test(body)) return null;
-    return body.replace(/\\(['"\x60\\])/g, '$1');
+    node = unwrapValueExpression(node, true);
+    const template = node?.type === 'template_string';
+    if (!template && node?.type !== 'string') return null;
+    if (template && node.namedChildren.some(child => child.type === 'template_substitution')) return null;
+    const raw = node.text;
+    if (raw.length < 2 || raw[0] !== raw.at(-1)) return null;
+    // Template values normalize source newlines before escape processing.
+    const body = raw.slice(1, -1);
+    const result = {};
+    result.name = decodeJsSpelling(template ? body.replace(/\r\n?/g, '\n') : body, true, template ? null : result);
+    return result;
+}
+
+// Node substitutes the callback's name for an empty title. This is a
+// possible clash with a literal elsewhere, never a selector of its own.
+function testCallbackName(node, scope, binder) {
+    let inferred = null;
+    const seen = new Set();
+    node = unwrapValueExpression(node, true);
+    while (node?.type === 'identifier') {
+        if (seen.has(node.id)) return null;
+        seen.add(node.id);
+        const held = binder.valueAt(node, scope);
+        if (!held) return binder.resolve(node, scope)?.calls ? decodeJsSpelling(node.text, false) : null;
+        inferred = node;
+        node = unwrapValueExpression(held.node, true);
+        scope = held.scope;
+    }
+    if (!node || !FUNCTION_NODES.has(node.type)) return null;
+    const name = node.childForFieldName('name') || inferred;
+    return name ? decodeJsSpelling(name.text, false) : '<anonymous>';
 }
 
 /** Whether a literal is truthy: true, false, or null when it is no literal. */
@@ -6949,17 +6991,23 @@ function testUnits(fileEntry, helpers) {
         }
         const ctx = contextOf(call.fn);
         const args = node.childForFieldName('arguments');
-        const values = args ? args.namedChildren : [];
-        const title = literalTitle(values[0]);
+        const values = args ? args.namedChildren.filter(value => value.type !== 'comment') : [];
+        // Recovery can leave a valid string node before an ERROR sibling
+        // in what was meant to be a single argument.
+        const literal = args?.hasError ? null : literalTitle(values[0]);
+        const title = literal?.name ?? null;
         // The first argument is the title, unless a body, options
         // or a spread stands there (node: test(fn), test(options, fn)).
         const rest = values[0] && (FUNCTION_NODES.has(values[0].type) || values[0].type === 'object' ||
             values[0].type === 'spread_element') ? values : values.slice(1);
+        const callbackName = title === '' ? testCallbackName(rest.at(-1), call.scope, binder) : null;
         const kinds = rest.map(value => argumentKind(value, call.scope));
         const callback = rest.filter((value, i) => kinds[i] === 'function').pop() || null;
         const given = kinds.filter(kind => kind === 'expression').length;
         const hasBody = !!callback || given > 0;
-        const dynamic = title == null ? 'name-not-literal'
+        // A legacy escape participates in collisions with other titles,
+        // but cannot itself justify a selector without knowing strictness.
+        const dynamic = title == null || literal.legacy ? 'name-not-literal'
             : api.table ? 'generated-cases'
             : ctx.indirect || ctx.inTest ? 'declared-indirectly' : null;
         const flow = flowOf(node, call.scope);
@@ -6981,6 +7029,7 @@ function testUnits(fileEntry, helpers) {
         const outer = ctx.suites[ctx.suites.length - 1];
         units.push({
             kind: api.kind, name: title, titled: true, suite: ctx.suites.map(suite => suite.name),
+            ...(callbackName && { callbackName }),
             line: node.startPosition.row + 1, startLine: node.startPosition.row + 1,
             endLine: node.endPosition.row + 1,
             sourceSpan: { start: node.startIndex, end: node.endIndex,

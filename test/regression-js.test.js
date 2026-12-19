@@ -18,6 +18,115 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #778: JavaScript test selectors compare literal values', () => {
+    function tests(lines, extension = 'js') {
+        const file = 'work.test.' + extension;
+        const dir = tmp({
+            'package.json': '{"scripts":{"test":"node --test --import tsx"}}',
+            'lib.js': 'exports.work = function work() {};',
+            [file]: [
+                "const { describe, it } = require('node:test');",
+                "const { work } = require('./lib');",
+                ...lines,
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'tests', { name: 'work' });
+            assert.ok(result.ok, result.error);
+            return result.result.find(item => item.file === file);
+        } finally { rm(dir); }
+    }
+
+    it('withholds just the conflicting commands even when only one body is linked', () => {
+        const file = tests([
+            "it('é', () => work());",
+            "it('\\u00e9', () => {});",
+            "it('\\x78', () => work());",
+            "it('x', () => work());",
+            "it('🌟', () => work());",
+            "it('\\u{1f31f}', () => {});",
+            "it('\\uD83C\\uDF1F', () => work());",
+            "describe('\\x73uite', () => { it('case', () => work()); });",
+            "it('suite case', () => {});",
+            "it('\\u006fnly', () => work());",
+        ]);
+        assert.deepStrictEqual(file.units.map(unit => unit.name), ['é', 'x', 'x', '🌟', '🌟', 'case', 'only']);
+        for (const unit of file.units.slice(0, -1)) assert.strictEqual(unit.selectorWithheld, 'name-not-unique');
+        assert.match(file.units.at(-1).selector.command, /'\^only\$'/);
+        assert.ok(file.run.command.endsWith(' work.test.js'));
+    });
+
+    it('reads literal values through comments and transparent wrappers in JS, JSX, TS and TSX', () => {
+        for (const ext of ['js', 'jsx', 'ts', 'tsx']) {
+            const typed = ext.startsWith('ts');
+            const first = typed ? "('\\x78' as const) satisfies string" : "(/* name */'\\x78')";
+            const { units } = tests([
+                "it('x', () => work());",
+                `it(/* title */ ${first}, () => { work(); ${ext.endsWith('x') ? 'return <div/>;' : ''} });`,
+                'it(`\\u007a`, () => work());',
+                "it('z', () => work());",
+                'it(`literal \\${value}`, () => work());',
+                "it('\\\\x78', () => work());",
+                "it('a\\\r\nb', () => work());",
+            ], ext);
+            assert.deepStrictEqual(units.map(unit => unit.name), ['x', 'x', 'z', 'z', 'literal ${value}', '\\x78', 'ab'], ext);
+            for (const unit of units.slice(0, 4)) assert.strictEqual(unit.selectorWithheld, 'name-not-unique', ext);
+            for (const unit of units.slice(4)) assert.ok(unit.selector, ext);
+        }
+    });
+
+    it('counts possible non-strict aliases without selecting a legacy escape', () => {
+        const { units } = tests([
+            "it('z', () => work());",
+            "it('\\172', () => work());",
+            "it('8', () => work());",
+            "it('\\8', () => work());",
+            "it('\\400', () => work());",
+            'it(`\\172`, () => work());',
+        ], 'cjs');
+        assert.deepStrictEqual(units.map(unit => unit.name), ['z', 'z', '8', '8', ' 0', null]);
+        assert.deepStrictEqual(units.map(unit => unit.selectorWithheld), [
+            'name-not-unique', 'name-not-literal', 'name-not-unique', 'name-not-literal', 'name-not-literal', 'name-not-literal',
+        ]);
+    });
+
+    it('recognizes the callback names Node uses when a test or suite has an empty title', () => {
+        const { units } = tests([
+            'function declared() {}',
+            'const renamed = function actual() {};',
+            'const arrow = () => {};',
+            'const alias = arrow;',
+            "it('', function inl\\u0069ne() {});",
+            "it('', declared);",
+            "it('', renamed);",
+            "it('', alias);",
+            "describe('', function group() { it('child', () => {}); });",
+            "it('inline', () => work());",
+            "it('declared', () => work());",
+            "it('actual', () => work());",
+            "it('arrow', () => work());",
+            "it('group child', () => work());",
+            "it('renamed', () => work());",
+        ]);
+        assert.deepStrictEqual(units.map(unit => unit.name), ['inline', 'declared', 'actual', 'arrow', 'group child', 'renamed']);
+        for (const unit of units.slice(0, -1)) assert.strictEqual(unit.selectorWithheld, 'name-not-unique', unit.name);
+        assert.ok(units.at(-1).selector);
+    });
+
+    it('does not turn expressions or broken tokens into exact commands', () => {
+        const titles = [
+            "('a' + 'b')", "('a', 'b')", "`a${'b'}`", 'String.raw`a`', "'a' broken",
+            "'\\u{110000}'", "'\\u{}'", "'\\xG1'",
+        ];
+        const { units } = tests(titles.map(title => `it(${title}, () => work());`));
+        assert.strictEqual(units.length, titles.length);
+        for (const unit of units) {
+            assert.strictEqual(unit.name, null);
+            assert.strictEqual(unit.selectorWithheld, 'name-not-literal');
+        }
+    });
+});
+
 describe('fix #569: receiver factory hints require a visible declaration', () => {
     function checkHint(file, source, inspect) {
         const dir = tmp({
