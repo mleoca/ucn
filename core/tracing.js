@@ -456,6 +456,10 @@ function blast(index, name, options = {}) {
             truncatedChildren: 0,
         };
 
+        // The public tree keeps its depth-first display. Test selection
+        // needs each declaration expanded at its minimum distance, or a
+        // longer path to a shared node can exhaust the depth budget first.
+        const expansions = collect ? [] : null;
         const buildCallerTree = (funcDef, currentDepth, chainUnverified) => {
             const key = declarationKey(funcDef);
             if (currentDepth > maxDepth) return null;
@@ -491,6 +495,15 @@ function blast(index, name, options = {}) {
             };
             if (collect && !chainUnverified) collect.onNode?.(funcDef);
 
+            if (expansions && currentDepth < maxDepth) {
+                expansions.push(() => expandNode(node, key, funcDef, currentDepth, chainUnverified));
+            } else {
+                expandNode(node, key, funcDef, currentDepth, chainUnverified);
+            }
+            return node;
+        };
+
+        const expandNode = (node, key, funcDef, currentDepth, chainUnverified) => {
             if (currentDepth < maxDepth) {
                 const { confirmed, unverified, raw } = _contractCallers(index, funcDef, {
                     includeMethods, callerCache, pin: options._pinDefinitions,
@@ -599,11 +612,12 @@ function blast(index, name, options = {}) {
                 // Depth limit: this node's callers were not searched.
                 treeAccount.depthLimitNodes++;
             }
-
-            return node;
         };
 
         const tree = buildCallerTree(def, 0, false);
+        if (expansions) {
+            for (const expand of expansions) expand();
+        }
 
         if (options._testSitesOnly) {
             // Internal check selection needs only the declarations observed
@@ -936,8 +950,8 @@ function testLinkRanking() {
     const compare = (a, b) => a.hops - b.hops || a.unverifiedEdges - b.unverifiedEdges ||
         a.linkedFiles - b.linkedFiles;
     const finish = root => {
-        // blast visits depth-first. Process one level at a time so a shorter
-        // route, or a later tie with fewer uncertain edges, reaches every
+        // Score the combined graph level by level so a shorter route,
+        // or a later tie with fewer uncertain edges, reaches every
         // descendant before we score its files.
         const start = nodeOf(root);
         start.depth = start.uncertain = 0;
@@ -1092,7 +1106,9 @@ function affectedTests(index, name, options = {}) {
             row.matchCount = row.matches.length;
             return row;
         });
-        const queue = [];
+        // Frontier seeds start at different depths. A FIFO of all seeds
+        // would visit deeper ones before descendants of a shallower seed.
+        const levels = [];
         const enqueue = (site, depth, parent, uncertain) => {
             if (!site.callerName || !site.callerFile || depth > maxDepth) return;
             if (excludeArr.length && !index.matchesFilters(site.relativePath, { exclude: excludeArr })) return;
@@ -1101,7 +1117,7 @@ function affectedTests(index, name, options = {}) {
             // whose spelling can seed another production traversal.
             if (def && !definitions.has(keyOf(def))) {
                 rank.edge(parent, def, uncertain);
-                queue.push({ def, depth });
+                (levels[depth] ||= []).push(def);
             }
         };
         for (const def of definitions.values()) {
@@ -1129,17 +1145,18 @@ function affectedTests(index, name, options = {}) {
             enqueue(site, site.hop, parent, 1);
         }
         const visited = new Set();
-        for (let next = 0; next < queue.length; next++) {
-            const { def, depth } = queue[next];
-            const key = keyOf(def);
-            if (visited.has(key)) continue;
-            visited.add(key);
-            possiblyNames.add(def.name);
-            const { confirmed, unverified } = _contractCallers(index, def, { includeMethods, callerCache, pin: true });
-            for (const [sites, uncertain] of [[confirmed, 0], [unverified, 1]]) {
-                for (const site of sites) {
-                    addSite(site, def, false, uncertain);
-                    if (depth < maxDepth) enqueue(site, depth + 1, def, uncertain);
+        for (let depth = 1; depth < levels.length; depth++) {
+            for (const def of levels[depth] || []) {
+                const key = keyOf(def);
+                if (visited.has(key)) continue;
+                visited.add(key);
+                possiblyNames.add(def.name);
+                const { confirmed, unverified } = _contractCallers(index, def, { includeMethods, callerCache, pin: true });
+                for (const [sites, uncertain] of [[confirmed, 0], [unverified, 1]]) {
+                    for (const site of sites) {
+                        addSite(site, def, false, uncertain);
+                        if (depth < maxDepth) enqueue(site, depth + 1, def, uncertain);
+                    }
                 }
             }
         }

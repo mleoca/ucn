@@ -3501,13 +3501,43 @@ describe('fix #562: rank test files by their nearest static link', () => {
             'test/x.test.js': calls('caller'),
         });
         try {
-            const result = idx(dir).affectedTests('leaf', { depth: 3 });
+            const index = idx(dir);
+            const result = index.affectedTests('leaf', { depth: 3 });
             assert.strictEqual(result.testFiles[0].nearestLink.hops, 3);
+            // #570: a depth-two budget reaches caller via join directly.
+            assert.deepStrictEqual(index.affectedTests('leaf', { depth: 2 }).testFiles, result.testFiles);
+            assert.deepStrictEqual(index.affectedTests('leaf', { depth: 1 }).testFiles, []);
+            const selected = index.affectedTests('leaf', { depth: 2, _testSitesOnly: true });
+            assert.deepStrictEqual(selected.testFiles.map(row => row.file), ['test/x.test.js']);
             for (const surface of ['cli', 'mcp']) {
                 const text = output.formatPublicText('tests', result, {}, { surface });
                 assert.match(text, /3 hops via caller/);
                 assert.match(text, /Only indirect links to leaf[\s\S]+\nRun:/);
             }
+        } finally { rm(dir); }
+    });
+
+    it('fix #570: a deep unverified seed cannot cut off a shorter possible route', () => {
+        const dir = tmp({
+            'package.json': '{"type":"module"}',
+            'lib.js': [
+                'export class Root { save() {} }',
+                'function step() { new Root().save(); }',
+                'export class Second { write() { step(); } }',
+                'function near(v) { v.save(); }',
+                'function join(v) { near(v); v.write(); }',
+                'export function caller(v) { join(v); }',
+            ].join('\n'),
+            'test/x.test.js': calls('caller'),
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.affectedTests('save', { depth: 2 }).possiblyAffectedTests, []);
+            const result = index.affectedTests('save', { depth: 3 });
+            assert.deepStrictEqual(result.testFiles, []);
+            assert.deepStrictEqual(result.possiblyAffectedTests.map(row => row.nearestLink), [{
+                hops: 4, unverifiedEdges: 1, via: { name: 'caller', file: 'lib.js', line: 6 }, linkedFiles: 1,
+            }]);
         } finally { rm(dir); }
     });
 
