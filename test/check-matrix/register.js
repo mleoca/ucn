@@ -1,0 +1,45 @@
+'use strict';
+
+const { describe, it } = require('node:test');
+const assert = require('node:assert');
+const path = require('node:path');
+const { rm } = require('../helpers');
+const { CASES } = require('../../eval/check-matrix-cases');
+const PARTS = ['part-1.js', 'part-2.js', 'part-3.js', 'part-4.js'];
+
+function registerCases(cases) {
+    // eval/check-matrix-cases.js: `expect` is what the language's own
+    // toolchain says about the change (judged by eval/run-check-matrix.js,
+    // not here); `answer` and `detail` are the check's. Each change is
+    // asked twice: against the worktree, and staged, from a snapshot
+    // exported from the git index.
+    const { materialize, answersFor, answerOf, detailOf } = require('../../eval/run-check-matrix');
+    for (const testCase of cases) {
+        it(`${testCase.id}: ${testCase.answer}`, () => {
+            const dir = materialize(testCase);
+            try {
+                const { worktree, staged } = answersFor(testCase, dir);
+                assert.deepStrictEqual([answerOf(worktree), detailOf(worktree)], [testCase.answer, testCase.detail]);
+                assert.deepStrictEqual([answerOf(staged), detailOf(staged)], [testCase.answer, testCase.detail],
+                    'the staged tree answers as the worktree does');
+            } finally { rm(dir); }
+        });
+    }
+}
+
+// Split the serial Git work between existing Node test workers. Contiguous
+// ranges preserve case order and put each new case in exactly one part.
+function casesForPart(filename) {
+    const index = PARTS.indexOf(path.basename(filename));
+    assert.ok(index >= 0, 'unknown matrix part');
+    const boundary = n => Math.floor(n * CASES.length / PARTS.length);
+    return CASES.slice(boundary(index), boundary(index + 1));
+}
+
+function registerPart(filename) {
+    describe('check: one change each, and whether it breaks code the change did not touch', () => {
+        registerCases(casesForPart(filename));
+    });
+}
+
+module.exports = { registerCases, registerPart, PARTS, casesForPart };

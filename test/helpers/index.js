@@ -137,7 +137,9 @@ class McpClient {
                 this.pending.clear();
             });
 
-            setTimeout(() => resolve(), 500);
+            // The pipe can queue initialize as soon as the process exists.
+            // Its JSON-RPC response establishes readiness, even on a busy host.
+            this.proc.once('spawn', resolve);
         });
     }
 

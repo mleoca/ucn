@@ -575,13 +575,14 @@ describe('MCP two-tier output limits', () => {
 // MED-4: MCP numeric range validation (Round 5 audit)
 // =============================================================================
 describe('MED-4: MCP rejects out-of-range numeric params via its published schema', () => {
-    let client;
+    let client, dir;
     before(async () => {
+        dir = tmp({ 'app.js': 'function main() { return 1; }' });
         client = new McpClient();
         await client.start();
         await client.initialize();
     });
-    after(() => { if (client) client.stop(); });
+    after(() => { if (client) client.stop(); if (dir) rm(dir); });
 
     // Helper: extract any user-visible error text from an MCP response.
     // Schema validation errors are returned as visible tool errors so agents
@@ -594,7 +595,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('top=1e100 is rejected by the schema maximum', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: 1e100,
+            command: 'show', project_dir: dir, name: 'main', top: 1e100,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on top=1e100, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -604,7 +605,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('top=-5 is rejected (must be positive)', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: -5,
+            command: 'show', project_dir: dir, name: 'main', top: -5,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on top=-5, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -612,7 +613,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('top=NaN is rejected', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: NaN,
+            command: 'show', project_dir: dir, name: 'main', top: NaN,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on top=NaN, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -620,7 +621,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('top=0 is rejected (must be positive)', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: 0,
+            command: 'show', project_dir: dir, name: 'main', top: 0,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on top=0, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -628,7 +629,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('top=1.5 is rejected (must be integer)', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: 1.5,
+            command: 'show', project_dir: dir, name: 'main', top: 1.5,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on top=1.5, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -636,7 +637,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('limit=0 is rejected', async () => {
         const res = await client.callTool('ucn', {
-            command: 'find', project_dir: PROJECT_DIR, name: 'main', limit: 0,
+            command: 'find', project_dir: dir, name: 'main', limit: 0,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on limit=0, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -644,7 +645,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('max_files=0 is rejected', async () => {
         const res = await client.callTool('ucn', {
-            command: 'repo', project_dir: PROJECT_DIR, max_files: 0,
+            command: 'repo', project_dir: dir, max_files: 0,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on max_files=0, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -652,7 +653,7 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('max_chars above the documented 100K transport ceiling is rejected', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', max_chars: 100001,
+            command: 'show', project_dir: dir, name: 'main', max_chars: 100001,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error above max_chars=100000, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -662,18 +663,15 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('depth=0 is allowed (meaningful: limit to this symbol only)', async () => {
         const res = await client.callTool('ucn', {
-            command: 'trace', project_dir: PROJECT_DIR, name: 'main', depth: 0,
+            command: 'trace', project_dir: dir, name: 'main', depth: 0,
         });
-        // depth=0 should not be a schema validation error. It may still produce
-        // an empty/short result, but no isError due to schema rejection.
-        const schemaFailed = res.error || (res.result && res.result.isError === true &&
-            /must be|expected|number|integer|positive/i.test(errText(res)));
-        assert.ok(!schemaFailed, `depth=0 should not fail schema validation, got: ${errText(res).slice(0, 200)}`);
+        assert.ok(res.result && !res.result.isError, errText(res));
+        assert.match(errText(res), /app\.js:1/);
     });
 
     it('depth=-1 is rejected (must be non-negative)', async () => {
         const res = await client.callTool('ucn', {
-            command: 'trace', project_dir: PROJECT_DIR, name: 'main', depth: -1,
+            command: 'trace', project_dir: dir, name: 'main', depth: -1,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on depth=-1, got: ${JSON.stringify(res).slice(0, 300)}`);
@@ -681,17 +679,15 @@ describe('MED-4: MCP rejects out-of-range numeric params via its published schem
 
     it('valid top=10 is accepted', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', top: 10,
+            command: 'show', project_dir: dir, name: 'main', top: 10,
         });
-        // Should succeed (or at worst, fail for another engine reason).
-        const schemaFailed = res.error || (res.result && res.result.isError === true &&
-            /must be|integer|less than|positive/i.test(errText(res)));
-        assert.ok(!schemaFailed, `valid top=10 should not fail schema validation, got: ${errText(res).slice(0, 200)}`);
+        assert.ok(res.result && !res.result.isError, errText(res));
+        assert.match(errText(res), /app\.js:1/);
     });
 
     it('min_confidence=2.0 is rejected (must be in [0,1])', async () => {
         const res = await client.callTool('ucn', {
-            command: 'show', project_dir: PROJECT_DIR, name: 'main', min_confidence: 2.0,
+            command: 'show', project_dir: dir, name: 'main', min_confidence: 2.0,
         });
         const isError = res.error || (res.result && res.result.isError === true);
         assert.ok(isError, `should error on min_confidence=2.0, got: ${JSON.stringify(res).slice(0, 300)}`);

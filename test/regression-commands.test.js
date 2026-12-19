@@ -4701,11 +4701,14 @@ describe('fix #230: plan rename import ownership, multi-call lines, remove-param
 
 describe('fix #230: output surface polish (campaign F-family)', () => {
     it('diff-impact reports a clean one-line error for an invalid ref', () => {
-        const r = execute(idx(process.cwd()), 'diffImpact', { base: 'no-such-ref-xyz' });
-        assert.strictEqual(r.ok, false);
-        assert.ok(/git diff failed — ambiguous argument/.test(r.error),
-            `clean message, got: ${r.error}`);
-        assert.ok(!r.error.includes('Command failed'), 'no raw exec dump');
+        const dir = tmp({ 'app.js': 'function main() {}' });
+        try {
+            require('node:child_process').execFileSync('git', ['init', '-q'], { cwd: dir });
+            const r = execute(idx(dir), 'diffImpact', { base: 'no-such-ref-xyz' });
+            assert.strictEqual(r.ok, false);
+            assert.match(r.error, /git diff failed — ambiguous argument/);
+            assert.doesNotMatch(r.error, /Command failed|[\r\n]/);
+        } finally { rm(dir); }
     });
 
     it('related --top caps sameFile and reports sameFileTotal', () => {

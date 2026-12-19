@@ -2586,8 +2586,11 @@ fn regular_function() {
 
 describe('Bug Hunt: --stack flag accepted in CLI', () => {
     it('should accept --stack flag without error', () => {
-        const result = runCli('.', 'stacktrace', ['test trace'], ['--stack=Error at line 1']);
-        assert.ok(!result.includes('Unknown flag'), `--stack should be a known flag, got: ${result.substring(0, 200)}`);
+        const result = runCli(path.join(FIXTURES_PATH, 'javascript'), 'stacktrace', [],
+            ['--stack=Error: failure\n    at processData (main.js:21:4)']);
+        assert.match(result, /Frame 0: processData/);
+        assert.match(result, /main\.js:21/);
+        assert.match(result, /const validated = validateInput/);
     });
 });
 

@@ -418,6 +418,18 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         'weekly timing precedes the independent correctness arms');
     });
 
+    it('fix #565: npm test schedules every check case once across its four matrix files', () => {
+        const { PARTS, casesForPart } = require('./check-matrix/register');
+        const { CASES } = require('../eval/check-matrix-cases');
+        const files = require('../package.json').scripts.test.split(/\s+/).map(file => path.resolve(ROOT, file));
+        const matrix = path.join(__dirname, 'check-matrix');
+        const selected = files.filter(file => path.dirname(file) === matrix).sort();
+        assert.deepStrictEqual(selected, PARTS.map(file => path.join(matrix, file)));
+        assert.ok(!files.includes(path.join(__dirname, 'check-change-kinds.test.js')),
+            'part 1 already runs the other change-kind suites');
+        assert.deepStrictEqual(selected.flatMap(casesForPart).map(c => c.id), CASES.map(c => c.id));
+    });
+
     it('parallel evaluation covers the pinned board once and rejects unassigned repositories', () => {
         const { evaluationMatrix } = require('../eval/run-ci-plan');
         for (const event of ['schedule', 'workflow_dispatch']) {

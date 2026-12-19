@@ -499,24 +499,10 @@ function runCliStatus(dir, ...args) {
 void runCli;
 
 describe('check: one change each, and whether it breaks code the change did not touch', () => {
-    // eval/check-matrix-cases.js: `expect` is what the language's own
-    // toolchain says about the change (judged by eval/run-check-matrix.js,
-    // not here); `answer` and `detail` are the check's. Each change is
-    // asked twice: against the worktree, and staged, from a snapshot
-    // exported from the git index.
+    // A focused run still exercises every case. In npm test, part 1
+    // imports these suites and the four entries register the cases once.
     const { CASES } = require('../eval/check-matrix-cases');
-    const { materialize, answersFor, answerOf, detailOf } = require('../eval/run-check-matrix');
-    for (const testCase of CASES) {
-        it(`${testCase.id}: ${testCase.answer}`, () => {
-            const dir = materialize(testCase);
-            try {
-                const { worktree, staged } = answersFor(testCase, dir);
-                assert.deepStrictEqual([answerOf(worktree), detailOf(worktree)], [testCase.answer, testCase.detail]);
-                assert.deepStrictEqual([answerOf(staged), detailOf(staged)], [testCase.answer, testCase.detail],
-                    'the staged tree answers as the worktree does');
-            } finally { rm(dir); }
-        });
-    }
+    if (require.main === module) require('./check-matrix/register').registerCases(CASES);
 
     it('fix #511: passes a change the toolchain rejects only where the matrix placed every new error on a written line, never calls a clean one a break', () => {
         // eval/check-scoring.js: a break answered READY is listed by id,

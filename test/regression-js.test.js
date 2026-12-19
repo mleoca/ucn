@@ -5,7 +5,7 @@
  * Extracted from parser.test.js.
  */
 
-const { describe, it } = require('node:test');
+const { describe, it, after } = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const fs = require('fs');
@@ -2553,13 +2553,20 @@ function test() {
     assert.ok(!falseCb, 'status (string) in object literal value should NOT be potential callback');
 });
 
+// These five read-only regressions exercise the same live checkout.
+// Build lazily so other name-filtered runs never index the project.
+let sharedProject;
+function projectIndex() {
+    return sharedProject ??= idx(PROJECT_DIR);
+}
+after(() => { sharedProject = null; });
+
 it('FIX 76 (superseded by tiered contract) — impact ignores --no-include-methods; tiers carry the split', () => {
     // Tiered contract: impact analyzes every callable site unconditionally.
     // Method calls with receiver evidence land in the confirmed tier (byFile);
     // evidence-less ones land in unverifiedSites. --no-include-methods is a
     // deprecated no-op, so the flag must not change either set.
-    const index = new ProjectIndex(PROJECT_DIR);
-    index.build(null, { quiet: true });
+    const index = projectIndex();
 
     const withFlag = index.impact('parse', { file: 'core/parser.js', includeMethods: false });
     const without = index.impact('parse', { file: 'core/parser.js' });
@@ -2573,8 +2580,7 @@ it('FIX 76 (superseded by tiered contract) — impact ignores --no-include-metho
 
 it('FIX 77 — find counts match usages via transitive re-exports', () => {
     // countSymbolUsages should follow re-export chains
-    const index = new ProjectIndex(PROJECT_DIR);
-    index.build(null, { quiet: true });
+    const index = projectIndex();
 
     const defs = index.symbols.get('detectLanguage');
     assert.ok(defs && defs.length > 0, 'Should find detectLanguage');
@@ -2619,8 +2625,7 @@ it('FIX 78 — tests classifies string-literal mentions as string-ref', () => {
 });
 
 it('FIX 78 — tests --calls-only filters non-call matches', () => {
-    const index = new ProjectIndex(PROJECT_DIR);
-    index.build(null, { quiet: true });
+    const index = projectIndex();
 
     const all = index.tests('parseFile');
     const callsOnly = index.tests('parseFile', { callsOnly: true });
@@ -2641,8 +2646,7 @@ it('FIX 78 — tests --calls-only filters non-call matches', () => {
 });
 
 it('FIX 79 — usages deduplicates same-line same-type entries', () => {
-    const index = new ProjectIndex(PROJECT_DIR);
-    index.build(null, { quiet: true });
+    const index = projectIndex();
 
     const usages = index.usages('detectLanguage', { includeTests: true });
 
@@ -2657,8 +2661,7 @@ it('FIX 79 — usages deduplicates same-line same-type entries', () => {
 
 // Cross-command consistency invariant test
 it('INVARIANT — impact/verify/find call counts are consistent for common symbols', () => {
-    const index = new ProjectIndex(PROJECT_DIR);
-    index.build(null, { quiet: true });
+    const index = projectIndex();
 
     // Test with a few symbols that have cross-command relevance
     const symbols = ['detectLanguage', 'parseFile'];
