@@ -121,13 +121,16 @@ function outgoingChecker(index, judge, addedLinesByFile) {
         // wrote is a note: the toolchain reports what is wrong with it
         // there. One whose value reaches a line the change did not write,
         // or that stands on such a line, holds the verdict (`reach` says
-        // how). A bare name nothing binds is held wherever it is.
+        // how). A bare name nothing binds and a concrete risk on a
+        // written line also hold the verdict.
         const uncertain = (site, name, reason, record, candidates) => {
             let reach = 'unresolved-callee';
             if (reason !== 'unresolved-callee') {
                 try {
-                    reach = record ? resultReach(index, definition, record, { added: !!added, written: lines, candidates: candidates || [], replaced: !!options.replaced })
-                        : 'call-not-located';
+                    reach = record ? resultReach(index, definition, record, {
+                        added: !!added, written: lines, replaced: !!options.replaced,
+                        candidates: candidates || [], reason, callees,
+                    }) : 'call-not-located';
                 } catch (_) { reach = 'call-not-located'; }
             }
             unsettled.push({ file: relative, line: site.line, ...rowLocation(site, record), name, reason,

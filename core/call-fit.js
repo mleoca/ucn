@@ -21,8 +21,8 @@
  *               written as the callee's own.
  *
  * Every answer is a proof or a named reason. A reason means an unverified
- * call, never a mismatch: a note when the change wrote the call and its value
- * stays on lines the change wrote (`resultReach`), review otherwise.
+ * call, never a mismatch. A written call can be a note if its effects are
+ * local and its syntax gives no concrete reason for review (`resultReach`).
  */
 'use strict';
 
@@ -987,8 +987,8 @@ function callEffectsReach(index, definition, call, context) {
  * @param {object} context - { added: the declaration is new, written: Set
  *   of the file's lines the change wrote, candidates: the declarations the
  *   call may bind }
- * @returns {string|null} null: nothing the call produces reaches a line the
- *   change did not write (a note); otherwise why it does
+ * @returns {string|null} null for a note, otherwise the evidence holding
+ *   the call for review, including risks on the written lines themselves
  */
 function resultReach(index, definition, record, context) {
     const written = context.written || new Set();
@@ -1012,13 +1012,26 @@ function resultReach(index, definition, record, context) {
     const candidates = context.candidates || [];
     const effect = callEffectsReach(index, definition, call, { traits, written, candidates, callable });
     if (effect) return effect;
+    const reach = valueReach(index, definition, call, {
+        traits, written, candidates, callable, range, root, added: !!context.added,
+    });
+    if (reach) return reach;
+    // A local result can still leave an invalid operation on the edited
+    // line. Only promote an otherwise unverified note to review. Never
+    // reinterpret a settled call or turn an uncertain one into a mismatch.
+    return traits.writtenCallRisk?.({
+        index, definition, call, callable, candidates, record,
+        reason: context.reason, callees: context.callees,
+    }) ?? null;
+}
+
+function valueReach(index, definition, call, { traits, written, candidates, callable, range, root, added }) {
     const flow = traits.callResultFlow || null;
     // Every line of a new declaration is the change's: its own reasons
     // (capture, novelty) say what can reach it. Where a member's type, and a
     // module name's, is whatever the code assigns to it (trait
     // `memberTypesFromAssignments`), a store the new code makes is read
     // where the change did not write.
-    const added = !!context.added;
     if (added && !(flow && traits.memberTypesFromAssignments)) return null;
     const ownResult = node => {
         const holder = callableOf(node);
