@@ -1213,6 +1213,88 @@ describe('fix #542: search disclosures follow the requested file scope', () => {
     });
 });
 
+describe('fix #769: text search retains only the requested rows and their context', () => {
+    const { execute } = require('../core/execute');
+    const files = {
+        'c.js': 'needle();',
+        'b.js': 'needle();\nother();\nneedle();',
+        'a.js': '// needle\n"needle"; needle(); needle();\nconst text = "needle";',
+        'hidden.test.js': 'needle();',
+    };
+
+    it('counts hidden matching files and preserves the exact prefix in all text modes', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const regex of [false, true]) {
+                for (const codeOnly of [false, true]) {
+                    const params = { term: regex ? 'n[e]+dle' : 'needle', regex, codeOnly, context: 2 };
+                    const all = execute(index, 'search', { ...params, lines: true }).result;
+                    const limited = execute(index, 'search', { ...params, top: 2, limit: 3 }).result;
+                    const rows = result => result.flatMap(({ file, matches }) => matches.map(m => ({ file, ...m })));
+                    const total = codeOnly ? 4 : 6;
+                    assert.strictEqual(rows(all).length, total);
+                    assert.deepStrictEqual(rows(limited), rows(all).slice(0, 2));
+                    assert.deepStrictEqual(rows(limited).map(m => [m.file, m.line]), codeOnly
+                        ? [['a.js', 2], ['b.js', 1]] : [['a.js', 1], ['a.js', 2]]);
+                    assert.strictEqual(limited.meta.totalMatches, total);
+                    assert.strictEqual(limited.meta.totalMatchedFiles, 3);
+                    assert.strictEqual(limited.meta.hiddenTestFiles, 1);
+                    assert.strictEqual(limited.meta.shownMatches, 2);
+                    assert.strictEqual(limited.meta.truncatedMatches, total - 2);
+                    const mixed = rows(limited).find(m => m.line === 2);
+                    assert.deepStrictEqual(mixed.before, ['// needle']);
+                    assert.deepStrictEqual(mixed.after, ['const text = "needle";']);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not read context windows for omitted matches', () => {
+        const dir = tmp({ 'dense.js': 'needle();\n'.repeat(100) });
+        try {
+            const index = idx(dir);
+            // Count source line reads, independent of host timing. Every line
+            // must still be searched once to give an exact total.
+            const lines = Array(100).fill('needle();');
+            let reads = 0;
+            const observed = new Proxy(lines, {
+                get(target, key) {
+                    if (typeof key === 'string' && Number.isInteger(Number(key))) reads++;
+                    return target[key];
+                },
+            });
+            index._readFile = () => ({ split: () => observed });
+            const result = index.search('needle', { top: 1, context: 10 });
+            assert.strictEqual(result.meta.totalMatches, 100);
+            assert.strictEqual(result[0].matches[0].after.length, 10);
+            assert.ok(reads <= lines.length + 11, `read ${reads} lines for one visible match`);
+        } finally { rm(dir); }
+    });
+
+    it('stops at the first eligible match even with zero-width tests and earlier strings', () => {
+        const { getParser } = require('../languages');
+        const { findMatchesWithASTFilter } = require('../languages/utils');
+        const content = '"needle"; needle(); needle();\n// needle';
+        const matches = findMatchesWithASTFilter(content, '(?=needle)', getParser('javascript'), { codeOnly: true });
+        assert.deepStrictEqual(matches, [{ line: 1, content: content.split('\n')[0], column: 10 }]);
+    });
+
+    it('discards partial rows and counts when the AST visitor fails mid-file', t => {
+        const dir = tmp({ 'app.js': 'needle();\nneedle();' });
+        try {
+            const index = idx(dir);
+            t.mock.method(require('../languages/utils'), 'findMatchesWithASTFilter', (content, term, parser, options) => {
+                options.onMatch(1, 0);
+                throw new Error('partial traversal');
+            });
+            const result = index.search('needle', { codeOnly: true, top: 2 });
+            assert.strictEqual(result.meta.totalMatches, 2);
+            assert.deepStrictEqual(result[0].matches.map(match => match.line), [1, 2]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #544: structural call search respects the requested case', () => {
     it('matches every spelling across files and languages, filtering each call once', () => {
         const { execute } = require('../core/execute');

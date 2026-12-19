@@ -754,14 +754,19 @@ function isMatchInCommentOrString(rootNode, line, lineContent, term) {
  * @param {string} content - File content
  * @param {string} term - Search term
  * @param {object} parser - Tree-sitter parser
- * @param {object} options - { codeOnly: boolean, regex?: boolean, caseSensitive?: boolean }
+ * @param {object} options - { codeOnly: boolean, regex?: boolean, caseSensitive?: boolean,
+ *   lines?: string[], onMatch?: (line, column) => void }. A visitor receives the first
+ *   eligible match on each line instead of collecting a per-file result array.
  * @returns {Array<{line: number, content: string, column: number}>}
  */
 function findMatchesWithASTFilter(content, term, parser, options = {}) {
     const { safeParse } = require('./index');
     const tree = safeParse(parser, content);
-    const lines = content.split('\n');
+    const lines = options.lines || content.split('\n');
     const matches = [];
+    const emit = options.onMatch || ((line, column) => {
+        matches.push({ line, content: lines[line - 1], column });
+    });
 
     // Default: regex mode ON. Use raw pattern unless regex=false.
     let regex;
@@ -785,7 +790,7 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
                     const tokenType = getTokenTypeAtPosition(tree.rootNode, lineNum, column);
                     if (tokenType !== 'code') continue;
                 }
-                matches.push({ line: lineNum, content: line, column });
+                emit(lineNum, column);
                 break; // Result contract is one record per matching line.
             }
             return;
@@ -808,14 +813,10 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
                 }
             }
 
-            // Check if we already added this line (avoid duplicates)
-            if (!matches.some(m => m.line === lineNum)) {
-                matches.push({
-                    line: lineNum,
-                    content: line,
-                    column
-                });
-            }
+            // Lines are visited once, so stop at the first eligible match.
+            // Checking all preceding results here is quadratic on dense files.
+            emit(lineNum, column);
+            break;
         }
     });
 

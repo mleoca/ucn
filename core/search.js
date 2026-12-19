@@ -565,6 +565,10 @@ function search(index, term, options = {}) {
     index._beginOp();
     try {
     const results = [];
+    let totalMatches = 0;
+    let totalMatchedFiles = 0;
+    const context = Number(options.context) || 0;
+    const limit = options.top > 0 ? options.top : Infinity;
     let filesScanned = 0;
     let filesSkipped = 0;
     let hiddenTestFiles = 0;
@@ -621,122 +625,65 @@ function search(index, term, options = {}) {
             const content = index._readFile(filePath);
             const lines = content.split('\n');
             const matches = [];
+            let fileMatches = 0;
+            // Keep counting after the visible prefix, including files with
+            // no displayed rows. Only retained rows need context or storage.
+            const addMatch = line => {
+                fileMatches++;
+                if (totalMatches + fileMatches > limit) return;
+                const idx = line - 1;
+                const match = { line, content: lines[idx] };
+                if (context > 0) {
+                    match.before = lines.slice(Math.max(0, idx - context), idx);
+                    match.after = lines.slice(line, line + context);
+                }
+                matches.push(match);
+            };
 
-            // Use AST-based filtering for codeOnly mode when language is supported
+            let usedAST = false;
             if (options.codeOnly) {
                 const language = fileEntry.language || detectLanguage(filePath, index.root);
                 if (language) {
                     try {
                         const parser = getParser(language);
                         const { findMatchesWithASTFilter } = require('../languages/utils');
-                        const astMatches = findMatchesWithASTFilter(content, term, parser, {
+                        findMatchesWithASTFilter(content, term, parser, {
                             codeOnly: true,
                             regex: useRegex,
                             caseSensitive: options.caseSensitive,
                             compiledRegex: linearRegex,
+                            lines,
+                            onMatch: addMatch,
                         });
-
-                        for (const m of astMatches) {
-                            const match = {
-                                line: m.line,
-                                content: m.content
-                            };
-
-                            // Add context lines if requested
-                            if (options.context && options.context > 0) {
-                                const idx = m.line - 1;
-                                const before = [];
-                                const after = [];
-                                for (let i = 1; i <= options.context; i++) {
-                                    if (idx - i >= 0) before.unshift(lines[idx - i]);
-                                    if (idx + i < lines.length) after.push(lines[idx + i]);
-                                }
-                                match.before = before;
-                                match.after = after;
-                            }
-
-                            matches.push(match);
-                        }
-
-                        if (matches.length > 0) {
-                            results.push({
-                                file: fileEntry.relativePath,
-                                matches
-                            });
-                        }
-                        continue; // Skip to next file
+                        usedAST = true;
                     } catch (e) {
-                        // Fall through to regex-based search
+                        // The visitor may have emitted a partial prefix. The
+                        // existing fallback starts this file from scratch.
+                        fileMatches = 0;
+                        matches.length = 0;
                     }
                 }
             }
 
-            // Fallback to regex-based search (non-codeOnly or unsupported language)
-            lines.forEach((line, idx) => {
-                regex.lastIndex = 0; // Reset V8 fallback state
-                if ((linearRegex && linearRegex.test(line)) ||
-                    (!linearRegex && regex.test(line))) {
-                    const lineNum = idx + 1;
-                    // Skip if codeOnly and line is comment/string
-                    if (options.codeOnly && index.isCommentOrStringAtPosition(content, lineNum, 0, filePath)) {
-                        return;
-                    }
-
-                    const match = {
-                        line: idx + 1,
-                        content: line
-                    };
-
-                    // Add context lines if requested
-                    if (options.context && options.context > 0) {
-                        const before = [];
-                        const after = [];
-                        for (let i = 1; i <= options.context; i++) {
-                            if (idx - i >= 0) before.unshift(lines[idx - i]);
-                            if (idx + i < lines.length) after.push(lines[idx + i]);
-                        }
-                        match.before = before;
-                        match.after = after;
-                    }
-
-                    matches.push(match);
-                }
-            });
-
-            if (matches.length > 0) {
-                results.push({
-                    file: fileEntry.relativePath,
-                    matches
+            if (!usedAST) {
+                lines.forEach((line, idx) => {
+                    regex.lastIndex = 0;
+                    if (!(linearRegex ? linearRegex.test(line) : regex.test(line))) return;
+                    if (options.codeOnly && index.isCommentOrStringAtPosition(content, idx + 1, 0, filePath)) return;
+                    addMatch(idx + 1);
                 });
             }
+
+            totalMatches += fileMatches;
+            if (fileMatches) totalMatchedFiles++;
+            if (matches.length) results.push({ file: fileEntry.relativePath, matches });
         } catch (e) {
             // Expected: binary/minified files fail to read or parse.
             // These are not actionable errors — silently skip.
         }
     }
 
-    // Apply top limit (limits total matches across all files)
-    const totalMatches = results.reduce((sum, r) => sum + r.matches.length, 0);
-    const totalMatchedFiles = results.length;
-    let truncatedMatches = 0;
-    if (options.top && options.top > 0 && totalMatches > options.top) {
-        let remaining = options.top;
-        const truncated = [];
-        for (const r of results) {
-            if (remaining <= 0) break;
-            if (r.matches.length <= remaining) {
-                truncated.push(r);
-                remaining -= r.matches.length;
-            } else {
-                truncated.push({ ...r, matches: r.matches.slice(0, remaining) });
-                remaining = 0;
-            }
-        }
-        truncatedMatches = totalMatches - options.top;
-        results.length = 0;
-        results.push(...truncated);
-    }
-
+    const truncatedMatches = Math.max(0, totalMatches - limit);
     results.meta = {
         filesScanned,
         filesSkipped,
