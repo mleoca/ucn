@@ -1685,9 +1685,11 @@ function classifyChange(before, after, language) {
         !boundResultsFit(before, after) && !sameArrowResult() && !proves('stableInference') && !proves('tupleExpansion')) {
         // Check the whole implementation, including local bindings and
         // every call, before asking about project-wide augmentations.
-        provedBody = !reasons.length && traits.callExpressionSyntax === 'typescript' &&
-            require('./inferred-result-proof').stableResult(before.callContextNode, after.callContextNode) &&
-            after.closedTypeContext?.();
+        if (!reasons.length && traits.callExpressionSyntax === 'typescript') {
+            const { localRecordEdit, stableResult } = require('./inferred-result-proof');
+            const a = before.callContextNode, b = after.callContextNode;
+            provedBody = localRecordEdit(a, b) || (stableResult(a, b) && after.closedTypeContext?.());
+        }
         if (!provedBody) reasons.push('inferred-return-contract');
     }
     if ((before.memberBindings || null) !== (after.memberBindings || null) && !proves('typedIncrement')) reasons.push('inferred-member-type');
@@ -1929,12 +1931,52 @@ function removedFrom(before, after) {
     return removed;
 }
 
+// Tree-sitter rows count LF. A next-line suppression can also lose a
+// diagnostic at a bare CR, LS or PS. Map offsets only while comparing
+// directive attachment, without changing public file coordinates.
+function directivePositions(root, traits) {
+    const extra = [];
+    let source;
+    if (traits.checkDirectiveTarget === 'next-line') {
+        const text = root.text, start = root.startIndex;
+        for (let i = 0; i < text.length; i++) {
+            const c = text[i];
+            if ((c === '\r' && text[i + 1] !== '\n') || c === '\u2028' || c === '\u2029') extra.push(start + i);
+            // Whitespace accepted between tokens can still interrupt
+            // a directive when it appears on an intervening blank line.
+            if (!source && !' \t\r\n'.includes(c) && c.trim() === '') source = text;
+        }
+    }
+    function count(list, offset) {
+        let lo = 0, hi = list.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (list[mid] < offset) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+    const rowOf = (node, end = false) => node && (end ? node.endPosition.row + count(extra, node.endIndex)
+        : node.startPosition.row + count(extra, node.startIndex));
+    const gap = (comment, next, following) => {
+        if (!source || !next) return null;
+        // Bound each slice by the next directive. Consecutive comments
+        // sharing the same target must not copy overlapping suffixes.
+        const end = Math.min(next.startIndex, following?.startIndex ?? next.startIndex);
+        const text = source.slice(comment.endIndex - root.startIndex, end - root.startIndex);
+        for (const c of text) if (!' \t\r\n'.includes(c) && c.trim() === '') return text;
+        return null;
+    };
+    return { rowOf, gap };
+}
+
 /** Checker comments carry semantics even when no declaration changed. */
 function checkingContext(root, traits) {
     if (!root || !traits.checkDirectiveComment) return null;
     const all = root.descendantsOfType([...COMMENT_NODES]);
     const comments = all.filter(node => traits.checkDirectiveComment(node.text));
     if (comments.length === 0) return null;
+    const { rowOf, gap } = directivePositions(root, traits);
     const barriers = all.filter(node => !traits.checkDirectiveComment(node.text) && traits.checkDirectiveBarrier?.(node.text));
     const spans = new Set(all.map(node => `${node.startIndex}:${node.endIndex}`));
     const code = [];
@@ -1963,8 +2005,8 @@ function checkingContext(root, traits) {
     const lines = [];
     for (const entry of code) {
         let line = lines[lines.length - 1];
-        if (!line || line.row !== entry.node.startPosition.row) {
-            line = { row: entry.node.startPosition.row, entries: [] };
+        if (!line || line.row !== rowOf(entry.node)) {
+            line = { row: rowOf(entry.node), entries: [] };
             lines.push(line);
         }
         entry.line = line;
@@ -1987,14 +2029,14 @@ function checkingContext(root, traits) {
             else high = middle;
         }
         const at = [anchor(code[low - 1]), anchor(code[low]),
-            code[low - 1]?.node.endPosition.row === node.startPosition.row,
-            code[low]?.node.startPosition.row === node.endPosition.row];
-        return { at, nextRow: code[low]?.node.startPosition.row };
+            rowOf(code[low - 1]?.node, true) === rowOf(node),
+            rowOf(code[low]?.node) === rowOf(node, true)];
+        return { at, nextRow: rowOf(code[low]?.node), next: code[low]?.node };
     };
     return JSON.stringify([
-        comments.map(node => {
+        comments.map((node, i) => {
             const mode = traits.checkFileDirectiveComment?.(node.text) || 'local';
-            const { at, nextRow } = position(node);
+            const { at, nextRow, next } = position(node);
             let attachment;
             if (mode === 'column-zero-file') attachment = node.startPosition.column === 0;
             else if (mode === 'local' || mode === 'leading-or-local' && at[0] !== null) {
@@ -2003,9 +2045,9 @@ function checkingContext(root, traits) {
                     // not its target; a block comment matters only if it
                     // occupies a line between the directive and its code.
                     const blocked = barriers.some(barrier =>
-                        barrier.startPosition.row < nextRow &&
-                        barrier.endPosition.row > node.endPosition.row);
-                    attachment = [at[1], at[2], at[3], blocked];
+                        rowOf(barrier) < nextRow &&
+                        rowOf(barrier, true) > rowOf(node, true));
+                    attachment = [at[1], at[2], at[3], blocked, gap(node, next, comments[i + 1])];
                 } else attachment = at;
             } else attachment = mode === 'file' || at[0] === null;
             return [node.text, mode, attachment];

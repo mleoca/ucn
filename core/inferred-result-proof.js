@@ -306,4 +306,54 @@ function stableResult(before, after) {
         a.result.every((type, i) => type === b.result[i]);
 }
 
-module.exports = { stableResult };
+// In a standalone, unannotated const array, TypeScript widens each
+// mutable property. Its strings, numbers and booleans can change without
+// changing a reader's type. A tuple, a contextual element type, or a
+// single heterogeneous row would make the individual values significant.
+function recordArray(a, b) {
+    const array = decl => decl?.type === 'variable_declarator' && id(field(decl, 'name')) &&
+        plain(decl, field(decl, 'name'), '=', field(decl, 'value')) && field(decl, 'value');
+    const x = array(a), y = array(b);
+    if (x?.type !== 'array' || y?.type !== 'array') return false;
+    const around = n => {
+        const root = n.tree.rootNode;
+        return [root.text.slice(0, n.startIndex - root.startIndex), root.text.slice(n.endIndex - root.startIndex)];
+    };
+    const [prefix, suffix] = around(x), [start, end] = around(y);
+    if (prefix !== start || suffix !== end) return false;
+    let shape;
+    for (const list of [x, y]) {
+        if (!list.namedChildCount || list.namedChildCount > 256 || !completeList(list)) return false;
+        for (const row of list.namedChildren) {
+            if (row.type !== 'object' || !row.namedChildCount || row.namedChildCount > 32 || !completeList(row)) return false;
+            const properties = new Map();
+            for (const pair of row.namedChildren) {
+                const key = field(pair, 'key'), value = field(pair, 'value');
+                if (pair.type !== 'pair' || !plain(pair, key, ':', value) || key.type !== 'property_identifier' ||
+                    key.text.includes('\\') || key.text === '__proto__' || properties.has(key.text)) return false;
+                if (quoted(value)) properties.set(key.text, 'string');
+                else if (['true', 'false'].includes(value.type)) properties.set(key.text, 'boolean');
+                else if (value.type === 'number' && String(Number(value.text)) === value.text &&
+                    Number.isSafeInteger(Number(value.text))) properties.set(key.text, 'number');
+                else return false;
+            }
+            const signature = JSON.stringify([...properties]);
+            if (shape && shape !== signature) return false;
+            shape = signature;
+        }
+    }
+    return true;
+}
+
+function localRecordEdit(before, after) {
+    if (!before || !after || before.type !== after.type || before.tree.rootNode.hasError || after.tree.rootNode.hasError ||
+        before.tree.rootNode.endIndex + after.tree.rootNode.endIndex > 128 * 1024) return false;
+    const a = field(before, 'body'), b = field(after, 'body');
+    if (a?.type !== 'statement_block' || b?.type !== 'statement_block' || a.namedChildCount !== b.namedChildCount) return false;
+    const left = a.namedChildren, right = b.namedChildren;
+    const i = right.findIndex((stmt, j) => stmt.text !== left[j].text);
+    const decl = stmt => stmt?.type === 'lexical_declaration' && stmt.firstChild.text === 'const' && only(stmt);
+    return i >= 0 && recordArray(decl(left[i]), decl(right[i]));
+}
+
+module.exports = { stableResult, recordArray, localRecordEdit };

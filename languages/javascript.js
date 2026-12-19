@@ -7207,8 +7207,12 @@ const TS_DIRECTIVE_BLOCK = /^(?:\/|\*)*\s*@(?:ts-expect-error|ts-ignore)/;
 const TS_FILE_PRAGMA = /^\/\/\/?\s*@([^\s:]+)/;
 
 function lineCheckDirective(text) {
-    return text.startsWith('//') ? TS_DIRECTIVE_LINE.test(text)
-        : TS_DIRECTIVE_BLOCK.test(text.slice(text.lastIndexOf('\n') + 1).trimStart());
+    if (text.startsWith('//')) return TS_DIRECTIVE_LINE.test(text);
+    // TypeScript reads the final logical line of a block, including
+    // carriage returns and the Unicode line and paragraph separators.
+    const last = Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r'),
+        text.lastIndexOf('\u2028'), text.lastIndexOf('\u2029'));
+    return TS_DIRECTIVE_BLOCK.test(text.slice(last + 1).trimStart());
 }
 
 /** The same scanner grammar used by check suppression and diff context. */

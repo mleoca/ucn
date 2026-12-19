@@ -72,6 +72,8 @@ function typescript(a, b) {
     };
     const current = variable(b), name = field(current, 'name'), previous = variable(a);
     if (name?.type !== 'identifier' || !previous) return;
+    if (field(current, 'value')?.type === 'array' &&
+        require('./inferred-result-proof').recordArray(previous, current)) return [key(name)];
     // Only an explicit primitive assertion widens a literal inside an
     // object marked as const. An unasserted neighbor keeps its exact type.
     function values(decl) {

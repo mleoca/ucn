@@ -439,3 +439,49 @@ it('fix #732: sharing a namespace route still checks every exported member', () 
             { good: 'ready', unknown: 'review', last: 'ready' });
     } finally { rm(dir); }
 });
+
+describe('fix #740: standalone TypeScript record arrays', () => {
+    const a = '{ name: "red", count: 1, active: true }';
+    const b = '{ name: "blue", count: 2, active: false }';
+    const local = rows => 'export const entries = () => {\n    const data = [' + rows + '];\n' +
+        '    return data.map(r => [r.name.toLowerCase(), r.count.toFixed(), r.active.valueOf()]);\n};\n';
+    const exported = rows => 'export const data = [' + rows + '];\n';
+    it('widens only identical, mutable row shapes, preserving every other statement', () => {
+        for (const code of [local, exported]) {
+            compare({ before: code(a), after: code(b + ', ' + a + ','), ready: true });
+            compare({ before: code(a + ', ' + b), after: code(b), ready: true });
+            for (const row of [b.replace('2', '"two"'), b.replace('name', 'label'), ',' + b, '...others',
+                b.replace('2', 'missing()'), b.replace('2', '2 as const'), b.replace('2', '2, count: 3')]) {
+                compare({ before: code(a), after: code(row), ready: false });
+            }
+        }
+        compare({ before: local(a), after: local(b).replace('toFixed()', 'toFixed(false)'), ready: false });
+    });
+    it('keeps moved diagnostics under review for all block directive line endings', () => {
+        for (const separator of ['\n', '\r', '\r\n', '\u2028', '\u2029']) {
+            const code = rows => '/* comment' + separator + ' * @ts-expect-error */\nexport const data = [' +
+                rows + ']; const n: number = data[0].name;\n';
+            compare({ before: code(a), after: code('\n' + b + ',\n'), ready: false });
+        }
+    });
+    it('compares the logical lines and unusual whitespace a directive crosses', () => {
+        for (const sep of ['\r', '\u2028', '\u2029']) {
+            const code = gap => '// @ts-ignore\nexport const data = [' + gap + a + ']; const n: number = data[0].name;\n';
+            compare({ before: code(''), after: code(sep), ready: false });
+        }
+        for (const c of ['\u00a0', '\ufeff', '\f', '\v']) {
+            const code = gap => '// @ts-expect-error\n' + gap + 'const n: number = "bad";\n';
+            compare({ before: code('\n' + c + ' '), after: code(' ' + c + '\n'), ready: false });
+        }
+    });
+    it('retains tuple literals, contextual restrictions and mixed rows', () => {
+        for (const code of [local, exported]) {
+            for (const edit of [s => s.replace('];', '] as const;'), s => s.replace('];',
+                '] satisfies { name: "red", count: number, active: boolean }[];'),
+            s => s.replace('data =', 'data: { name: "red", count: number, active: boolean }[] =')]) {
+                compare({ before: edit(code(a)), after: edit(code(b)), ready: false });
+            }
+            compare({ before: code(a), after: code(a + ', ' + b.replace('active: false', 'note: "ok"')), ready: false });
+        }
+    });
+});
