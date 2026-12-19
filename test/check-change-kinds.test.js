@@ -2067,6 +2067,76 @@ describe('fix #637: literal results under a single TypeScript satisfies check', 
     }
 });
 
+describe('fix #651: primitive expressions under a written arrow signature', () => {
+    function compare(files, name, from, to, settled, file = 'lib.ts') {
+        const dir = repo(files);
+        try {
+            edit(dir, file, from, to);
+            const answers = [checked(dir)];
+            git(dir, 'add', '-A');
+            answers.push(checked(dir, { staged: true, forceStagedSnapshot: true }));
+            for (const answer of answers) {
+                const symbol = answer.changed.find(change => change.name === name);
+                assert.strictEqual(symbol?.verdict, settled ? 'ready' : 'review',
+                    to + ' — ' + verdicts(answer).join(' '));
+                if (!settled) assert.ok(symbol.reasons.includes(name === 'outer'
+                    ? 'returned-callable-changed' : 'inferred-return-contract'), verdicts(answer).join(' '));
+            }
+        } finally { rm(dir); }
+    }
+
+    it('widens checked field literals, retaining wrong results and generic class scopes', () => {
+        for (const [head, value, settled] of [['Box', '42', true], ['Box', '"x"', false], ['Box<H>', '42', false]]) {
+            const source = 'type H = () => number;\nclass ' + head +
+                ' {\n  h = (() => {\n    return 1;\n  }) satisfies H;\n}\nexport {};\n';
+            compare({ 'lib.ts': source }, 'h', 'return 1;', 'return ' + value + ';', settled);
+        }
+    });
+
+    it('requires a fixed primitive across all signatures and every operand, including imported fields', () => {
+        for (const [definition, target, async, next, settled] of [
+            ['type H<R> = (x: Data) => R;', 'H<string>', '', '"/" + x.path', true],
+            ['interface H { (x: Data): string; (x: Data, n: number): string; }', 'H', '', '"/" + x.path', true],
+            ['interface H extends Base { label?: string; }', 'H', '', '"/" + x.path', true],
+            ['type H = (x: Data) => Promise<string>;', 'H', 'async ', '"/" + x.path', true],
+            ['type H = (x: Data) => Promise<string>;', 'H', 'async ', 'x.count', false],
+            ['type H<R> = (x: Data) => R;', 'H<string>', '', 'x.path - 2', false],
+            ['interface H { (x: Data): string; (x: Data, n: number): "x"; }', 'H', '', '"/" + x.path', false],
+            ['interface H extends Base { (x: Data): "x"; }', 'H', '', '"/" + x.path', false],
+        ]) {
+            compare({
+                'types.ts': 'interface Data { path: string; count: number; }\n' +
+                    'interface Base { (x: Data): string; }\nexport ' + definition + '\n',
+                'lib.tsx': 'import { H } from "./types";\nexport const h: ' + target + ' = ' + async +
+                    '(x) => {\n  return x.path;\n};\n',
+            }, 'h', 'return x.path;', 'return ' + next + ';', settled, 'lib.tsx');
+        }
+    });
+
+    it('allows literal constants feeding arithmetic but rejects retyping, invalid literals and extra writes', () => {
+        const capture = { 'lib.ts': 'type H = (x: number) => number;\nfunction outer(): H {\n' +
+            '  const c = 1;\n  return x => {\n    return x + c;\n  };\n}\nexport {};\n' };
+        compare(capture, 'outer', 'x + c', 'x - c', true);
+        compare(capture, 'outer', 'c = 1', 'c = "a"', false);
+        const direct = { 'lib.ts': 'type H = (x: number) => number;\nconst h: H = (x) => {\n  return x;\n};\nexport {};\n' };
+        for (const operand of ['2', '2n', '08', '(x = 2)']) {
+            compare(direct, 'h', 'return x;', 'return x * ' + operand + ';', operand === '2');
+        }
+    });
+
+    it('requires a literal local or a same-type fallback for a declared field', () => {
+        for (const [initializer, next, settled] of [
+            ['"a"', '"b"', true], ['x?.path ?? "a"', 'x?.path ?? "b"', true],
+            ['"a"', '1', false], ['"a"', '"\\8"', false],
+            ['x?.path ?? "a"', 'x?.other ?? "b"', false],
+        ]) {
+            const source = 'interface Data { path?: string; }\ntype H = (x: Data) => Promise<string>;\n' +
+                'export const h: H = async (x) => {\n  const p = ' + initializer + ';\n  return p + "x";\n};\n';
+            compare({ 'lib.ts': source }, 'h', initializer, next, settled);
+        }
+    });
+});
+
 describe('fix #509: a callable held by a typed binding is held to the type it returns', () => {
     const lines = (...rows) => rows.join('\n') + '\n';
     const contract = (code, start, end, context = null) =>

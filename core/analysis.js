@@ -2297,6 +2297,7 @@ function calleeFacts(index, entry, filePath, cache) {
         verdicts.set(key, verdict);
         return verdict;
     };
+    let typeReader;
     const facts = {
         fileNames,
         returning: (name, ownerClass) => ask('returning', name, ownerClass, plain),
@@ -2304,6 +2305,10 @@ function calleeFacts(index, entry, filePath, cache) {
         // The keyword return type a binding's written type names, read
         // where the project declares the type now.
         boundReturnType: written => require('./verify').boundReturnType(index, filePath, written),
+        bindingDeclaration: (name, from = filePath) => {
+            typeReader ||= require('./verify').writtenTypeReader(index, traits.bindingCallInterface);
+            return typeReader.declarationOf(name, from);
+        },
     };
     cache.set(entry, facts);
     return facts;

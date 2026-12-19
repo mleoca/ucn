@@ -36,6 +36,7 @@ const { CALLABLE_NODES, COMMENT_NODES } = require('./ast-analysis');
 const { bodyEffects, changedBodyEffects, restrictedGaps, changedGaps } = require('./body-effects');
 const { fieldInitializers, changedFieldInitializers } = require('./field-initialization');
 const { localFlow, changedLocalFlow } = require('./local-flow');
+const { stableArrowResult } = require('./arrow-results');
 
 // Statements that end the callable with a value.
 const RESULT_NODES = new Set(['return_statement', 'return_expression']);
@@ -659,9 +660,14 @@ function wrappedResultBinding(node, rules) {
     const annotation = holder.childForFieldName('type');
     if (target && annotation) return null;
     if (satisfies) {
-        if (holder.type !== 'variable_declarator' || holder.childForFieldName('name')?.type !== 'identifier' ||
-            node.childForFieldName('type_parameters')) return null;
+        if (node.childForFieldName('type_parameters')) return null;
+        const name = holder.childForFieldName('name');
         let statement = holder.parent;
+        if (holder.type === 'public_field_definition') {
+            if (key || name?.type !== 'property_identifier' || name.text.includes('\\')) return null;
+            statement = statement?.parent;
+            if (statement?.type !== 'class_declaration' || statement.childForFieldName('type_parameters')) return null;
+        } else if (holder.type !== 'variable_declarator' || name?.type !== 'identifier') return null;
         if (statement?.parent?.type === 'export_statement') statement = statement.parent;
         if (statement?.parent?.type !== 'program') return null;
     }
@@ -1239,7 +1245,8 @@ function reboundCallees(before, after) {
  *   returning(name, ownerClass): every project declaration of the name
  *   (of the class's own method) is one a call of which returns,
  *   boundReturnType(typeNode): the keyword return type a written binding
- *   type names, read where the project declares it }
+ *   type names, read where the project declares it,
+ *   bindingDeclaration(name, from?): a unique type declaration and its file }
  * @returns {{header, generator, returnForm, inferred, derivation}|null}
  */
 function callableContract(root, language, symbol, context = null) {
@@ -1528,6 +1535,8 @@ function callableContract(root, language, symbol, context = null) {
         callContextNode: { value: traits.equivalentCallContext || traits.callExpressionSyntax ? node : null },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
+        arrowResult: { value: traits.bindingCallInterface && context?.bindingDeclaration
+            ? () => stableArrowResult(node, context.bindingDeclaration, !!returnedCallable) : null },
         restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
         effects: { value: bodyEffects(body, traits) },
         initializedFields: { value: fieldInitializers(node, traits) },
@@ -1553,8 +1562,15 @@ function classifyChange(before, after, language) {
     // A callable held by a typed binding: callers see the binding's type,
     // and a change of results proven to be values of it changes nothing
     // the checker holds the callable to.
+    // Only read the parameter types behind a written arrow signature if
+    // the result actually changed and the cheaper proof did not settle it.
+    const sameArrowResult = () => {
+        if (before.header !== after.header || !before.arrowResult || !after.arrowResult) return false;
+        const key = before.arrowResult();
+        return key !== null && key === after.arrowResult();
+    };
     if ((before.inferred || after.inferred) && before.derivation !== after.derivation &&
-        !boundResultsFit(before, after)) {
+        !boundResultsFit(before, after) && !sameArrowResult()) {
         reasons.push('inferred-return-contract');
     }
     if ((before.memberBindings || null) !== (after.memberBindings || null)) reasons.push('inferred-member-type');
@@ -1628,7 +1644,7 @@ function classifyChange(before, after, language) {
     // what a toolchain holds to where its paths end.
     Object.defineProperty(change, 'pathEndsMoved', { value: pathEndsMoved(before, after, traits) });
     Object.defineProperty(change, 'returnedCallableChanged', {
-        value: (before.returnedCallable || null) !== (after.returnedCallable || null),
+        value: (before.returnedCallable || null) !== (after.returnedCallable || null) && !sameArrowResult(),
     });
     return change;
 }

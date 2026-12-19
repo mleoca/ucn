@@ -333,8 +333,8 @@ module.exports = [
         },
         "name": "toSite",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "toSite:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "toSite:modified=ready"
     },
     {
         "id": "callshape-ts-variable-typed-callable-call-added",

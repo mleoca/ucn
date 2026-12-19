@@ -1126,7 +1126,7 @@ function writtenTypeReader(index, rules) {
         };
         return read(written, startFile, 0);
     };
-    return { treeOf, declarationAt, signaturesOf };
+    return { treeOf, declarationAt, declarationOf, signaturesOf };
 }
 
 /**
@@ -7376,4 +7376,4 @@ function verifyCallSites(index, definition, sites) {
     return result;
 }
 
-module.exports = { verify, verifyCallSites, plan, baseCounterpartOf, sitesReboundByChange, computePlanCallSites, analyzeCallSite, analyzeCallSiteAST, analyzeCallShape, classifyArgNode, findCallNode, clearTreeCache, identifyCallPatterns, boundReturnType };
+module.exports = { verify, verifyCallSites, plan, baseCounterpartOf, sitesReboundByChange, computePlanCallSites, analyzeCallSite, analyzeCallSiteAST, analyzeCallShape, classifyArgNode, findCallNode, clearTreeCache, identifyCallPatterns, boundReturnType, writtenTypeReader };

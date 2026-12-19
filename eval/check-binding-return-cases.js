@@ -425,8 +425,8 @@ module.exports = [
             "lib.ts": "import { Context, Handler } from \"./types\";\n\nexport const handle: Handler = (c) => {\n    const prefix = \"b\";\n    return prefix + c.path;\n};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "handle:modified=ready"
     },
     {
         "id": "bindret-ts-end-removed",
@@ -485,8 +485,8 @@ module.exports = [
             "lib.ts": "import { Context, Make } from \"./types\";\n\nexport const handle: Make<string> = (c) => {\n    return \"/\" + c.path;\n};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "handle:modified=ready"
     },
     {
         "id": "bindret-ts-two-signatures",
@@ -500,8 +500,8 @@ module.exports = [
             "lib.ts": "import { Context, Either } from \"./types\";\n\nexport const handle: Either = (c) => {\n    return \"/\" + c.path;\n};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "handle:modified=ready"
     },
     {
         "id": "bindret-ts-extended-interface",
@@ -515,8 +515,8 @@ module.exports = [
             "lib.ts": "import { Context, Named } from \"./types\";\n\nexport const handle: Named = (c) => {\n    return \"/\" + c.path;\n};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "handle:modified=ready"
     },
     {
         "id": "bindret-ts-async-arrow",
@@ -530,8 +530,8 @@ module.exports = [
             "lib.ts": "import { Context, Later } from \"./types\";\n\nexport const handle: Later = async (c) => {\n    return \"/\" + c.path;\n};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "handle:modified=ready"
     },
     {
         "id": "bindret-ts-type-return-changed",
@@ -771,7 +771,7 @@ module.exports = [
     checkedResult('plain-annotation', 'const h: Handler = (c: number) => {', '};', '42', 'clean', true),
     checkedResult('parentheses-only', 'const h = (((c: number) => {', '}));', '"ok"', 'clean', true),
     returnedResult('arrow', factory, 'c + offset', 'String(c)', 'break'),
-    returnedResult('arrow-number', factory, 'c + offset', 'c - offset', 'clean'),
+    returnedResult('arrow-number', factory, 'c + offset', 'c - offset', 'clean', true),
     returnedResult('captured', factory, 'offset = 1', 'offset = "s"', 'break'),
     returnedResult('unrelated', factory, 'other = 1', 'other = "s"', 'clean', true),
     returnedResult('format', factory, 'c + offset', 'c  + /* comment */ offset', 'clean', true),

@@ -170,8 +170,8 @@ module.exports = [
             "lib.ts": "type Handler = (c: number) => number;\nconst h: Handler = (c) => {\n  return c * 2;\n};\nexport {};\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "h:modified=review(inferred-return-contract)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "h:modified=ready"
     },
     {
         "id": "written-ts-discarded-call",
