@@ -224,6 +224,7 @@ For a diff, start at the location in each action. The affected line can be outsi
 | `local-call-type-conflict` | Compare the argument with the Go callback parameter. A local function can hide a package function of the same name. |
 | `local-callee-rebound` | An existing direct call after a local declaration or assignment changed. |
 | `literal-type-changed`, `guard-changed` | A Python or TypeScript return or comparison after a local literal changed type, an early exit changed, or an assertion changed. |
+| `restricted-line-break` | In JavaScript or TypeScript, check for a newline after `return` or `throw`, before an arrow or before a postfix operator. A comment can contain the newline. |
 | `local-use-removed` | A Go local declaration that may have lost its last use. |
 | `try-call-removed` | A Java catch clause after removal of a call declared to throw the caught exception. |
 | `field-initialization-removed` | A required TypeScript field that may have lost its constructor assignment. |

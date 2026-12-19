@@ -523,6 +523,7 @@ const STRUCTURAL_TRAITS = {
     // Effects a retained line depends on in a changed body (core/body-effects.js).
     unusedLocalCheck: false,
     localCallRisks: null,
+    restrictedLineBreaks: false,
     equivalentCallContext: null,
     checkedCatchCheck: null,
     // What a call-shaped expression is when its callee names a declaration
@@ -927,6 +928,7 @@ const NOMINAL_TRAITS = {
     pathEnds: null,
     unusedLocalCheck: false,
     localCallRisks: null,
+    restrictedLineBreaks: false,
     equivalentCallContext: null,
     checkedCatchCheck: null,
     calledDeclarations: null,
@@ -1171,6 +1173,7 @@ const LANGUAGES = {
         traits: {
             ...STRUCTURAL_TRAITS,
             checkTypedComment: text => /@ts-check\b|@(?:param|type|returns?)\s*\{/.test(text),
+            restrictedLineBreaks: true,
             checkDirectiveComment: text => require('./javascript').checkDirectiveComment(text),
             checkFileDirectiveComment: text => require('./javascript').checkFileDirectiveComment(text),
             checkDirectiveTarget: 'next-line',
@@ -1211,6 +1214,7 @@ const LANGUAGES = {
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
                 openDefaults: [], resultFollowsArguments: false },
             declarationFilePattern: /\.d\.[cm]?ts$/,
+            restrictedLineBreaks: true,
             checkDirectiveComment: text => require('./javascript').checkDirectiveComment(text),
             checkFileDirectiveComment: text => require('./javascript').checkFileDirectiveComment(text),
             checkDirectiveTarget: 'next-line',
@@ -1257,6 +1261,7 @@ const LANGUAGES = {
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
                 openDefaults: [], resultFollowsArguments: false },
             declarationFilePattern: /\.d\.[cm]?ts$/,
+            restrictedLineBreaks: true,
             checkDirectiveComment: text => require('./javascript').checkDirectiveComment(text),
             checkFileDirectiveComment: text => require('./javascript').checkFileDirectiveComment(text),
             checkDirectiveTarget: 'next-line',
@@ -1960,6 +1965,7 @@ const LANGUAGES = {
         traits: {
             ...STRUCTURAL_TRAITS,
             checkTypedComment: text => /@ts-check\b|@(?:param|type|returns?)\s*\{/.test(text),
+            restrictedLineBreaks: true,
             checkDirectiveComment: text => require('./javascript').checkDirectiveComment(text),
             checkFileDirectiveComment: text => require('./javascript').checkFileDirectiveComment(text),
             checkDirectiveTarget: 'next-line',

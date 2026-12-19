@@ -76,6 +76,52 @@ function checkedHandler(body, rules) {
     return null;
 }
 
+// JavaScript's restricted productions disallow a line terminator at
+// certain token boundaries. Tree-sitter can still join the tokens across
+// a multiline comment. Inspect the gap alone, never the operand's text.
+function restrictedGap(node) {
+    let left, right, token;
+    if (node.type === 'return_statement' || node.type === 'throw_statement') {
+        left = token = node.firstChild;
+        right = node.namedChildren.find(child => child.type !== 'comment');
+    } else if (node.type === 'update_expression') {
+        left = node.childForFieldName('argument');
+        right = token = node.childForFieldName('operator');
+    } else if (node.type === 'arrow_function') {
+        const parts = node.children.filter(child => child.type !== 'comment');
+        const arrow = parts.findIndex(child => child.type === '=>');
+        left = parts[arrow - 1];
+        right = token = parts[arrow];
+    }
+    if (!left || !right || left.endIndex > right.startIndex) return null;
+    const gap = node.text.slice(left.endIndex - node.startIndex, right.startIndex - node.startIndex);
+    const broken = gap.includes('\n') || gap.includes('\r') || gap.includes('\u2028') || gap.includes('\u2029');
+    if (!broken && token.type !== 'return') return null;
+    const { row, column } = token.startPosition;
+    return { broken, site: { name: token.type, line: row + 1, column, reason: 'restricted-line-break' } };
+}
+
+// The native query includes the root itself and anonymous callbacks
+// without separate symbols. Both can carry restricted syntax.
+function restrictedGaps(node) {
+    return node.descendantsOfType(['return_statement', 'throw_statement', 'arrow_function', 'update_expression'])
+        .map(restrictedGap).filter(Boolean);
+}
+
+// An inserted break can detach the value from a return, and removing
+// one can restore it. Moving a comment between two returns preserves
+// the number of breaks while changing both paths. Pair returns in order.
+function changedGaps(before, after) {
+    const returns = before.filter(gap => gap.site.name === 'return');
+    let position = 0;
+    const sites = [];
+    for (const { broken, site } of after) {
+        const previous = site.name === 'return' && returns[position++]?.broken;
+        if (broken !== !!previous) sites.push(site);
+    }
+    return sites;
+}
+
 /** Snapshot only the facts needed for comparison, never the tree. */
 function bodyEffects(body, traits) {
     if (!body || body.hasError) return null;
@@ -100,4 +146,4 @@ function changedBodyEffects(before, after) {
     return effects.sort((a, b) => a.line - b.line || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-module.exports = { bodyEffects, changedBodyEffects };
+module.exports = { bodyEffects, changedBodyEffects, restrictedGaps, changedGaps };

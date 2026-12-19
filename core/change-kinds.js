@@ -33,7 +33,7 @@
 
 const { getParser, safeParse, langTraits } = require('../languages');
 const { CALLABLE_NODES, COMMENT_NODES } = require('./ast-analysis');
-const { bodyEffects, changedBodyEffects } = require('./body-effects');
+const { bodyEffects, changedBodyEffects, restrictedGaps, changedGaps } = require('./body-effects');
 const { fieldInitializers, changedFieldInitializers } = require('./field-initialization');
 const { localFlow, changedLocalFlow } = require('./local-flow');
 
@@ -1522,6 +1522,7 @@ function callableContract(root, language, symbol, context = null) {
         callContextNode: { value: traits.equivalentCallContext ? node : null },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
+        restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
         effects: { value: bodyEffects(body, traits) },
         initializedFields: { value: fieldInitializers(node, traits) },
         localFlow: { value: localFlow(body, traits) },
@@ -1600,6 +1601,9 @@ function classifyChange(before, after, language) {
     if (!reasons.length && changedCalls.length &&
         traits.equivalentCallContext?.(before.callContextNode, after.callContextNode)) changedCalls.length = 0;
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
+    if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
+        value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),
+    });
     if (traits.localCallRisks) Object.defineProperty(change, 'localCallRisks', {
         value: changedCalls.map(call => call.localRisk).filter(Boolean),
     });

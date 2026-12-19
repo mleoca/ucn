@@ -2603,3 +2603,32 @@ describe('fix #638: edits to constant Go formats', () => {
         assert.ok(changed(a, b.replace('", s)', '", 1)')).length);
     });
 });
+
+describe('fix #641: new line breaks at restricted JavaScript token boundaries', () => {
+    for (const language of ['javascript', 'typescript', 'tsx']) {
+        const read = text => callableContract(parseRevision(text, language), language,
+            { startLine: 1, endLine: text.split('\n').length });
+        const risks = (before, after) => classifyChange(read(before), read(after), language).lineBreaks || [];
+
+        it(language + ': identifies the affected token even when the operand stays the same', () => {
+            const arrow = 'const h = () => { let x = 1; x++; if (x) throw 1; return 2; };';
+            for (const [from, to, token] of [
+                ['() =>', '() /*\n*/ =>', '=>'],
+                ['x++', 'x /*\n*/ ++', '++'],
+                ['throw 1', 'throw /*\n*/ 1', 'throw'],
+            ]) {
+                const after = arrow.replace(from, to);
+                const sites = risks(arrow, after);
+                assert.deepStrictEqual(sites.map(site => [site.name, site.reason]), [[token, 'restricted-line-break']], after);
+                const { line, column } = sites[0];
+                assert.ok(after.split('\n')[line - 1].slice(column).startsWith(token));
+                assert.deepStrictEqual(risks(after, arrow), []);
+            }
+        });
+        it(language + ': ignores multiline operands, prefix updates and same-line comments', () => {
+            const source = 'function h(x) { ++x; return (x + 1); }';
+            const changed = 'function h(x) { ++\nx; return /* ok */ (\nx + 1\n); }';
+            assert.deepStrictEqual(risks(source, changed), []);
+        });
+    }
+});

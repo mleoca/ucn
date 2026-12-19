@@ -74,6 +74,7 @@ const BODY_TEXT = Object.freeze({
     'local-call-arity-conflict': 'compare the argument count with the local function parameters',
     'local-call-type-conflict': 'compare the argument type with the local function parameter',
     'local-callee-rebound': 'a local binding changed for an existing call',
+    'restricted-line-break': 'check for a changed line break at this token, including inside comments',
     'local-use-removed': 'check the local declaration after its last apparent use was removed',
     'try-call-removed': 'check whether the catch can still receive this exception',
     'field-initialization-removed': 'check that the constructor still initializes the field on every path',
@@ -1133,7 +1134,8 @@ function checkTarget(index, options, repoRoot, inventory) {
                     ...(change.bodyEffects || []),
                     ...(change.shadowedCalls || []).map(site => ({ ...site, reason: 'local-callee-rebound' })),
                 ].filter(site => !written?.has(site.line))
-                    // A local argument conflict can occur on the inserted line itself.
+                    // These hazards can occur on the inserted line itself.
+                    .concat(change.lineBreaks || [])
                     .concat((change.localCallRisks || []).filter(risk => !risk.typeNames.some(packageBinding)))
                     .sort((a, b) => a.line - b.line || (a.column ?? 0) - (b.column ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
                 if (!change.pathEndsMoved && !change.returnedCallableChanged && !effects.length) return settled;

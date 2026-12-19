@@ -664,7 +664,6 @@ module.exports = [
         ['string-result', 'string', '"a"', '"b"', 'string', true],
         ['wrong-result', 'string', '"a"', '42', 'string', false],
         ['legacy-escape', 'string', '"a"', '"\\8"', 'string', false],
-        ['return-line-break', 'number', '1', '/*\n*/ 2', 'number', false],
         ['legacy-number', 'number', '1', '008', 'number', false],
         ['boolean-caller', 'boolean', 'true', 'false', 'true', false],
     ].map(([id, type, before, after, seen, ready]) => {
@@ -677,6 +676,40 @@ module.exports = [
             detail: ready ? 'h:modified=ready' : 'h:modified=review(inferred-return-contract)',
         };
     }),
+    // The parser can keep an operand even when a line terminator
+    // separates it from the keyword in TypeScript's grammar (#640, #641).
+    ...[
+        ['return-line-break', '1', '/*\n*/ 2', 'review(inferred-return-contract,restricted-line-break)'],
+        ['return-same-value', '1', '/*\n*/ 1', 'review(restricted-line-break)'],
+        ['return-same-line', '1', '/* same line */ 1', 'ready'],
+    ].map(([id, before, after, verdict]) => {
+        const source = result => ({
+            'lib.ts': 'export const h = (() => {\n  return ' + result + ';\n}) satisfies () => number;\nconst value: number = h();\n',
+        });
+        return {
+            id: 'bindret-ts-satisfies-' + id, lang: 'ts', base: source(before), after: source(after),
+            expect: verdict === 'ready' ? 'clean' : 'break',
+            answer: verdict === 'ready' ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+            detail: 'h:modified=' + verdict,
+        };
+    }),
+    ...['move', 'remove'].map(id => {
+        const source = (first, last) => ({
+            'lib.ts': 'export function h(p: boolean) {\n  if (p) return ' + first + '"s";\n  return ' + last +
+                '1;\n}\nconst z: number | undefined = h(true);\n',
+        });
+        return {
+            id: 'bindret-ts-return-break-' + id, lang: 'ts', expect: 'break',
+            base: source('/*\n*/ ', ''), after: source('', id === 'move' ? '/*\n*/ ' : ''),
+            answer: 'REVIEW_REQUIRED', detail: 'h:modified=review(restricted-line-break)',
+        };
+    }),
+    {
+        id: 'bindret-ts-return-break-nested', lang: 'ts', expect: 'break',
+        base: { 'lib.ts': 'export function f(): number {\n  return [1].map(() => {return 1;})[0];\n}\n' },
+        after: { 'lib.ts': 'export function f(): number {\n  return [1].map(() => {return /*\n*/ 1;})[0];\n}\n' },
+        answer: 'REVIEW_REQUIRED', detail: 'f:modified=review(restricted-line-break)',
+    },
     ...fixedResultBindings.flatMap(([id, head, tail]) => [
         checkedResult(`${id}-number`, head, tail, '42', 'clean', true),
         checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),
