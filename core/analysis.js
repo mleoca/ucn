@@ -2307,6 +2307,25 @@ function calleeFacts(index, entry, filePath, cache) {
     return facts;
 }
 
+// A partial patch or untracked listing can omit exactly the change that
+// breaks a caller. Neither Git invocation requests --exit-code, so even
+// a failure with stdout must stop the check. Keep stderr out of the CLI.
+function readChangeOutput(cwd, args) {
+    const limitMiB = 64;
+    try {
+        return execFileSync('git', args, {
+            cwd, encoding: 'utf8', maxBuffer: limitMiB * 1024 * 1024,
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+    } catch (error) {
+        const fatal = String(error.stderr || '').split('\n').find(line => line.startsWith('fatal:'));
+        const detail = error.code === 'ENOBUFS'
+            ? `output exceeded ${limitMiB} MiB. Narrow the diff or split the change and retry.`
+            : fatal ? fatal.slice(6).trim() : (error.code || error.signal || `exit ${error.status}`);
+        throw new UcnError(`git ${args[0]} failed — ${detail}`, { cause: error });
+    }
+}
+
 /**
  * Diff-based impact analysis: find which functions changed and who calls them.
  *
@@ -2334,7 +2353,10 @@ function diffImpact(index, options = {}) {
     }
 
     // Build git diff command (use execFileSync to avoid shell expansion)
-    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0'];
+    // The parser expects repo-relative a/ and b/ headers even when
+    // Git's user-facing diff is configured for other prefixes or color.
+    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0',
+        '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/'];
     if (staged) {
         diffArgs.push('--staged');
     } else {
@@ -2344,26 +2366,7 @@ function diffImpact(index, options = {}) {
         diffArgs.push('--', file);
     }
 
-    let diffText;
-    try {
-        // Capture stderr (fix #230): an invalid ref used to leak git's raw
-        // "fatal: ambiguous argument" straight to the terminal AND repeat it
-        // inside the error message.
-        diffText = execFileSync('git', diffArgs, {
-            cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024,
-            stdio: ['ignore', 'pipe', 'pipe'],
-        });
-    } catch (e) {
-        // git diff exits non-zero when there are diff errors, but also for invalid refs
-        if (e.stdout) {
-            diffText = e.stdout;
-        } else {
-            const fatal = String(e.stderr || '').split('\n').find(l => l.startsWith('fatal:'));
-            throw new UcnError(fatal
-                ? `git diff failed — ${fatal.replace(/^fatal:\s*/, '')}`
-                : `git diff failed: ${e.message}`, { cause: e });
-        }
-    }
+    const diffText = readChangeOutput(repoRoot, diffArgs);
 
     // Diff paths are git-root-relative. Resolve to index.root for file lookup.
     // Normalize both through realpath to handle macOS /var → /private/var symlinks.
@@ -2394,13 +2397,7 @@ function diffImpact(index, options = {}) {
     if (!staged) {
         const lsArgs = ['ls-files', '--others', '--exclude-standard', '-z'];
         if (file) lsArgs.push('--', file);
-        let untrackedText = '';
-        try {
-            untrackedText = execFileSync('git', lsArgs, {
-                cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024,
-                stdio: ['ignore', 'pipe', 'ignore'],
-            });
-        } catch (_) { untrackedText = ''; }
+        const untrackedText = readChangeOutput(repoRoot, lsArgs);
         const known = new Set(changes.map(c => c.relativePath));
         for (const localRel of untrackedText.split('\0').filter(Boolean).sort(codeUnitCompare)) {
             if (known.has(localRel)) continue;
@@ -3225,10 +3222,15 @@ function extractCallableSymbols(parsed) {
  * @returns {string} Unquoted path
  */
 function unquoteDiffPath(raw) {
-    const ESCAPES = { '\\\\': '\\', '\\"': '"', '\\n': '\n', '\\t': '\t' };
-    return raw
-        .split('\t')[0]
-        .replace(/\\[\\"nt]/g, m => ESCAPES[m]);
+    // Git quotes UTF-8 bytes as adjacent octal escapes by default. Decode
+    // each run as bytes, in the same pass as literal backslashes, so an
+    // escaped backslash followed by digits stays part of the filename.
+    const escapes = { '\\\\': '\\', '\\"': '"', '\\n': '\n', '\\t': '\t', '\\r': '\r',
+        '\\b': '\b', '\\f': '\f', '\\v': '\v', '\\a': '\x07' };
+    return raw.split('\t')[0].replace(/(?:\\[0-7]{3})+|\\[\\"abfnrtv]/g, part => {
+        if (escapes[part] !== undefined) return escapes[part];
+        return Buffer.from(part.slice(1).split('\\').map(octal => parseInt(octal, 8))).toString('utf8');
+    });
 }
 
 /**
@@ -3243,7 +3245,21 @@ function parseDiff(diffText, root) {
     let pendingOldPath = null; // Track --- a/ path for deleted files
     let pendingNewFile = false;
 
-    for (const line of diffText.split('\n')) {
+    // Skip patch content without allocating an array of every line.
+    // Inside a hunk, adding '++ b/file' is not a new file header.
+    let inHunk = false;
+    for (let start = 0, end; start < diffText.length; start = end + 1) {
+        end = diffText.indexOf('\n', start);
+        if (end < 0) end = diffText.length;
+        const line = diffText.slice(start, end);
+        if (line.startsWith('diff --git ')) {
+            currentFile = null;
+            pendingOldPath = null;
+            pendingNewFile = false;
+            inHunk = false;
+            continue;
+        }
+        if (inHunk && !line.startsWith('@@')) continue;
         if (line === '--- /dev/null') pendingNewFile = true;
         // Track old file path from --- header for deleted-file detection
         // Handles both unquoted (--- a/path) and quoted (--- "a/path") formats
@@ -3284,6 +3300,7 @@ function parseDiff(diffText, root) {
 
         // Match hunk header: @@ -old,count +new,count @@
         if (line.startsWith('@@') && currentFile) {
+            inHunk = true;
             const match = line.match(/@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
             if (match) {
                 const oldStart = parseInt(match[1], 10);

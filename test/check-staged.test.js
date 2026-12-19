@@ -53,6 +53,80 @@ const verdicts = result => (result.changed || []).map(item =>
 const LIB = 'def widened(a):\n    return a\n';
 const USE = 'from lib import widened\n\n\ndef run():\n    return widened(1)\n';
 
+describe('fix #590: a Git diff cannot silently drop a change', () => {
+    it('reaches a breaking change beyond the old ten MiB limit', () => {
+        const dir = repo({ 'a.txt': 'before\n', 'lib.py': LIB, 'use.py': USE });
+        try {
+            write(dir, 'a.txt', 'x'.repeat(11 * 1024 * 1024) + '\n');
+            write(dir, 'lib.py', 'def widened(a, b):\n    return a\n');
+            const answer = check(idx(dir), {});
+            assert.strictEqual(answer.trust.status, 'BLOCKED');
+            assert.strictEqual(answer.changed[0].mismatches[0].file, 'use.py');
+        } finally { rm(dir); }
+    });
+
+    it('preserves non-ASCII paths and uses stable patch headers regardless of Git display settings', () => {
+        const dir = repo({ '東京.py': LIB, 'use.py': USE.replace('lib', '東京') });
+        try {
+            for (const setting of ['diff.noprefix', 'diff.mnemonicPrefix', 'core.quotePath']) {
+                git(dir, 'config', setting, 'true');
+            }
+            git(dir, 'config', 'color.ui', 'always');
+            write(dir, '東京.py', 'def widened(a, b):\n    return a\n');
+            git(dir, 'add', '東京.py');
+            const index = idx(dir);
+            for (const staged of [false, true]) {
+                const answer = check(index, { staged });
+                assert.strictEqual(answer.changed[0].file, '東京.py');
+                assert.strictEqual(answer.trust.status, 'BLOCKED');
+                const impact = execute(index, 'impact', { staged });
+                assert.strictEqual(impact.result.functions[0].relativePath, '東京.py');
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps hunk text resembling file headers inside its original file', () => {
+        const { parseDiff } = require('../core/project');
+        const patch = ['diff --git a/lib.js b/lib.js', '--- a/lib.js', '+++ b/lib.js',
+            '@@ -1 +1 @@', '--- /dev/null', '+++ b/other.js', '@@ -9 +9 @@', '-old', '+new',
+            'diff --git a/next.js b/next.js', '--- a/next.js', '+++ b/next.js', '@@ -5 +5 @@'].join('\n');
+        assert.deepStrictEqual(parseDiff(patch, '/project').map(row => [row.relativePath, row.addedLines, row.isNew]),
+            [['lib.js', [1, 9], undefined], ['next.js', [5], undefined]]);
+    });
+
+    it('rejects partial stdout from a failed diff or untracked listing on both commands', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        try {
+            // Isolate the simulated Git failure from the runner and the real index build.
+            const script = `
+                const cp = require('node:child_process');
+                const run = cp.execFileSync;
+                let operation;
+                cp.execFileSync = function (file, args, ...rest) {
+                    if (file === 'git' && operation && args[0] === operation) {
+                        throw Object.assign(new Error('interrupted'), { stdout: 'partial', code: 'ENOBUFS' });
+                    }
+                    return run(file, args, ...rest);
+                };
+                const { execute } = require('./core/execute');
+                const index = require('./test/helpers').idx(process.argv[1]);
+                for (operation of ['diff', 'ls-files']) {
+                    const result = execute(index, 'check', {}).result;
+                    const impact = execute(index, 'impact', {});
+                    console.log(JSON.stringify([result.ok, result.status, result.error, impact.ok, impact.error]));
+                }`;
+            const rows = execFileSync(process.execPath, ['-e', script, dir], { cwd: path.join(__dirname, '..'),
+                encoding: 'utf8' }).trim().split('\n').map(line => JSON.parse(line));
+            assert.strictEqual(rows.length, 2);
+            for (const [ok, status, message, impactOk, error] of rows) {
+                assert.deepStrictEqual([ok, status, impactOk], [false, 'diff-failed', false]);
+                assert.match(message, /output exceeded/);
+                assert.match(error, /output exceeded/);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #555: staged answers disclose only symlinks in the analyzed tree', () => {
     it('keeps the staged scope when the worktree has different links', () => {
         const dir = repo({ 'lib.py': LIB, 'use.py': USE });
