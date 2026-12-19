@@ -111,10 +111,15 @@ function java(a, b) {
     return [key(field(b, 'name')), ...decl.childrenForFieldName('declarator').map(d => key(field(d, 'name')))];
 }
 
+const proofs = {
+    go, typescript, java,
+    python: (a, b, index, file) => require('./python-stable-value').python(a, b, index, file, { key, sameAround }),
+};
+
 function stableValues(index, file, base) {
     const lang = index.files.get(file)?.language;
     const syntax = langTraits(lang)?.callExpressionSyntax;
-    if (!['go', 'typescript', 'java'].includes(syntax) || !base || base.length > 256 * 1024) return;
+    if (!Object.hasOwn(proofs, syntax) || !base || base.length > 256 * 1024) return;
     let text;
     try { text = index._readFile(file); } catch { return; }
     if (!text || text.length > 256 * 1024) return;
@@ -124,7 +129,7 @@ function stableValues(index, file, base) {
     const left = before.namedChildren, right = after.namedChildren;
     const i = right.findIndex((n, j) => n.text !== left[j].text);
     if (i < 0) return;
-    const proof = { go, typescript, java }[syntax](left[i], right[i], index);
+    const proof = proofs[syntax](left[i], right[i], index, file);
     if (proof) return new Set(proof);
 }
 

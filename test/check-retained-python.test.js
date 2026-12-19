@@ -111,3 +111,78 @@ describe('fix #716: retain Python calls through a complete local edit', () => {
         check(before + used, before.replace('translate(text)', 'text:5') + used, false);
     });
 });
+
+describe('fix #737: Python module strings read as interpolated text', () => {
+    const before = 'TAG = "blue"\n';
+    const after = 'TAG = "rose"\n';
+    const literal = 'from typing import Literal\n';
+    const bridge = 'from lib import TAG\n__all__ = ["TAG"]\n';
+    const use = 'from bridge import TAG\ntext = f"label/{TAG}"\n';
+
+    it('follows unaliased reexports and member reads across modules', () => {
+        check(before, after, true, { 'bridge.py': bridge, 'read.py': use,
+            'render.py': 'import lib as colors\ntext = f"label/{colors.TAG}"\n' });
+        check(before, after, false, { 'bridge.py': bridge, 'read.py': use,
+            'another.py': literal + 'from bridge import TAG\nvalue: Literal["blue"] = TAG\n' });
+        check(before, after, false, { 'read.py': 'from lib import TAG as label\ntext = f"{label}"\n' });
+    });
+
+    it('requires a plain string, no declared type and no other edit', () => {
+        const render = 'text = f"{TAG}"\n';
+        check(before + render, after + render, true);
+        check(before + render, 'TAG = f"{missing}"\n' + render, false);
+        check(before + render, after + 'text = f"{TAG + 1}"\n', false);
+        const typed = value => literal + 'TAG: Literal["blue"] = ' + value + '\n';
+        check(typed('"blue"'), typed('"rose"'), false);
+        const comment = value => literal + 'TAG = ' + value + '  # type: Literal["blue"]\n';
+        check(comment('"blue"'), comment('"rose"'), false);
+    });
+
+    it('retains literal consumers, comparisons, protocols and reflective access', () => {
+        for (const body of [
+            'from lib import *\ntext: Literal["blue"] = TAG',
+            'import lib\ntext: Literal["blue"] = lib.TAG',
+            'import lib\nif lib.TAG == "blue": print("ok")',
+            'import lib\ndef select(x: Literal["blue"]) -> str: return x\ntext = f"{select(lib.TAG)}"',
+            'from lib import TAG\ntext: Literal["blue"] = ＴＡＧ',
+            'import lib\nfrom typing import Protocol\nclass P(Protocol):\n    @property\n' +
+                '    def TAG(self) -> Literal["blue"]: ...\nvalue: P = lib',
+            'import lib\nprint(getattr(lib, "TAG"))',
+            'import lib\nprint(getattr(lib, "\\x54AG"))',
+            'import lib\nprint(getattr(lib, "T" "AG"))',
+        ]) check(before, after, false, { 'read.py': literal + body + '\n' });
+    });
+
+    it('keeps excluded or ambiguous readers and distinguishes an imported external member', () => {
+        const reader = literal + 'from lib import TAG\nvalue: Literal["blue"] = TAG\n';
+        check(before, after, false, { 'reader.py': reader, '.ucn.json': '{"exclude":["reader.py"]}' });
+        const optional = m => 'try:\n    import ' + m + ' as pkg\nexcept ImportError:\n    pkg = None\nelse:\n';
+        check(before, after, false, { 'read.py': literal + 'def check(x: Literal["blue"]) -> None: pass\n' +
+            optional('lib') + '    check(pkg.TAG)\n' });
+        check('version = "blue"\n', 'version = "rose"\n', true, {
+            'read.py': 'from lib import version\ntext = f"{version}"\n',
+            'compat.py': optional('sys') + '    length = len(pkg.version)\n',
+        });
+    });
+
+    it('never takes a delayed or rebound receiver as an external import', () => {
+        const head = literal + 'def check(x: Literal["blue"] | bool): pass\n' +
+            'try:\n    import typing as pkg\nexcept ImportError:\n    pass\nelse:\n    fn = ';
+        for (const expression of [
+            'lambda: check(pkg.TYPE_CHECKING)',
+            'list([lambda: check(pkg.TYPE_CHECKING)])',
+            '(check(pkg.TYPE_CHECKING) for _ in range(1))',
+            '[check(pkg.TYPE_CHECKING) for _ in range(1)]',
+            '(result := lambda: check(pkg.TYPE_CHECKING))',
+            'check(pkg.TYPE_CHECKING)',
+        ]) check('TYPE_CHECKING = "blue"\n', 'TYPE_CHECKING = "rose"\n', false,
+            { 'read.py': head + expression + '\nimport lib as pkg\n' });
+        check('TYPE_CHECKING = "blue"\n', 'TYPE_CHECKING = "rose"\n', false,
+            { 'read.py': head + 'lambda: check(pkg.TYPE_CHECKING)\nfinally:\n    import lib as pkg\n' });
+        check('TYPE_CHECKING = "blue"\n', 'TYPE_CHECKING = "rose"\n', false, {
+            '__init__.py': 'from lib import TYPE_CHECKING\n',
+            'read.py': head + 'check(pkg.TYPE_CHECKING)\n',
+            'pyrightconfig.json': '{"extraPaths":[".."]}',
+        });
+    });
+});
