@@ -16,6 +16,96 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #792: reverse dependencies and cycles report the declarations for each edge', () => {
+    function check(files, from, expected) {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const edges = index.circularDeps().cycles.flatMap(c => c.edges.filter(edge => edge.from === from));
+            for (const [to, module, lines, deferred = false] of expected) {
+                const importer = index.exporters(to).find(row => row.file === from);
+                assert.deepStrictEqual(importer, {
+                    file: from, importLine: lines?.[0] ?? null, ...(module && { module }),
+                }, to);
+                const edge = edges.find(e => e.to === to);
+                assert.ok(edge, to);
+                assert.deepStrictEqual(edge.lines, lines, to);
+                assert.strictEqual(edge.deferred, deferred, to);
+            }
+        } finally { rm(dir); }
+    }
+
+    it('matches C# using directives by resolved namespace, including all its files', () => {
+        check({
+            'Test.cs': 'namespace Acme.Tests {\n using Internal;\n public class Test { Cache x; Item y; }\n}\n' +
+                'namespace More.Tests {\n using Internal;\n public class Test { Cache y; }\n}',
+            'Local.cs': 'namespace Acme.Internal; using Acme.Tests; public class Cache { Test x; }',
+            'Item.cs': 'namespace Acme.Internal; using Acme.Tests; public class Item { Test x; }',
+            'Other.cs': 'namespace More.Internal; using More.Tests; public class Cache { Test x; }',
+            'External.cs': 'namespace Internal; public class Cache {}',
+        }, 'Test.cs', [['Local.cs', 'Internal', [2]], ['Item.cs', 'Internal', [2]], ['Other.cs', 'Internal', [6]]]);
+    });
+
+    it('does not invent a local statement for an inherited C# global using', () => {
+        check({
+            'Global.cs': 'global using Tools;',
+            'App.cs': 'namespace App; public class Client { Cache x; }',
+            'Tools.cs': 'namespace Tools; using App; public class Cache { Client x; }',
+        }, 'App.cs', [['Tools.cs', null, undefined]]);
+    });
+
+    it('distinguishes Rust cfg declarations even where both spell the same module', () => {
+        check({
+            'Cargo.toml': '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n',
+            'src/lib.rs': '#[cfg(unix)]\n#[path = "unix.rs"]\nmod os;\n' +
+                '#[cfg(not(unix))]\n#[path = "other.rs"]\nmod os;\npub struct Root;\n',
+            'src/unix.rs': 'use crate::Root;\npub fn one() -> Root { Root }\n',
+            'src/other.rs': 'use crate::Root;\npub fn two() -> Root { Root }\n',
+        }, 'src/lib.rs', [['src/unix.rs', 'os', [3]], ['src/other.rs', 'os', [6]]]);
+    });
+
+    it('attributes every Go package edge to the package import', () => {
+        check({
+            'go.mod': 'module example.test/graph\n\ngo 1.21\n',
+            'lib/main.go': 'package lib\nimport "example.test/graph/mod"\nfunc Start(){ mod.Run() }\n',
+            'mod/a.go': 'package mod\nimport "example.test/graph/lib"\nfunc Run(){ lib.Start() }\n',
+            'mod/b.go': 'package mod\nimport "example.test/graph/lib"\nfunc More(){ lib.Start() }\n',
+        }, 'lib/main.go', [['mod/a.go', 'example.test/graph/mod', [2]], ['mod/b.go', 'example.test/graph/mod', [2]]]);
+    });
+
+    it('distinguishes Java package wildcards across roots from static wildcard imports', () => {
+        const files = {
+            'src/lib/A.java': 'package lib; import app.Main; public class A { Main m; public static final int VALUE = 7; }',
+            'src/lib/B.java': 'package lib; import app.Main; public class B { Main m; }',
+            'other/lib/C.java': 'package lib; import app.Main; public class C { Main m; }',
+        };
+        check({ ...files,
+            'src/app/Main.java': 'package app;\nimport lib.*;\npublic class Main { A a; B b; C c; }',
+        }, 'src/app/Main.java', [['src/lib/A.java', 'lib.*', [2]], ['src/lib/B.java', 'lib.*', [2]],
+            ['other/lib/C.java', 'lib.*', [2]]]);
+        check({ ...files,
+            'src/app/Main.java': 'package app;\nimport static lib.A.*;\npublic class Main { int x = VALUE; lib.B b; }',
+        }, 'src/app/Main.java', [['src/lib/A.java', 'lib.A.*', [2]], ['src/lib/B.java', null, undefined]]);
+    });
+
+    it('ignores a dynamic expression with the same spelling as a TS paths alias', () => {
+        check({
+            'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"name":["src/api.ts"]}}}',
+            'src/app.ts': "const plug=name=>require(name);\nconst load=name=>import(name);\nconst read=require('name');\n",
+            'src/api.ts': "import './app';\nexport const x=1;",
+        }, 'src/app.ts', [['src/api.ts', 'name', [3]]]);
+    });
+
+    it('keeps all deferred Python submodule lines and the earliest reverse match', () => {
+        check({
+            'pkg/__init__.py': '',
+            'pkg/app.py': 'def load():\n    from . import api\n    return api.VAL\n' +
+                'def read():\n    from . import api\n    return api.VAL\n',
+            'pkg/api.py': 'from . import app\nVAL = 1\n',
+        }, 'pkg/app.py', [['pkg/api.py', '.api', [2, 5], true]]);
+    });
+});
+
 describe('fix #551: trace filters by callee path at every depth', () => {
     const files = {
         'package.json': '{}',

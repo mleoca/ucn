@@ -46,6 +46,18 @@ function importKey(index, detail) {
     return detail.type === 'using' ? require('./graph-build')._csharpUsingModule(index, detail) : detail.module;
 }
 
+function rawImportDetails(index, file, entry) {
+    // The per-import dynamic flag is not persisted. Consult the parser
+    // where an expression might masquerade as a module name.
+    return entry.dynamicImports === 0 && entry.importDetails
+        ? entry.importDetails : extractImports(index._readFile(file), entry.language).imports;
+}
+
+function isUnresolvedExpression(imp) {
+    // Side-effect imports, dot imports and glob uses have real paths.
+    return imp.dynamic && (imp.type === 'require' || imp.type === 'dynamic');
+}
+
 /**
  * Resolve imports in a file
  * @param {object} index - ProjectIndex instance
@@ -63,10 +75,7 @@ function imports(index, filePath) {
     }
 
     try {
-        // The per-import dynamic flag is not persisted. Consult the parser
-        // where an expression might masquerade as a module name.
-        const rawImports = fileEntry.dynamicImports === 0 && fileEntry.importDetails
-            ? fileEntry.importDetails : extractImports(index._readFile(normalizedPath), fileEntry.language).imports;
+        const rawImports = rawImportDetails(index, normalizedPath, fileEntry);
         const mods = rustModTargets(index, normalizedPath, fileEntry, rawImports, true);
 
         return rawImports.map(imp => {
@@ -89,11 +98,7 @@ function imports(index, filePath) {
                 };
             }
 
-            // Dynamic imports with variable path (e.g. require(varName), import(varExpr)) can't be resolved.
-            // Only JS/TS require()/import() with dynamic=true has unresolvable paths.
-            // Go side-effect/dot imports and Rust glob uses also set dynamic=true but have valid module paths.
-            const isUnresolvableDynamic = imp.dynamic && (imp.type === 'require' || imp.type === 'dynamic');
-            if (isUnresolvableDynamic) {
+            if (isUnresolvedExpression(imp)) {
                 return {
                     module: imp.module,
                     names: imp.names?.slice(),
@@ -226,6 +231,75 @@ function formatExportSignature(index, symbol) {
     return index.formatSignature({ ...symbol, name: `${symbol.className}.${symbol.name}` });
 }
 
+// A moduleResolved row holds one representative file. A declaration can
+// reach many files, and repeated spellings need not reach the same one.
+// Recover the actual statements for a known graph edge. Cache only within
+// the query so repeated cycle edges share declaration and namespace work.
+function importEvidence(index) {
+    const sources = new Map();
+    const namespaces = new Map();
+    return (from, to) => {
+        const entry = index.files.get(from);
+        const target = index.files.get(to);
+        if (!entry || !target) return [];
+        const rel = target.relativePath;
+        const traits = langTraits(entry.language);
+        let source = sources.get(from);
+        if (!source) {
+            let raw;
+            try { raw = rawImportDetails(index, from, entry); }
+            catch { raw = []; }
+            source = {
+                mods: rustModTargets(index, from, entry, raw),
+                records: raw.filter(imp => imp.module && !isUnresolvedExpression(imp))
+                    .map(imp => ({ imp, key: importKey(index, imp) })),
+            };
+            sources.set(from, source);
+        }
+        const matches = [];
+        for (const { imp, key } of source.records) {
+            const representative = entry.moduleResolved?.[key];
+            let spec = imp.module;
+            let hit;
+            if (imp.type === 'mod') {
+                hit = source.mods.get(imp) === to;
+            } else if (imp.type === 'using') {
+                if (!namespaces.has(to)) {
+                    namespaces.set(to, require('./graph-build')._csharpUsingKeys(target));
+                }
+                hit = namespaces.get(to).has(key);
+            } else {
+                hit = representative === rel;
+                if (!hit && typeof representative === 'string') {
+                    if (traits?.packageScope === 'directory') {
+                        hit = path.dirname(representative) === path.dirname(rel);
+                    } else if (traits?.typeNameScoping === 'package-on-demand' && key.endsWith('.*')) {
+                        // Package wildcards span source roots. A type wildcard
+                        // (e.g. static p.Type.*) does not import its siblings.
+                        const suffix = path.sep + key.slice(0, -2).split('.').join(path.sep);
+                        hit = path.dirname(to).endsWith(suffix) &&
+                            path.dirname(path.resolve(index.root, representative)).endsWith(suffix);
+                    }
+                }
+                if (!hit && traits?.submoduleImports) {
+                    // `from . import jobs` records '.' + 'jobs' at the parser.
+                    for (const name of imp.names || []) {
+                        const submodule = (key.endsWith('.') ? key : key + '.') + name;
+                        if (entry.moduleResolved?.[submodule] !== rel) continue;
+                        spec = submodule;
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (hit) matches.push({
+                module: spec, line: imp.line ?? null, ...importDeferralFields(imp, entry),
+            });
+        }
+        return matches;
+    };
+}
+
 /**
  * Get files that import a given file
  * @param {object} index - ProjectIndex instance
@@ -239,67 +313,16 @@ function exporters(index, filePath) {
     const targetPath = resolved;
 
     const importers = index.exportGraph.get(targetPath) || new Set();
-    const targetRel = path.relative(index.root, targetPath);
-    const targetDir = path.dirname(targetRel);
-
+    const evidence = importEvidence(index);
     const results = [...importers].map(importerPath => {
-        const fileEntry = index.files.get(importerPath);
-
-        // Locate the import statement via the importer's own parsed import
-        // records: fileEntry.moduleResolved (built with the import graph) maps
-        // each module string to the project file it resolved to, and the
-        // parser records each import's AST line. (The old basename+'import'
-        // substring heuristic matched comments, returned null for Rust
-        // use/mod, and misfired on prose like 'important'.)
-        let importLine = null;
-        let importModule = null;
-        const mr = (fileEntry && fileEntry.moduleResolved) || {};
-        let matchModules = Object.keys(mr).filter(m => mr[m] === targetRel);
-        if (matchModules.length === 0) {
-            // Directory-level links: a Go package import (or Java wildcard)
-            // links every file in the target's directory — the module string
-            // resolved to a sibling, but the statement still covers the target.
-            matchModules = Object.keys(mr).filter(m => {
-                if (path.dirname(mr[m]) !== targetDir) return false;
-                const lang = fileEntry.language;
-                if (langTraits(lang)?.packageScope === 'directory') return true;
-                if (lang === 'java' && m.endsWith('.*')) return true;
-                return false;
-            });
+        let first = null;
+        for (const detail of evidence(importerPath, targetPath)) {
+            if (detail.line != null && (!first || detail.line < first.line)) first = detail;
         }
-        if (matchModules.length > 0 && fileEntry) {
-            try {
-                const content = index._readFile(importerPath);
-                const { imports: rawImports } = extractImports(content, fileEntry.language);
-                const wanted = new Set(matchModules);
-                const submodules = langTraits(fileEntry.language)?.submoduleImports;
-                for (const imp of rawImports) {
-                    if (!imp.module) continue;
-                    let matched = wanted.has(imp.module) ? imp.module : null;
-                    // Python from-import submodules resolve under a composed
-                    // spec (`from . import jobs` → '.jobs', fix #224) that the
-                    // raw record stores as module '.' + name 'jobs'.
-                    if (!matched && submodules && imp.names) {
-                        for (const n of imp.names) {
-                            const spec = imp.module.endsWith('.') ? imp.module + n : imp.module + '.' + n;
-                            if (wanted.has(spec)) { matched = spec; break; }
-                        }
-                    }
-                    if (matched && imp.line != null &&
-                        (importLine === null || imp.line < importLine)) {
-                        importLine = imp.line;
-                        importModule = matched;
-                    }
-                }
-            } catch (e) {
-                // Skip — file unreadable, leave importLine null
-            }
-        }
-
         return {
-            file: fileEntry ? fileEntry.relativePath : path.relative(index.root, importerPath),
-            importLine,
-            ...(importModule !== null && { module: importModule })
+            file: index.files.get(importerPath)?.relativePath || path.relative(index.root, importerPath),
+            importLine: first?.line ?? null,
+            ...(first && { module: first.module }),
         };
     });
 
@@ -951,32 +974,7 @@ function circularDeps(index, options = {}) {
             size: comp.length,
         }));
 
-        const importEdgeDetails = (fromFile, toFile) => {
-            const entry = index.files.get(fromFile);
-            if (!entry) return [];
-            const matches = [];
-            for (const detail of entry.importDetails || []) {
-                const specs = [detail.module];
-                const mod = String(detail.module || '');
-                for (const importedName of detail.names || []) {
-                    specs.push(mod.endsWith('.')
-                        ? mod + importedName
-                        : `${mod}.${importedName}`);
-                }
-                const reachesTarget = specs.some(spec => {
-                    const rel = entry.moduleResolved?.[spec];
-                    return rel && path.resolve(index.root, rel) === path.resolve(toFile);
-                });
-                if (!reachesTarget) continue;
-                matches.push({
-                    from: entry.relativePath,
-                    to: index.files.get(toFile)?.relativePath || path.relative(index.root, toFile),
-                    line: detail.line ?? null,
-                    ...importDeferralFields(detail, entry),
-                });
-            }
-            return matches;
-        };
+        const importEdgeDetails = importEvidence(index);
 
         // Convert to relative paths, classify edge execution, and deduplicate.
         // A cycle with at least one function-local Python import is still a
