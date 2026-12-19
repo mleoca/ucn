@@ -2344,10 +2344,14 @@ function diffImpact(index, options = {}) {
 
     assertGitBaseRef(base);
 
-    // Verify git repo
+    // An exported staged snapshot already resolved the top level, which
+    // can differ from the live project root for a subdirectory check.
     let gitRoot;
     try {
-        gitRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: repoRoot, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+        gitRoot = (repoRoot === index.repoRoot && index.gitRoot) ||
+            execFileSync('git', ['rev-parse', '--show-toplevel'], {
+                cwd: repoRoot, encoding: 'utf-8', stdio: ['ignore', 'pipe', 'ignore'],
+            }).replace(/\n$/, '');
     } catch (e) {
         throw new UcnError(`Not a git repository. ${options.command || 'impact'} without a symbol requires git.`, { cause: e });
     }

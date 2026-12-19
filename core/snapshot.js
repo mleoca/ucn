@@ -100,12 +100,18 @@ function git(cwd, args, env = null) {
  * the worktree: assume-unchanged (`h`) and skip-worktree (`S`, `s`). For
  * these `git diff` reports nothing whatever the file holds, or whether it
  * exists, so a quiet diff says nothing about them.
+ * If supplied, fill `tracked` from the same listing, including tracked
+ * files matched by ignore rules.
  * @returns {{path: string, skipWorktree: boolean}[]}
  */
-function flaggedPaths(root) {
+function flaggedPaths(root, tracked = null) {
     const flagged = [];
-    for (const record of git(root, ['ls-files', '-v', '-z', '--', '.']).split('\0')) {
-        if (record.length < 3 || record[0] === 'H') continue;
+    const records = git(root, ['ls-files', '-v', '-z', '--', '.']).split('\0');
+    if (records.pop() !== '') throw new Error('incomplete tracked file list');
+    for (const record of records) {
+        if (record.length < 3 || record[1] !== ' ') throw new Error('invalid tracked file entry');
+        tracked?.add(record.slice(2));
+        if (record[0] === 'H') continue;
         flagged.push({ path: record.slice(2), skipWorktree: record[0] === 'S' || record[0] === 's' });
     }
     return flagged;
@@ -122,7 +128,8 @@ function worktreeMatchesIndex(root, index = null) {
     try {
         // A path git was told not to compare is one a quiet diff cannot
         // vouch for: the worktree may hold anything there, or nothing.
-        const flagged = flaggedPaths(root);
+        const tracked = index ? new Set() : null;
+        const flagged = flaggedPaths(root, tracked);
         if (flagged.length > 0) {
             return { same: false, why: `${flagged[0].path} is marked assume-unchanged or skip-worktree: git does not compare it` };
         }
@@ -143,7 +150,6 @@ function worktreeMatchesIndex(root, index = null) {
         const metadata = ignored.find(entry => !entry.endsWith('/') && isAnalysisMetadata(entry));
         if (metadata) return { same: false, why: `${metadata} is not in the git index` };
         if (index) {
-            const tracked = new Set(git(root, ['ls-files', '--cached', '-z', '--', '.']).split('\0').filter(Boolean));
             const relative = file => path.relative(index.root, file).split(path.sep).join('/');
             for (const file of index.files.keys()) {
                 if (!tracked.has(relative(file))) return { same: false, why: `${relative(file)} is indexed and not in the git index` };
@@ -209,6 +215,26 @@ function exportIndex(gitRoot, exportRoot) {
     }
 }
 
+/** Read the tracked paths and gitlinks together, relative to the project.
+ * Only the first tab separates metadata from a path; paths can themselves
+ * contain tabs and newlines. A conflict has no single staged file to read.
+ */
+function stagedInventory(root) {
+    const files = new Set();
+    const gitlinks = [];
+    const records = git(root, ['ls-files', '-s', '-z', '--', '.']).split('\0');
+    if (records.pop() !== '') throw unavailable('incomplete staged file list');
+    for (const record of records) {
+        const entry = /^(100644|100755|120000|160000) ([0-9a-f]{40}|[0-9a-f]{64}) ([0-3])\t(.+)$/s.exec(record);
+        if (!entry || files.has(entry[4])) throw unavailable('invalid staged file entry');
+        const [, mode, oid, stage, file] = entry;
+        if (stage !== '0') throw unavailable(`unmerged path: ${file}`);
+        files.add(file);
+        if (mode === '160000') gitlinks.push([file, oid]);
+    }
+    return { files, gitlinks };
+}
+
 /**
  * Submodules of the staged tree: each is a commit the index names, not
  * files. One that is checked out here is exported at THAT commit (what
@@ -217,7 +243,7 @@ function exportIndex(gitRoot, exportRoot) {
  * from the worktree's analysis too, and is named in a note.
  * @returns {{files: string[], notes: string[]}} files relative to the project
  */
-function exportSubmodules(projectRoot, snapshotRoot) {
+function exportSubmodules(projectRoot, snapshotRoot, gitlinks) {
     const files = [];
     const notes = [];
     let archives = 0;
@@ -250,10 +276,7 @@ function exportSubmodules(projectRoot, snapshotRoot) {
         }
         for (const [inner, innerCommit] of nested) exportAt(path.join(worktree, inner), innerCommit, `${relative}/${inner}`);
     };
-    for (const record of git(projectRoot, ['ls-files', '-s', '-z', '--', '.']).split('\0')) {
-        const match = /^160000 ([0-9a-f]+) \d+\t(.+)$/s.exec(record);
-        if (match) exportAt(path.join(projectRoot, match[2]), match[1], match[2]);
-    }
+    for (const [file, commit] of gitlinks) exportAt(path.join(projectRoot, file), commit, file);
     return { files, notes };
 }
 
@@ -275,16 +298,16 @@ function resolveTarget(index, options = {}) {
     if (!options.force && worktreeMatchesIndex(index.root, index).same) return live;
 
     let gitRoot;
-    let listed;
+    let inventory;
     try {
-        gitRoot = git(index.root, ['rev-parse', '--show-toplevel']).trim();
+        gitRoot = git(index.root, ['rev-parse', '--show-toplevel']).replace(/\n$/, '');
     } catch (error) {
         throw unavailable('not a git repository', error, 'not-a-repository');
     }
     try {
-        // Staged paths under the project, relative to it.
-        listed = git(index.root, ['ls-files', '--cached', '-z', '--', '.']).split('\0').filter(Boolean);
+        inventory = stagedInventory(index.root);
     } catch (error) {
+        if (error.code === 'staged-snapshot-unavailable') throw error;
         throw unavailable('git could not list the staged files', error);
     }
     let exportRoot = null;
@@ -294,8 +317,9 @@ function resolveTarget(index, options = {}) {
         const prefix = path.relative(fs.realpathSync(gitRoot), fs.realpathSync(index.root));
         const snapshotRoot = prefix ? path.join(exportRoot, prefix) : exportRoot;
         if (!fs.existsSync(snapshotRoot)) fs.mkdirSync(snapshotRoot, { recursive: true });
-        const submodules = exportSubmodules(index.root, snapshotRoot);
-        const files = new Set([...listed, ...submodules.files]);
+        const submodules = exportSubmodules(index.root, snapshotRoot, inventory.gitlinks);
+        const files = inventory.files;
+        for (const file of submodules.files) files.add(file);
         const directories = new Set();
         for (const file of files) {
             for (let slash = file.lastIndexOf('/'); slash > 0; slash = file.lastIndexOf('/', slash - 1)) {
@@ -311,6 +335,7 @@ function resolveTarget(index, options = {}) {
         const snapshot = new ProjectIndex(snapshotRoot, { exactRoot: true });
         // Git commands about this tree run in the repository it came from.
         snapshot.repoRoot = index.root;
+        snapshot.gitRoot = gitRoot;
         snapshot.build(null, { quiet: true, gitListing: { tracked: { files, directories }, gitignores } });
         const notes = [...submodules.notes];
         if (!files.has('.ucn.json') && fs.existsSync(path.join(index.root, '.ucn.json'))) {

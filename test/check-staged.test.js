@@ -546,3 +546,68 @@ describe('analysis metadata: every non-source file analysis reads is declared', 
         assert.deepStrictEqual([...undeclared].sort(), []);
     });
 });
+
+describe('fix #591: one tracked inventory per staged comparison or export', () => {
+    it('reuses the tracked listing and preserves ignored names inside a subproject', () => {
+        const name = process.platform === 'win32' ? 'line tab.py' : 'line\ntab\tname.py';
+        const dir = repo({ 'outside.py': USE, 'app/package.json': '{}', ['app/' + name]: LIB });
+        const trace = path.join(dir, '.git', 'events.json');
+        const previous = process.env.GIT_TRACE2_EVENT;
+        try {
+            const project = path.join(dir, 'app');
+            write(project, '.gitignore', '*.py\n');
+            git(project, 'add', '.gitignore');
+            const index = idx(project);
+            process.env.GIT_TRACE2_EVENT = trace;
+            assert.deepStrictEqual(worktreeMatchesIndex(project, index), { same: true });
+            const target = resolveTarget(index, { staged: true, force: true });
+            try {
+                assert.strictEqual(target.index.gitRoot, dir);
+                assert.strictEqual(target.index.repoRoot, project);
+                assert.deepStrictEqual(target.index.symbols.get('widened').map(def => def.relativePath), [name]);
+                assert.strictEqual(target.index.symbols.has('run'), false);
+            } finally { target.dispose(); }
+            const listings = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+                .filter(row => row.event === 'start' && row.argv[1] === 'ls-files' && !row.argv.includes('--others'));
+            assert.deepStrictEqual(listings.map(row => row.argv[2]), ['-v', '-s']);
+        } finally {
+            if (previous == null) delete process.env.GIT_TRACE2_EVENT;
+            else process.env.GIT_TRACE2_EVENT = previous;
+            rm(dir);
+        }
+    });
+
+    it('refuses an unmerged path before exporting any stage as the answer', () => {
+        const dir = repo({ 'lib.py': LIB });
+        try {
+            const index = idx(dir);
+            const oid = git(dir, 'rev-parse', 'HEAD:lib.py').trim();
+            execFileSync('git', ['update-index', '--index-info'], {
+                cwd: dir, input: `0 ${'0'.repeat(oid.length)}\tlib.py\n100644 ${oid} 2\tlib.py\n100644 ${oid} 3\tlib.py\n`,
+            });
+            assert.throws(() => resolveTarget(index, { staged: true }), error =>
+                error.code === 'staged-snapshot-unavailable' && /unmerged path: lib\.py/.test(error.message));
+        } finally { rm(dir); }
+    });
+
+    it('reads full SHA-256 gitlinks and keeps the unchecked-out submodule note', t => {
+        const dir = fs.realpathSync(tmp({ 'lib.py': LIB }));
+        try {
+            try { git(dir, 'init', '-q', '--object-format=sha256'); }
+            catch (error) {
+                if (/unknown option|unsupported|not supported/i.test(String(error.stderr))) return t.skip('Git lacks SHA-256 support');
+                throw error;
+            }
+            git(dir, 'add', 'lib.py');
+            git(dir, 'commit', '-qm', 'base');
+            const commit = git(dir, 'rev-parse', 'HEAD').trim();
+            assert.strictEqual(commit.length, 64);
+            git(dir, 'update-index', '--add', '--cacheinfo', '160000', commit, 'vendor');
+            const target = resolveTarget(idx(dir), { staged: true, force: true });
+            try {
+                assert.ok(target.index.symbols.has('widened'));
+                assert.deepStrictEqual(target.notes, ['submodule vendor is not checked out: its code is not part of the staged analysis']);
+            } finally { target.dispose(); }
+        } finally { rm(dir); }
+    });
+});
