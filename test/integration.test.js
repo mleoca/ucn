@@ -40,11 +40,17 @@ class Greeter {
 // ProjectIndex Tests (v2 Migration)
 // ============================================================================
 
+// These two groups only query the project. Build its immutable source
+// once in this worker, leaving fixtures and rebuild tests independent.
+let sharedProject;
+function projectIndex() {
+    return sharedProject ??= idx(PROJECT_DIR);
+}
+
 describe('ProjectIndex', () => {
     let index;
     before(() => {
-        index = new ProjectIndex(PROJECT_DIR);
-        index.build(null, { quiet: true });
+        index = projectIndex();
     });
 
     it('builds index and finds symbols', () => {
@@ -454,8 +460,7 @@ describe('main', () => {
 describe('ProjectIndex commands (shared build)', () => {
     let index;
     before(() => {
-        index = new ProjectIndex(PROJECT_DIR);
-        index.build(null, { quiet: true });
+        index = projectIndex();
     });
 
     it('find returns valid JSON structure', () => {
