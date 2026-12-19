@@ -261,3 +261,97 @@ describe('fix #514: a change inside a very large function is compared in bounded
         assert.strictEqual(classifyChange(before, contract(changeOneLine(source)), 'javascript').changedCalls.length, calls);
     });
 });
+
+describe('fix #588: one test location per reviewed callable', () => {
+    function reviewed(files, file, after) {
+        const dir = repository(files);
+        try {
+            fs.writeFileSync(path.join(dir, file), after);
+            const index = idx(dir);
+            const result = check(index, false);
+            assert.deepStrictEqual(result, check(index, true), 'physical sites and the full projection agree');
+            return result.changed.filter(item => item.verdict === 'review');
+        } finally { rm(dir); }
+    }
+
+    it('prefers direct anonymous tests through aliases, resolving several tests on one line', () => {
+        const lib = 'export function leaf(price) {return price;}\nexport function second(qty) {return qty;}\n';
+        const rows = reviewed({
+            'package.json': '{"type":"module"}',
+            'lib.ts': lib,
+            'order.ts': "import { leaf } from './lib.ts';\nexport function due(n) { return leaf(n) + 1; }\n",
+            'tests/a.test.ts': "import test from 'node:test';\nimport {due} from '../order.ts';\ntest('invoice',()=>due(1));\n",
+            'tests/price.test.ts': "import test from 'node:test';\nimport {leaf as rate, second} from '../lib.ts';\n" +
+                "test('skipped', {skip:true},()=>rate(9));\ntest('first',()=>rate(1)); test('other',()=>second(1));\n",
+        }, 'lib.ts', lib.replace('(price)', '(price = 2)').replace('(qty)', '(qty = 2)'));
+        assert.deepStrictEqual(rows.map(row => [row.name, row.testSite]), [
+            ['leaf', { file: 'tests/price.test.ts', line: 4, name: 'first', matchType: 'call', direct: true }],
+            ['second', { file: 'tests/price.test.ts', line: 4, name: 'other', matchType: 'call', direct: true }],
+        ]);
+    });
+
+    it('keeps the confirmed alias or last hop for each symbol before merging test files', () => {
+        const lib = 'def quote(cents: int) -> int:\n    return cents\n\ndef fee(cents: int) -> int:\n    return cents + 99\n';
+        const rows = reviewed({
+            'lib.py': lib,
+            'invoice.py': 'from lib import fee\n\ndef total_due(n):\n    return fee(n)\n',
+            'tests/test_setup.py': 'from lib import fee\n\ncached = fee(350)\n\ndef test_cached():\n    assert cached == 449\n',
+            'tests/test_prices.py': 'from invoice import total_due\nfrom lib import quote as price\n\n' +
+                'def test_total():\n    assert total_due(350) == 449\n\ndef test_rate():\n    assert price(350) == 350\n',
+        }, 'lib.py', lib.replaceAll('-> int', '-> float'));
+        assert.deepStrictEqual(rows.map(row => [row.name, row.testSite]), [
+            ['quote', { file: 'tests/test_prices.py', line: 8, column: 11, name: 'test_rate', matchType: 'call', direct: true }],
+            ['fee', { file: 'tests/test_prices.py', line: 5, column: 11, name: 'test_total', matchType: 'call', direct: false, via: 'total_due' }],
+        ]);
+    });
+
+    it('never promotes possible evidence, file-level setup or synthetic headers to a direct test', () => {
+        const { reviewTestSite } = require('../core/check-test-site');
+        const dir = tmp({
+            'lib.py': 'def quote(cents):\n    return cents\n',
+            'tests/test_rates.py': 'from lib import quote\n\ncached = quote(350)\n\ndef test_rate():\n    assert quote(350) == cached\n',
+        });
+        try {
+            const index = idx(dir);
+            const model = createTestModel(index);
+            const fn = { name: 'quote' };
+            const answer = index.affectedTests(fn.name, { file: 'lib.py', _testModel: model, _testSitesOnly: true });
+            const original = structuredClone(answer);
+            model.describe = () => assert.fail('the review should not project test descriptions');
+            model.runsAt = () => assert.fail('the review should not re-link units');
+            // Same spelling with no confirmed caller position is an unknown route.
+            const site = reviewTestSite(index, model, fn, answer);
+            assert.deepStrictEqual(site, { file: 'tests/test_rates.py', line: 6, column: 11, name: 'test_rate', matchType: 'call' });
+            assert.deepStrictEqual(answer, original, 'the aggregate still sees the original evidence');
+            const matches = answer.testFiles[0].matches.map(match =>
+                match.line === 6 ? { ...match, evidenceTier: 'unverified' } : match);
+            assert.strictEqual(reviewTestSite(index, model, fn, { testFiles: [{ ...answer.testFiles[0], matches }] }), null);
+        } finally { rm(dir); }
+    });
+
+    it('does not present a fixture, skipped, conditional or uncertain use as the test to inspect', () => {
+        const lib = 'def quote(cents: int) -> int:\n    return cents\n';
+        const dir = repository({
+            'pyproject.toml': '[tool.pytest.ini_options]\ntestpaths=["tests"]\n',
+            'lib.py': lib,
+            'tests/conftest.py': 'import pytest\nfrom lib import quote\n\n@pytest.fixture\ndef subtotal():\n    return quote(350)\n',
+            'tests/test_rates.py': 'import pytest\nfrom lib import quote\n\n' +
+                '@pytest.mark.skip(reason="disabled")\ndef test_skipped():\n    assert quote(350) == 350\n\n' +
+                '@pytest.mark.skipif("flag")\ndef test_optional():\n    assert quote(350) == 350\n',
+            'tests/test_doubles.py': 'def test_doubles(pricing):\n    assert pricing.quote(350) == 350\n',
+        });
+        try {
+            fs.writeFileSync(path.join(dir, 'lib.py'), lib.replace('-> int', '-> float'));
+            const index = idx(dir);
+            const result = check(index, false);
+            assert.deepStrictEqual(result, check(index, true));
+            const [item] = result.changed;
+            assert.strictEqual(item.verdict, 'review');
+            assert.strictEqual(item.unverifiedCallerCount, 1);
+            assert.strictEqual(item.testSite, undefined);
+            assert.strictEqual(result.totalTests, 1);
+            assert.strictEqual(result.conditionalTests, 1);
+            assert.deepStrictEqual(result.supportFiles.map(row => row.file), ['tests/conftest.py']);
+        } finally { rm(dir); }
+    });
+});

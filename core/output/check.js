@@ -108,6 +108,11 @@ function itemLines(it, options = {}) {
         const { before, after } = it.signatureChange;
         lines.push(`    Signature: ${before} → ${after}`.replace(/[\r\n]/g, ' '));
     }
+    if (it.testSite) {
+        const site = it.testSite;
+        const link = site.direct ? 'direct' : site.via ? `via ${site.via}` : 'linked';
+        lines.push(`    Test (${link}): ${siteLocation(site)}  ${site.name}`.replace(/[\r\n]/g, ' '));
+    }
     for (const m of it.mismatches || []) {
         const problem = m.expected ? `expected ${m.expected}, got ${m.actual}` : (m.reason || 'arity mismatch');
         const where = m.file ? (m.target ? siteLocation(m) : `${m.file}:${m.line}`) : '';

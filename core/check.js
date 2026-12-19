@@ -56,6 +56,7 @@ const { occurrencesOutsideChange, captureHazards, shapeChangeOf, literalsLacking
 const { isFrameworkEntrypoint } = require('./entrypoints');
 const { scanTextOnly, externalSymlinkSummary } = require('./source-universe');
 const { reviewItemsOf } = require('./review-items');
+const { reviewTestSite } = require('./check-test-site');
 const { createTestModel, linkFiles, commandsFor, testSiteKey } = require('./test-units');
 // Reasons a file has no command that are about the file, not the runner.
 const FILE_WOULD_NOT_RUN = new Set(['declared-indirectly', 'collection-switched-off', 'conditional-tests']);
@@ -960,6 +961,9 @@ function checkTarget(index, options, repoRoot) {
     const changed = limit ? allChanged.slice(0, limit) : allChanged;
 
     const items = [];
+    // Keep the declaration identity through the test pass. Two methods
+    // with the same name can have entirely different test sites.
+    const modifiedItems = new Map();
     const outgoing = outgoingChecker(index, judge, addedLinesByFile);
     const withOutgoing = (item, fn) => {
         if (fn._kind === 'deleted') return item;
@@ -1065,6 +1069,7 @@ function checkTarget(index, options, repoRoot) {
                 signatureMismatches: 0,
                 account: summarizeAccount(fn.account || null),
             };
+            modifiedItems.set(fn, item);
             // These checks hold inside the body, even with no callers.
             const withBodyChecks = settled => {
                 const written = addedLinesByFile.get(filePath);
@@ -1246,6 +1251,11 @@ function checkTarget(index, options, repoRoot) {
             });
         } catch (e) {
             t = null;
+        }
+        const item = modifiedItems.get(fn);
+        if (item && item.verdict !== 'ready') {
+            const site = reviewTestSite(index, model, fn, t);
+            if (site) item.testSite = site;
         }
         for (const tf of (t && t.testFiles) || []) {
             let held = linesByFile.get(tf.file);
