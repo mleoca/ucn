@@ -7399,7 +7399,6 @@ function presentOnBranch(test, truthy) {
     test = withoutParens(test);
     if (truthy && test?.type === 'identifier') return test.text;
     const op = test?.childForFieldName('operator')?.text;
-    if (op === '!') return presentOnBranch(test.childForFieldName('argument'), !truthy);
     if (!['===', '!==', '==', '!='].includes(op)) return null;
     const equal = truthy === (op === '===' || op === '==');
     const left = withoutParens(test.childForFieldName('left'));
@@ -7407,12 +7406,60 @@ function presentOnBranch(test, truthy) {
     for (const [subject, value] of [[left, right], [right, left]]) {
         if (subject?.type === 'identifier' && !equal &&
             (value?.type === 'undefined' || (value?.type === 'null' && op.length === 2))) return subject.text;
+        if (subject?.type === 'identifier' && equal && primitiveLiteral(value)) return subject.text;
         if (subject?.childForFieldName('operator')?.text === 'typeof' && value?.type === 'string') {
             const name = withoutParens(subject.childForFieldName('argument'));
             if (name?.type === 'identifier' && (value.text.slice(1, -1) === 'undefined') !== equal) return name.text;
         }
     }
     return null;
+}
+
+const TS_ASSIGNMENTS = ['assignment_expression', 'augmented_assignment_expression'];
+
+// Both operands must hold on a true conjunction or a false disjunction.
+// In the other direction either operand can short circuit the test.
+function guardedNames(test, truthy, names = new Set()) {
+    test = withoutParens(test);
+    const op = test?.childForFieldName('operator')?.text;
+    if (op === '!') return guardedNames(test.childForFieldName('argument'), !truthy, names);
+    if (op === (truthy ? '&&' : '||')) {
+        const right = test.childForFieldName('right');
+        if (right && !right.descendantsOfType(TS_ASSIGNMENTS).length) {
+            guardedNames(test.childForFieldName('left'), truthy, names);
+        }
+        return guardedNames(right, truthy, names);
+    }
+    const name = presentOnBranch(test, truthy);
+    if (name) names.add(name);
+    return names;
+}
+
+// A switch has one lexical scope across its clauses. A constant within
+// this clause wins over an outer parameter. Another clause's binding can
+// hide that parameter too, but we do not know that it was initialized.
+function riskBinding(node) {
+    const name = node.text;
+    const binding = declarationVisibleAt(node, name);
+    if (binding?.kind === 'loop') return binding;
+    for (let up = node.parent; up && !FUNCTION_NODE_TYPES.has(up.type); up = up.parent) {
+        if (up.type === 'catch_clause') return null;
+        if (up.type !== 'switch_case' && up.type !== 'switch_default') continue;
+        if (binding?.start >= up.startIndex) break;
+        const local = statementListBindings(up).get(name);
+        if (local) return local;
+        if (up.parent.namedChildren.some(clause => statementListBindings(clause).has(name))) return null;
+    }
+    return binding;
+}
+
+function assignsPresentValue(write) {
+    const op = write.childForFieldName('operator')?.text ?? '=';
+    if (!['=', '??=', '||='].includes(op)) return false;
+    const value = withoutParens(write.childForFieldName('right'));
+    if (value?.type !== 'ternary_expression') return !!primitiveLiteral(value);
+    return !!primitiveLiteral(value.childForFieldName('consequence')) &&
+        !!primitiveLiteral(value.childForFieldName('alternative'));
 }
 
 // Index direct assignments and early exits once per block per operation.
@@ -7423,27 +7470,39 @@ function presenceEvents(index, file, block) {
     if (memo?.has(key)) return memo.get(key);
     const events = new Map();
     for (const stmt of block.namedChildren) {
-        let name;
-        let present = true;
+        const record = (name, present) => {
+            if (!events.has(name)) events.set(name, []);
+            events.get(name).push({ end: stmt.endIndex, present });
+        };
         if (stmt.type === 'if_statement') {
             let body = stmt.childForFieldName('consequence');
             if (body?.type === 'statement_block') body = body.namedChildren.find(n => n.type !== 'comment');
             if (body?.type === 'return_statement' || body?.type === 'throw_statement') {
-                name = presentOnBranch(stmt.childForFieldName('condition'), false);
+                for (const name of guardedNames(stmt.childForFieldName('condition'), false)) record(name, true);
+            } else if (body?.type === 'expression_statement') {
+                const write = withoutParens(body.namedChild(0));
+                const left = write?.childForFieldName('left');
+                if (write?.type === 'assignment_expression' && left?.type === 'identifier' && assignsPresentValue(write) &&
+                    guardedNames(stmt.childForFieldName('condition'), false).has(left.text)) record(left.text, true);
             }
         } else if (stmt.type === 'expression_statement') {
             const write = withoutParens(stmt.namedChild(0));
             const left = write?.childForFieldName('left');
-            if (left?.type === 'identifier' && (write.type === 'assignment_expression' ||
-                write.type === 'augmented_assignment_expression')) {
-                name = left.text;
-                present = ['=', '??=', '||='].includes(write.childForFieldName('operator')?.text ?? '=') &&
-                    !!primitiveLiteral(write.childForFieldName('right'));
+            if (left?.type === 'identifier' && TS_ASSIGNMENTS.includes(write.type)) {
+                record(left.text, assignsPresentValue(write));
+                continue;
             }
+            if (write?.type !== 'binary_expression' && write?.type !== 'ternary_expression') continue;
+        } else if (stmt.type !== 'switch_statement') continue;
+        // A conditional write can undo an earlier guard. Ignore writes
+        // to a nested binding or inside a function that may never run.
+        for (const write of stmt.descendantsOfType(TS_ASSIGNMENTS)) {
+            const left = write.childForFieldName('left');
+            if (left?.type !== 'identifier' || assignsPresentValue(write) || riskBinding(left)?.kind !== 'param') continue;
+            let up = write.parent;
+            while (up && !sameNode(up, stmt) && !FUNCTION_NODE_TYPES.has(up.type)) up = up.parent;
+            if (sameNode(up, stmt)) record(left.text, false);
         }
-        if (!name) continue;
-        if (!events.has(name)) events.set(name, []);
-        events.get(name).push({ end: stmt.endIndex, present });
     }
     memo?.set(key, events);
     return events;
@@ -7472,17 +7531,36 @@ function primitiveLiteral(node) {
 function primitiveAt(node, { index, callable, definition }) {
     node = withoutParens(node);
     if (node?.type !== 'identifier') return primitiveLiteral(node);
-    const binding = declarationVisibleAt(node, node.text);
+    const binding = riskBinding(node);
     if (binding?.kind === 'declarator') {
         // A block-local constant wins even if a parameter has the same name.
-        if (binding.start >= node.startIndex || binding.declarator.childForFieldName('type') ||
+        if (binding.start >= node.startIndex ||
             binding.declarator.parent?.childForFieldName('kind')?.text !== 'const') return null;
+        const annotation = binding.declarator.childForFieldName('type');
+        if (annotation) {
+            const type = annotation.firstNamedChild?.text;
+            return TS_PRIMITIVES.has(type) ? { type } : null;
+        }
         return primitiveLiteral(binding.value);
     }
     if (binding?.kind !== 'param') return null;
     const parameter = definition.paramsStructured?.find(p => p.name === node.text);
-    if (!parameter || parameter.rest || !TS_PRIMITIVES.has(parameter.type)) return null;
-    const optional = parameter.optional && parameter.default === undefined;
+    if (!parameter || parameter.rest) return null;
+    let type = parameter.type;
+    let optional = parameter.optional && parameter.default === undefined;
+    if (!TS_PRIMITIVES.has(type)) {
+        // Only a two-part primitive | undefined union. Wider unions and
+        // type aliases need the type checker.
+        const declaration = callable.childForFieldName('parameters')?.namedChildren.find(
+            param => param.childForFieldName('pattern')?.text === node.text);
+        const union = declaration?.childForFieldName('type')?.firstNamedChild;
+        if (union?.type !== 'union_type' || union.namedChildCount !== 2) return null;
+        const members = union.namedChildren;
+        if (!members.some(m => m.type === 'literal_type' && m.firstNamedChild?.type === 'undefined')) return null;
+        type = members.find(m => m.type === 'predefined_type')?.text;
+        if (!TS_PRIMITIVES.has(type)) return null;
+        optional = parameter.default === undefined;
+    }
     let present;
     for (let child = node, up = child.parent; up && !sameNode(up, callable); child = up, up = up.parent) {
         if (FUNCTION_NODE_TYPES.has(up.type) || up.type === 'catch_clause') return null;
@@ -7492,13 +7570,13 @@ function primitiveAt(node, { index, callable, definition }) {
         } else if (up.type === 'if_statement' || up.type === 'ternary_expression') {
             const yes = sameNode(child, up.childForFieldName('consequence'));
             if ((yes || sameNode(child, up.childForFieldName('alternative'))) &&
-                presentOnBranch(up.childForFieldName('condition'), yes) === node.text) present = true;
+                guardedNames(up.childForFieldName('condition'), yes).has(node.text)) present = true;
         } else if (up.type === 'binary_expression' && sameNode(child, up.childForFieldName('right'))) {
             const op = up.childForFieldName('operator')?.text;
-            if ((op === '&&' || op === '||') && presentOnBranch(up.childForFieldName('left'), op === '&&') === node.text) present = true;
+            if ((op === '&&' || op === '||') && guardedNames(up.childForFieldName('left'), op === '&&').has(node.text)) present = true;
         }
     }
-    return { type: parameter.type, optional: optional && !present };
+    return { type, optional: optional && !present };
 }
 
 function argumentPrimitive(argument, context) {
@@ -7509,7 +7587,9 @@ function argumentPrimitive(argument, context) {
     const result = STRING_RESULTS.get(member.childForFieldName('property')?.text);
     if (!result) return null;
     const receiver = primitiveAt(member.childForFieldName('object'), context);
-    return receiver?.type === 'string' && !receiver.optional ? result : null;
+    if (receiver?.type !== 'string') return null;
+    if (!receiver.optional) return result;
+    return member.childForFieldName('optional_chain') ? { ...result, optional: true } : null;
 }
 
 // A discarded result can still leave a type error in the inserted call.

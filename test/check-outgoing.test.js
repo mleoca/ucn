@@ -735,3 +735,51 @@ describe('fix #609: local TypeScript calls with a concrete risk', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #615: TypeScript written arguments follow local bindings and conditional writes', () => {
+    const absent = 'possibly-undefined-argument';
+    const wrong = 'argument-type-conflict';
+    const edits = [
+        ['reset', 'k?: string', 'if (!k) return 1; if (flag) k = undefined; audit(k);', absent],
+        ['nestedReset', 'k?: string', 'if (k !== undefined) { if (flag) { k = undefined; } audit(k); }', absent],
+        ['logicalReset', 'k?: string', 'if (!k) return 1; flag && (k = undefined); audit(k);', absent],
+        ['switchReset', 'k?: string', 'if (!k) return 1; switch (flag) { case true: k = undefined; } audit(k);', absent],
+        ['keep', 'k?: string', 'if (k !== undefined) { if (flag) { k = "v"; } audit(k); }'],
+        ['shadowWrite', 'k?: string', 'if (!k) return 1; if (flag) { let k: string | undefined; k = undefined; } audit(k);'],
+        ['initialized', 'k?: string', 'if (!k) k = "v"; audit(k);'],
+        ['conjunction', 'k?: string', 'if (flag && k !== undefined) audit(k);'],
+        ['disjunction', 'k?: string', 'if (flag || k !== undefined) audit(k);', absent],
+        ['guard', 'k?: string', 'if (!k || flag) return 1; audit(k);'],
+        ['weakGuard', 'k?: string', 'if (!k && flag) return 1; audit(k);', absent],
+        ['union', 'k: string | undefined', 'audit(k);', absent],
+        ['guardedUnion', 'k: undefined | string', 'if (k === "v") audit(k);'],
+        ['chain', 'k?: string', 'audit(k?.trim());', absent],
+        ['guardedChain', 'k?: string', 'if (k) audit(k?.trim());'],
+        ['local', 'k: string', '{ const k: number = 1; audit(k); }', wrong],
+        ['matchingLocal', 'k: number', '{ const k: string = "v"; audit(k); }'],
+        ['caseLocal', 'k: string', 'switch (flag) { case true: const k = 1; audit(k); break; }', wrong],
+        ['caseOnly', 'n: string', 'switch (flag) { case true: const k = 1; audit(k); break; }', wrong],
+        ['caseMatch', 'k: number', 'switch (flag) { case true: const k = "v"; audit(k); break; }'],
+        ['defaultLocal', 'k: string', 'switch (flag) { default: const k: number = 1; audit(k); }', wrong],
+    ];
+    const source = changed => 'function audit(k: string): void {}\n' +
+        edits.map(([name, param, code]) => `export function ${name}(flag: boolean, ${param}): number {\n` +
+            (changed ? `  ${code}\n` : '') + '  return 1;\n}\n').join('');
+
+    for (const ext of ['ts', 'tsx']) it(ext + ': review only the conflicting or possibly absent arguments', () => {
+        const file = 'lib.' + ext;
+        const base = { [file]: source(false) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { [file]: source(true) });
+            const result = check(dir);
+            assert.deepStrictEqual(result.changed.map(item => [
+                item.name, item.verdict, (item.outgoingReview || []).filter(r => r.role === 'verdict').map(r => r.reach),
+            ]), edits.map(([name, , , risk]) => [name, risk ? 'review' : 'ready', risk ? [risk] : []]));
+            git(dir, 'add', '-A');
+            write(dir, base);
+            assert.deepStrictEqual(check(dir, { staged: true }).changed, result.changed);
+        } finally { rm(dir); }
+    });
+});
