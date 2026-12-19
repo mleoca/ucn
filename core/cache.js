@@ -1009,7 +1009,9 @@ function clearAllCaches() {
 // and call metadata. Restoring an mtime can no longer hide a replacement.
 // v351 (fix #783): rebuild Java graph edges that previously resolved a
 // qualified type to an unrelated class of the same name in this package.
-const CACHE_FORMAT_VERSION = 351;
+// v352 (fix #784): refresh Java edges with lexical shadowing, unnamed
+// packages, annotation types and method references.
+const CACHE_FORMAT_VERSION = 352;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

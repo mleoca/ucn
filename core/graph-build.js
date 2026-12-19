@@ -24,6 +24,13 @@ function jsWorkspacePackagesOf(index, refresh = false, observe = null) {
     return index._jsWorkspacePackages;
 }
 const { langTraits, getParser, safeParse } = require('../languages');
+const { sameNode } = require('../languages/utils');
+
+// Without a package declaration there is no evidence joining files
+// across source roots. Keep unnamed packages local to their directory.
+function _javaPackageKey(filePath, namespace) {
+    return namespace || '\0' + path.dirname(filePath);
+}
 
 function _javaPackageTypes(index) {
     const packages = new Map();
@@ -31,10 +38,11 @@ function _javaPackageTypes(index) {
         if (fileEntry.language !== 'java') continue;
         for (const symbol of fileEntry.symbols || []) {
             // A member or local type never supplies a package-level name.
-            if (!symbol.namespace || symbol.enclosingType || symbol.isNested || symbol.lexicalScopeStartLine ||
+            if (symbol.enclosingType || symbol.isNested || symbol.lexicalScopeStartLine ||
                 !['class', 'interface', 'record', 'enum'].includes(symbol.type)) continue;
-            let names = packages.get(symbol.namespace);
-            if (!names) { names = new Map(); packages.set(symbol.namespace, names); }
+            const key = _javaPackageKey(filePath, symbol.namespace);
+            let names = packages.get(key);
+            if (!names) { names = new Map(); packages.set(key, names); }
             let files = names.get(symbol.name);
             if (!files) { files = new Set(); names.set(symbol.name, files); }
             files.add(filePath);
@@ -53,11 +61,12 @@ function _javaNameParts(node) {
             case 'type_identifier':
                 tail.push(node.text);
                 return tail.reverse();
-            case 'field_access': {
-                const field = node.childForFieldName('field');
+            case 'field_access':
+            case 'scoped_identifier': {
+                const field = node.childForFieldName(node.type === 'field_access' ? 'field' : 'name');
                 if (field?.type !== 'identifier') return null;
                 tail.push(field.text);
-                node = node.childForFieldName('object');
+                node = node.childForFieldName(node.type === 'field_access' ? 'object' : 'scope');
                 break;
             }
             case 'scoped_type_identifier': {
@@ -82,6 +91,11 @@ function _javaNameParts(node) {
 // for its lifetime, never a syntax tree or the files they resolve to:
 // adding a type in another file can give an unchanged name a new target.
 const javaReferenceNames = new WeakMap();
+const JAVA_TYPE_BODIES = new Set(['class_body', 'interface_body', 'enum_body', 'enum_body_declarations', 'annotation_type_body']);
+const JAVA_TYPE_DECLARATIONS = new Set(['class_declaration', 'interface_declaration', 'enum_declaration',
+    'record_declaration', 'annotation_type_declaration']);
+const JAVA_PARAMETER_OWNERS = new Set(['method_declaration', 'constructor_declaration', 'record_declaration',
+    'lambda_expression', 'catch_clause', 'enhanced_for_statement', 'try_with_resources_statement']);
 
 function _javaReferences(index, filePath, fileEntry) {
     const cached = javaReferenceNames.get(fileEntry);
@@ -92,21 +106,91 @@ function _javaReferences(index, filePath, fileEntry) {
     } catch (_) {
         return [];
     }
-    const names = new Set();
-    const reference = node => {
-        const parts = _javaNameParts(node);
-        if (parts) names.add(parts.join('.'));
+    // A type parameter or local/member type hides a package type. A
+    // value shadows a possible static qualifier only in expression space:
+    // in 'Widget Widget', the first name still denotes the type.
+    const names = new Set(), types = new Set(), values = new Set(), stack = [];
+    const bind = (scope, name) => {
+        if (!name || scope.has(name)) return;
+        scope.add(name);
+        stack.push([scope, name]);
     };
-    const walk = (node, parentType) => {
+    const restore = mark => {
+        while (stack.length > mark) {
+            const [scope, name] = stack.pop();
+            scope.delete(name);
+        }
+    };
+    const variables = declaration => {
+        for (const child of declaration.namedChildren) {
+            if (child.type === 'variable_declarator') bind(values, child.childForFieldName('name')?.text);
+        }
+    };
+    const parameters = owner => {
+        const list = owner.childForFieldName('parameters') || owner.childForFieldName('resources');
+        if (list?.type === 'identifier') bind(values, list.text);
+        if (owner.type === 'enhanced_for_statement') bind(values, owner.childForFieldName('name')?.text);
+        const items = owner.type === 'catch_clause' ? owner.namedChildren : list?.namedChildren || [];
+        for (const param of items) {
+            if (param.type === 'identifier') bind(values, param.text);
+            else if (param.type === 'spread_parameter') variables(param);
+            else bind(values, param.childForFieldName('name')?.text);
+        }
+    };
+    const reference = (node, expression = false) => {
+        const parts = _javaNameParts(node);
+        if (parts && !types.has(parts[0]) && !(expression && values.has(parts[0]))) names.add(parts.join('.'));
+    };
+    const walk = (node, parentType, memberType = false) => {
         const type = node.type;
+        const mark = stack.length;
+        const children = node.namedChildren;
         if (type === 'type_identifier' || type === 'scoped_type_identifier') {
-            if (parentType !== 'scoped_type_identifier' && parentType !== 'type_parameter') reference(node);
+            if (!memberType && parentType !== 'scoped_type_identifier' && parentType !== 'type_parameter') reference(node);
         } else if (type === 'method_invocation' || type === 'field_access') {
             if (type === 'method_invocation' || (parentType !== 'field_access' && parentType !== 'method_invocation')) {
-                reference(node.childForFieldName('object'));
+                reference(node.childForFieldName('object'), true);
+            }
+        } else if (type === 'method_reference') {
+            reference(children[0], node.lastChild?.type !== 'new');
+        } else if (type === 'annotation' || type === 'marker_annotation') {
+            reference(node.childForFieldName('name'));
+        } else if (JAVA_TYPE_BODIES.has(type)) {
+            // Members are visible throughout the enclosing body, even
+            // above their declaration. Block locals start where written.
+            for (const child of children) {
+                if (JAVA_TYPE_DECLARATIONS.has(child.type)) bind(types, child.childForFieldName('name')?.text);
+                if (child.type === 'field_declaration' || child.type === 'constant_declaration') variables(child);
             }
         }
-        for (const child of node.namedChildren) walk(child, type);
+        const body = JAVA_PARAMETER_OWNERS.has(type) && node.childForFieldName('body');
+        // In outer.new Inner<T>(), Inner is a member of outer's type.
+        // T still resolves independently in the current lexical scope.
+        const inner = type === 'object_creation_expression' && node.firstChild?.type !== 'new' &&
+            node.childForFieldName('type');
+        for (const child of children) {
+            if (child.type === 'type_parameters') {
+                for (const param of child.namedChildren) {
+                    if (param.type === 'type_parameter') bind(types, param.namedChildren.find(p => p.type === 'type_identifier')?.text);
+                }
+            } else if (JAVA_TYPE_DECLARATIONS.has(child.type) && type !== 'program') {
+                bind(types, child.childForFieldName('name')?.text);
+            } else if (type === 'local_variable_declaration' && child.type === 'variable_declarator') {
+                bind(values, child.childForFieldName('name')?.text);
+            }
+            if (body && sameNode(child, body)) {
+                const start = stack.length;
+                parameters(node);
+                walk(child, type);
+                restore(start);
+            } else {
+                walk(child, type, (inner && sameNode(child, inner)) ||
+                    (memberType && type === 'generic_type' && child.type !== 'type_arguments'));
+            }
+        }
+        // A local binds from its own declarator through the enclosing
+        // block or loop, including initializers later in the same list.
+        if (type !== 'local_variable_declaration') restore(mark);
     };
     walk(tree.rootNode);
     const references = [...names];
@@ -118,7 +202,7 @@ function _javaReferences(index, filePath, fileEntry) {
 function _javaTypeDependencies(index, filePath, fileEntry, packageTypes) {
     if (packageTypes.size === 0) return [];
     const packageName = (fileEntry.symbols || []).find(symbol => symbol.namespace)?.namespace;
-    const candidates = packageTypes.get(packageName);
+    const candidates = packageTypes.get(_javaPackageKey(filePath, packageName));
     // A single-type import shadows a type in another compilation unit
     // of this package. Neither on-demand imports nor imported methods do.
     const imports = new Map((fileEntry.importBindings || [])

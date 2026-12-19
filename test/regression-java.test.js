@@ -4124,6 +4124,80 @@ describe('fix #783: Java dependency edges follow the named package and outer typ
     });
 });
 
+describe('fix #784: Java dependency names resolve in their lexical scope', () => {
+    // Checked against the type elements javac binds at these sites.
+    const sources = {
+        'app/Widget.java': 'package app; class Widget { static int call() { return 1; } Use back; }',
+        'app/Other.java': 'package app; class Other { class Widget {} class Box<T> {} int call() { return 2; } Other id() { return this; } }',
+    };
+    const cases = [
+        ['class type parameter', 'class Use<Widget> { Widget value; }', []],
+        ['method type parameter', 'class Use { <Widget> Widget id(Widget x) { return x; } }', []],
+        ['use outside method', 'class Use { <Widget> Widget id(Widget x) { return x; } Widget value; }', ['Widget']],
+        ['generic bound', 'class Use<T extends Widget> { T item; }', ['Widget']],
+        ['member declared later', 'class Use { Widget value; static class Widget {} }', []],
+        ['explicit package', 'class Use { static class Widget {} app.Widget field; }', ['Widget']],
+        ['block local', 'class Use { Object get() { class Widget {} return new Widget(); } }', []],
+        ['earlier statement', 'class Use { Object get() { Object x = new Widget(); class Widget {} return x; } }', ['Widget']],
+        ['local qualifier', 'class Use { int test(Other Widget) { return Widget.call(); } }', ['Other']],
+        ['same declaration', 'class Use { Other run() { Other Widget = new Other(), x = Widget.id(); return x; } }', ['Other']],
+        ['field after method', 'class Use { int test() { return Widget.call(); } Other Widget; }', ['Other']],
+        ['value beside type', 'class Use { Widget test() { return new Widget(); } Other Widget; }', ['Other', 'Widget']],
+        ['lambda', 'class Use { java.util.function.ToIntFunction<Other> run = Widget -> Widget.call(); }', ['Other']],
+        ['loop', 'class Use { void test(Other[] xs) { for (Other Widget : xs) Widget.call(); } }', ['Other']],
+        ['after loop', 'class Use { void test(Other[] xs) { for (Other Widget : xs) Widget.call(); Widget.call(); } }', ['Other', 'Widget']],
+        ['qualified creation', 'class Use { Object test(Other x) { return x.new Widget(); } }', ['Other']],
+        ['qualified type argument', 'class Use { Object test(Other x) { return x.new Box<Widget>(); } }', ['Other', 'Widget']],
+        ['method reference', 'class Use { java.util.function.IntSupplier run = Widget::call; }', ['Widget']],
+        ['bound reference', 'class Use { java.util.function.IntSupplier run(Other Widget) { return Widget::call; } }', ['Other']],
+        ['constructor reference', 'class Use { java.util.function.Supplier<Object> run(Other Widget) { return Widget::new; } }', ['Other', 'Widget']],
+    ];
+    for (const [label, body, expected] of cases) it(label, () => {
+        const dir = tmp({ ...sources, 'app/Use.java': 'package app; ' + body });
+        try {
+            const index = idx(dir);
+            const graph = index.graph('app/Use.java', { direction: 'imports', maxDepth: 1 });
+            assert.deepStrictEqual(graph.nodes.slice(1).map(n => path.basename(n.relativePath, '.java')).sort(), expected);
+            assert.deepStrictEqual(index.circularDeps().cycles.map(c => c.files),
+                expected.includes('Widget') ? [['app/Use.java', 'app/Widget.java']] : []);
+        } finally { rm(dir); }
+    });
+
+    it('links annotation types, arguments and member types of a generic owner to the right file', () => {
+        const dir = tmp({
+            ...sources,
+            'app/Pair.java': 'package app; class Pair<T> { class Widget {} }',
+            'app/Marked.java': 'package app; @interface Marked {}',
+            'app/Label.java': 'package app; @interface Label {}',
+            'tags/Label.java': 'package tags; public @interface Label { Class<?> value(); }',
+            'app/Use.java': 'package app; @Marked @tags.Label(Other.class) class Use { Pair<Other>.Widget field; }',
+        });
+        try {
+            const index = idx(dir);
+            const graph = index.graph('app/Use.java', { direction: 'imports', maxDepth: 1 });
+            assert.deepStrictEqual(graph.nodes.slice(1).map(n => n.relativePath).sort(),
+                ['app/Marked.java', 'app/Other.java', 'app/Pair.java', 'tags/Label.java']);
+            assert.deepStrictEqual(index.circularDeps().cycles, []);
+        } finally { rm(dir); }
+    });
+
+    it('does not combine default packages from different source directories', () => {
+        const dir = tmp({
+            'one/Use.java': 'class Use { Widget field; }',
+            'one/Widget.java': 'class Widget { Use back; }',
+            'two/Widget.java': 'class Widget {}',
+            'three/Use.java': 'class Use { Widget field; }',
+        });
+        try {
+            const index = idx(dir);
+            const direct = file => index.graph(file, { direction: 'imports', maxDepth: 1 }).nodes.slice(1).map(n => n.relativePath);
+            assert.deepStrictEqual(direct('one/Use.java'), ['one/Widget.java']);
+            assert.deepStrictEqual(direct('three/Use.java'), []);
+            assert.deepStrictEqual(index.circularDeps().cycles.map(c => c.files), [['one/Use.java', 'one/Widget.java']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #240 (Java): wildcard package imports link every package file, non-recursively', () => {
     it('links ALL files of the package, and exporters reports the import line for each', () => {
         const dir = tmp({
