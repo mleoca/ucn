@@ -1899,6 +1899,49 @@ describe('fix #577: checked callable expressions in TSX', () => {
     }
 });
 
+describe('fix #586: a literal result under a fixed written signature', () => {
+    function compare(before, after, language = 'typescript') {
+        const contract = source => callableContract(parseRevision(source, language), language,
+            { startLine: 1, endLine: source.split('\n').length },
+            { boundReturnType: written => written.text === 'Handler' ? 'number' : null });
+        return classifyChange(contract(before), contract(after), language);
+    }
+
+    it('settles matching string and boolean literals in TS and TSX', () => {
+        for (const language of ['typescript', 'tsx']) {
+            const text = 'const h = (/* note */ (() => { return "a"; }) as () => string);';
+            const flag = 'const h: () => boolean = ((() => { return true; }));';
+            assert.strictEqual(compare(text, text.replace('"a"', '"b"'), language).kind, 'inert');
+            assert.strictEqual(compare(flag, flag.replace('true', 'false'), language).kind, 'inert');
+            assert.deepStrictEqual(compare(flag, flag.replace('true', '1'), language).reasons,
+                ['inferred-return-contract']);
+        }
+    });
+
+    it('requires an unchanged, non-generic signature from the same revision', () => {
+        const local = 'type Handler = (x: number) => number;\n';
+        const body = 'const h = ((x: number) => { return 1; }) as Handler;';
+        const next = body.replace('return 1;', 'return 42;');
+        assert.strictEqual(compare(local + body, local + next).kind, 'inert');
+        assert.strictEqual(compare(local + body, local.replace('x: number', 'x: 1') + next).kind, 'contract');
+        for (const prefix of ['type Handler<T = number> = (x: T) => number;\n', 'import { Handler } from "./types";\n']) {
+            assert.strictEqual(compare(prefix + body, prefix + next).kind, 'contract');
+        }
+    });
+
+    it('leaves a changed call, a changed header and a result without literal evidence for review', () => {
+        const body = 'const h = ((x: number) => { return 1; }) as (x: number) => number;';
+        const next = body.replace('return 1;', 'return 42;');
+        const call = compare(body, next.replace('return', 'check(x); return'));
+        assert.ok(call.changedCalls.length > 0);
+        assert.deepStrictEqual(call.reasons, ['inferred-return-contract']);
+        assert.deepStrictEqual(compare(body, next.replace('x: number', 'y: number')).reasons,
+            ['header', 'inferred-return-contract']);
+        assert.strictEqual(compare(body.replace('return 1;', 'return x;'), next).kind, 'contract');
+        assert.strictEqual(compare(body, next.replace('return 42;', 'return 42 + x;')).kind, 'contract');
+    });
+});
+
 describe('fix #509: a callable held by a typed binding is held to the type it returns', () => {
     const lines = (...rows) => rows.join('\n') + '\n';
     const contract = (code, start, end, context = null) =>

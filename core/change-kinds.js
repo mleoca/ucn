@@ -609,6 +609,57 @@ function serializedDerivation({ kept, slice }, maskResults) {
     }));
 }
 
+// Only parentheses and a single assertion can lead from a callable to a
+// written return type here. `satisfies` checks the value but leaves its
+// inferred type visible to callers. An enclosing annotation cannot replace
+// a check on the way out.
+function wrappedResultBinding(node, rules) {
+    const outer = expression => {
+        while (expression.parent?.type === 'parenthesized_expression') expression = expression.parent;
+        return expression;
+    };
+    const children = expression => expression.namedChildren.filter(child => !COMMENT_NODES.has(child.type));
+    let value = outer(node);
+    const assertion = value.parent;
+    let target = null;
+    if (assertion?.type === 'as_expression' || assertion?.type === 'type_assertion') {
+        const parts = children(assertion);
+        const angle = assertion.type === 'type_assertion';
+        if (parts.length !== 2 || !sameNode(parts[angle ? 1 : 0], value)) return null;
+        const types = angle ? children(parts[0]) : [parts[1]];
+        if (types.length !== 1) return null;
+        target = types[0];
+        value = outer(assertion);
+    }
+    const holder = value.parent;
+    if (!holder || !rules.holders.includes(holder.type) || holder.hasError ||
+        !sameNode(holder.childForFieldName('value'), value)) return null;
+    const annotation = holder.childForFieldName('type');
+    if (target && annotation) return null;
+    return { holder, written: target || annotation?.namedChild(0) };
+}
+
+// For a new wrapped proof, recover the same signature in each revision.
+// A file-level lookup alone can miss a nearer type parameter of that name.
+function wrappedSignature(holder, written, rules) {
+    if (rules.functionTypes.includes(written.type)) return written;
+    if (!rules.typeNames.includes(written.type)) return null;
+    let root = holder.parent;
+    while (root && root.type !== 'program') {
+        if (!['lexical_declaration', 'variable_declaration', 'export_statement', 'class_body',
+            'class_declaration', 'abstract_class_declaration'].includes(root.type) ||
+            root.childForFieldName('type_parameters')) return null;
+        root = root.parent;
+    }
+    for (const statement of root?.namedChildren || []) {
+        const alias = statement.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
+        if (alias?.type !== 'type_alias_declaration' || alias.childForFieldName('name')?.text !== written.text) continue;
+        const type = alias.childForFieldName('value');
+        return !alias.childForFieldName('type_parameters') && rules.functionTypes.includes(type?.type) ? type : null;
+    }
+    return null;
+}
+
 /**
  * What the binding that holds a callable says it returns, and whether the
  * body's results are values of that by their syntax (trait
@@ -625,7 +676,7 @@ function serializedDerivation({ kept, slice }, maskResults) {
  *
  * @param {Function} [readType] - (typeNode) => keyword text or null: a
  *   written type that is a name, read where the project declares it
- * @returns {{type, masked, fits}|null} null when the callable is not held
+ * @returns {{type, masked, fits, wrapper?: string}|null} null when the callable is not held
  *   by such a binding, is async or a generator, or its type is unread
  */
 function boundReturnOf(node, derivation, traits, readType) {
@@ -633,13 +684,16 @@ function boundReturnOf(node, derivation, traits, readType) {
     if (!rules || !rules.keywordTypes || typeof rules.resultFits !== 'function') return null;
     if (!rules.callables.includes(node.type)) return null;
     const holder = node.parent;
-    if (!holder || !rules.holders.includes(holder.type) || !sameNode(holder.childForFieldName('value'), node)) return null;
+    const direct = holder && rules.holders.includes(holder.type) && sameNode(holder.childForFieldName('value'), node);
+    const wrapped = direct ? null : wrappedResultBinding(node, rules);
+    if (!direct && !wrapped) return null;
     // An async callable returns a promise of its results, a generator
     // what it yields: the results are not the value.
     const body = node.childForFieldName('body');
     if (node.type.includes('generator') ||
         tokensOf(node, body).some(([type, text]) => type === 'async' || text === '*')) return null;
-    const written = holder.namedChildren.find(child => child.type === rules.annotation)?.namedChild(0);
+    const written = wrapped ? wrapped.written :
+        holder.namedChildren.find(child => child.type === rules.annotation)?.namedChild(0);
     if (!written) return null;
     let type = null;
     if (rules.functionTypes.includes(written.type)) {
@@ -653,8 +707,21 @@ function boundReturnOf(node, derivation, traits, readType) {
     // A body with no result returns nothing a type other than the ones
     // that accept every result (`resultFits` of no value) is met by.
     const results = derivation.results;
+    let wrapper;
+    if (wrapped) {
+        // A single literal may change. Keep the whole initializer outside
+        // it, including guards and statements outside the result slice.
+        const literal = results.length === 1 && results[0].expression;
+        if (!DIRECT_LITERAL_NODES.has(literal?.type) || !['number', 'string', 'boolean'].includes(type)) return null;
+        const signature = wrappedSignature(wrapped.holder, written, rules);
+        const returned = signature?.childForFieldName('return_type');
+        if (!rules.keywordTypes.includes(returned?.type) || returned.text !== type ||
+            signature.childForFieldName('type_parameters')) return null;
+        wrapper = JSON.stringify([tokensOf(signature), tokensOf(wrapped.holder, literal)]);
+    }
     return {
         type,
+        ...(wrapped && { wrapper }),
         masked: serializedDerivation(derivation, true),
         fits: (results.length > 0 || rules.resultFits(null, type)) &&
             results.every(result => rules.resultFits(result.expression, type)),
@@ -672,8 +739,11 @@ function boundReturnOf(node, derivation, traits, readType) {
 function boundResultsFit(before, after) {
     const was = before.boundReturn;
     const now = after.boundReturn;
-    return !!was && !!now && was.type === now.type && now.fits === true &&
-        was.masked === now.masked;
+    if (!was || !now || was.type !== now.type || now.fits !== true || was.masked !== now.masked) return false;
+    if (was.wrapper || now.wrapper) {
+        return was.wrapper === now.wrapper && before.header === after.header && was.fits === true;
+    }
+    return true;
 }
 
 // ── Where the paths of a body end ───────────────────────────────────────

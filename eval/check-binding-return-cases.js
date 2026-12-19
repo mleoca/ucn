@@ -18,8 +18,8 @@
 'use strict';
 
 // A check or assertion on the expression can fail on an untouched line
-// even when nobody calls h. Unlike a plain binding annotation, the wrapper
-// is not a proof of which result values fit (fix #577).
+// even when nobody calls h (fix #577). A single assertion can give callers
+// a fixed primitive result type, while satisfies preserves inference (#586).
 function checkedResult(id, head, tail, result, expect, ready = false) {
     const source = value => ({
         'lib.ts': `type Handler = (c: number) => number;\n${head}\n  return ${value};\n${tail}\nexport {};\n`,
@@ -37,9 +37,26 @@ const checkedExpressions = [
     ['satisfies-function', 'const h = function(c: number) {', '} satisfies Handler;'],
     ['satisfies-property', 'const box = { h: (c: number) => {', '} } satisfies { h: Handler };'],
     ['satisfies-method', 'const box = { h(c: number) {', '} } satisfies { h: Handler };'],
+];
+
+const fixedResultBindings = [
     ['as-assertion', 'const h = ((c: number) => {', '}) as Handler;'],
     ['angle-assertion', 'const h = <Handler>((c: number) => {', '});'],
+    ['typed-parentheses', 'export const h: Handler = (((c) => {', '}));'],
+    ['typed-inline', 'export const h: (c: number) => number = ((c) => {', '});'],
+    ['typed-function', 'export const h: Handler = (function(c) {', '});'],
+    ['typed-field', 'export class Box { h: Handler = ((c) => {', '}); }'],
 ];
+
+// Returning 42 in place of 1 still returns a number, but fails an inner
+// check, a narrower type parameter, or a caller relying on an inferred 1.
+function narrowerResult(id, lines, detail = 'h:modified=review(inferred-return-contract)') {
+    const text = lines.join('\n') + '\nexport {};\n';
+    return {
+        id: `bindret-ts-narrower-${id}`, lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED', detail,
+        base: { 'lib.ts': text }, after: { 'lib.ts': text.replace('return 1;', 'return 42;') },
+    };
+}
 
 // A function returned under a written type can fail at the outer return
 // even when the changed line is inside the inner body (fix #579).
@@ -628,6 +645,21 @@ module.exports = [
         checkedResult(`${id}-number`, head, tail, '42', 'clean'),
         checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),
     ]),
+    ...fixedResultBindings.flatMap(([id, head, tail]) => [
+        checkedResult(`${id}-number`, head, tail, '42', 'clean', true),
+        checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),
+    ]),
+    narrowerResult('caller', ['type Handler = (x: number) => 1 | 42;',
+        'export const h = ((x: number) => {', '  return 1;', '}) satisfies Handler;', 'const one: 1 = h(2);']),
+    narrowerResult('satisfies', ['type Handler = (x: number) => number;',
+        'export const h: Handler = (((x: number) => {', '  return 1;', '}) satisfies ((x:number)=>1));']),
+    narrowerResult('assertion', ['type Handler = (x: number) => number;',
+        'export const h: Handler = (((x: number) => {', '  return 1;', '}) as ((x:number)=>1));']),
+    narrowerResult('shadowed', [
+        'type Handler = (x: number) => number;',
+        'function make<Handler extends (x:number)=>1>() { const h = ((x: number) => {',
+        '  return 1;', '}) as Handler; }',
+    ], 'h:modified=review(inferred-return-contract) make:modified=ready'),
     checkedResult('plain-annotation', 'const h: Handler = (c: number) => {', '};', '42', 'clean', true),
     checkedResult('parentheses-only', 'const h = (((c: number) => {', '}));', '"ok"', 'clean', true),
     returnedResult('arrow', factory, 'c + offset', 'String(c)', 'break'),
