@@ -171,6 +171,40 @@ describe('fix #684: changes reaching existing reads', () => {
     });
 });
 
+describe('fix #712: Go slice size offsets at retained calls', () => {
+    const { settledGoEdit } = require('../core/go-retained-calls');
+    const issue = { reason: 'argument-compatibility-unverified', reach: 'unwritten-line' };
+    const code = (expr, params = 'buf []byte') =>
+        'package p\nfunc send(' + params + ') int {\n n := ' + expr + '\n return sink(n)\n}\n';
+    const owner = text => parseRevision(text, 'go').descendantsOfType('function_declaration')[0];
+    const proof = (a, b, symbols = new Map(), site = issue) =>
+        settledGoEdit({ symbols }, {}, owner(a), owner(b), [site]);
+
+    it('requires the same nonconstant slice size, local name and retained expression', () => {
+        for (const size of ['len(buf)', 'cap(buf)']) {
+            const before = code(size), after = code(size + ' + 3');
+            assert.ok(proof(before, after));
+            assert.ok(proof(after, code(size + ' - 2')));
+            for (const arg of [size + ' + 3000000000', size + ' + 1.2', 'uint32(' + size + ')',
+                'len(other) + 1', size + ' / 0']) assert.ok(!proof(before, code(arg)), arg);
+            assert.ok(!proof(before, after.replace('sink(n)', 'sink(n, n)')));
+            assert.ok(!proof(before, after.replace('n :=', 'num :=')));
+            assert.ok(!proof(before, after, new Map(), { ...issue, reach: 'lines-replaced' }));
+        }
+    });
+
+    it('keeps possible shadows, array lengths and other source edits in review', () => {
+        const a = code('len(buf)'), b = code('len(buf) + 3');
+        assert.ok(!proof(a, b, new Map([['len', []]])));
+        for (const params of ['buf [8]byte', 'buf []byte, len func([]byte) string']) {
+            assert.ok(!proof(code('len(buf)', params), code('len(buf) + 3', params)));
+        }
+        assert.ok(!proof(a, b + 'type Extra int\n'));
+        const imports = s => s.replace('package p', 'package p\nimport . "other"');
+        assert.ok(!proof(imports(a), imports(b)));
+    });
+});
+
 describe('fix #697: preserving the source of a retained read', () => {
     const { retainedUses } = require('../core/retained-use');
     function probe(syntax, code, from, to, symbols = new Map()) {

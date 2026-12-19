@@ -227,6 +227,41 @@ function loop(index, a, b, old, next, version) {
     return step.type === 'dec_statement' && version >= 23 && backwards(index, a, b, old, next, id, first, condition);
 }
 
+// len and cap of a slice parameter have the nonconstant type int. Adding
+// a small untyped integer preserves it even when the value feeds another
+// call. Keep the whole initializer and its binding in view (fix #712).
+function adjustedSize(index, before, after) {
+    const initializer = fn => {
+        const decl = body(fn).firstNamedChild;
+        if (decl?.type !== 'short_var_declaration' || !name(only(field(decl, 'left')))) return;
+        const value = only(field(decl, 'right'));
+        let call = value;
+        if (value?.type === 'binary_expression') {
+            const offset = field(value, 'right');
+            if (!['+', '-'].includes(operator(value)) || value.childCount !== 3 ||
+                offset?.type !== 'int_literal' || !/^(?:0|[1-9][0-9]{0,8})$/.test(offset.text)) return;
+            call = field(value, 'left');
+        }
+        if (call?.type !== 'call_expression') return;
+        const builtin = name(field(call, 'function')), arg = name(only(field(call, 'arguments')));
+        if (['len', 'cap'].includes(builtin) && arg) return { value, call, builtin, arg };
+    };
+    const a = initializer(before), b = initializer(after);
+    if (!a || !b || a.value.text === b.value.text || a.call.text !== b.call.text ||
+        !sameAround(before.parent, after.parent, a.value, b.value) ||
+        !index?.symbols || index.symbols.has(b.builtin)) return false;
+    const params = field(after, 'parameters');
+    if (!params?.namedChildren.some(p => p.type === 'parameter_declaration' &&
+        field(p, 'type')?.type === 'slice_type' && p.childrenForFieldName('name').some(n => name(n) === b.arg))) return false;
+    // Neither a package declaration nor a local, receiver or import can
+    // replace the builtin. Refuse an incomplete source inventory as well.
+    if (after.descendantsOfType(['identifier', 'type_identifier']).some(n =>
+        n.text === b.builtin && !sameNode(n, field(b.call, 'function'))) ||
+        after.parent.descendantsOfType('import_spec').some(s => ['.', b.builtin].includes(field(s, 'name')?.text))) return false;
+    const source = require('./source-universe').universe(index);
+    return !source.opaque.length && !source.textOnly.length;
+}
+
 function settledGoEdit(index, definition, before, after, issues) {
     if (!before || !after || before.type !== after.type || !body(before) || !body(after) ||
         before.parent?.type !== 'source_file' || after.parent?.type !== 'source_file' ||
@@ -241,6 +276,7 @@ function settledGoEdit(index, definition, before, after, issues) {
     if (JSON.stringify(prior) !== JSON.stringify(current)) return libraryMove(before, after, prior, current);
     if (removedCheck(before, after)) return true;
     if (after.parent.namedChildren.some(n => n.type === 'comment' && n.text.startsWith('//go:build'))) return false;
+    if (adjustedSize(index, before, after)) return true;
     let version;
     for (const kind of ['if_statement', 'for_statement']) {
         const a = before.descendantsOfType(kind), b = after.descendantsOfType(kind);
