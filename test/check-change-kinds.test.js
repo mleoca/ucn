@@ -33,9 +33,9 @@ function git(dir, ...args) {
 /** A repository with `files` committed as its base revision. */
 function repo(files) {
     const dir = tmp(files);
-    git(dir, 'init', '-q');
+    git(dir, 'init', '-q', '--template=');
     git(dir, 'add', '-A');
-    git(dir, 'commit', '-q', '-m', 'base');
+    git(dir, '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'base');
     return dir;
 }
 

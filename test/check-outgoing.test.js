@@ -15,6 +15,9 @@ const { READY_LOCAL_BREAKS } = require('../eval/check-scoring');
 const LOCAL_BREAKS = new Set(READY_LOCAL_BREAKS);
 
 function git(dir, ...args) {
+    // Skip template copies and automatic maintenance only for disposable fixtures.
+    if (args[0] === 'init') args.push('--template=');
+    if (args[0] === 'commit') args.unshift('-c', 'maintenance.auto=false');
     return execFileSync('git', ['-c', 'user.email=t@example.test', '-c', 'user.name=t', ...args],
         { cwd: dir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 }

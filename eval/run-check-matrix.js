@@ -132,9 +132,11 @@ function materialize(testCase) {
     writeFiles(root, testCase.base);
     // Build products are not part of the project under test.
     fs.writeFileSync(path.join(root, '.gitignore'), BUILD_OUTPUTS.map(name => `/${name}`).join('\n') + '\n');
-    git(root, 'init', '-q');
+    // Single-use repositories need neither template hooks nor a maintenance
+    // subprocess. Keep the base commit and both Git views real (fix #662).
+    git(root, 'init', '-q', '--template=');
     git(root, 'add', '-A');
-    git(root, 'commit', '-q', '-m', 'base');
+    git(root, '-c', 'maintenance.auto=false', 'commit', '-q', '-m', 'base');
     return root;
 }
 
