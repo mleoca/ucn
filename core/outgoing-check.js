@@ -20,6 +20,38 @@ const recordSite = call => ({
     end: call.callEnd ?? call.callSite?.end,
 });
 
+// A scoped call to a local struct can have no candidate at all. In
+// particular, an associated constant need not be callable. External
+// traits may supply a method, so ask for review rather than blocking.
+function unverifiedAssociatedCall(index, file, record) {
+    if (!record.receiver || !record.isMethod) return false;
+    const local = type => index.symbols.get(type)?.find(d => d.file === file && d.type === 'struct');
+    let owner = local(record.receiver);
+    if (record.receiver !== 'Self' && !owner) return false;
+    const call = callNodeAt(index, file, recordSite(record));
+    let head = call?.childForFieldName('function');
+    if (head?.type === 'generic_function') head = head.childForFieldName('function');
+    if (head?.type !== 'scoped_identifier' || head.childForFieldName('name')?.text !== record.name ||
+        head.childForFieldName('path')?.text !== record.receiver) return false;
+    if (record.receiver === 'Self') {
+        let scope = call.parent;
+        while (scope && scope.type !== 'impl_item' && scope.type !== 'trait_item') scope = scope.parent;
+        owner = scope?.type === 'impl_item' && local(scope.childForFieldName('type')?.text);
+        if (!owner) return false;
+    }
+    // An enclosing declaration can see records that findCallees assigns
+    // to the nested method. Its own check still verifies those candidates.
+    if (index.symbols.get(record.name)?.some(d => d.file === file && d.type === 'method' &&
+        d.className === owner.name)) return false;
+    if (record.name === 'default' && call.childForFieldName('arguments')?.namedChildCount === 0) {
+        const decl = call.tree.rootNode.namedChildren.find(n => n.type === 'struct_item' &&
+            n.childForFieldName('name')?.text === owner.name && n.startPosition.row + 1 === owner.startLine);
+        const attr = decl?.previousNamedSibling;
+        if (attr?.type === 'attribute_item' && attr.text === '#[derive(Default)]') return false;
+    }
+    return true;
+}
+
 // Some records locate the whole call but omit the column of its name.
 // Read just that call's head, never its receiver or arguments: either can
 // contain another call of the same name, even on a different line.
@@ -150,8 +182,8 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         // how). A bare name nothing binds and a concrete risk on a
         // written line also hold the verdict.
         const uncertain = (site, name, reason, record, candidates) => {
-            let reach = 'unresolved-callee';
-            if (reason !== 'unresolved-callee') {
+            let reach = reason;
+            if (reason !== 'unresolved-callee' && reason !== 'associated-function-unverified') {
                 try {
                     reach = record ? resultReach(index, definition, record, {
                         added: !!added, written: lines, replaced: !!options.replaced,
@@ -286,6 +318,15 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
                 try { missing = !!identifier && identifier.text === record.name && unbound(identifier, index) === true; } catch (_) { missing = false; }
                 if (missing) {
                     uncertain({ line: record.line, column: record.callSite?.column }, record.name, 'unresolved-callee', record);
+                }
+            }
+        }
+        if (langTraits(language)?.callExpressionSyntax === 'rust') {
+            for (const [key, record] of bySite) {
+                if (answered.has(key) || !lines.has(record.line)) continue;
+                if (unverifiedAssociatedCall(index, definition.file, record)) {
+                    uncertain({ line: record.line, column: record.callSite?.column }, record.name,
+                        'associated-function-unverified', record);
                 }
             }
         }

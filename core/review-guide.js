@@ -61,6 +61,9 @@ function guideFor(item, call, advice, bodyText) {
         if (call.reach === 'unresolved-callee' || call.reason === 'unresolved-callee') return at(call, 'unresolved-callee',
             `a binding for ${call.name}`, 'the call may fail because the name is undefined',
             'check the spelling and add or restore the import or definition');
+        if (call.reason === 'associated-function-unverified') return at(call, call.reason,
+            `an associated function named ${call.name}`, 'this type may lack a callable member with that name',
+            'check the inherent implementation and the traits in scope');
         if (call.reach === 'this-rebound') return at(call, call.reach, 'the callback receiver',
             'this may refer to a different object', advice);
         if (call.reach === 'possibly-undefined-receiver') return at(call, call.reach, 'a defined receiver',

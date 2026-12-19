@@ -242,6 +242,7 @@ Calls in changed lines are checked against the project declarations they bind. A
 | `argument-count-not-static` | A spread or unpacking: the checker counts a fixed-length value, the engine does not. |
 | `call-arguments-unread` | The call's arguments: the call is written in a macro's tokens, or constructs by a literal with named fields, and the syntax tree holds no argument list for it. |
 | `macro-expanded-call` | The call exists only in the expansion of a macro invoked on the line: its arguments are the macro's. |
+| `associated-function-unverified` | A new Rust call on a local struct lacks a resolved target. Check its inherent implementation and any traits in scope. |
 | `unresolved-callee` | Python: a bare name with no local, enclosing or module binding, no import or star import that supplies it and no builtin; also a local bound only below the call. |
 | `uncertain-receiver`, `possible-dispatch`, `outgoing-target-unresolved`, constructor reasons | Which project declaration the call reaches. |
 

@@ -120,3 +120,17 @@ describe('fix #758: early return from an empty collection in a Rust method', () 
         run(source, false, { '.cargo/config.toml': flags, '.cargo/config': '[build]\nrustflags = ["-Dwarnings"]\n' });
     });
 });
+
+describe('fix #762: unverified Rust associated functions', () => {
+    it('sends an unanswered call on a local struct to review even when no other call needs checking', () => {
+        const base = 'pub struct Data;\nimpl Data {\n    pub fn good() -> Self { Data }\n' +
+            '    pub fn read() -> Self {\n        Data\n    }\n}\n';
+        for (const expression of ['Data::absent()', 'Self::absent::<usize>()', 'Data::const()', 'Data::value()']) {
+            const source = base.replace('impl Data {', 'impl Data {\n    const value: Self = Data;\n    pub fn r#const() -> Self { Data }');
+            const result = compare(source, source.replace('        Data\n', '        ' + expression + '\n'), false);
+            const item = result.changed.find(r => r.name === 'read');
+            assert.strictEqual(item.reviewGuide.reason, 'associated-function-unverified');
+            assert.strictEqual(item.outgoingReview[0].role, 'verdict');
+        }
+    });
+});
