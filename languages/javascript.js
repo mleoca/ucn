@@ -135,14 +135,25 @@ const FUNCTION_NODE_TYPES = new Set([
 const JS_VALUE_WRAPPERS = new Set(['parenthesized_expression', 'as_expression', 'non_null_expression',
     'satisfies_expression', 'type_assertion']);
 
-function unwrapValueExpression(node) {
-    while (node && (node.type === 'parenthesized_expression' || node.type === 'as_expression' ||
-        node.type === 'non_null_expression' || node.type === 'satisfies_expression' ||
-        node.type === 'type_assertion')) {
-        node = node.type === 'type_assertion'
-            ? node.namedChild(node.namedChildCount - 1) : node.namedChild(0);
+function unwrapValueExpression(node, skipComments = false) {
+    while (node && JS_VALUE_WRAPPERS.has(node.type)) {
+        const fromEnd = node.type === 'type_assertion';
+        node = node.namedChild(fromEnd ? node.namedChildCount - 1 : 0);
+        while (skipComments && node?.type === 'comment') {
+            node = fromEnd ? node.previousNamedSibling : node.nextNamedSibling;
+        }
     }
     return node;
+}
+
+// A leading comment inside parentheses is a named child. Look past it
+// for callables in both declaration passes. Other values keep their
+// existing treatment, including state bindings for wrapped classes.
+function unwrapInitializer(node) {
+    const value = unwrapValueExpression(node);
+    if (value?.type !== 'comment') return value;
+    const inner = unwrapValueExpression(node, true);
+    return FUNCTION_NODE_TYPES.has(inner?.type) ? inner : value;
 }
 
 /** Names a binding pattern declares (identifiers, shorthand, rest, defaults' targets). */
@@ -1032,7 +1043,7 @@ function _processFunction(node, functions, processedRanges, lines) {
                 // A function wrapped in parentheses, a cast or a satisfies
                 // clause (`((next) => ..) as Middleware`, fix #434) is the
                 // value the declaration binds.
-                const valueNode = unwrapValueExpression(declarator.childForFieldName('value'));
+                const valueNode = unwrapInitializer(declarator.childForFieldName('value'));
 
                 if (nameNode && valueNode) {
                     const isArrow = valueNode.type === 'arrow_function';
@@ -1944,7 +1955,9 @@ function extractClassMembers(classNode, codeOrLines) {
                 const fieldNameLine = nameNode.startPosition.row + 1 !== startLine
                     ? { nameLine: nameNode.startPosition.row + 1 } : {};
                 const valueNode = child.childForFieldName('value');
-                const isArrow = valueNode && valueNode.type === 'arrow_function';
+                // Look through value wrappers for an arrow while retaining
+                // the original initializer for direct static aliases below.
+                const initializer = unwrapInitializer(valueNode);
                 const isStatic = Array.from({ length: child.childCount }, (_, ci) => child.child(ci))
                     .some(part => part.type === 'static');
 
@@ -1973,9 +1986,9 @@ function extractClassMembers(classNode, codeOrLines) {
                     }
                 }
 
-                if (isArrow) {
-                    const paramsNode = valueNode.childForFieldName('parameters');
-                    const returnType = extractReturnType(valueNode);
+                if (initializer?.type === 'arrow_function') {
+                    const paramsNode = initializer.childForFieldName('parameters');
+                    const returnType = extractReturnType(initializer);
                     const paramsStructured = parseStructuredParams(paramsNode, 'javascript');
                     const typeAnno = buildTypeAnnotations(paramsStructured, returnType, code, startLine, true);
                     members.push({
@@ -2114,7 +2127,7 @@ function _processState(node, objects, lines) {
                 const nameNode = declarator.childForFieldName('name');
                 const valueNode = declarator.childForFieldName('value');
 
-                const value = unwrapValueExpression(valueNode);
+                const value = unwrapInitializer(valueNode);
                 if (moduleScope && nameNode && !isImportInitializerNode(valueNode) &&
                     !['arrow_function', 'function', 'function_expression', 'generator_function',
                         'class', 'class_declaration'].includes(value?.type)) {

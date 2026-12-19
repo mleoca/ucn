@@ -1000,7 +1000,9 @@ function clearAllCaches() {
 // `alternatives`.
 // v345 (fix #533): discard indexes that could include external symlink targets.
 // v346 (fix #541): track resolution inputs, including absent manifests.
-const CACHE_FORMAT_VERSION = 346;
+// v347 (fix #581): JS/TS wrapped arrow fields and callable declarations
+// behind comments in wrappers are indexed as callables.
+const CACHE_FORMAT_VERSION = 347;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -123,6 +123,57 @@ describe('fix #529: discovery changes between cached requests', () => {
     });
 });
 
+describe('fix #581: wrapped arrow fields on fresh and cached indexes', () => {
+    for (const [ext, head, tail] of [
+        ['js', '(', ')'],
+        ['jsx', '(', ')'],
+        ['ts', '(', ') satisfies Handler'],
+        ['ts', '<Handler>(', ')'],
+        ['tsx', '(', ')! as Handler'],
+        ['html', '(', ')'],
+    ]) {
+        it(`${ext} ${head}arrow${tail} has the plain field signature and callers`, () => {
+            const typed = ext === 'ts' || ext === 'tsx';
+            const arrow = typed ? '(x: number): number => x' : '(x) => x';
+            const wrapped = `${head}/* note */ (${arrow})${tail}`;
+            const code = [
+                typed ? 'type Handler = (x: number) => number;' : '// JS',
+                'class Api {',
+                `  plain = ${arrow};`,
+                `  reset = ${wrapped};`,
+                '  call() { return this.reset(2); }',
+                '  static direct = helper;',
+                '  static indirect = (helper);',
+                '  scalar = (123);',
+                '}',
+                'function helper() {}',
+                `const handler = ${wrapped};`,
+                'const LocalType = (/* note */ class {});',
+            ].join('\n');
+            const dir = tmp({ [`a.${ext}`]: ext === 'html' ? `<script>${code}</script>` : code });
+            try {
+                const fresh = idx(dir);
+                fresh.saveCache();
+                const cached = new ProjectIndex(dir);
+                assert.ok(cached.loadCache());
+                for (const index of [fresh, cached]) {
+                    const symbol = name => index.symbols.get(name)[0];
+                    assert.strictEqual(symbol('reset').isMethod, true);
+                    for (const key of ['className', 'type', 'memberType', 'params', 'paramsStructured', 'paramTypes', 'returnType']) {
+                        assert.deepStrictEqual(symbol('reset')[key], symbol('plain')[key], key);
+                    }
+                    assert.deepStrictEqual(index.findCallers('reset').map(site => site.line), [5]);
+                    assert.deepStrictEqual(index.symbols.get('handler').map(s => s.type), ['function']);
+                    assert.ok(index.symbols.has('LocalType'), 'a non-callable binding remains indexed');
+                    assert.strictEqual(symbol('direct').callableTarget, 'helper');
+                    assert.strictEqual(symbol('indirect').callableTarget, undefined);
+                    assert.ok(!symbol('scalar').isMethod);
+                }
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+    }
+});
+
 describe('fix #415: persisted call-record names', () => {
     const plain = value => JSON.parse(JSON.stringify(value));
     const load = dir => {

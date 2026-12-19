@@ -33,6 +33,10 @@ const CSPROJ = '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Libr
 
 const L = (...lines) => lines.join('\n') + '\n';
 
+// A body edit can violate the check on the field's untouched closing line.
+const checkedArrowField = value => L('type Handler = (x: number) => number;', 'class Owner {',
+    '  h = (/* handler */ (x: number) => {', `    return ${value};`, '  }) satisfies Handler;', '}', 'export {};');
+
 const CASES = [
     // ---------------- TypeScript
     { id: 'ts-inert-body', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
@@ -99,6 +103,12 @@ const CASES = [
         base: { 'lib.ts': L('export class Box {', '  size = 1;', '}'),
             'use.ts': L('import { Box } from "./lib";', 'export const n: number = new Box().size;') },
         after: { 'lib.ts': L('export class Box {', '  size = "one";', '}') } },
+    { id: 'ts-wrapped-arrow-field-string', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'h:modified=review(inferred-return-contract)',
+        base: { 'lib.ts': checkedArrowField('1') }, after: { 'lib.ts': checkedArrowField('"bad"') } },
+    { id: 'ts-wrapped-arrow-field-number', lang: 'ts', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: 'h:modified=review(inferred-return-contract)',
+        base: { 'lib.ts': checkedArrowField('1') }, after: { 'lib.ts': checkedArrowField('42') } },
     { id: 'ts-async-added', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
         detail: 'f:modified=review(header)',
         base: { 'lib.ts': L('export function f(x: number) {', '  return x;', '}'),
