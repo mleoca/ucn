@@ -1946,6 +1946,72 @@ e();
     });
 });
 
+describe('fix #776: example scoring and source reuse', () => {
+    it('scores all eligible lines but copies excerpts only for returned examples', () => {
+        const lines = [
+            'export function target(v) { return v; }',
+            ...Array.from({ length: 18 }, (_, i) => `target(${i});`),
+            '// documented',
+            'target(42);',
+            'target("after");',
+        ];
+        const dir = tmp({ 'api.js': lines.join('\n') });
+        try {
+            const index = idx(dir);
+            // Count excerpt work independently of caller discovery.
+            const callers = index.findCallers('target', { collectAccount: true });
+            index.findCallers = () => callers;
+            let slices = 0;
+            const source = [...lines];
+            source.slice = (...bounds) => { slices++; return lines.slice(...bounds); };
+            index._getFileLines = () => source;
+            for (const diverse of [false, true]) {
+                slices = 0;
+                const result = index.example('target', { diverse, top: 1 });
+                assert.strictEqual(result.totalCalls, 20);
+                assert.strictEqual(result.best.line, 21);
+                assert.ok(result.best.reasons.includes('documented'));
+                assert.deepStrictEqual(result.best.before, lines.slice(15, 20));
+                assert.deepStrictEqual(result.best.after, ['target("after");']);
+                assert.ok(slices > 0 && slices <= (diverse ? 4 : 2), `unexpected excerpt reads: ${slices}`);
+                if (diverse) {
+                    assert.strictEqual(result.totalClusters, 2);
+                    assert.strictEqual(result.clusters[0].count, 19);
+                    assert.strictEqual(result.clusters[0].representative.line, 21);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('refreshes argument shapes, scores and excerpts together on rebuild', () => {
+        const dir = tmp({ 'api.js': 'function target(v) { return v; }\n// before\ntarget("old");\n' });
+        try {
+            const index = idx(dir);
+            const before = index.example('target', { diverse: true });
+            assert.strictEqual(before.clusters[0].shapeKey, '1:string_literal');
+            assert.ok(before.best.reasons.includes('documented'));
+            fs.writeFileSync(path.join(dir, 'api.js'),
+                'function target(v) { return v; }\nconst changed = true;\ntarget(2468);\n');
+            index.build(null, { quiet: true });
+            const after = index.example('target', { diverse: true });
+            assert.strictEqual(after.clusters[0].shapeKey, '1:number_literal');
+            assert.deepStrictEqual(after.clusters[0].representative._argTexts, ['2468']);
+            assert.ok(!after.best.reasons.includes('documented'));
+            assert.strictEqual(after.best.before.at(-1), 'const changed = true;');
+        } finally { rm(dir); }
+    });
+
+    it('uses the supplied source view even without operation caches', () => {
+        const { analyzeCallSiteAST, analyzeCallShape } = require('../core/verify');
+        const source = {
+            languageOf: () => 'javascript',
+            _readFile: () => '// supplied\ntarget("staged");',
+        };
+        assert.ok(analyzeCallSiteAST(source, '/api.js', 2, 'target').hasComment);
+        assert.deepStrictEqual(analyzeCallShape(source, '/api.js', 2, 'target').argTexts, ['"staged"']);
+    });
+});
+
 describe('Feature: example --diverse (cluster by shape)', () => {
     it('returns clusters for distinct argument shapes', () => {
         const dir = tmp({

@@ -996,6 +996,27 @@ function structuralSearch(index, options = {}) {
     } finally { index._endOp(); }
 }
 
+// Excerpts and scores share the caller operation's immutable source.
+const EXAMPLE_CONTEXT_LINES = 5;
+
+function exampleLines(index, file) {
+    try { return index._getFileLines?.(file) || index._readFile(file).split('\n'); }
+    catch { return []; } // Read failures remain on the project.
+}
+
+function exampleExcerpt(index, { call, score, reasons }) {
+    const lines = exampleLines(index, call.file);
+    const at = call.line - 1;
+    return {
+        ...call,
+        content: call.content || lines[at] || '',
+        before: lines.slice(Math.max(0, at - EXAMPLE_CONTEXT_LINES), at),
+        after: lines.slice(at + 1, at + 1 + EXAMPLE_CONTEXT_LINES),
+        score,
+        reasons,
+    };
+}
+
 /**
  * Find the best usage example of a function (or, with `diverse`, one
  * representative per distinct argument-shape cluster).
@@ -1057,57 +1078,44 @@ function example(index, name, options = {}) {
         codeUnitCompare(a.relativePath || a.file || '', b.relativePath || b.file || '') ||
         (a.line || 0) - (b.line || 0));
     const seenSites = new Set();
-    const allCalls = [];
+    const resolved = options.callSiteFile && index.resolveFilePathForQuery(options.callSiteFile);
+    const calls = [];
+    const visibleUnverified = [];
+    let unverifiedCalls = 0;
+    let excludedTestCalls = 0;
     for (const candidate of candidates) {
         const rel = candidate.relativePath || path.relative(index.root, candidate.file);
         const siteKey = `${rel}:${candidate.line}`;
         if (seenSites.has(siteKey)) continue;
         seenSites.add(siteKey);
-        const filePath = path.isAbsolute(candidate.file)
+        const file = path.isAbsolute(candidate.file)
             ? candidate.file : path.join(index.root, rel);
-        let lines = [];
-        try { lines = index._readFile(filePath).split('\n'); } catch { /* fail-loud metadata stays on the project */ }
-        const at = candidate.line - 1;
-        allCalls.push({
-            ...candidate,
-            file: filePath,
-            relativePath: rel,
-            usageType: 'call',
-            content: candidate.content || lines[at] || '',
-            before: lines.slice(Math.max(0, at - 5), at),
-            after: lines.slice(at + 1, at + 6),
-        });
+        if (options.callSiteFile && (typeof resolved === 'string'
+            ? file !== resolved : !rel.includes(options.callSiteFile))) continue;
+        const confirmed = candidate.evidenceTier === 'confirmed';
+        if (!options.includeTests && isTestFile(rel, index.files.get(file)?.language)) {
+            if (confirmed) excludedTestCalls++;
+            continue;
+        }
+        // Never promote unverified evidence into an example. Only an
+        // abstention lists these candidates, and it shows at most ten.
+        if (!confirmed) {
+            unverifiedCalls++;
+            if (visibleUnverified.length < 10) visibleUnverified.push({ ...candidate, file, relativePath: rel });
+            continue;
+        }
+        calls.push({ ...candidate, file, relativePath: rel, usageType: 'call' });
     }
 
-    const callSiteInScope = call => {
-        if (!options.callSiteFile) return true;
-        const resolved = index.resolveFilePathForQuery(options.callSiteFile);
-        if (typeof resolved === 'string') return call.file === resolved;
-        return call.relativePath.includes(options.callSiteFile);
-    };
-    const confirmedAllCalls = allCalls.filter(call =>
-        call.evidenceTier === 'confirmed' && callSiteInScope(call));
-    const unverifiedAllCalls = allCalls.filter(call =>
-        call.evidenceTier === 'unverified' && callSiteInScope(call));
-    const includeByTestPolicy = call => {
-        if (options.includeTests) return true;
-        const fe = index.files.get(call.file);
-        return !isTestFile(call.relativePath, fe?.language);
-    };
-    // A command called `example` must never silently promote a same-name or
-    // possible-dispatch candidate into a target example. Select only from the
-    // confirmed evidence band; report the unverified pool as an abstention.
-    const calls = confirmedAllCalls.filter(includeByTestPolicy);
-    const visibleUnverified = unverifiedAllCalls.filter(includeByTestPolicy);
     if (calls.length === 0) {
         // Tell the user when compiler-shaped candidates exist only in tests.
-        if (!options.includeTests && confirmedAllCalls.length > 0) {
+        if (excludedTestCalls > 0) {
             return {
                 best: null,
                 totalCalls: 0,
                 confirmedCalls: 0,
-                unverifiedCalls: visibleUnverified.length,
-                excludedTestCalls: confirmedAllCalls.length,
+                unverifiedCalls,
+                excludedTestCalls,
             };
         }
         if (visibleUnverified.length > 0) {
@@ -1116,11 +1124,11 @@ function example(index, name, options = {}) {
                 best: null,
                 totalCalls: 0,
                 confirmedCalls: 0,
-                unverifiedCalls: visibleUnverified.length,
-                unverifiedCandidates: visibleUnverified.slice(0, 10).map(c => ({
+                unverifiedCalls,
+                unverifiedCandidates: visibleUnverified.map(c => ({
                     file: c.relativePath,
                     line: c.line,
-                    content: c.content,
+                    content: c.content || exampleLines(index, c.file)[c.line - 1] || '',
                     reason: c.reason || c.resolution || 'identity-unverified',
                 })),
             };
@@ -1128,10 +1136,16 @@ function example(index, name, options = {}) {
         return null;
     }
 
-    const scored = calls.map(call => {
+    // Visit every eligible site in stable path/line order. Only winners
+    // need excerpts. Tied scores keep the first site in that same order.
+    let best = null;
+    const clusterMap = options.diverse ? new Map() : null;
+    for (const call of calls) {
         let score = 0;
         const reasons = [];
-        const line = call.content.trim();
+        const lines = exampleLines(index, call.file);
+        const at = call.line - 1;
+        const line = (call.content || lines[at] || '').trim();
 
         const astInfo = index._analyzeCallSiteAST(call.file, call.line, name);
 
@@ -1153,9 +1167,11 @@ function example(index, name, options = {}) {
             }
         }
 
-        if (call.before && call.before.length > 0) score += 3;
-        if (call.after && call.after.length > 0) score += 3;
-        if (call.before?.length > 0 && call.after?.length > 0) reasons.push('has context');
+        const hasBefore = at > 0 && at - EXAMPLE_CONTEXT_LINES < lines.length;
+        const hasAfter = at + 1 < lines.length;
+        if (hasBefore) score += 3;
+        if (hasAfter) score += 3;
+        if (hasBefore && hasAfter) reasons.push('has context');
 
         const beforeCall = line.split(name + '(')[0];
         if (!beforeCall.includes('(') || /^\s*(const|let|var|return)?\s*\w+\s*=\s*$/.test(beforeCall)) {
@@ -1163,88 +1179,49 @@ function example(index, name, options = {}) {
         }
         if (call.line < 100) score += 1;
 
-        return { ...call, score, reasons };
-    });
-
-    scored.sort((a, b) => b.score - a.score);
-    const best = scored[0];
-
-    // Default behavior: one best representative.
-    // Advisory command (v4 two-tier surface): scored example selection, not
-    // a verified "best" claim.
-    if (!options.diverse) {
-        return {
-            advisory: 'scored-selection',
-            best,
-            totalCalls: calls.length,
-            confirmedCalls: calls.filter(c => c.evidenceTier === 'confirmed').length,
-            unverifiedCalls: visibleUnverified.length,
-        };
-    }
-
-    // --diverse: cluster call sites by AST argument-shape and return one
-    // representative per cluster (up to `top`, default 3).
-    //
-    // Shape key = "argCount:argKind1,argKind2,..." (see classifyArgNode in
-    // verify.js for the kind set). Calls with no resolvable AST shape go into
-    // a single 'unknown' cluster so they're still surfaced.
-    //
-    // Representative selection: highest existing example score within the
-    // cluster — this reuses the quality heuristic above (typed assignment,
-    // documented, standalone, etc.) so each cluster's example is the *best*
-    // member of that shape, not just the first-seen one.
-    const top = (options.top != null && Number(options.top) > 0) ? Number(options.top) : 3;
-    const clusterMap = new Map(); // shapeKey -> { shapeKey, kinds, count, members:[] }
-
-    for (const call of scored) {
+        if (!best || score > best.score) best = { call, score, reasons };
+        if (!clusterMap) continue;
+        // One representative per AST argument shape, including an unknown
+        // cluster if an individual site could not be classified.
         const shape = index._analyzeCallShape(call.file, call.line, name);
         const key = shape ? shape.shapeKey : 'unknown';
-        if (!clusterMap.has(key)) {
-            clusterMap.set(key, {
+        let cluster = clusterMap.get(key);
+        if (!cluster) {
+            cluster = {
                 shapeKey: key,
                 argKinds: shape ? shape.argKinds : null,
                 argCount: shape ? shape.argCount : null,
                 count: 0,
-                members: [],
-            });
+                winner: null,
+            };
+            clusterMap.set(key, cluster);
         }
-        const c = clusterMap.get(key);
-        c.count++;
-        c.members.push({ ...call, _argTexts: shape ? shape.argTexts : null });
+        cluster.count++;
+        if (!cluster.winner || score > cluster.winner.score) {
+            cluster.winner = { call, score, reasons, argTexts: shape ? shape.argTexts : null };
+        }
     }
 
+    const result = {
+        advisory: 'scored-selection',
+        best: exampleExcerpt(index, best),
+        totalCalls: calls.length,
+        confirmedCalls: calls.length,
+        unverifiedCalls,
+    };
+    if (!clusterMap) return result;
+
     // Order clusters: largest first, ties broken by shapeKey for determinism.
+    const top = (options.top != null && Number(options.top) > 0) ? Number(options.top) : 3;
     const clusterList = [...clusterMap.values()].sort((a, b) =>
         (b.count - a.count) || codeUnitCompare(a.shapeKey, b.shapeKey)
     );
-
-    // Pick representative per cluster: highest-scoring member; ties broken
-    // by (file, line) for stable output across runs.
-    const clusters = clusterList.slice(0, top).map(cluster => {
-        const sortedMembers = [...cluster.members].sort((a, b) =>
-            (b.score - a.score) ||
-            codeUnitCompare((a.relativePath || a.file || ''), b.relativePath || b.file || '') ||
-            (a.line || 0) - (b.line || 0)
-        );
-        const rep = sortedMembers[0];
-        return {
-            shapeKey: cluster.shapeKey,
-            argKinds: cluster.argKinds,
-            argCount: cluster.argCount,
-            count: cluster.count,
-            representative: rep,
-        };
-    });
-
-    return {
-        advisory: 'scored-selection',
-        best,
-        totalCalls: calls.length,
-        confirmedCalls: calls.filter(c => c.evidenceTier === 'confirmed').length,
-        unverifiedCalls: visibleUnverified.length,
-        clusters,
-        totalClusters: clusterList.length,
-    };
+    result.clusters = clusterList.slice(0, top).map(({ winner, ...cluster }) => ({
+        ...cluster,
+        representative: { ...exampleExcerpt(index, winner), _argTexts: winner.argTexts },
+    }));
+    result.totalClusters = clusterList.length;
+    return result;
     } finally { index._endOp(); }
 }
 

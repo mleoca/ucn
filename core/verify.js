@@ -2113,8 +2113,11 @@ function analyzeCallShape(index, filePath, lineNum, funcName) {
         const language = index.languageOf(filePath);
         if (!language) return null;
 
-        // Reuse tree cache to avoid re-parsing during a batch (clustering scans many sites)
-        let tree = index._treeCache?.get(filePath);
+        // Example sites arrive in path order. Keep just the current file's
+        // tree in this operation, separate from verify's batch cache. A tree
+        // kept by path across rebuilds would report the old arguments.
+        const memo = index._opMemo?.('exampleShapeTree', () => ({}));
+        let tree = memo?.file === filePath ? memo.tree : null;
         if (!tree) {
             const content = index._readFile(filePath);
             if (language === 'html') {
@@ -2135,8 +2138,10 @@ function analyzeCallShape(index, filePath, lineNum, funcName) {
                 }
             }
             if (!tree) return null;
-            if (!index._treeCache) index._treeCache = new Map();
-            index._treeCache.set(filePath, tree);
+            if (memo) {
+                memo.file = filePath;
+                memo.tree = tree;
+            }
         }
 
         const callTypes = new Set(['call_expression', 'call', 'method_invocation',
@@ -7036,8 +7041,8 @@ function analyzeCallSiteAST(index, filePath, lineNum, funcName) {
             current = current.parent;
         }
 
-        const contentLines = content.split('\n');
         if (lineNum > 1) {
+            const contentLines = index._getFileLines?.(filePath) || content.split('\n');
             const prevLine = contentLines[lineNum - 2].trim();
             if (prevLine.startsWith('//') || prevLine.startsWith('#') || prevLine.endsWith('*/')) {
                 result.hasComment = true;
