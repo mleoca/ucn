@@ -359,8 +359,17 @@ describe('fix #588: one test location per reviewed callable', () => {
 describe('fix #595: batch base blobs for changed source files', () => {
     const { readBaseBlobs } = require('../core/base-blobs');
     const { UcnError } = require('../core/errors');
-    const blob = (dir, input) => execFileSync('git', ['hash-object', '-w', '--stdin'],
-        { cwd: dir, input, encoding: 'utf8' }).trim();
+    // The limit cases write over 10 MiB. Feeding that much data through
+    // a synchronous child pipe can leave Git waiting for EOF on macOS.
+    // Use the fixture's private .git directory and preserve every byte.
+    function blob(dir, input) {
+        const file = path.join(dir, '.git', 'fixture-blob');
+        fs.writeFileSync(file, input);
+        try {
+            return execFileSync('git', ['hash-object', '-w', '--no-filters', '--', file],
+                { cwd: dir, encoding: 'utf8', timeout: 30000 }).trim();
+        } finally { fs.unlinkSync(file); }
+    }
 
     function catFileCalls(dir, run) {
         const previous = process.env.GIT_TRACE2_EVENT;
