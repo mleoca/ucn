@@ -50,7 +50,7 @@ Both text and structural `search` hide test files by default. Include them for a
 2. Run `ucn tests <handle>` for direct links or `ucn tests <handle> --depth=3` for indirect links. Within each evidence tier, shorter paths rank first. Inspect possible links too. A test can call a wrapper without executing the changed branch. Verify coverage and add a focused regression if needed.
 3. Preview a rename with `ucn plan <handle> --rename-to=X`. For deletion use `ucn plan <handle> --delete`. Inspect `usages`, `impact`, `entrypoints`, `api` and repository health. Never infer safe deletion from `deadcode`, an empty result or `no-static-dependents`.
 4. After a signature edit, run `ucn check <handle>` to check call sites against the changed declaration. Run the compiler or type checker and relevant tests. Then run `ucn check` for the whole diff against `HEAD`. Use `--base=<ref>` for another base or `--staged` for the Git index in diff mode.
-5. Investigate `BLOCKED` breakages and unresolved `REVIEW` items. `READY` covers modeled effects on existing code only. Even a ready change can fail compilation or tests. Read the verdict even on exit 0. Use `--strict` to fail a diff check on review too.
+5. Investigate `BLOCKED` breakages and unresolved `REVIEW` items. Start at the site named in each action. Use `check --all` for the other sites. A call marked `(note)` alone does not require review. `READY` covers modeled effects on existing code only. Even a ready change can fail compilation or tests. Read the verdict even on exit 0. Use `--strict` to fail a diff check on review too.
 
 ## Efficient output
 

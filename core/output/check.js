@@ -38,8 +38,8 @@ function outgoingSummaryText(summary) {
     return `${line}; ${summary.unverified - notes} for review, ${notes} note${notes === 1 ? '' : 's'}`;
 }
 
-function callLocation(row) {
-    return `${row.file}:${row.line}${row.column != null ? `:${row.column + 1}` : ''}`;
+function siteLocation(row, file = row.file) {
+    return `${file}:${row.line}${row.column != null ? `:${row.column + 1}` : ''}`;
 }
 
 // Keep a usable starting point even when the output budget cuts the detail
@@ -49,7 +49,7 @@ function outgoingAction(item) {
     const first = item.outgoingReview.find(row => row.role !== 'note');
     const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
     const why = first.reach && first.reach !== first.reason ? `${first.reason}, ${first.reach}` : first.reason;
-    return `${item.name}: review ${first.name} at ${callLocation(first)} (${why})` +
+    return `${item.name}: review ${first.name} at ${siteLocation(first)} (${why})` +
         (more > 0 ? ` (+${more} more)` : '');
 }
 
@@ -106,11 +106,18 @@ function itemLines(it, options = {}) {
     }
     for (const m of it.mismatches || []) {
         const problem = m.expected ? `expected ${m.expected}, got ${m.actual}` : (m.reason || 'arity mismatch');
-        const where = m.file ? `${m.file}:${m.line}` : '';
+        const where = m.file ? (m.target ? siteLocation(m) : `${m.file}:${m.line}`) : '';
         const expression = m.expression ? `  ${String(m.expression).trim()}` : '';
         // A call the item makes: the callee it does not fit.
         const callee = m.target ? `  ${m.target}:` : '';
         lines.push(`    ↳ ${where}${expression}${callee}  ${problem}${m.unchecked ? '  (not checked by the toolchain)' : ''}`);
+    }
+    // The action points to the first retained site for each reason. In
+    // the full listing keep every site, including repeated uses on a line.
+    if (options.all) {
+        for (const site of it.bodyReview || []) {
+            lines.push(`    ↳ ${siteLocation(site, it.file)}  ${site.name}: ${site.reason}`);
+        }
     }
     // Calls the item makes that are not verified: one line with the count
     // and the reasons; each call is a row of its own when everything is
@@ -119,7 +126,7 @@ function itemLines(it, options = {}) {
     if (review.length > 0 && options.all) {
         for (const site of review) {
             const detail = site.role === 'note' ? 'note' : site.reach !== site.reason && site.reach;
-            lines.push(`    ↳ ${callLocation(site)}  ${site.name}: ${site.reason}` +
+            lines.push(`    ↳ ${siteLocation(site)}  ${site.name}: ${site.reason}` +
                 (detail ? `  (${detail})` : ''));
         }
     } else if (review.length > 0) {
@@ -139,7 +146,7 @@ function itemLines(it, options = {}) {
 
 /**
  * @param {object} result - core/check.js check()
- * @param {object} [options] - { all: list every unverified outgoing call,
+ * @param {object} [options] - { all: list each body review site and unverified outgoing call,
  *   allHint: how this surface asks for that }
  */
 function formatCheck(result, options = {}) {
@@ -244,4 +251,4 @@ function formatCheckJson(result) {
     return JSON.stringify(result, null, 2);
 }
 
-module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction };
+module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation };

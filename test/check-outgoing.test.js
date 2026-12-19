@@ -276,7 +276,7 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
             // The error names the callee and the call; no line counts zero.
             const errors = result.actions.filter(action => action.severity === 'error').map(action => action.message);
             assert.strictEqual(errors.length, 1, JSON.stringify(errors));
-            assert.match(errors[0], /^use: 1 call\(s\) it makes do not fit the callee: grow at app\.py:\d+ \(expected 1 arg\(s\), got 0\)$/);
+            assert.match(errors[0], /^use: 1 call\(s\) it makes do not fit the callee: grow at app\.py:\d+:\d+ \(expected 1 arg\(s\), got 0\)$/);
             assert.ok(!result.actions.some(action => /\b0 [a-z]/.test(action.message)), JSON.stringify(result.actions));
         }
         // A receiver nothing types stays a candidate, never a break.
@@ -302,19 +302,24 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
             { 'app.py': APP + '\n\ndef fresh():\n    return add(1)\n' }, 'fresh');
         assert.strictEqual(item.verdict, 'blocked');
         const messages = result.actions.map(action => action.message);
-        assert.ok(messages.includes('fresh: 1 call(s) it makes do not fit the callee: add at app.py:9 (expected 2 arg(s), got 1)'), JSON.stringify(messages));
+        assert.ok(messages.includes('fresh: 1 call(s) it makes do not fit the callee: add at app.py:9:12 (expected 2 arg(s), got 1)'), JSON.stringify(messages));
         assert.ok(!messages.some(message => /object literal|its signature|outgoing-signature-mismatch/.test(message)), JSON.stringify(messages));
     });
 
     it('fix #576: identical arity errors on one line keep both call spans', () => {
         const base = 'export function add(x: number, y: number) { return x + y; }\nexport function f() { return 0; }\n';
         const after = base.replace('return 0', 'return add(1) + add(1)');
-        const { item } = rowsOf({ 'lib.ts': base }, { 'lib.ts': after }, 'f');
+        const { item, result } = rowsOf({ 'lib.ts': base }, { 'lib.ts': after }, 'f');
         assert.strictEqual(item.signatureMismatches, 2);
         assert.deepStrictEqual(item.mismatches.map(row => row.span),
             [after.indexOf('add(1)'), after.lastIndexOf('add(1)')].map(start => ({ start, end: start + 'add(1)'.length })));
         const line = after.split('\n')[1];
         assert.deepStrictEqual(item.mismatches.map(row => row.column), [line.indexOf('add(1)'), line.lastIndexOf('add(1)')]);
+        const text = require('../core/output').formatCheck(result);
+        for (const row of item.mismatches) {
+            assert.ok(text.includes(`↳ lib.ts:2:${row.column + 1}  `), text);
+            assert.ok(text.includes(`add at lib.ts:2:${row.column + 1} (`), text);
+        }
     });
 
     it('fix #578: nested arguments and multiline chains point to each called name', () => {

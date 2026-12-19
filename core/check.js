@@ -45,7 +45,7 @@ const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analys
 const { providedNames } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { typedByHolder, carriesUnwrittenNames } = require('./call-fit');
-const { outgoingSummary, outgoingAction } = require('./output/check');
+const { outgoingSummary, outgoingAction, siteLocation } = require('./output/check');
 const fs = require('fs');
 const path = require('path');
 const { isValueDefinition, isTestPath } = require('./shared');
@@ -1353,7 +1353,7 @@ function checkTarget(index, options, repoRoot) {
         }
         if (made.length > 0) {
             const shown = made.slice(0, 3).map(row =>
-                `${row.target} at ${row.file}:${row.line} (${row.problem || `expected ${row.expected}, got ${row.actual}`})`);
+                `${row.target} at ${siteLocation(row)} (${row.problem || `expected ${row.expected}, got ${row.actual}`})`);
             actions.push({
                 severity: 'error',
                 kind: 'outgoing_call_mismatch',
@@ -1406,8 +1406,7 @@ function checkTarget(index, options, repoRoot) {
                 ].filter(Boolean).join('; ') : '';
                 const sites = (it.bodyReview || []).filter(site => site.reason === code);
                 const first = sites[0];
-                const detail = first ? `${first.name} at ${it.file}:${first.line}` +
-                    (first.column != null ? `:${first.column + 1}` : '') +
+                const detail = first ? `${first.name} at ${siteLocation(first, it.file)}` +
                     (sites.length > 1 ? ` +${sites.length - 1} more` : '') : moved;
                 actions.push({
                     severity: 'warn', kind: 'body_change',

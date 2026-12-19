@@ -1998,3 +1998,35 @@ describe('fix #582: a deleted call can affect a retained local or catch', () => 
         assert.deepStrictEqual(changedBodyEffects(handler('pause();', 'InterruptedException', 'RuntimeException'), handler('')), []);
     });
 });
+
+describe('fix #585: check body review locations', () => {
+    it('sends the reader to the first unchanged use and lists the others on request', () => {
+        const dir = repo({ 'lib.ts': 'export function f(): number {\n  const n = 1;\n  return n + n;\n}\n' });
+        try {
+            edit(dir, 'lib.ts', 'n = 1', 'n = "s"');
+            const result = checked(dir, { strict: true });
+            assert.strictEqual(result.trust.passes, false);
+            assert.deepStrictEqual(result.changed[0].bodyReview, [9, 13].map(column =>
+                ({ reason: 'literal-type-changed', name: 'n', line: 3, column })));
+            const brief = output.formatCheck(result);
+            assert.ok(brief.includes('n at lib.ts:3:10 +1 more'), brief);
+            for (const surface of ['cli', 'mcp']) {
+                const full = output.formatPublicText('check', result, { all: true }, { surface });
+                assert.match(full, /↳ lib\.ts:3:10  n: literal-type-changed\n    ↳ lib\.ts:3:14  n: literal-type-changed/);
+            }
+            git(dir, 'add', '-A');
+            assert.deepStrictEqual(checked(dir, { staged: true }).changed[0].bodyReview, result.changed[0].bodyReview);
+        } finally { rm(dir); }
+    });
+
+    it('points to the field, not the changed constructor', () => {
+        const dir = repo({ 'lib.ts': 'class Box {\n  size: number;\n  constructor(n: number) {\n    this.size = n;\n  }\n}\n' });
+        try {
+            edit(dir, 'lib.ts', 'this.size = n', 'void n');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed[0].bodyReview,
+                [{ reason: 'field-initialization-removed', name: 'size', line: 2 }]);
+            assert.match(output.formatCheck(result), /size at lib\.ts:2\)/);
+        } finally { rm(dir); }
+    });
+});
