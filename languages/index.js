@@ -1567,6 +1567,7 @@ const LANGUAGES = {
             scalarParameters: { kinds: ['parameter'], name: 'pattern', shadowable: true,
                 types: ['bool', 'char', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64'] },
             callExpressionSyntax: 'rust',
+            duplicateImplementations: context => require('../core/rust-retained-calls').duplicateImplementations(context),
             checkLiteralArguments: { smallInteger: ['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize'], string: ['&str'], boolean: ['bool'] },
             // A value handed to a call is moved unless borrowed or of a type
             // that copies; a `let` with no written type takes its type from

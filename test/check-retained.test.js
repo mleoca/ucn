@@ -433,3 +433,35 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
         }
     });
 });
+
+describe('fix #731: duplicate Rust inherent method bodies', () => {
+    const detect = require('../languages').langTraits('rust').duplicateImplementations;
+    const base = 'struct A;\nimpl A { fn read(&self) {} }\n';
+    function groups(after, before = base) {
+        const root = parseRevision(after, 'rust');
+        assert.ok(!root.hasError);
+        const index = {
+            files: new Map([['lib.rs', { language: 'rust' }]]),
+            _readFile: () => after, _getParsedTree: () => root.tree,
+        };
+        return detect({ index, file: 'lib.rs', before });
+    }
+
+    it('reports both source locations across impl blocks, including repeated identical bodies', () => {
+        const duplicate = base + 'impl A { fn read(&self) {} }';
+        assert.deepStrictEqual(groups(duplicate), [[
+            { name: 'read', startLine: 2, line: 2, column: 12 },
+            { name: 'read', startLine: 3, line: 3, column: 12 },
+        ]]);
+        assert.strictEqual(groups(base + 'impl A { fn r#read(n: u32) {} }').length, 1);
+        assert.strictEqual(groups('struct A; impl A { fn read() {} fn read() {} }', null).length, 1);
+        assert.deepStrictEqual(groups(duplicate + '\nfn other() {}', duplicate), []);
+    });
+
+    it('keeps trait implementations, distinct types, generics and conditional duplicates separate', () => {
+        for (const extra of ['trait T { fn read(&self); } impl T for A { fn read(&self) {} }',
+            'struct B; impl B { fn read(&self) {} }', '#[cfg(any())] /* gap */ impl A { fn read(&self) {} }',
+            'impl A { #[cfg(any())] fn read(&self) {} }']) assert.deepStrictEqual(groups(base + extra), []);
+        assert.deepStrictEqual(groups('struct B<T>(T); impl B<u8> { fn read() {} } impl B<i8> { fn read() {} }'), []);
+    });
+});

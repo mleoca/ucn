@@ -221,4 +221,48 @@ function settledRustAddition(index, definition, issues) {
     return field(selected, 'body')?.type === 'ordered_field_declaration_list' && hasPrelude(index, true);
 }
 
-module.exports = { settledRustEdit, settledRustAddition };
+// Inherent methods of the same type share one namespace even across
+// separate impl blocks. Trait impls and distinct generic instantiations
+// do not. Stay in one module and skip attributes that may select bodies.
+function implementations(root) {
+    const groups = new Map();
+    function attributed(node) {
+        let prior = node.previousNamedSibling;
+        while (['line_comment', 'block_comment'].includes(prior?.type)) prior = prior.previousNamedSibling;
+        return prior?.type === 'attribute_item';
+    }
+    for (const impl of root.namedChildren) {
+        if (impl.type !== 'impl_item' || impl.childCount !== 3 || attributed(impl)) continue;
+        const type = field(impl, 'type');
+        if (type?.type !== 'type_identifier') continue;
+        const items = field(impl, 'body').namedChildren;
+        if (items.some(n => n.type === 'inner_attribute_item')) continue;
+        for (const method of items) {
+            if (method.type !== 'function_item' || !field(method, 'body') || attributed(method)) continue;
+            const key = canonical(type.text) + '\0' + canonical(nameOf(method));
+            if (!groups.has(key)) groups.set(key, []);
+            groups.get(key).push(method);
+        }
+    }
+    return groups;
+}
+
+function duplicateImplementations({ index, file, before }) {
+    const language = index.files.get(file).language;
+    const root = index._getParsedTree(file, index._readFile(file), language)?.rootNode;
+    if (!root || root.hasError) return [];
+    const repeats = [...implementations(root)].filter(([, group]) => group.length > 1);
+    if (!repeats.length) return [];
+    const prior = before && require('./change-kinds').parseRevision(before, language);
+    const existing = prior ? implementations(prior) : new Map();
+    return repeats.filter(([key, group]) => {
+        const old = existing.get(key);
+        return old?.length !== group.length || group.some((method, i) => method.text !== old[i].text);
+    }).sort((a, b) => a[1][0].startIndex - b[1][0].startIndex).map(([, group]) => group.map(method => {
+        const name = field(method, 'name');
+        return { name: name.text, startLine: method.startPosition.row + 1,
+            line: name.startPosition.row + 1, column: name.startPosition.column };
+    }));
+}
+
+module.exports = { settledRustEdit, settledRustAddition, duplicateImplementations };
