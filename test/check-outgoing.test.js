@@ -862,6 +862,10 @@ describe('fix #629: defined defaults are initial evidence for primitive unions',
         ['checkedMaybe', conditional, 'if (k) audit(k);'],
         ['bothDefined', 'k: string | undefined = flag ? "a" : "b"', 'audit(k);'],
         ['missingLiteral', initial, 'const v: string | undefined = undefined; audit(v);', absent],
+        ['guardedTrim', missing, 'if (k) { k = k.trim(); audit(k); }'],
+        ['guardedCase', 'k: undefined | string', 'if (!k) return 1; k = k.toLowerCase(); audit(k);'],
+        ['unguardedTrim', missing, 'k = k?.trim(); audit(k);', absent],
+        ['optionalResult', initial, 'k = k.at(0); audit(k);', absent],
         ['validLiteral', initial, 'const v: undefined | string = "ok"; audit(v);'],
     ]);
 });

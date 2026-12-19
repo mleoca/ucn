@@ -7489,6 +7489,11 @@ function riskBinding(node) {
     return binding;
 }
 
+function directParameter(callable, name) {
+    return callable?.childForFieldName('parameters')?.namedChildren.find(
+        param => param.childForFieldName('pattern')?.text === name);
+}
+
 // true establishes presence, false invalidates it. A self-assignment or
 // a string normalization like k = k.trim() preserves an existing guard.
 function assignsPresentValue(write, definition) {
@@ -7506,8 +7511,15 @@ function assignsPresentValue(write, definition) {
         const member = withoutParens(value.childForFieldName('function'));
         const result = STRING_RESULTS.get(member?.childForFieldName('property')?.text);
         const receiver = withoutParens(member?.childForFieldName('object'));
-        if (result && !result.optional && receiver?.type === 'identifier' && receiver.text === name &&
-            definition.paramsStructured?.some(p => p.name === name && p.type === 'string')) return undefined;
+        if (result?.type === 'string' && !result.optional && receiver?.type === 'identifier' && receiver.text === name) {
+            if (definition.paramsStructured?.some(p => p.name === name && p.type === 'string')) return undefined;
+            // A guarded string | undefined has the same string methods as
+            // an optional string. Preserve the guard without creating one.
+            let callable = write.parent;
+            while (callable && !FUNCTION_NODE_TYPES.has(callable.type)) callable = callable.parent;
+            const type = directParameter(callable, name)?.childForFieldName('type')?.firstNamedChild;
+            if (optionalPrimitive(type) === 'string') return undefined;
+        }
     }
     if (value?.type !== 'ternary_expression') return !!primitiveLiteral(value);
     return !!primitiveLiteral(value.childForFieldName('consequence')) &&
@@ -7661,8 +7673,7 @@ function primitiveAt(node, { index, callable, definition }) {
     let optional = parameter.optional && parameter.default === undefined;
     let initiallyPresent = false;
     if (!TS_PRIMITIVES.has(type)) {
-        const declaration = callable.childForFieldName('parameters')?.namedChildren.find(
-            param => param.childForFieldName('pattern')?.text === node.text);
+        const declaration = directParameter(callable, node.text);
         type = optionalPrimitive(declaration?.childForFieldName('type')?.firstNamedChild);
         if (!type) return null;
         // A default applies only at entry. A later assignment can still
