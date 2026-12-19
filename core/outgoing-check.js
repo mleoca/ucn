@@ -255,7 +255,9 @@ function outgoingChecker(index, judge, addedLinesByFile) {
             }
         }
         if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
-            require('./call-expression').settledCallEdit(index, definition, change, language, unsettled)) {
+            (require('./retained-call').retainedCalls(...change.callExpressionNodes,
+                langTraits(language)?.callExpressionSyntax, unsettled, index) ||
+                require('./call-expression').settledCallEdit(index, definition, change, language, unsettled))) {
             return { mismatches, unsettled: [] };
         }
         const unique = rows => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()]

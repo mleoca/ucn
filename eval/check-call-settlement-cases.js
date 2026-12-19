@@ -188,8 +188,8 @@ module.exports = [
         },
         "name": "use_add",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "use_add:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "use_add:modified=ready"
     },
     {
         "id": "settled-py-new-discarded-call",

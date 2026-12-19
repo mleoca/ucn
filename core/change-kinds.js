@@ -1670,6 +1670,9 @@ function classifyChange(before, after, language) {
     // the checker holds the callable to.
     // Only read the parameter types behind a written arrow signature if
     // the result actually changed and the cheaper proof did not settle it.
+    const python = traits.callExpressionSyntax === 'python' && before.callContextNode && after.callContextNode &&
+        before.header === after.header && require('./python-body-proof');
+    const proves = test => python && python[test](before.callContextNode, after.callContextNode);
     const sameArrowResult = () => {
         if (before.header !== after.header || !before.arrowResult || !after.arrowResult) return false;
         const key = before.arrowResult();
@@ -1678,10 +1681,10 @@ function classifyChange(before, after, language) {
         return key !== null && key === after.arrowResult() && after.closedTypeContext?.();
     };
     if ((before.inferred || after.inferred) && before.derivation !== after.derivation &&
-        !boundResultsFit(before, after) && !sameArrowResult()) {
+        !boundResultsFit(before, after) && !sameArrowResult() && !proves('stableInference') && !proves('tupleExpansion')) {
         reasons.push('inferred-return-contract');
     }
-    if ((before.memberBindings || null) !== (after.memberBindings || null)) reasons.push('inferred-member-type');
+    if ((before.memberBindings || null) !== (after.memberBindings || null) && !proves('typedIncrement')) reasons.push('inferred-member-type');
     const change = { kind: reasons.length > 0 ? 'contract' : 'inert', reasons };
     // Moving or formatting a call does not make it a new call. Repeated
     // calls are counted, so an extra occurrence is still checked.
