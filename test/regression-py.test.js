@@ -11889,3 +11889,59 @@ describe('fix #516: overload stubs are one call interface', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #610: Python call risks on inserted lines', () => {
+    const { materialize, answersFor } = require('../eval/run-check-matrix');
+
+    function assertRisks(base, after, risks, columns = null) {
+        const fixture = { base, after };
+        const dir = materialize(fixture);
+        try {
+            const { worktree, staged } = answersFor(fixture, dir);
+            for (const result of [worktree, staged]) {
+                assert.strictEqual(result.trust.status, risks.length ? 'REVIEW_REQUIRED' : 'READY_FOR_TOOLCHAIN');
+                const held = result.changed.flatMap(item => item.outgoingReview || []).filter(row => row.role === 'verdict');
+                assert.deepStrictEqual(held.map(row => [row.line, row.reach]), risks);
+                if (columns) assert.deepStrictEqual(held.map(row => row.column), columns);
+                assert.strictEqual(result.changed.some(item => item.verdict === 'blocked'), false);
+            }
+        } finally { rm(dir); }
+    }
+
+    it('holds a discarded coroutine but leaves an awaited call and an async generator alone', () => {
+        const before = 'async def send(): pass\nasync def stream(): yield 1\nasync def update():\n    return 1\n';
+        const add = text => ({ 'lib.py': before.replace('    return', text + '    return') });
+        const valid = '    await send()\n    stream()\n';
+        assertRisks(add(''), add(valid), []);
+        assertRisks(add(''), add(valid + '    (send())\n'), [[6, 'discarded-coroutine']]);
+    });
+
+    it('compares a forwarded keyword argument against a builtin type, allowing numeric widening', () => {
+        const base = {
+            'helpers.py': 'def save(text: str): pass\ndef measure(n: float): pass\n',
+            'lib.py': 'from helpers import save, measure\ndef update(n: int):\n    return 1\n',
+        };
+        const add = text => ({ 'lib.py': base['lib.py'].replace('    return', text + '    return') });
+        assertRisks(base, add('    measure(n)\n    save(str(n))\n'), []);
+        assertRisks(base, add('    save(text=n)\n'), [[3, 'argument-type-conflict']]);
+    });
+
+    it('uses the inherited parameter of the resolved class even with a namesake in another module', () => {
+        const base = {
+            'base.py': 'class Base:\n    def save(self, value: str): pass\n',
+            'other.py': 'class Base:\n    def save(self, value: int): pass\n',
+            'lib.py': 'from base import Base\nclass Child(Base):\n    def save(self, value): pass\n    def run(self):\n        return 1\n',
+        };
+        const add = arg => ({ 'lib.py': base['lib.py'].replace('        return', '        self.save(value=' + arg + ')\n        return') });
+        assertRisks(base, add('"ok"'), []);
+        assertRisks(base, add('1'), [[5, 'inherited-argument-type-conflict']]);
+    });
+
+    it('pairs operands by exact site and keeps compatible results on the same line as notes', () => {
+        const base = { 'lib.py': 'def pair(x, y): return x + y\n', 'use.py': 'import lib\n' };
+        const add = rhs => ({ 'use.py': 'import lib\ndef fresh():\n    return lib.pair(1, 2) + lib.pair(3, 4), ' +
+            'lib.pair(5, 6) + lib.pair(' + rhs + ')\n' });
+        assertRisks(base, add('7, 8'), []);
+        assertRisks(base, add('y="a", x="b"'), [[3, 'operator-type-conflict'], [3, 'operator-type-conflict']], [48, 65]);
+    });
+});

@@ -55,12 +55,7 @@ const KNOWN_FALSE_READY = Object.freeze([]);
  * without a toolchain (test/check-change-kinds.test.js); the matrix run
  * reports where its own scoring disagrees with it.
  */
-const READY_LOCAL_BREAKS = Object.freeze([
-    'settled-py-derived-owner-inherits-parameter-type',
-    'settled-py-new-discarded-coroutine',
-    'settled-py-own-parameter-of-another-type',
-    'settled-py-result-follows-argument-through-operator',
-]);
+const READY_LOCAL_BREAKS = Object.freeze([]);
 
 // ── Written lines ───────────────────────────────────────────────────────────
 

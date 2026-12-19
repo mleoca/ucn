@@ -184,7 +184,6 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         const insert = body => ({ 'app.py': APP.replace('    return scale(3)\n', `${body}    return scale(3)\n`) });
         const expected = [
             ['    scale(3, "x")\n', ['5 scale: argument-compatibility-unverified']],
-            ['    later(1)\n', ['5 later: result-use-unverified']],
             ['    value = typed(1)\n    print(value)\n', ['5 typed: result-use-unverified']],
             ['    Box(1, 2)\n', ['5 Box: call-interface-unverified', '5 __init__: call-interface-unverified']],
         ];
@@ -195,6 +194,12 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
             assert.strictEqual(found.item.verdict, 'ready', body);
             assert.deepStrictEqual(found.item.reasons, [], body);
         }
+        // The discarded coroutine itself is a risk on the inserted line (#610).
+        const discarded = rowsOf({ 'lib.py': LIB, 'app.py': APP }, insert('    later(1)\n'), 'use');
+        assert.deepStrictEqual(discarded.rows, ['5 later: result-use-unverified']);
+        assert.deepStrictEqual(discarded.roles, ['verdict']);
+        assert.strictEqual(discarded.item.outgoingReview[0].reach, 'discarded-coroutine');
+        assert.strictEqual(discarded.item.verdict, 'review');
         // A name nothing binds holds the verdict, inserted or not.
         const unbound = rowsOf({ 'lib.py': LIB, 'app.py': APP }, insert('    scalee(3)\n'), 'use');
         assert.deepStrictEqual(unbound.item.outgoingReview.map(row => [row.name, row.role, row.reach]), [['scalee', 'verdict', 'unresolved-callee']]);

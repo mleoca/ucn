@@ -1294,6 +1294,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-python'),
         traits: {
             ...STRUCTURAL_TRAITS,
+            writtenCallRisk: context => require('../core/python-call-risk').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['int', 'float'], string: ['str'], boolean: ['bool'] },
             // An unannotated parameter takes its type from a literal default
             // (`factor=2` is an int); `None` leaves it open, and so does no

@@ -2075,5 +2075,9 @@ validWrittenCall('settled-ts-own-parameter-shadowed-in-block', 'const k = 1', 'c
 validWrittenCall('settled-ts-own-parameter-that-may-be-absent', 'audit(k);', 'if (k !== undefined) audit(k);');
 validWrittenCall('settled-ts-own-method-through-another-this', 'function () {', '() => {');
 validWrittenCall('written-ts-discarded-call-wrong-argument', 'a.at(0)', 'a.charCodeAt(0)');
+validWrittenCall('settled-py-result-follows-argument-through-operator', 'add("a", "b")', 'add(2, 3)');
+validWrittenCall('settled-py-new-discarded-coroutine', '    notify("x")', '    pending = notify("x")');
+validWrittenCall('settled-py-own-parameter-of-another-type', 'audit(k)', 'audit(str(k))');
+validWrittenCall('settled-py-derived-owner-inherits-parameter-type', 'self.note(1)', 'self.note("ok")');
 
 module.exports = { CASES };

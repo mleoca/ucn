@@ -143,8 +143,8 @@ module.exports = [
         },
         "name": "fresh",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "fresh:added=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "fresh:added=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-py-result-in-operator-clean",
@@ -217,8 +217,8 @@ module.exports = [
         },
         "name": "changed",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "changed:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "changed:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-py-new-returned-same-written-type",
@@ -288,8 +288,8 @@ module.exports = [
         },
         "name": "pick",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "pick:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "pick:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-py-own-parameter-same-type-same-file",
@@ -330,8 +330,8 @@ module.exports = [
         },
         "name": "run",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "run:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-py-constructed-receiver-wrong-count",
