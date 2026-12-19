@@ -455,6 +455,7 @@ function settledCallEdit(index, definition, change, language, issues) {
     const prior = body(before);
     const next = body(caller);
     if (!syntax || !prior || !next) return false;
+    if (syntax === 'go' && require('./go-call-context').settledGoEdit(index, definition, before, caller, issues)) return true;
     const root = caller.tree.rootNode;
     // Bound the extra work on large or generated bodies. Every failed
     // proof, including hitting a bound, retains the original reviews.

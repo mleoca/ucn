@@ -122,4 +122,4 @@ function equivalentCallContext(before, after) {
     return imports !== null && imports === importsOf(after);
 }
 
-module.exports = { equivalentCallContext };
+module.exports = { equivalentCallContext, settledGoEdit: require('./go-retained-calls').settledGoEdit };

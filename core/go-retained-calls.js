@@ -1,0 +1,242 @@
+/**
+ * A shared input can put a whole Go function into review. Settle the
+ * unchanged calls only for complete AST edits with a known binding and
+ * the same argument types. Every proof must account for the entire body.
+ */
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const { sameNode } = require('../languages/utils');
+
+const field = (node, key) => node?.childForFieldName(key);
+const body = node => field(node, 'body');
+const name = node => node?.type === 'identifier' && node.text !== '_' ? node.text : null;
+const only = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
+const operator = node => field(node, 'operator')?.text;
+const contains = (node, id) => node.descendantsOfType(['identifier', 'type_identifier']).some(n => n.text === id);
+const strings = ['interpreted_string_literal', 'raw_string_literal'];
+const ordinary = new Set(['call-interface-unverified', 'argument-compatibility-unverified',
+    'possible-dispatch', 'call-requirements-unverified']);
+
+// Replace complete disjoint nodes, never a spelling inside another token.
+function substitute(parent, edits) {
+    const source = parent.text;
+    let left = 0, out = '';
+    for (const [node, text] of edits) {
+        const offset = node.startIndex - parent.startIndex;
+        if (offset < left) return null;
+        out += source.slice(left, offset) + text;
+        left = node.endIndex - parent.startIndex;
+    }
+    return out + source.slice(left);
+}
+
+function sameAround(a, b, x, y, start = x, target = y) {
+    return a.text.slice(0, start.startIndex - a.startIndex) === b.text.slice(0, target.startIndex - b.startIndex) &&
+        a.text.slice(x.endIndex - a.startIndex) === b.text.slice(y.endIndex - b.startIndex);
+}
+
+// Read the nearest module in the active index, including a staged snapshot.
+// The go directive is metadata. File-specific version constraints, absent
+// modules and unfamiliar version spellings do not establish availability.
+function declaredMinor(index, file) {
+    let dir = path.dirname(file);
+    while (dir === index.root || dir.startsWith(index.root + path.sep)) {
+        const manifest = path.join(dir, 'go.mod');
+        try {
+            const info = fs.lstatSync(manifest, { throwIfNoEntry: false });
+            if (info) {
+                if (!info.isFile() || info.size > 256 * 1024) return 0;
+                for (const line of fs.readFileSync(manifest, 'utf8').split('\n')) {
+                    const words = line.trim().split(/\s+/);
+                    if (words[0] !== 'go') continue;
+                    const [major, minor] = (words[1] || '').split('.');
+                    return major === '1' ? Number(minor) : 0;
+                }
+                return 0;
+            }
+        } catch { return 0; }
+        if (dir === index.root || path.dirname(dir) === dir) break;
+        dir = path.dirname(dir);
+    }
+    return 0;
+}
+
+// A simple import is usable only if the function never binds its local
+// name. A selector with the right spelling is insufficient on its own.
+function imports(fn, module) {
+    const id = module.split('/').at(-1);
+    return fn.parent.descendantsOfType('import_spec').some(spec => !field(spec, 'name') &&
+        field(spec, 'path')?.text === '"' + module + '"') &&
+        fn.descendantsOfType(['identifier', 'type_identifier']).every(n =>
+            n.text !== id || (n.parent.type === 'selector_expression' && sameNode(field(n.parent, 'operand'), n)));
+}
+
+function select(node, pkg, method) {
+    return node?.type === 'selector_expression' && name(field(node, 'operand')) === pkg &&
+        field(node, 'field')?.text === method;
+}
+
+function call(node, pkg, method) {
+    return node?.type === 'call_expression' && select(field(node, 'function'), pkg, method);
+}
+
+// An adjacent copy of the same scoped if check remains. Only string
+// literals may differ, so no enclosing local or import loses its final use.
+function removedCheck(a, b) {
+    const left = body(a).namedChildren, right = body(b).namedChildren;
+    if (left.length !== right.length + 1) return false;
+    let i = 0;
+    while (i < right.length && left[i].text === right[i].text) i++;
+    const removed = left[i];
+    if (removed.type !== 'if_statement' || field(removed, 'alternative') ||
+        removed.descendantsOfType(['comment', 'labeled_statement', 'goto_statement']).length) return false;
+    const shape = n => substitute(n, n.descendantsOfType(strings).map(lit => [lit, '""']));
+    if (![left[i - 1], left[i + 1]].some(n => n?.type === 'if_statement' && shape(n) === shape(removed))) return false;
+    return right.every((n, k) => n.text === left[k < i ? k : k + 1].text);
+}
+
+const moved = new Map([
+    ['TempDir', ['os', 'MkdirTemp']], ['TempFile', ['os', 'CreateTemp']],
+    ['ReadFile', ['os', 'ReadFile']], ['WriteFile', ['os', 'WriteFile']],
+    ['ReadAll', ['io', 'ReadAll']], ['NopCloser', ['io', 'NopCloser']],
+]);
+
+// These standard library replacements have the same parameter and result
+// types. ReadDir deliberately does not. Do not elide a remaining ioutil use.
+function libraryMove(a, b, oldImports, newImports) {
+    if (!imports(a, 'io/ioutil') || JSON.stringify(oldImports.filter(p => p !== '"io/ioutil"')) !== JSON.stringify(newImports) ||
+        newImports.includes('"io/ioutil"') || contains(b.parent, 'ioutil')) return false;
+    const edits = [];
+    for (const callee of a.descendantsOfType('selector_expression')) {
+        if (name(field(callee, 'operand')) !== 'ioutil') continue;
+        const to = moved.get(field(callee, 'field')?.text);
+        if (!to || !imports(b, to[0]) || !sameNode(field(callee.parent, 'function'), callee)) return false;
+        edits.push([callee, to.join('.')]);
+    }
+    return edits.length > 0 && substitute(a, edits) === b.text;
+}
+
+// strings.CutPrefix/Suffix returns (string, bool). Both bound names
+// must be fresh in the whole if, including the else branch.
+function cut(a, b, old, next) {
+    const assign = field(next, 'initializer');
+    if (field(old, 'initializer') || assign?.type !== 'short_var_declaration') return false;
+    const ids = field(assign, 'left').namedChildren.map(name);
+    if (ids.length !== 2 || !ids[0] || !ids[1] || ids[0] === ids[1] || ids.some(id => contains(old, id)) ||
+        name(field(next, 'condition')) !== ids[1]) return false;
+    const was = field(old, 'condition'), now = only(field(assign, 'right'));
+    const side = ['Prefix', 'Suffix'].find(s => call(was, 'strings', 'Has' + s) && call(now, 'strings', 'Cut' + s));
+    if (!side || !imports(a, 'strings') || !imports(b, 'strings')) return false;
+    const args = field(was, 'arguments');
+    if (field(now, 'arguments').text !== args.text || args.namedChildCount !== 2 ||
+        !args.namedChildren.every(n => name(n) || strings.includes(n.type))) return false;
+    const block = field(old, 'consequence');
+    // A standalone call may discard its result. A standalone variable
+    // cannot. Require a value slot, never a statement, go or defer site.
+    const replacements = block.descendantsOfType('call_expression').filter(n =>
+        ['index_expression', 'argument_list', 'expression_list'].includes(n.parent.type) &&
+        call(n, 'strings', 'Trim' + side) && field(n, 'arguments').text === args.text);
+    return replacements.length > 0 && substitute(block, replacements.map(n => [n, ids[0]])) ===
+        field(next, 'consequence').text &&
+        sameAround(a, b, block, field(next, 'consequence'), old, next);
+}
+
+// The induction variable goes away entirely. The enclosing benchmark or
+// subbenchmark must bind the tester directly as *testing.B.
+function benchmark(a, b, old, next, id, first, condition) {
+    const test = next.firstNamedChild;
+    const receiver = name(field(field(test, 'function'), 'operand'));
+    if (!receiver || !call(test, receiver, 'Loop') || field(test, 'arguments').namedChildCount ||
+        first.text !== '0' || operator(condition) !== '<' || !select(field(condition, 'right'), receiver, 'N') ||
+        body(old).text !== body(next).text || contains(body(old), id) || !imports(b, 'testing')) return false;
+    let owner = next;
+    while (owner && !['function_declaration', 'func_literal'].includes(owner.type)) owner = owner.parent;
+    if (!owner || !field(owner, 'parameters').namedChildren.some(p =>
+        name(field(p, 'name')) === receiver && field(p, 'type')?.text === '*testing.B')) return false;
+    if (body(owner).descendantsOfType('identifier').some(n => n.text === receiver &&
+        !['selector_expression', 'argument_list'].includes(n.parent.type))) return false;
+    if (sameAround(a, b, old, next)) return true;
+    let reset = old.previousNamedSibling, target = next;
+    if (reset?.type === 'expression_statement' && call(only(reset), receiver, 'ReportAllocs') &&
+        reset.text === next.previousNamedSibling?.text) {
+        target = next.previousNamedSibling;
+        reset = reset.previousNamedSibling;
+    }
+    return reset?.type === 'expression_statement' && call(only(reset), receiver, 'ResetTimer') &&
+        !field(only(reset), 'arguments').namedChildCount && sameAround(a, b, old, next, reset, target);
+}
+
+function backwards(index, a, b, old, next, id, first, condition) {
+    const range = next.firstNamedChild;
+    if (range.type !== 'range_clause' || range.child(1)?.type !== ':=' || field(range, 'left')?.namedChildCount !== 2 ||
+        name(field(range, 'left').firstNamedChild) !== id || !call(field(range, 'right'), 'slices', 'Backward') ||
+        !imports(b, 'slices') || operator(condition) !== '>=' || field(condition, 'right')?.text !== '0' ||
+        operator(first) !== '-' || field(first, 'right')?.text !== '1' || !sameAround(a, b, old, next)) return false;
+    const len = field(first, 'left');
+    const item = name(field(range, 'left').lastNamedChild);
+    const collection = name(only(field(len, 'arguments')));
+    if (!item || !collection || item === id || contains(old, item) || index.symbols.has('len') ||
+        name(field(len, 'function')) !== 'len' || name(only(field(field(range, 'right'), 'arguments'))) !== collection) return false;
+    const param = [field(a, 'receiver'), field(a, 'parameters')].flatMap(list => list?.namedChildren || [])
+        .find(p => name(field(p, 'name')) === collection);
+    const type = field(param, 'type');
+    if (!type || !(type.type === 'slice_type' || (type.type === 'type_identifier' &&
+        a.parent.namedChildren.some(n => n.type === 'type_declaration' && field(only(n), 'name')?.text === type.text &&
+            field(only(n), 'type')?.type === 'slice_type')))) return false;
+    if (a.descendantsOfType('identifier').some(n =>
+        (n.text === 'len' && n.parent.type !== 'call_expression') ||
+        (n.text === collection && !sameNode(n.parent, param) &&
+            !['argument_list', 'index_expression', 'selector_expression'].includes(n.parent.type)))) return false;
+    const uses = body(old).descendantsOfType('index_expression').filter(n =>
+        name(field(n, 'operand')) === collection && name(field(n, 'index')) === id);
+    // The old loop header used i. The new one declares it, so it
+    // must still have a real read in the body and no competing binding.
+    const retained = body(next).descendantsOfType('identifier').filter(n => n.text === id);
+    return uses.length > 0 && retained.length > 0 &&
+        retained.every(n => ['argument_list', 'index_expression', 'binary_expression'].includes(n.parent.type)) &&
+        substitute(body(old), uses.map(n => [n, item])) === body(next).text;
+}
+
+function loop(index, a, b, old, next, version) {
+    const clause = old.firstNamedChild;
+    if (clause.type !== 'for_clause') return false;
+    const init = field(clause, 'initializer'), condition = field(clause, 'condition'), step = field(clause, 'update');
+    const first = only(field(init, 'right')), id = name(only(field(init, 'left')));
+    if (!id || !first || init.type !== 'short_var_declaration' || name(field(condition, 'left')) !== id ||
+        name(only(step)) !== id) return false;
+    if (step.type === 'inc_statement' && version >= 24) return benchmark(a, b, old, next, id, first, condition);
+    return step.type === 'dec_statement' && version >= 23 && backwards(index, a, b, old, next, id, first, condition);
+}
+
+function settledGoEdit(index, definition, before, after, issues) {
+    if (!before || !after || before.type !== after.type || !body(before) || !body(after) ||
+        before.parent?.type !== 'source_file' || after.parent?.type !== 'source_file' ||
+        before.parent.hasError || after.parent.hasError || before.parent.endIndex > 256 * 1024 ||
+        after.parent.endIndex > 256 * 1024 || before.endIndex - before.startIndex > 16384 ||
+        after.endIndex - after.startIndex > 16384 || !issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason)) ||
+        before.text.slice(0, body(before).startIndex - before.startIndex) !==
+        after.text.slice(0, body(after).startIndex - after.startIndex)) return false;
+    const specs = root => root.namedChildren.filter(n => n.type === 'import_declaration')
+        .flatMap(n => n.descendantsOfType('import_spec')).map(s => s.text);
+    const prior = specs(before.parent), current = specs(after.parent);
+    if (JSON.stringify(prior) !== JSON.stringify(current)) return libraryMove(before, after, prior, current);
+    if (removedCheck(before, after)) return true;
+    if (after.parent.namedChildren.some(n => n.type === 'comment' && n.text.startsWith('//go:build'))) return false;
+    let version;
+    for (const kind of ['if_statement', 'for_statement']) {
+        const a = before.descendantsOfType(kind), b = after.descendantsOfType(kind);
+        if (a.length !== b.length) continue;
+        for (let i = a.length - 1; i >= 0; i--) {
+            if (a[i].text === b[i].text) continue;
+            version ??= declaredMinor(index, definition.file);
+            if (!(version >= 20)) return false;
+            if (kind === 'if_statement' && cut(before, after, a[i], b[i])) return true;
+            if (kind === 'for_statement' && loop(index, before, after, a[i], b[i], version)) return true;
+        }
+    }
+    return false;
+}
+
+module.exports = { settledGoEdit };
