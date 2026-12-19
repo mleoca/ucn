@@ -267,13 +267,19 @@ function settledGoEdit(index, definition, before, after, issues) {
         before.parent?.type !== 'source_file' || after.parent?.type !== 'source_file' ||
         before.parent.hasError || after.parent.hasError || before.parent.endIndex > 256 * 1024 ||
         after.parent.endIndex > 256 * 1024 || before.endIndex - before.startIndex > 16384 ||
-        after.endIndex - after.startIndex > 16384 || !issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason)) ||
+        after.endIndex - after.startIndex > 16384 ||
         before.text.slice(0, body(before).startIndex - before.startIndex) !==
         after.text.slice(0, body(after).startIndex - after.startIndex)) return false;
     const specs = root => root.namedChildren.filter(n => n.type === 'import_declaration')
         .flatMap(n => n.descendantsOfType('import_spec')).map(s => s.text);
     const prior = specs(before.parent), current = specs(after.parent);
-    if (JSON.stringify(prior) !== JSON.stringify(current)) return libraryMove(before, after, prior, current);
+    const sameImports = JSON.stringify(prior) === JSON.stringify(current);
+    if (sameImports && issues.every(i => (ordinary.has(i.reason) ||
+        (i.reason === 'single-owner' && i.reach === 'unwritten-line')) &&
+        ['unwritten-line', 'lines-replaced'].includes(i.reach)) &&
+        require('./go-local-edit').localEdit(index, definition.file, before, after)) return true;
+    if (!issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason))) return false;
+    if (!sameImports) return libraryMove(before, after, prior, current);
     if (removedCheck(before, after)) return true;
     if (after.parent.namedChildren.some(n => n.type === 'comment' && n.text.startsWith('//go:build'))) return false;
     if (adjustedSize(index, before, after)) return true;

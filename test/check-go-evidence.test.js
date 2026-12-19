@@ -261,3 +261,95 @@ describe('fix #700: Go header compatibility under retained consumers', () => {
         pair(before, after.replace('opts ...int', 'f ...int'), caller, false);
     });
 });
+
+describe('fix #714: only complete substitutions preserve Go outgoing calls and local results', () => {
+    const { materialize, answersFor, detailOf } = require('../eval/run-check-matrix');
+    function pair(before, after, ready, other) {
+        const source = code => 'package p\n' + code + '\n';
+        const input = {
+            lang: 'go',
+            base: {
+                'go.mod': 'module example.com/local\n\ngo 1.22\n',
+                'main.go': source(before),
+                ...(other && { 'consumer.go': source(other) }),
+            },
+            after: { 'main.go': source(after) },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            for (const result of [worktree, staged]) {
+                const item = result.changed.find(c => c.name === 'run');
+                assert.strictEqual(item?.verdict === 'ready', ready, detailOf(result));
+                if (!ready) assert.notStrictEqual(result.trust.status, 'READY_FOR_TOOLCHAIN');
+            }
+        } finally { rm(dir); }
+    }
+
+    const method = [
+        'type T struct{}',
+        'func (t *T) name() string { return "n" }',
+        'func sink(v string) {}',
+        'func (t *T) run() {',
+        ' v := t.name()',
+        ' sink(v)',
+        '}',
+    ].join('\n');
+    const renamed = method.replaceAll('name', 'Name');
+
+    it('requires a direct receiver, the same result and no unrelated edit', () => {
+        pair(method, renamed, true);
+        pair(method, renamed.replace('string { return "n"', 'int { return 0'), false);
+        pair(method, renamed.replace('sink(v)', 'sink(22)'), false);
+        const hidden = method.replace('type T struct{}', 'type T struct{}\ntype U struct{}\nfunc (u *U) name() string { return "" }')
+            .replace(' v :=', ' { t := &U{}\n v :=').replace(' sink(v)', ' sink(v)\n }');
+        pair(hidden, hidden.replace('t.name()', 't.Name()').replace('T) name', 'T) Name'), false);
+    });
+
+    it('preserves implicit obligations, method values and promotion conflicts in another file', () => {
+        const src = method.replace(' sink(v)', ' sink(v)\n consume(t)');
+        pair(src, src.replaceAll('name', 'Name'), false, 'func consume(v interface{ name() string }) {}');
+        pair(src.replaceAll('name', 'Error'), src.replaceAll('name', 'Label'), false, 'func consume(v error) {}');
+        pair(method, renamed, false, 'var f func() string = (&T{}).name');
+        pair(method, method.replaceAll('name', 'Read'), false,
+            'import "io"\ntype V struct{ *T; io.Reader }\nvar _ io.Reader = V{}');
+        const stale = method.replace('sink(v)', 'sink(t.name()+v)');
+        pair(stale, stale.replace('T) name', 'T) Name').replace('v := t.name', 'v := t.Name'), false);
+    });
+
+    it('checks both argument and index reads of untyped string constants', () => {
+        const src = [
+            'const key = "x"',
+            'func sink(k string, v int) error { return nil }',
+            'func run(m map[string]int) {',
+            ' if err := sink(key, m[key]); err != nil {',
+            '  println(err)',
+            ' }',
+            '}',
+        ].join('\n');
+        pair(src, src.replaceAll('key', 'alias'), true);
+        pair(src, src.replaceAll('key', 'alias').replace('"x"', '22'), false);
+        const shadow = src.replace('run(', 'run(alias int, ').replace('println(err)', 'println(err,alias)');
+        pair(shadow, shadow.replaceAll('key', 'alias'), false);
+    });
+
+    it('checks delegation to a real embedded method and preserves package uses', () => {
+        const src = [
+            'type B struct { dirty bool }',
+            'func (b *B) flush() { b.dirty = true }',
+            'type W struct { B }',
+            'func (w *W) run() {',
+            ' w.dirty = true',
+            ' println(w.dirty)',
+            '}',
+        ].join('\n');
+        const whole = src.replace('w.dirty = true\n println(w.dirty)', 'w.B.flush()');
+        pair(src, src.replace('w.dirty = true', 'w.B.flush()'), true);
+        pair(src, whole, true);
+        pair(src, whole.replace('w.B.flush()', 'w.B.unknown()'), false);
+        pair('import "fmt"\n' + src.replace('println', 'fmt.Println'), 'import "fmt"\n' + whole, false);
+        const promoted = src.replace('type W struct { B }', 'type C struct { B }\ntype W struct { C }');
+        pair(promoted, promoted.replace('w.dirty = true', 'w.B.flush()'), false);
+    });
+});
