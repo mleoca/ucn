@@ -72,6 +72,7 @@ const OUTGOING_REASONS = new Set(['outgoing-signature-mismatch', 'outgoing-call-
 // see and the toolchain can: the item is reviewed whoever depends on it.
 const BODY_TEXT = Object.freeze({
     'local-call-arity-conflict': 'compare the argument count with the local function parameters',
+    'non-callable-parameter': 'check the parameter type before calling it as a function',
     'local-call-type-conflict': 'compare the argument type with the local function parameter',
     'local-callee-rebound': 'a local binding changed for an existing call',
     'restricted-line-break': 'check for a changed line break at this token, including inside comments',
@@ -1503,7 +1504,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 };
                 // A local call can also pull unchanged calls into review.
                 // Lead with the conflicting site after any observed breaks.
-                if (code === 'local-call-type-conflict' || code === 'local-call-arity-conflict') {
+                if (['local-call-type-conflict', 'local-call-arity-conflict', 'non-callable-parameter'].includes(code)) {
                     actions.splice(firstWarning++, 0, action);
                 } else actions.push(action);
             }

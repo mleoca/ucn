@@ -1171,3 +1171,41 @@ describe('fix #645: grouped names still call the local binding', () => {
         }
     });
 });
+
+describe('fix #661: direct calls to scalar parameters', () => {
+    const cases = [
+        ['lib.go', 'package sample\nfunc test(f, g bool) int {\nreturn 1\n}\n'],
+        ['lib.rs', 'pub fn test(f: bool) -> i32 {\nreturn 1;\n}\n'],
+        ['lib.ts', 'export function test(f: number): number {\nreturn 1;\n}\n'],
+        ['lib.tsx', 'export function test(f: string): number {\nreturn 1;\n}\n'],
+        ['lib.py', 'def test(f: int) -> int:\n    return 1\n'],
+        ['lib.cs', 'public class Demo { public static int test(int f) {\nreturn 1;\n}}\n'],
+        ['lib.cpp', 'int test(int f) {\nreturn 1;\n}\n'],
+        ['lib.c', 'int test(int f) {\nreturn 1;\n}\n'],
+        // A Java method call is resolved separately from a local variable.
+        ['Lib.java', 'class Lib { static int f() { return 2; } static int test(int f) {\nreturn 1;\n}}\n', false],
+        ['lib.js', 'export function test(f) {\nreturn 1;\n}\n', false],
+        ['lib.go', 'package sample\nfunc test(f func() int) int {\nreturn 1\n}\n', false],
+        ['lib.rs', 'pub fn test(f: bool) -> i32 {\nlet f = || 2;\nreturn 1;\n}\n', false],
+        ['lib.cpp', 'int test(int (*f)()) {\nreturn 1;\n}\n', false],
+    ];
+    for (const [file, source, conflict = true] of cases) it(file + ' ' + source.split('\n')[0], () => {
+        const dir = tmp({ [file]: source });
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { [file]: source.replace('return 1', 'return f()') });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, { [file]: source });
+            const staged = check(dir, { staged: true, forceStagedSnapshot: true });
+            for (const result of [live, staged]) {
+                const item = result.changed.find(row => row.name === 'test');
+                assert.strictEqual(item.reasons.includes('non-callable-parameter'), conflict, JSON.stringify(item));
+                if (conflict) {
+                    assert.notStrictEqual(item.verdict, 'ready');
+                    assert.strictEqual(item.bodyReview.find(site => site.reason === 'non-callable-parameter').name, 'f');
+                }
+            }
+        } finally { rm(dir); }
+    });
+});

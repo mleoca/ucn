@@ -1209,6 +1209,32 @@ function localCallees(calls, declarations, language) {
     }
 }
 
+// A bare call through a parameter can have no project edge at all.
+// Preserve that evidence before the temporary syntax nodes are released.
+// An intervening declaration can bind a different, callable value.
+function parameterCallRisks(node, calls, rule) {
+    if (!rule || !calls.some(call => call.bare && !call.localBinding && !call.localRisk)) return;
+    const list = node.childForFieldName('parameters') ||
+        node.childForFieldName('declarator')?.childForFieldName('parameters');
+    if (!list) return;
+    const scalars = new Map();
+    for (const param of list.namedChildren) {
+        if (param.type !== rule.kind) continue;
+        const annotation = param.childForFieldName('type');
+        const type = annotation?.type === 'type_annotation' ? annotation.firstNamedChild : annotation;
+        if (!type || !rule.types.includes(type.text)) continue;
+        const names = rule.name ? param.childrenForFieldName(rule.name) : [param.firstNamedChild];
+        for (const id of names) if (id?.type === 'identifier') scalars.set(id.text, type.text);
+    }
+    for (const call of calls) {
+        const type = scalars.get(call.bare?.name);
+        if (!type || call.localBinding || call.localRisk) continue;
+        const risk = { ...call.bare, reason: 'non-callable-parameter' };
+        Object.defineProperty(risk, 'typeNames', { value: rule.shadowable ? [type] : [] });
+        call.localRisk = risk;
+    }
+}
+
 // Compare repeated invocations in source order. The same spelling can
 // already have the new binding in a sibling block. Where even the counts
 // differ, only a binding common to all old occurrences settles the site.
@@ -1416,7 +1442,10 @@ function callableContract(root, language, symbol, context = null) {
     localCallees(outgoingCalls, declarations, language);
     // A call through a local function value can have no project callee.
     // Read its argument evidence while the AST is still available.
-    if (body && outgoingCalls.length) traits.localCallRisks?.(body, outgoingCalls);
+    if (body && outgoingCalls.length) {
+        traits.localCallRisks?.(body, outgoingCalls);
+        parameterCallRisks(node, outgoingCalls, traits.scalarParameters);
+    }
     const parameters = node.childForFieldName('parameters') || node.childForFieldName('parameter');
     // A discard occupies syntax but introduces no binding. Its spelling
     // must not connect otherwise independent statements (Go `_ = 0`).
@@ -1637,7 +1666,7 @@ function classifyChange(before, after, language) {
     if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
         value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),
     });
-    if (traits.localCallRisks) Object.defineProperty(change, 'localCallRisks', {
+    if (traits.localCallRisks || traits.scalarParameters) Object.defineProperty(change, 'localCallRisks', {
         value: changedCalls.map(call => call.localRisk).filter(Boolean),
     });
     Object.defineProperty(change, 'shadowedCalls', { value: reboundCallees(before, after) });

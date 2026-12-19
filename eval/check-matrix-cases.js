@@ -2217,4 +2217,13 @@ rejectedVariant('callshape-rs-local-callee-from-call', 'rs-factory-unit-pattern'
         expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'show:modified=review(outgoing-call-unverified)' });
 }
 
+// Name lookup at a call must include its enclosing parameter list.
+// A local boolean shadows the free function regardless of its namesakes.
+for (const lang of ['go', 'rs']) {
+    const name = lang === 'go' ? 'Pager' : 'pager';
+    rejectedVariant('callshape-' + lang + '-function-beside-namesake-methods',
+        'noncallable-' + lang + '-parameter-shadows-function', text => text.replaceAll('color', 'isatty'),
+        name + ':modified=review(non-callable-parameter)');
+}
+
 module.exports = { CASES };
