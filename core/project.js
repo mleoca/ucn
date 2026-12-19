@@ -1670,6 +1670,18 @@ class ProjectIndex {
             const lowerPath = filePath.toLowerCase();
             for (const pattern of filters.exclude) {
                 const lowerPattern = pattern.toLowerCase();
+                // A trailing slash selects a literal directory path. The
+                // slash is already its right boundary. Requiring another
+                // separator after it silently included tests/example.js.
+                if (lowerPattern.endsWith('/')) {
+                    const relative = path.isAbsolute(filePath)
+                        ? path.relative(this.root, filePath).toLowerCase() : lowerPath;
+                    const candidate = path.sep === '/' ? relative : relative.split(path.sep).join('/');
+                    if (lowerPattern.startsWith('./')
+                        ? candidate.startsWith(lowerPattern.slice(2))
+                        : candidate.startsWith(lowerPattern) || candidate.includes('/' + lowerPattern)) return false;
+                    continue;
+                }
                 if (lowerPattern === 'test files') {
                     const rp = path.isAbsolute(filePath) ? path.relative(this.root, filePath) : filePath;
                     if (require('./shared').isTestPath(rp)) return false;

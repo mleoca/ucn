@@ -53,7 +53,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `--class-name=<name>` | Scope a member when no handle is available. |
 | `--line=N` | Pin the definition at this line (the middle component of a handle). |
 | `--in=<directory>` | Limit query scope to a directory. |
-| `--exclude=<patterns>` | Exclude matching paths (`--not` is an alias). |
+| `--exclude=<patterns>` | Exclude matching paths (`--not` is an alias). A trailing slash selects a literal directory path. `tests/` matches directories named `tests` at any depth, `./tests/` only at the root. Bare `test` also matches delimiter-separated filename parts such as `parser.test.js`. |
 | `--limit=N` | Default maximum of 500 results for `find`, text `search`, `deadcode`, `api`, and `repo` files; structural `search` defaults to 50. Explicit limits override these caps and disclose omissions; `usages` and `--lines` are uncapped by default. |
 | `--top=N` | Cap listed callers/callees and ranked results; the header discloses the cut (`3 shown of 21`). Caller lists have no default cap. Also the rows of each unverified list (10 by default; `impact` takes `--limit` the same way). On `search` it bounds matches as `--limit` does. When both options cap the same list, the smaller bound wins. |
 | `--context=N` | Lines of context around text `search` and `usages` matches. |

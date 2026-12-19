@@ -381,6 +381,53 @@ function repo(index, params = {}) {
     return response.result;
 }
 
+describe('fix #572: a trailing slash excludes a directory across repo projections', () => {
+    it('matches exact directory segments at any depth and respects an explicit root', () => {
+        const dir = tmp({
+            'app.js': 'function main() {}',
+            'tests/check.js': 'function check() {}',
+            'lib/tests/helper.js': 'const suspect = eval(input);',
+            'contest.js': 'function contest() {}',
+            'client-tests/render.js': 'function render() {}',
+            'tests.js': 'function example() {}',
+        });
+        try {
+            const index = idx(dir);
+            for (const [exclude, count, evalCount] of [
+                ['tests/', 4, 0], ['./tests/', 5, 1], ['lib/tests/', 5, 0], ['tests', 2, 0], ['test/', 6, 1],
+            ]) {
+                const { result } = execute(index, 'repo', { sections: 'summary,files,stats,health', deep: true, exclude });
+                assert.strictEqual(result.summary.files, count, exclude);
+                assert.strictEqual(result.files.totals.files, count, exclude);
+                assert.strictEqual(result.stats.files, count, exclude);
+                assert.strictEqual(result.health.files.scanned, count, exclude);
+                assert.strictEqual(result.health.blindSpots.evalCalls.count, evalCount, exclude);
+            }
+            const scope = { exclude: ['tests/'] };
+            assert.strictEqual(index.matchesFilters(path.join(dir, 'tests/check.js'), scope), false);
+            assert.strictEqual(index.matchesFilters(path.join(dir, 'tests.js'), scope), true);
+            assert.strictEqual(index.matchesFilters('client-tests/render.js', scope), true);
+            assert.strictEqual(index.matchesFilters('lib/TESTS/file.js', scope), false);
+        } finally { rm(dir); }
+    });
+
+    it('keeps hidden callers in the account and leaves similarly named files visible', () => {
+        const dir = tmp({
+            'lib.js': 'export function act() {}',
+            'tests/check.js': 'import { act } from "../lib.js";\nact();',
+            'tests.js': 'import { act } from "./lib.js";\nact();',
+        });
+        try {
+            const index = idx(dir);
+            const { result } = execute(index, 'show', { name: 'lib.js:1:act', sections: 'callers', exclude: ['tests/'] });
+            assert.deepStrictEqual(result.context.callers.map(site => site.relativePath), ['tests.js']);
+            assert.strictEqual(result.context.meta.account.confirmed, 2);
+            assert.strictEqual(result.context.meta.account.filtered.total, 1);
+            assert.ok(result.context.meta.account.conserved);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #563: entry files and shared dependencies in repo', () => {
     const project = {
         'package.json': '{}',
