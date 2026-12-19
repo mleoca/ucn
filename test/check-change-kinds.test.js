@@ -498,6 +498,38 @@ function runCliStatus(dir, ...args) {
 }
 void runCli;
 
+describe('fix #597: only an explicit receiver consumes a written argument', () => {
+    it('counts the first ordinary argument at a qualified C++ call', () => {
+        const dir = tmp({ 'lib.cpp': 'struct Price { static int fee(int amount, int tax) { return amount + tax; } };\n' +
+            'int total() { return Price::fee(2); }\n' });
+        try {
+            const result = idx(dir).verify('fee', { file: 'lib.cpp', line: 1 });
+            assert.strictEqual(result.mismatches, 1);
+            assert.strictEqual(result.mismatchDetails[0].actual, 1);
+            assert.deepStrictEqual(result.mismatchDetails[0].args, ['2']);
+        } finally { rm(dir); }
+    });
+
+    for (const [label, file, source] of [
+        ['C++ out-of-line static method', 'lib.cpp', 'struct Rate { static int fee(int x); };\n' +
+            'int Rate::fee(int x) { return x; }\nint total() { return Rate::fee(2); }\n'],
+        ['TypeScript static method', 'lib.ts', 'class Rate { static fee(x: number) { return x; } }\nRate.fee(2);\n'],
+        ['Rust associated function', 'lib.rs', 'struct Rate;\nimpl Rate { fn fee(x: i32) -> i32 { x } }\n' +
+            'fn main() { Rate::fee(2); }\n'],
+        ['Rust method', 'lib.rs', 'struct Rate;\nimpl Rate { fn fee(&self, x: i32) -> i32 { x } }\n' +
+            'fn main() { Rate::fee(&Rate, 2); }\n'],
+        ['Go method expression', 'lib.go', 'package lib\ntype Rate struct{}\nfunc (r Rate) fee(x int) int { return x }\n' +
+            'func total() int { return Rate.fee(Rate{}, 2) }\n'],
+    ]) it(`accepts a valid ${label} call`, () => {
+        const dir = tmp({ [file]: source });
+        try {
+            const result = idx(dir).verify('fee', { file });
+            assert.strictEqual(result.valid, 1);
+            assert.strictEqual(result.mismatches, 0);
+        } finally { rm(dir); }
+    });
+});
+
 describe('check: one change each, and whether it breaks code the change did not touch', () => {
     // A focused run still exercises every case. In npm test, part 1
     // imports these suites and the four entries register the cases once.

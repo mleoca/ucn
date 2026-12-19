@@ -2702,13 +2702,16 @@ function verify(index, name, options = {}, direct = null) {
         // Only a receiver that is the type's NAME passes the value as an
         // argument: a member read from a value (`T::new().m(x)`, whose
         // record spells the receiver as the type the chain starts from)
-        // is an ordinary method call and passes what is written.
+        // is an ordinary method call and passes what is written. For
+        // path calls, subtract only a receiver removed by stripSelf above.
+        // C++ uses the same syntax for static and base-qualified calls,
+        // neither of which writes a receiver argument (fix #597).
         const targetTypeName = def.className || (def.receiver || '').replace(/^\*/, '');
         if (targetTypeName && call.receiver === targetTypeName && argCount > 0 && !analysis.valueReceiver) {
             const qualStyle = langTraits(lang)?.typeQualifiedCallStyle;
             if ((qualStyle === 'method-expr' && def.receiver &&
                 !call.receiverType) ||
-                (qualStyle === 'path' && def.isMethod)) {
+                (qualStyle === 'path' && def.isMethod && params.length !== rawParamLists[0].length)) {
                 argCount -= 1;
             }
         }

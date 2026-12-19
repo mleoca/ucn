@@ -37,6 +37,12 @@ const L = (...lines) => lines.join('\n') + '\n';
 const checkedArrowField = value => L('type Handler = (x: number) => number;', 'class Owner {',
     '  h = (/* handler */ (x: number) => {', `    return ${value};`, '  }) satisfies Handler;', '}', 'export {};');
 
+// Neither kind of C++ qualified call passes a receiver as its first argument.
+const qualifiedStatic = params => L('struct Rate {', `    static int fee(${params}) { return 5; }`, '};',
+    'int main() { return Rate::fee(2); }');
+const qualifiedBase = params => L('struct Rate {', `    int fee(${params}) { return amount; }`, '};',
+    'struct Invoice : Rate { int total() { return Rate::fee(2); } };', 'int main() { return Invoice{}.total(); }');
+
 const CASES = [
     // ---------------- TypeScript
     { id: 'ts-inert-body', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
@@ -1841,6 +1847,18 @@ const CASES = [
         detail: 'f:modified=blocked(signature-mismatch,header)',
         base: { 'a.cpp': L('int f(int x) {', '    return x;', '}', 'int main() { return f(1); }') },
         after: { 'a.cpp': L('int f(int x, int y) {', '    return x + y;', '}', 'int main() { return f(1); }') } },
+    { id: 'cpp-qualified-static-optional', lang: 'cpp', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: 'fee:modified=review(header)',
+        base: { 'a.cpp': qualifiedStatic('int amount') }, after: { 'a.cpp': qualifiedStatic('int amount, int tax = 0') } },
+    { id: 'cpp-qualified-static-removed', lang: 'cpp', expect: 'break', answer: 'BLOCKED',
+        detail: 'fee:modified=blocked(signature-mismatch,header)',
+        base: { 'a.cpp': qualifiedStatic('int amount') }, after: { 'a.cpp': qualifiedStatic('') } },
+    { id: 'cpp-qualified-base-optional', lang: 'cpp', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: 'fee:modified=review(header)',
+        base: { 'a.cpp': qualifiedBase('int amount') }, after: { 'a.cpp': qualifiedBase('int amount, int tax = 0') } },
+    { id: 'cpp-qualified-base-required', lang: 'cpp', expect: 'break', answer: 'BLOCKED',
+        detail: 'fee:modified=blocked(signature-mismatch,header)',
+        base: { 'a.cpp': qualifiedBase('int amount') }, after: { 'a.cpp': qualifiedBase('int amount, int tax') } },
     { id: 'cpp-placeholder-return', lang: 'cpp', expect: 'break', answer: 'REVIEW_REQUIRED',
         detail: 'make:modified=review(inferred-return-contract) v:added=ready Wide:added=ready',
         base: { 'a.cpp': L('auto make() {', '    return 1;', '}', 'int main() { int n = make(); return n; }') },
