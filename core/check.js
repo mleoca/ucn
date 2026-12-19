@@ -42,7 +42,7 @@
 'use strict';
 
 const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analysis');
-const { providedNames, addedParameterRisks } = require('./change-kinds');
+const { providedNames, addedLocalCallRisks } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { holderTypeSite, carriesUnwrittenNames } = require('./call-fit');
 const { outgoingSummary, outgoingAction, siteLocation, checkItemName } = require('./output/check');
@@ -1251,7 +1251,7 @@ function checkTarget(index, options, repoRoot, inventory) {
             reasons: outcome.reasons,
             ...(outcome.outside && { sites: outcome.outside }),
         };
-        const localCalls = addedParameterRisks(index, definition).filter(site => !site.typeNames.some(packageBinding));
+        const localCalls = addedLocalCallRisks(index, definition).filter(site => !site.typeNames.some(packageBinding));
         if (localCalls.length) {
             if (item.verdict === 'ready') item.verdict = 'review';
             item.reasons = [...new Set([...item.reasons, ...localCalls.map(site => site.reason)])];

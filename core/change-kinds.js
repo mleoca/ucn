@@ -37,6 +37,7 @@ const { bodyEffects, changedBodyEffects, restrictedGaps, changedGaps } = require
 const { fieldInitializers, changedFieldInitializers } = require('./field-initialization');
 const { localFlow, changedLocalFlow } = require('./local-flow');
 const { stableArrowResult } = require('./arrow-results');
+const { closureTypes, fixedArity, checkClosureCalls } = require('./local-closure');
 
 // Statements that end the callable with a value.
 const RESULT_NODES = new Set(['return_statement', 'return_expression']);
@@ -1186,6 +1187,7 @@ function localCallees(calls, declarations, language) {
                 // A C# delegate's type is shared by the declarators.
                 const type = declaration.type.endsWith('_declarator') && declaration.parent.childForFieldName('type');
                 const write = REASSIGNMENT.has(declaration.type);
+                const arity = write ? undefined : fixedArity(declaration, langTraits(language)?.callExpressionSyntax);
                 let signature;
                 for (const call of sites.get(token.text)) {
                     if (call.start < scope.startIndex || call.end > scope.endIndex) continue;
@@ -1200,6 +1202,7 @@ function localCallees(calls, declarations, language) {
                     // by the declaration that holds it.
                     if (write) call.localWrite = signature;
                     else {
+                        call.localClosure = arity === undefined ? null : { arity, declaration };
                         call.localBinding = signature;
                         call.localWrite = null;
                     }
@@ -1276,19 +1279,21 @@ function parameterCallRisks(node, calls, rule, scalars = null) {
 }
 
 // A new callable has no base contract. Reuse the same local binding
-// analysis, walking its own body only if the header names a scalar.
-function addedParameterRisks(index, definition) {
-    if (!definition || definition.paramsStructured?.length === 0) return [];
+// analysis for scalar parameters and directly bound local closures.
+function addedLocalCallRisks(index, definition) {
+    if (!definition) return [];
     const file = definition.file;
     const language = index.files.get(file)?.language;
-    const rule = langTraits(language)?.scalarParameters;
+    const traits = langTraits(language);
+    const rule = traits?.scalarParameters;
     if (!rule) return [];
     const content = index._readFile(file);
     const root = index._getParsedTree(file, content, language)?.rootNode || parseRevision(content, language);
     const node = root && callableNodeOf(root, rangeOf(definition));
     const body = node?.childForFieldName('body');
     const scalars = body && scalarTypes(node, rule);
-    if (!scalars) return [];
+    const closure = closureTypes[traits.callExpressionSyntax];
+    if (!scalars && !(body && closure && body.descendantsOfType(closure).length)) return [];
     const calls = [];
     const declarations = [];
     const visit = candidate => {
@@ -1299,6 +1304,8 @@ function addedParameterRisks(index, definition) {
     visit(body);
     walkOwn(body, visit);
     localCallees(calls, declarations, language);
+    traits.localCallRisks?.(body, calls);
+    checkClosureCalls(calls, node, parameterRebound, bindingTargets);
     parameterCallRisks(node, calls, rule, scalars);
     return calls.map(call => call.localRisk).filter(Boolean);
 }
@@ -1512,6 +1519,7 @@ function callableContract(root, language, symbol, context = null) {
     // Read its argument evidence while the AST is still available.
     if (body && outgoingCalls.length) {
         traits.localCallRisks?.(body, outgoingCalls);
+        checkClosureCalls(outgoingCalls, node, parameterRebound, bindingTargets);
         parameterCallRisks(node, outgoingCalls, traits.scalarParameters);
     }
     const parameters = node.childForFieldName('parameters') || node.childForFieldName('parameter');
@@ -2042,5 +2050,5 @@ function parseRevision(content, language) {
 module.exports = {
     callableContract, classifyChange, baseCounterpart, parseRevision,
     declaresPlainReturn, declaresNever, moduleStatements, providedNames, moduleChange,
-    bindingTargets, identifiersOf, callableNodeOf, rangeOf, addedParameterRisks,
+    bindingTargets, identifiersOf, callableNodeOf, rangeOf, addedLocalCallRisks,
 };

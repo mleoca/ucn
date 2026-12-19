@@ -1258,3 +1258,104 @@ describe('fix #666: scalar parameter calls in entirely new declarations', () => 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #667: the arity of a locally declared closure belongs to its binding', () => {
+    const examples = [
+        ['lib.rs', 'pub fn total() -> i32 {\n    let fee = |n: i32| n * 2;\n    fee(3)\n}'],
+        ['lib.py', 'def total() -> int:\n    fee = lambda n: n * 2\n    return fee(3)'],
+        ['lib.cpp', 'int total() {\n    auto fee = [](int n) { return n * 2; };\n    return fee(3);\n}'],
+        ['lib.cs', 'class M { static int total() {\n    var fee = (int n) => n * 2;\n    return fee(3);\n}}'],
+        ['lib.ts', 'export function total(): number {\n    const fee = (n: number) => n * 2;\n    return fee(3);\n}'],
+        ['lib.go', 'package fees\nfunc total() int {\n    fee := func(n int) int { return n * 2 };\n    return fee(3)\n}'],
+    ];
+
+    // Give each callable a separate name and file. Check each group with
+    // one Git diff and the staged snapshot against a reverted worktree.
+    function assertCalls(rows, conflict) {
+        const base = {}, after = {};
+        const names = rows.map(([file, source, edit], index) => {
+            const name = 'total' + index;
+            const key = index + '/' + file;
+            const code = text => text.replace('total', name).replace('class M ', 'class M' + index + ' ') + '\n';
+            base[key] = code(source);
+            after[key] = code(edit);
+            return name;
+        });
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, after);
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                for (const name of names) {
+                    const item = result.changed.find(c => c.name === name);
+                    assert.ok(item, name);
+                    const reports = item.bodyReview || [];
+                    assert.strictEqual(reports.some(r => r.name === 'fee' && r.reason === 'local-call-arity-conflict'),
+                        conflict, JSON.stringify(item));
+                    if (conflict) assert.notStrictEqual(item.verdict, 'ready');
+                }
+                if (conflict) assert.notStrictEqual(result.trust.status, 'READY_FOR_TOOLCHAIN');
+            }
+        } finally { rm(dir); }
+    }
+
+    it('checks calls to local closures in six languages', () => {
+        const calls = args => examples.map(([file, source]) => [file, source, source.replace('fee(3)', args)]);
+        const reads = examples[1][1].replace('return', 'print(fee(1))\n    return');
+        assertCalls([...calls('fee(3, 5)'), ['lib.py', reads, reads.replace('fee(3)', 'fee(3, 5)')]], true);
+        assertCalls(calls('fee(5)'), false);
+    });
+
+    it('checks new functions with a local closure and no parameters', () => {
+        assertCalls(examples.slice(0, 4).map(([file, source]) => [file, '', source.replace('fee(3)', 'fee()')]), true);
+    });
+
+    it('leaves default, variadic and spread arity open', () => {
+        const rows = [
+            ['lib.py', 'def total():\n    fee = lambda n, more=0: n + more\n    return fee(3)'],
+            ['lib.ts', 'function total() {\n    const fee = (...args: number[]) => args.length;\n    return fee(3);\n}'],
+            ['lib.cpp', 'int total() {\n    auto fee = [](int n, int more = 0) { return n + more; };\n    return fee(3);\n}'],
+        ].map(([file, source]) => [file, source, source.replace('fee(3)', 'fee(3, 5)')]);
+        const tuple = 'def total():\n    fee = lambda x, y: x + y\n    return fee(1, 2)';
+        rows.push(['lib.py', tuple, tuple.replace('1, 2', '*(1, 2)')]);
+        assertCalls(rows, false);
+    });
+
+    it('does not count comments, conditional arguments or generator children as arguments', () => {
+        const rows = [
+            ['lib.rs', 'fn total() -> i32 {\n    let fee = |_| 2;\n    fee(3)\n}', 'fee(5)'],
+            ['lib.rs', examples[0][1], 'fee(/* changed */ 5)'],
+            ['lib.rs', examples[0][1], 'fee(5, #[cfg(any())] 1)'],
+        ].map(([file, source, call]) => [file, source, source.replace('fee(3)', call)]);
+        const gen = 'def total():\n    fee = lambda n: sum(n)\n    return fee([3])';
+        rows.push(['lib.py', gen, gen.replace('fee([3])', 'fee(i for i in [3])')]);
+        const empty = 'int total() {\n    auto fee = [](void) { return 1; };\n    return fee();\n}';
+        rows.push(['lib.cpp', empty, empty.replace('fee()', 'fee( ) + 1')]);
+        assertCalls(rows, false);
+    });
+
+    it('respects conditional and destructured rebinding', () => {
+        const rs = examples[0][1].replace('fee(3)', 'let (fee, _) = (|a: i32, b: i32| a+b, 1);\n    fee(3, 5)');
+        const conditional = examples[0][1].replace('fee(3)', '#[cfg(any())] let fee = |a:i32,b:i32| a+b;\n    fee(3)');
+        const nested = examples[4][1].replace('return fee(3);',
+            '{ const { fee } = { fee: (x: number, y: number) => x + y }; return fee(3, 5); }');
+        const rows = [
+            ['lib.rs', rs, rs.replace('3, 5', '4, 5')],
+            ['lib.rs', conditional, conditional.replace('fee(3)', 'fee(5)')],
+            ['lib.ts', nested, nested.replace('3, 5', '4, 5')],
+        ];
+        for (const body of [
+            'for fee in [lambda x,y: x+y]:\n        return fee(3, 5)',
+            'if flag:\n        fee = lambda x,y: x+y\n        return fee(1, 2)\n    return fee(3)',
+            'return (fee := lambda x,y: x+y) and fee(3, 5)',
+            'fee, a = (lambda x,y: x+y), 5\n    return fee(3, 5)',
+        ]) {
+            const py = 'def total(flag):\n    fee = lambda n: n*2\n    ' + body;
+            rows.push(['lib.py', py, py.replace('fee(3', 'fee(4')]);
+        }
+        assertCalls(rows, false);
+    });
+});
