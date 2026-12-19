@@ -45,7 +45,7 @@ const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analys
 const { providedNames } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { holderTypeSite, carriesUnwrittenNames } = require('./call-fit');
-const { outgoingSummary, outgoingAction, siteLocation } = require('./output/check');
+const { outgoingSummary, outgoingAction, siteLocation, checkItemName } = require('./output/check');
 const fs = require('fs');
 const path = require('path');
 const { isValueDefinition, isTestPath, codeUnitCompare } = require('./shared');
@@ -1094,6 +1094,7 @@ function checkTarget(index, options, repoRoot) {
             const unverifiedCallers = Array.isArray(fn.unverifiedCallers) ? fn.unverifiedCallers : [];
             const item = {
                 name: fn.name,
+                ...(fn.className != null && { className: fn.className }),
                 file: filePath,
                 line: fn.startLine || fn.line,
                 kind: 'modified',
@@ -1141,7 +1142,8 @@ function checkTarget(index, options, repoRoot) {
             // declaration bound before (fix #394). An exception inside verify
             // is an internal error, never a silently skipped check.
             const verifyResult = index.verify(fn.name, {
-                file: filePath, line: fn.startLine, base: options.staged ? 'HEAD' : (options.base || 'HEAD'),
+                file: filePath, line: fn.startLine, className: fn.className, _ownerless: fn.className === '',
+                base: options.staged ? 'HEAD' : (options.base || 'HEAD'),
             });
             // Note: verify() returns `mismatches` as a COUNT and `mismatchDetails` as the array.
             const mismatches = verifyResult && Array.isArray(verifyResult.mismatchDetails)
@@ -1289,6 +1291,7 @@ function checkTarget(index, options, repoRoot) {
                 file: fn.relativePath || fn.file || undefined,
                 line: fn.startLine || undefined,
                 className: fn.className || undefined,
+                _ownerless: fn.className === '',
                 _callerCache: callerCache,
                 _testModel: model,
                 _testSitesOnly: true,
@@ -1383,12 +1386,13 @@ function checkTarget(index, options, repoRoot) {
     }
     for (const it of items) {
         if (it.kind === 'module') continue;
+        const name = checkItemName(it);
         if (it.verdict === 'ready') {
             if (it.orphan) {
                 actions.push({
                     severity: 'info',
                     kind: 'orphan_new',
-                    message: `${it.name} is new and nothing calls it yet; it is not a detected entry point`,
+                    message: `${name} is new and nothing calls it yet; it is not a detected entry point`,
                 });
             }
             continue;
@@ -1403,7 +1407,7 @@ function checkTarget(index, options, repoRoot) {
             actions.push({
                 severity: 'error',
                 kind: 'signature_drift',
-                message: `${it.name}: ${received} call site(s) do not fit its signature`,
+                message: `${name}: ${received} call site(s) do not fit its signature`,
             });
         }
         if (made.length > 0) {
@@ -1412,7 +1416,7 @@ function checkTarget(index, options, repoRoot) {
             actions.push({
                 severity: 'error',
                 kind: 'outgoing_call_mismatch',
-                message: `${it.name}: ${made.length} call(s) it makes do not fit the callee: ${shown.join('; ')}` +
+                message: `${name}: ${made.length} call(s) it makes do not fit the callee: ${shown.join('; ')}` +
                     (made.length > shown.length ? ` (+${made.length - shown.length} more)` : ''),
             });
         }
@@ -1427,7 +1431,7 @@ function checkTarget(index, options, repoRoot) {
             actions.push({
                 severity: 'error',
                 kind: 'deleted_still_referenced',
-                message: `${it.name}: deleted, and ${it.sites.length} site(s) still import or call it`,
+                message: `${name}: deleted, and ${it.sites.length} site(s) still import or call it`,
             });
         } else if (it.kind === 'deleted') {
             const why = it.reasons[0] === 'name-still-used'
@@ -1435,17 +1439,17 @@ function checkTarget(index, options, repoRoot) {
                 : it.reasons[0] === 'declaration-removed'
                     ? 'a declaration of this kind is not cleared by the engine; run the compiler/type checker and tests'
                     : (it.basis || reasonText(it.reasons[0]) || it.reasons[0]);
-            actions.push({ severity: 'warn', kind: 'deleted_review', message: `${it.name}: deleted; ${why}` });
+            actions.push({ severity: 'warn', kind: 'deleted_review', message: `${name}: deleted; ${why}` });
         }
         if (it.requiresToolchainValidation && it.kind === 'modified') {
             actions.push(it.valueDeclaration ? {
                 severity: 'warn',
                 kind: 'value_change',
-                message: `${it.name}: modified ${it.symbolType}; review its ${it.dependencyCount + it.callerCount} value access site(s) and run the compiler/type checker and tests`,
+                message: `${name}: modified ${it.symbolType}; review its ${it.dependencyCount + it.callerCount} value access site(s) and run the compiler/type checker and tests`,
             } : {
                 severity: 'warn',
                 kind: 'declaration_change',
-                message: `${it.name}: modified ${it.symbolType}; shape/inheritance compatibility is not checked by arity analysis — review dependency sites and run the compiler/type checker and tests`,
+                message: `${name}: modified ${it.symbolType}; shape/inheritance compatibility is not checked by arity analysis — review dependency sites and run the compiler/type checker and tests`,
             });
         }
         if (it.kind === 'modified' && !it.requiresToolchainValidation) {
@@ -1465,7 +1469,7 @@ function checkTarget(index, options, repoRoot) {
                     (sites.length > 1 ? ` +${sites.length - 1} more` : '') : moved;
                 actions.push({
                     severity: 'warn', kind: 'body_change',
-                    message: `${it.name}: ${BODY_TEXT[code]}${detail ? ` (${detail})` : ''}`,
+                    message: `${name}: ${BODY_TEXT[code]}${detail ? ` (${detail})` : ''}`,
                 });
             }
             const moved = it.reasons.filter(code => CHANGE_TEXT[code]).map(code =>
@@ -1483,7 +1487,7 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'contract_change',
-                    message: `${it.name}: ${moved.join('; ')}; ${next}` +
+                    message: `${name}: ${moved.join('; ')}; ${next}` +
                         (it.shield ? ` (${reasonText(it.shield) || it.shield})` : ''),
                 });
             }
@@ -1492,7 +1496,7 @@ function checkTarget(index, options, repoRoot) {
             actions.push({
                 severity: 'error',
                 kind: 'addition_breaks',
-                message: `${it.name}: ${(it.sites || []).length} object literal(s) declared as its type do not have it`,
+                message: `${name}: ${(it.sites || []).length} object literal(s) declared as its type do not have it`,
             });
         }
         if (it.kind === 'added') {
@@ -1501,7 +1505,7 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'addition_hazard',
-                    message: `${it.name}: ${reasonText(code) || code}`,
+                    message: `${name}: ${reasonText(code) || code}`,
                 });
             }
         }
@@ -1511,7 +1515,7 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'incomplete_account',
-                    message: `${it.name}: caller evidence is not text-complete` +
+                    message: `${name}: caller evidence is not text-complete` +
                         `${incompleteReason(it.account)}; inspect warnings and usages manually`,
                 });
             }
@@ -1519,7 +1523,7 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'unverified_callers',
-                    message: `${it.name}: review ${it.unverifiedCallerCount} unverified caller candidate(s)` +
+                    message: `${name}: review ${it.unverifiedCallerCount} unverified caller candidate(s)` +
                         (it.candidateSite?.kind === 'call' ? `, starting at ${siteLocation(it.candidateSite)}` : ''),
                 });
             }
@@ -1527,14 +1531,14 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'filtered_evidence',
-                    message: `${it.name}: ${it.account.filtered} caller edge(s) were hidden by filters`,
+                    message: `${name}: ${it.account.filtered} caller edge(s) were hidden by filters`,
                 });
             }
             if (it.account && it.account.requiresUsageReview) {
                 actions.push({
                     severity: 'warn',
                     kind: 'non_call_usages',
-                    message: `${it.name}: non-call references require a usages review`,
+                    message: `${name}: non-call references require a usages review`,
                 });
             }
         }

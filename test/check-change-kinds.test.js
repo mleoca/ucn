@@ -2215,3 +2215,94 @@ describe('fix #589: start a contract review at a site that depends on the change
         } finally { rm(dir); }
     });
 });
+
+describe('fix #594: same-line callables keep their own callers and tests', () => {
+    const first = 'export class A { static run(x: number) { return x; } }';
+    const second = 'export class B { static run(x: number) { return x; } }';
+    const free = 'export function run(x: number) { return x; }';
+
+    function fixture(lib, other = 'B') {
+        const call = other === 'B' ? 'B.run(2)' : 'run(2)';
+        return repo({
+            'lib.ts': lib + '\n',
+            'client.ts': `import { A, ${other} } from './lib';\nexport const a = A.run(1);\nexport const b = ${call};\n`,
+            'tests/lib.test.ts': `import test from 'node:test';\nimport { A, ${other} } from '../lib';\n` +
+                `test('alpha', () => A.run(1)); test('beta', () => ${call});\n`,
+        });
+    }
+
+    it('pins only the edited owner, including a staged snapshot with a different worktree', () => {
+        const lib = first + ' ' + second;
+        const dir = fixture(lib);
+        try {
+            edit(dir, 'lib.ts', second, second.replace('x: number', 'x: number = 2'));
+            const worktree = checked(dir);
+            git(dir, 'add', 'lib.ts');
+            write(dir, 'lib.ts', lib + '\n');
+            for (const result of [worktree, checked(dir, { staged: true })]) {
+                assert.strictEqual(result.changed.length, 1);
+                const [item] = result.changed;
+                assert.strictEqual(item.className, 'B');
+                assert.strictEqual(item.callerCount, 2);
+                assert.strictEqual(item.reviewSite.expression, 'export const b = B.run(2);');
+                assert.strictEqual(item.testSite.name, 'beta');
+                assert.strictEqual(item.testSite.direct, true);
+                const text = output.formatCheck(result);
+                assert.ok(text.includes('B.run (lib.ts:1)'));
+                assert.ok(text.includes('B.run: signature changed'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps both owners when each changed, with a mismatch only for the second', () => {
+        const dir = fixture(first + ' ' + second);
+        try {
+            write(dir, 'lib.ts', first.replace('x: number', 'x: number = 1') + ' ' +
+                second.replace('x: number', 'x: number, y: number') + '\n');
+            const diff = execute(idx(dir), 'impact', {}).result;
+            assert.deepStrictEqual(diff.functions.map(fn => [fn.className, fn.addedLines, fn.deletedLines,
+                fn.callers.map(caller => caller.line)]), [['A', [1], [1], [2, 3]], ['B', [1], [1], [3, 3]]]);
+            assert.ok(output.formatDiffImpact(diff).includes('  B.run\n  lib.ts:1'));
+            const live = checked(dir);
+            git(dir, 'add', 'lib.ts');
+            for (const result of [live, checked(dir, { staged: true })]) {
+                assert.strictEqual(result.trust.status, 'BLOCKED');
+                assert.deepStrictEqual(result.changed.map(item => [item.className, item.verdict, item.testSite.name,
+                    item.testSite.direct, item.signatureMismatches]), [
+                    ['A', 'review', 'alpha', true, 0], ['B', 'blocked', 'beta', true, 2],
+                ]);
+                assert.ok(result.changed[1].mismatches.every(site => site.args[0] === '2'));
+                assert.ok(output.formatCheck(result).includes('B.run: 2 call site(s)'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps a free function distinct from a method in either direction', () => {
+        const dir = fixture(first + ' ' + free, 'run');
+        try {
+            for (const [member, owner, test, arg] of [[first, 'A', 'alpha', '1'], [free, '', 'beta', '2']]) {
+                write(dir, 'lib.ts', (first + ' ' + free).replace(member,
+                    member.replace('x: number', 'x: number, y: number')) + '\n');
+                const [item] = checked(dir).changed;
+                assert.strictEqual(item.className, owner);
+                assert.strictEqual(item.testSite.name, test);
+                assert.strictEqual(item.testSite.direct, true);
+                assert.strictEqual(item.signatureMismatches, 2);
+                assert.ok(item.mismatches.every(site => site.args[0] === arg));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('leaves distinct lines unambiguous without qualifying ordinary headings', () => {
+        const dir = fixture(first + '\n' + second);
+        try {
+            edit(dir, 'lib.ts', second, second.replace('x: number', 'x: number = 2'));
+            const result = checked(dir);
+            const [item] = result.changed;
+            assert.strictEqual(item.reviewSite.line, 3);
+            assert.strictEqual(item.testSite.name, 'beta');
+            assert.strictEqual(item.testSite.direct, true);
+            assert.ok(output.formatCheck(result).includes('  run (lib.ts:2)'));
+        } finally { rm(dir); }
+    });
+});

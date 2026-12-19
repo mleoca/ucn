@@ -42,6 +42,10 @@ function siteLocation(row, file = row.file) {
     return `${file}:${row.line}${row.column != null ? `:${row.column + 1}` : ''}`;
 }
 
+function checkItemName(item) {
+    return item.className ? `${item.className}.${item.name}` : item.name;
+}
+
 // Keep a usable starting point even when the output budget cuts the detail
 // under the symbol. Rows are in source order. Count distinct sites, not
 // reasons or constructor/initializer rows, and never send a reader to a note.
@@ -49,7 +53,7 @@ function outgoingAction(item) {
     const first = item.outgoingReview.find(row => row.role !== 'note');
     const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
     const why = first.reach && first.reach !== first.reason ? `${first.reason}, ${first.reach}` : first.reason;
-    return `${item.name}: review ${first.name} at ${siteLocation(first)} (${why})` +
+    return `${checkItemName(item)}: review ${first.name} at ${siteLocation(first)} (${why})` +
         (more > 0 ? ` (+${more} more)` : '');
 }
 
@@ -100,7 +104,7 @@ function itemLines(it, options = {}) {
     if (it.verdict !== 'ready' && it.kind !== 'deleted' && it.account && !it.account.textComplete) {
         tags.push('ACCOUNT-INCOMPLETE');
     }
-    const lines = [`  ${it.name} (${it.file}:${it.line})${tags.length ? ` [${tags.join(', ')}]` : ''}  ${callersText(it)}`.trimEnd()];
+    const lines = [`  ${checkItemName(it)} (${it.file}:${it.line})${tags.length ? ` [${tags.join(', ')}]` : ''}  ${callersText(it)}`.trimEnd()];
     if (it.symbolType) {
         lines.push(`    Dependencies: ${it.dependencyCount || 0} confirmed, ${it.unverifiedDependencyCount || 0} unverified`);
     }
@@ -270,4 +274,4 @@ function formatCheckJson(result) {
     return JSON.stringify(result, null, 2);
 }
 
-module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation };
+module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation, checkItemName };

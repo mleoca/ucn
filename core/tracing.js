@@ -420,7 +420,8 @@ function blast(index, name, options = {}) {
         // the blast result shape (fix #246).
         const collect = options._collect || null;
 
-        const { def, definitions, warnings } = index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line });
+        const { def, definitions, warnings } = index.resolveSymbol(name, { file: options.file, className: options.className,
+            line: options.line, _ownerless: options._ownerless });
         if (!def) return null;
 
         const visited = new Set();
@@ -1018,7 +1019,7 @@ function affectedTests(index, name, options = {}) {
         const parents = new Map();
         const blastResult = index.blast(name, {
             depth: maxDepth, file: options.file, className: options.className,
-            line: options.line, _callerCache: callerCache, _pinDefinitions: true,
+            line: options.line, _ownerless: options._ownerless, _callerCache: callerCache, _pinDefinitions: true,
             all: true, exclude: options.exclude, includeMethods: options.includeMethods,
             _collect: {
                 onNode: def => definitions.set(keyOf(def), def),

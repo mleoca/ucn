@@ -2402,7 +2402,8 @@ function verify(index, name, options = {}, direct = null) {
     index._beginOp();
     try {
     const { def, warnings } = direct ? { def: direct.definition, warnings: [] }
-        : index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line });
+        : index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line,
+            _ownerless: options._ownerless });
     if (!def) {
         return { found: false, function: name };
     }

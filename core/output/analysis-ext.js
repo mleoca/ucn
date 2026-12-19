@@ -236,7 +236,7 @@ function formatDiffImpact(result, options = {}) {
     if (result.functions.length > 0) {
         lines.push('MODIFIED FUNCTIONS:');
         for (const fn of result.functions) {
-            lines.push(`\n  ${fn.name}`);
+            lines.push(`\n  ${fn.className ? fn.className + '.' : ''}${fn.name}`);
             lines.push(`  ${fn.relativePath}:${fn.startLine}`);
             const before = fn.change?.signatureChange?.before;
             lines.push(before ? `  ${before} → ${fn.signature}`.replace(/[\r\n]/g, ' ') : `  ${fn.signature}`);

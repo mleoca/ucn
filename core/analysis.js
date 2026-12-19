@@ -2569,7 +2569,18 @@ function diffImpact(index, options = {}) {
         if (change.untracked || change.isNew) addedFiles.push(fileEntry.relativePath);
 
         // Track which functions are affected by added/modified lines
-        const affectedSymbols = new Map(); // symbolName -> { symbol, addedLines, deletedLines }
+        // A shared line can contain A.run and B.run. Keep the owner both
+        // when combining the hunks and when selecting the caller target.
+        const affectedSymbols = new Map();
+        const affected = symbol => {
+            const key = `${symbol.name}\0${symbol.className || ''}\0${symbol.startLine}`;
+            let row = affectedSymbols.get(key);
+            if (!row) {
+                row = { symbol, addedLines: [], deletedLines: [] };
+                affectedSymbols.set(key, row);
+            }
+            return row;
+        };
 
         // Pre-compute old file's symbol identities (BUG-F): use the old AST as the
         // authoritative source for "did this function exist before?". Avoids the
@@ -2667,6 +2678,8 @@ function diffImpact(index, options = {}) {
             unchangedMemo.set(symbol, unchanged);
             return unchanged;
         };
+        const disjoint = (a, b) => a.sourceSpan && b.sourceSpan &&
+            (a.sourceSpan.end <= b.sourceSpan.start || b.sourceSpan.end <= a.sourceSpan.start);
         for (const line of change.addedLines) {
             // Arrow fields are indexed as fields but their bodies still need
             // callable impact once declaration-only changes are separated out.
@@ -2674,8 +2687,6 @@ function diffImpact(index, options = {}) {
                 fileEntry.symbols.find(s => isDiffCallable(s) && s.startLine <= line && s.endLine >= line);
             let lineSymbols = primary ? [primary] : [];
             if (primary) {
-                const disjoint = (a, b) => a.sourceSpan && b.sourceSpan &&
-                    (a.sourceSpan.end <= b.sourceSpan.start || b.sourceSpan.end <= a.sourceSpan.start);
                 const siblings = fileEntry.symbols.filter(s => s !== primary && isDiffCallable(s) &&
                     s.startLine <= line && s.endLine >= line && disjoint(s, primary) &&
                     !fileEntry.symbols.some(inner => inner !== s && isDiffCallable(inner) && inner.sourceSpan && s.sourceSpan &&
@@ -2689,11 +2700,7 @@ function diffImpact(index, options = {}) {
             }
             if (lineSymbols.length > 0) {
                 for (const symbol of lineSymbols) {
-                    const key = `${symbol.name}:${symbol.startLine}`;
-                    if (!affectedSymbols.has(key)) {
-                        affectedSymbols.set(key, { symbol, addedLines: [], deletedLines: [] });
-                    }
-                    affectedSymbols.get(key).addedLines.push(line);
+                    affected(symbol).addedLines.push(line);
                 }
             } else if (primary) {
                 // Every callable on the line is unchanged: the line's other
@@ -2735,18 +2742,23 @@ function diffImpact(index, options = {}) {
             // current-range heuristic only when git couldn't produce the base.
             let matched = false;
             if (oldCallables !== null) {
-                let bestOld = null;
+                const oldMatches = [];
                 let bestRange = Infinity;
                 for (const oldFn of oldCallables) {
                     const end = oldFn.endLine || oldFn.startLine;
                     if (line < oldFn.startLine || line > end) continue;
                     const range = end - oldFn.startLine;
-                    if (bestOld === null || range < bestRange) {
-                        bestOld = oldFn;
+                    if (range < bestRange) {
+                        oldMatches.length = 0;
                         bestRange = range;
                     }
+                    // A replacement removed text from each disjoint
+                    // declaration on that line, including the second owner.
+                    if (range === bestRange && (!oldMatches.length || disjoint(oldMatches[0], oldFn))) {
+                        oldMatches.push(oldFn);
+                    }
                 }
-                if (bestOld) {
+                for (const bestOld of oldMatches) {
                     const identityKey = `${bestOld.name}\0${bestOld.className || ''}`;
                     const candidates = currentByIdentity.get(identityKey);
                     if (candidates && candidates.length > 0) {
@@ -2760,11 +2772,8 @@ function diffImpact(index, options = {}) {
                         // what the deleted line changed (fix #434).
                         if (!(bestOld.sourceSpan?.startLine != null && bestOld.sourceSpan.startLine <= line &&
                             line <= bestOld.sourceSpan.endLine && unchangedCallable(cur))) {
-                            const key = `${cur.name}:${cur.startLine}`;
-                            if (!affectedSymbols.has(key)) {
-                                affectedSymbols.set(key, { symbol: cur, addedLines: [], deletedLines: [] });
-                            }
-                            affectedSymbols.get(key).deletedLines.push(line);
+                            const deleted = affected(cur).deletedLines;
+                            if (deleted.at(-1) !== line) deleted.push(line);
                         }
                     }
                     // Identity gone → the whole function was deleted; the
@@ -2795,11 +2804,7 @@ function diffImpact(index, options = {}) {
                     }
                 }
                 if (bestSymbol) {
-                    const key = `${bestSymbol.name}:${bestSymbol.startLine}`;
-                    if (!affectedSymbols.has(key)) {
-                        affectedSymbols.set(key, { symbol: bestSymbol, addedLines: [], deletedLines: [] });
-                    }
-                    affectedSymbols.get(key).deletedLines.push(line);
+                    affected(bestSymbol).deletedLines.push(line);
                     matched = true;
                 }
             }
@@ -2940,7 +2945,10 @@ function diffImpact(index, options = {}) {
 
             // Get the specific definitions matching this symbol
             const allDefs = index.symbols.get(symbol.name) || [];
-            const targetDefs = allDefs.filter(d => d.file === change.filePath && d.startLine === symbol.startLine);
+            const onLine = allDefs.filter(d => d.file === change.filePath && d.startLine === symbol.startLine);
+            const owner = symbol.className || '';
+            const pinOwner = onLine.some(d => isDiffCallable(d) && (d.className || '') !== owner);
+            const targetDefs = pinOwner ? onLine.filter(d => (d.className || '') === owner) : onLine;
 
             const rawCallers = index.findCallers(symbol.name, {
                 targetDefinitions: targetDefs.length > 0 ? targetDefs : undefined,
@@ -2999,6 +3007,9 @@ function diffImpact(index, options = {}) {
 
             functions.push({
                 name: symbol.name,
+                // Empty is an explicit free-function pin when a member
+                // shares this file, name and line.
+                ...(pinOwner && { className: owner }),
                 filePath: change.filePath,
                 relativePath: change.relativePath,
                 startLine: symbol.startLine,

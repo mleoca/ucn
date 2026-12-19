@@ -1796,8 +1796,11 @@ class ProjectIndex {
             return { def: null, definitions: [], warnings: [] };
         }
 
-        // Filter by class name (Class.method syntax)
-        if (options.className) {
+        // A diff can pin a free function that shares a line with a method.
+        // An omitted public class filter still means any owner.
+        if (options._ownerless) {
+            definitions = definitions.filter(d => !d.className);
+        } else if (options.className) {
             const filtered = definitions.filter(d => d.className === options.className);
             if (filtered.length > 0) {
                 definitions = filtered;
