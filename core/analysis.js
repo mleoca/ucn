@@ -2438,7 +2438,9 @@ function replacementPatch(index, change, before) {
     // Git can normalize CRLF to the original LF blob and exit 0. An
     // optional clean filter can fail with that same exit status. Accept
     // Git's line-ending warnings, but never call a failed comparison clean.
-    if (result.error || result.stderr.split('\n').some(line => line && !line.startsWith('warning:'))) {
+    // Git writes the literal path inside the warning, newlines included.
+    // Replace only that path before separating diagnostics (fix #624).
+    if (result.error || result.stderr.replaceAll(file, '<path>').split('\n').some(line => line && !line.startsWith('warning:'))) {
         throw new UcnError(message, { cause: result.error });
     }
     if (result.status === 0 && result.stdout === '') return null;

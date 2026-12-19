@@ -964,4 +964,23 @@ describe('fix #621: Git normalization of a recreated source file', () => {
             }
         } finally { rm(dir); }
     });
+
+    it('fix #624: handles a newline in a conversion warning without hiding filter failures', () => {
+        const file = 'one\ntwo.py';
+        const dir = repo({ [file]: LIB, '.gitattributes': '*.py text eol=lf filter=unavailable\n' });
+        try {
+            git(dir, 'update-index', '--force-remove', '--', file);
+            const crlf = LIB.replaceAll('\n', '\r\n');
+            write(dir, file, crlf);
+            const before = idx(dir);
+            assert.strictEqual(check(before, { file }).changedPaths, 0);
+            git(dir, 'config', 'filter.unavailable.clean', 'false');
+            assert.strictEqual(check(before).status, 'diff-failed');
+            git(dir, 'config', '--unset', 'filter.unavailable.clean');
+            write(dir, file, crlf.replace('widened(a)', 'widened(a, b)'));
+            const after = idx(dir);
+            const edit = execute(after, 'impact', { file }).result.functions[0];
+            assert.deepStrictEqual([edit.name, edit.addedLines, edit.deletedLines], ['widened', [1], [1]]);
+        } finally { rm(dir); }
+    });
 });
