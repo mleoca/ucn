@@ -1,0 +1,151 @@
+'use strict';
+
+// A namespace re-export can add a path component to an argument without
+// changing the value passed. Prove the two import routes in this diff,
+// including the leaf declaration, before settling the enclosing call.
+const path = require('path');
+const { sameNode } = require('../languages/utils');
+const { langTraits } = require('../languages');
+const { parseRevision } = require('./change-kinds');
+const { validBinding } = require('./typed-call-edit');
+
+const field = (node, key) => node?.childForFieldName(key);
+const only = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
+const unique = list => list.length === 1 ? list[0] : null;
+const imports = root => root.namedChildren.filter(n => n.type === 'import_statement');
+
+function route(statement, kind, key) {
+    const source = field(statement, 'source');
+    const clause = statement.firstNamedChild;
+    const binding = kind === 'namespace_import' ? only(clause) : clause;
+    if (statement.hasError || statement.child(1)?.type !== clause?.type || binding?.type !== kind ||
+        only(binding)?.text !== key || !validBinding(only(binding)) || statement.namedChildCount !== 2 ||
+        only(source)?.type !== 'string_fragment') return;
+    const spec = only(source).text;
+    if (spec.startsWith('./') || spec.startsWith('../')) return spec;
+}
+
+// Accept one unambiguous relative module. The direct import may only
+// exist in the base, so also check the spelling against the resolved
+// re-export path independently of the current file's resolution table.
+function moduleFile(index, file, spec, revision) {
+    if (!spec || spec.includes('\\') || spec.includes('%')) return;
+    const stem = path.resolve(path.dirname(file), spec.endsWith('.js') ? spec.slice(0, -3) : spec);
+    const target = stem + '.ts';
+    const entry = index.files.get(target);
+    if (!entry || langTraits(entry.language)?.callExpressionSyntax !== 'typescript' ||
+        revision.added.has(entry.relativePath)) return;
+    for (const ext of ['.js', '.jsx', '.tsx', '.d.ts']) {
+        if (index.files.has(stem + ext) || revision.deleted.has(path.relative(index.root, stem + ext))) return;
+    }
+    return target;
+}
+
+function read(node) {
+    if (node.childCount !== 3 || node.child(1).type !== '.' ||
+        field(node, 'property')?.type !== 'property_identifier') return;
+    const object = field(node, 'object');
+    if (validBinding(object)) return { local: object.text, name: field(node, 'property').text };
+    if (object?.type === 'member_expression' && object.childCount === 3 && object.child(1).type === '.' &&
+        validBinding(field(object, 'object')) && field(object, 'property')?.type === 'property_identifier') {
+        return { local: field(object, 'object').text, namespace: field(object, 'property').text,
+            name: field(node, 'property').text };
+    }
+}
+
+function edits(before, after) {
+    const values = fn => fn.descendantsOfType('member_expression').filter(n =>
+        n.parent.type === 'arguments' || (n.parent.type === 'pair' && sameNode(field(n.parent, 'value'), n)));
+    const left = values(before), right = values(after);
+    if (left.length !== right.length) return;
+    let x = 0, y = 0, result;
+    const was = before.text, now = after.text;
+    for (const [i, a] of left.entries()) {
+        const b = right[i];
+        if (a.text === b.text) continue;
+        if (was.slice(x, a.startIndex - before.startIndex) !== now.slice(y, b.startIndex - after.startIndex)) return;
+        const l = read(a), r = read(b);
+        if (!l || !r || l.name !== r.name || !!l.namespace === !!r.namespace) return;
+        const [via, direct] = l.namespace ? [l, r] : [r, l];
+        if (!result) result = { root: via.local, namespace: via.namespace, leaf: direct.local,
+            adding: !!l.namespace, names: new Set() };
+        if (result.root !== via.local || result.namespace !== via.namespace || result.leaf !== direct.local ||
+            result.adding !== !!l.namespace || result.leaf === result.root) return;
+        result.names.add(l.name);
+        x = a.endIndex - before.startIndex;
+        y = b.endIndex - after.startIndex;
+    }
+    if (was.slice(x) === now.slice(y)) return result;
+}
+
+function bindings(root, keys) {
+    // Decline shadows in any scope, including a destructuring binding
+    // and a parameter. A repeated spelling in an unrelated type position
+    // is only allowed as the qualifier of a type name.
+    return root.descendantsOfType(['identifier', 'type_identifier', 'shorthand_property_identifier_pattern'])
+        .every(n => !n.text.includes('\\') && (!keys.has(n.text) ||
+            ['namespace_import', 'nested_type_identifier', 'nested_identifier'].includes(n.parent.type) ||
+            (n.parent.type === 'member_expression' && sameNode(field(n.parent, 'object'), n))));
+}
+
+function exported(root, name) {
+    const item = unique(root.namedChildren.filter(n => n.type === 'export_statement' &&
+        field(only(field(n, 'declaration')), 'name')?.text === name));
+    const decl = field(item, 'declaration'), variable = only(decl);
+    if (decl?.type === 'lexical_declaration' && decl.firstChild.type === 'const' &&
+        variable?.type === 'variable_declarator' && field(variable, 'value') && field(variable, 'type')) return item.text;
+}
+
+function sameNamespaceCall(index, definition, pair, issues, revision) {
+    const [before, after] = pair;
+    if (!revision || ![before, after].every(n => n?.type === 'function_declaration' && !n.hasError &&
+        n.parent.type === 'export_statement' && n.parent.parent.type === 'program' &&
+        n.endIndex - n.startIndex <= 4096 && n.tree.rootNode.endIndex <= 256 * 1024 &&
+        only(field(n, 'body'))?.type === 'return_statement') ||
+        !issues.every(i => i.span && ['argument-compatibility-unverified', 'uncertain-receiver'].includes(i.reason))) return false;
+    const edit = edits(before, after);
+    if (!edit) return false;
+    const { file } = definition;
+    const [a, b] = pair.map(n => n.tree.rootNode);
+    const [direct, indirect] = edit.adding ? [b, a] : [a, b];
+    const leafImport = unique(imports(direct).filter(n => route(n, 'namespace_import', edit.leaf)));
+    const barrelImport = unique(imports(indirect).filter(n => route(n, 'namespace_import', edit.root)));
+    if (!leafImport || !barrelImport) return false;
+    const rest = imports(direct).filter(n => !sameNode(n, leafImport)).map(n => n.text);
+    if (JSON.stringify(rest) !== JSON.stringify(imports(indirect).map(n => n.text))) return false;
+    const barrelSpec = route(barrelImport, 'namespace_import', edit.root);
+    const leafSpec = route(leafImport, 'namespace_import', edit.leaf);
+    const barrel = moduleFile(index, file, barrelSpec, revision);
+    const leaf = moduleFile(index, file, leafSpec, revision);
+    const resolves = (f, spec, target) => index.files.get(f).moduleResolved?.[spec] === index.files.get(target).relativePath;
+    if (!barrel || !leaf || new Set([barrel, leaf, file]).size !== 3 || revision.base.has(barrel) ||
+        !resolves(file, barrelSpec, barrel) || (edit.adding && !resolves(file, leafSpec, leaf))) return false;
+    // Unrelated interfaces may use newer grammar. No recovery in the
+    // changed function, its imports or any changed top-level error.
+    const errors = root => root.namedChildren.filter(n => n.hasError).map(n => n.text);
+    if (JSON.stringify(errors(a)) !== JSON.stringify(errors(b)) ||
+        !bindings(direct, new Set([edit.leaf, edit.root])) || !bindings(indirect, new Set([edit.root]))) return false;
+    const current = f => {
+        const source = index._readFile(f);
+        const lang = index.files.get(f).language;
+        if (source?.length <= 256 * 1024) return index._getParsedTree(f, source, lang)?.rootNode || parseRevision(source, lang);
+    };
+    const hub = current(barrel), target = current(leaf);
+    const previous = revision.base.has(leaf) ? parseRevision(revision.base.get(leaf), index.files.get(leaf).language) : target;
+    if (!hub || !target || !previous || hub.hasError || target.hasError || previous.hasError) return false;
+    const spec = unique(hub.namedChildren.filter(n => n.type === 'export_statement')
+        .map(n => route(n, 'namespace_export', edit.namespace)).filter(Boolean));
+    if (moduleFile(index, barrel, spec, revision) !== leaf || !resolves(barrel, spec, leaf)) return false;
+    for (const key of edit.names) {
+        const value = exported(target, key);
+        if (!value || exported(previous, key) !== value) return false;
+    }
+    // A changed target, overload or absent declaration needs its own
+    // argument check, even when the value route itself is identical.
+    return issues.every(i => {
+        const target = unique(index.symbols.get(i.name) || []);
+        return target && !revision.base.has(target.file) && !revision.added.has(target.relativePath);
+    });
+}
+
+module.exports = { sameNamespaceCall };

@@ -301,3 +301,48 @@ describe('fix #710: broad string fallbacks and readonly tuple results', () => {
         compare({ before: local, after: local.replace('start = 0', 'start = Math.round(low)'), extra, ready: false });
     });
 });
+
+describe('fix #718: preserve a constant through a TypeScript namespace re-export', () => {
+    const hub = 'export * as values from "./value.js";\nexport * from "./consume.js";\n';
+    const extra = {
+        'index.ts': hub,
+        'value.ts': 'export const hint: number = 1;\n',
+        'consume.ts': 'export function take(n: number) { return n; }\n',
+    };
+    const header = 'import * as hub from "./index.js";\n';
+    const invoke = v => 'export function invoke(): number { return hub.take(' + v + '); }\n';
+    const left = header + invoke('hub.values.hint');
+    const right = header + 'import * as src from "./value.js";\n' + invoke('src.hint');
+
+    for (const [label, before, after, ready, more] of [
+        ['a direct value import', left, right, true],
+        ['a re-export instead', right, left, true],
+        ['a type import', left, right.replace('import * as src', 'import type * as src'), false],
+        ['a type re-export', right, left, false, { 'index.ts': hub.replace('export * as', 'export type * as') }],
+        ['a different member', left, right.replace('src.hint', 'src.other'), false],
+        ['a different module', left, right.replace('value.js', 'other.js'), false,
+            { 'other.ts': 'export const hint: string = "one";\n' }],
+        ['a parameter hiding the import', ...[left, right].map(s =>
+            s.replace('invoke()', 'invoke(src: { hint: string })')), false],
+        ['a second edit in the argument list', left, right.replace('src.hint', 'src.hint, 2'), false],
+        ['a surviving use of the removed import', right + 'export const saved = src.hint;\n',
+            left + 'export const saved = src.hint;\n', false],
+    ]) it(label, () => compare({ before, after, extra: { ...extra, ...more }, ready }));
+
+    for (const [label, changed, ready] of [
+        ['an independent export', { 'value.ts': extra['value.ts'] + 'export const other = 1;\n' }, true],
+        ['a changed constant', { 'value.ts': 'export const hint: string = "one";\n' }, false],
+        ['a different callee', { 'consume.ts': 'export function take(n: string) { return 1; }\n' }, false],
+        ['a changed path', { 'index.ts': hub.replace('export * as', 'export type * as') }, false],
+    ]) it(label, () => {
+        const input = {
+            base: { ...extra, 'entry.ts': left }, after: { ...changed, 'entry.ts': right },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            assert.strictEqual(worktree.changed.find(item => item.name === 'invoke').verdict === 'ready', ready);
+        } finally { rm(dir); }
+    });
+});

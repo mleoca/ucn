@@ -1061,7 +1061,9 @@ function checkTarget(index, options, repoRoot, inventory) {
     // Keep the declaration identity through the test pass. Two methods
     // with the same name can have entirely different test sites.
     const modifiedItems = new Map();
-    const outgoing = outgoingChecker(index, judge, addedLinesByFile);
+    const outgoing = outgoingChecker(index, judge, addedLinesByFile, options.file ? null : {
+        base: baseSources, added: new Set(dr?.addedFiles), deleted: new Set(dr?.deletedFiles),
+    });
     const newMembers = new Set(allChanged.filter(fn => fn._kind === 'added' && fn.className).map(fn => fn.filePath));
     const changedShapes = new Set(allChanged.filter(fn => fn._nonCallable && fn._kind === 'modified').map(fn => fn.filePath));
     const memberProofs = new Map();

@@ -37,7 +37,7 @@ function calleeColumn(index, file, record, span) {
 }
 
 /** One reader and result cache for a check, including all changed symbols. */
-function outgoingChecker(index, judge, addedLinesByFile) {
+function outgoingChecker(index, judge, addedLinesByFile, revision) {
     const files = new Map();
     const checked = new Map();
     const receivers = new Map();
@@ -266,7 +266,10 @@ function outgoingChecker(index, judge, addedLinesByFile) {
         if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
             (require('./retained-call').retainedCalls(...change.callExpressionNodes,
                 langTraits(language)?.callExpressionSyntax, unsettled, index) ||
-                require('./call-expression').settledCallEdit(index, definition, change, language, unsettled))) {
+                require('./call-expression').settledCallEdit(index, definition, change, language, unsettled) ||
+                (langTraits(language)?.callExpressionSyntax === 'typescript' &&
+                    require('./namespace-call-edit').sameNamespaceCall(index, definition, change.callExpressionNodes,
+                        unsettled, revision)))) {
             return { mismatches, unsettled: [] };
         }
         const unique = rows => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()]
