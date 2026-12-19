@@ -4678,7 +4678,7 @@ function collectMacroParameterEffects(nestedTree, parameters) {
                 const stack = [...(container.namedChildren || [])];
                 while (stack.length > 0 && !globalSibling) {
                     const sibling = stack.pop();
-                    if (sibling === node) continue;
+                    if (sameNode(sibling, node)) continue;
                     if (sibling.type === 'qualified_identifier' &&
                         sibling.children?.[0]?.type === '::') {
                         globalSibling = true;
@@ -4703,7 +4703,7 @@ function collectMacroParameterEffects(nestedTree, parameters) {
         if (paramIndex < 0) return true;
         const parent = node.parent;
         if (parent?.type === 'qualified_identifier' &&
-            parent.childForFieldName('name') === node) {
+            sameNode(parent.childForFieldName('name'), node)) {
             const scope = parent.childForFieldName('scope');
             effects.push({
                 paramIndex,
@@ -6347,16 +6347,17 @@ function compileTimeOnlyContext(node) {
 
 function recoveredExplicitCallOperator(node, variableTypes) {
     if (node?.type === 'ERROR') {
-        const operatorNode = (node.namedChildren || []).find(child =>
+        const named = node.namedChildren || [];
+        const operatorIndex = named.findIndex(child =>
             child.type === 'operator_name' && child.text === 'operator()');
+        if (operatorIndex < 0) return null;
+        const operatorNode = named[operatorIndex];
         const tokens = new Set((node.children || [])
             .filter(child => !child.isNamed).map(child => child.type));
-        const named = node.namedChildren || [];
-        const operatorIndex = named.indexOf(operatorNode);
         const templateType = named[operatorIndex + 1];
         const hasTemplateType = TYPE_NODES.has(templateType?.type) ||
             templateType?.type === 'type_descriptor';
-        if (!operatorNode || !hasTemplateType ||
+        if (!hasTemplateType ||
             !tokens.has('<') || !tokens.has('>') ||
             !tokens.has('(') || !tokens.has(')')) return null;
         const values = named.slice(operatorIndex + 2);

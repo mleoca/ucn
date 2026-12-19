@@ -239,7 +239,7 @@ function parseJSParam(param, info) {
             ]);
             for (let i = 0; i < param.namedChildCount; i++) {
                 const child = param.namedChild(i);
-                if (child !== patternNode && child !== (typeNode && typeNode.parent === param ? typeNode : null) &&
+                if (!sameNode(child, patternNode) && !sameNode(child, typeNode) &&
                     !NON_DEFAULT_PARAM_CHILDREN.has(child.type)) {
                     // This is likely a default value node
                     info.default = nodeTextWithoutComments(child);

@@ -1003,7 +1003,9 @@ function clearAllCaches() {
 // v347 (fix #581): JS/TS wrapped arrow fields and callable declarations
 // behind comments in wrappers are indexed as callables.
 // v348 (fix #706): optional verified C-family recovery replay keys.
-const CACHE_FORMAT_VERSION = 348;
+// v349 (fix #768): discard signatures and C++ call evidence that could
+// depend on whether tree-sitter reused node wrappers.
+const CACHE_FORMAT_VERSION = 349;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

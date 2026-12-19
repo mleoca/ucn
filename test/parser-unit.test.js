@@ -11,6 +11,29 @@ const assert = require('node:assert');
 
 const { parse, parseFile, detectLanguage, isSupported } = require('../core/parser');
 
+describe('fix #768: parameter fields can have fresh tree-sitter wrappers', () => {
+    const { getParser } = require('../languages');
+    const { parseStructuredParams } = require('../languages/utils');
+    it('keeps destructured parameters required unless they have an actual default', () => {
+        for (const language of ['typescript', 'tsx']) {
+            const text = 'function read({x}: {x:number}, [y]: number[], {z}: {z:number} = {z:1}) {}';
+            const fn = getParser(language).parse(text).rootNode.firstNamedChild;
+            const params = fn.childForFieldName('parameters');
+            const fresh = Object.create(params);
+            fresh.namedChild = index => {
+                const original = params.namedChild(index);
+                const other = Object.create(original);
+                other.namedChild = i => Object.create(original.namedChild(i));
+                return other;
+            };
+            const fields = parseStructuredParams(fresh, language);
+            assert.deepStrictEqual(fields, parseStructuredParams(params, language));
+            assert.deepStrictEqual(fields.map(p => p.default), [undefined, undefined, '{z:1}']);
+            assert.deepStrictEqual(fields.map(p => !!p.optional), [false, false, true]);
+        }
+    });
+});
+
 // ============================================================================
 // LANGUAGE DETECTION
 // ============================================================================
