@@ -2114,5 +2114,27 @@ writtenPair('written-py-formatted-string', 'py', L('def count(n: int): pass', 'd
     '    count(f"{n}")', '    count(n)');
 writtenPair('written-py-bytes', 'py', L('def audit(text: str): pass', 'def pick():'),
     '    audit(br"ok")', '    audit(r"ok")');
+writtenPair('written-ts-optional-receiver', 'ts', auditString,
+    '  audit(k.trim());', '  if (k?.length) audit(k.trim());');
+writtenPair('written-ts-unguarded-default', 'ts', auditString,
+    '  if (!k) return 1; (k = undefined, audit(k));',
+    '  if (!k) return 1; (k = "ok", audit(k));');
+writtenPair('written-py-narrowed-argument', 'py', L('def truth(v: bool): pass', 'def pick(n: int):'),
+    '    if isinstance(n, int): truth(n)', '    if isinstance(n, bool): truth(n)');
+writtenPair('written-py-none-argument', 'py', L('def audit(text: str): pass', 'def pick():'),
+    '    audit(None)', '    audit("None")');
+writtenPair('written-py-variadic-extras', 'py', L('def emit(x: str, *args: int): pass', 'def pick(n: int):'),
+    '    emit(n, 2, 3)', '    emit(str(n), 2, 3)');
+writtenPair('written-py-keyword-extras', 'py', L('def emit(x: str, **kwargs: int): pass', 'def pick(n: int):'),
+    '    emit(n, count=2)', '    emit(str(n), count=2)');
+writtenPair('written-py-builtin-conversion', 'py', L('def audit(text: str): pass', 'def pick(n: int):'),
+    '    audit(bool(n))', '    audit(str(n))');
+writtenPair('written-py-complex-literal', 'py', L('def audit(value: float): pass', 'def pick():'),
+    '    audit(1j)', '    audit(1.0)');
+writtenPair('written-ts-absent-constant', 'ts', auditString,
+    '  const value = undefined; audit(value);', '  const value = "present"; audit(value);');
+writtenPair('written-ts-shadowed-undefined', 'ts',
+    auditString.replace('k?: string', 'k?: string, undefined: string = "v"'),
+    '  if (k !== undefined) audit(k);', '  if (k) audit(k);');
 
 module.exports = { CASES };
