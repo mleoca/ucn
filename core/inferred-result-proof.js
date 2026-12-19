@@ -3,8 +3,8 @@
 // TypeScript can infer a stable primitive return even though its derivation
 // changed. Prove a complete, straight-line implementation on BOTH sides.
 // An unknown expression, binding, argument or control path stops the proof.
-// Only a widened string or number can leave the function. In particular,
-// booleans can infer predicates and multiple literals can infer a union.
+// Compare widened strings and numbers or complete readonly tuples.
+// A bare boolean can infer a predicate and literals can infer a union.
 const { sameNode } = require('../languages/utils');
 const field = (node, key) => node?.childForFieldName(key);
 const only = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
@@ -96,13 +96,19 @@ function branches(test, env, depth = 0) {
     return [a ? 0 : 1, a ? 1 : 0].map(i => new Map(env).set(subject.text, { variants: [type.variants[i]] }));
 }
 
+// Both calls and arrays can contain holes without a grammar ERROR.
+// Require a value before each comma. A trailing comma is valid.
+const completeList = node => node.children.slice(1, -1).every((n, i) => i % 2 === 0 ? n.isNamed : n.type === ',');
+
+function unaryMath(fn) {
+    const base = field(fn, 'object');
+    return id(base) && base.text === 'Math' &&
+        ['round', 'ceil', 'floor', 'abs', 'sqrt'].includes(field(fn, 'property')?.text);
+}
+
 function call(node, env, ctx, read) {
     const fn = field(node, 'function'), args = field(node, 'arguments');
-    if (args?.type !== 'arguments' || !plain(node, fn, args)) return null;
-    // Argument holes are accepted by the grammar with no ERROR node.
-    // Require a value before each comma. A trailing comma is valid.
-    const inner = args.children.slice(1, -1);
-    if (!inner.every((n, i) => i % 2 === 0 ? n.isNamed : n.type === ',')) return null;
+    if (args?.type !== 'arguments' || !plain(node, fn, args) || !completeList(args)) return null;
     const list = args.namedChildren;
     if (id(fn)) {
         if (fn.text === 'String' && list.length === 1 && scalar(read(list[0]))) return 'string';
@@ -123,6 +129,7 @@ function call(node, env, ctx, read) {
     const method = member.text;
     const numeric = () => list.every(arg => read(arg) === 'number');
     if (id(base) && base.text === 'Math' && ['max', 'min'].includes(method) && numeric()) return 'number';
+    if (unaryMath(fn) && list.length === 1 && numeric()) return 'number';
     const receiver = read(base);
     if (receiver === 'string' && !list.length && ['trim', 'toLowerCase', 'toUpperCase'].includes(method)) return 'string';
     if (receiver === 'number' && method === 'toFixed' && list.length <= 1 && numeric()) return 'string';
@@ -160,7 +167,9 @@ function expression(node, env, ctx) {
     }
     if (node.type === 'call_expression') return call(node, env, ctx, read);
     if (node.type === 'binary_expression') {
-        const a = read(field(node, 'left')), b = read(field(node, 'right')), op = field(node, 'operator')?.text;
+        const left = field(node, 'left'), right = field(node, 'right'), op = field(node, 'operator')?.text;
+        const a = read(left), b = read(right);
+        if (op === '||' && left.type === 'call_expression' && a === 'string' && right.type === 'string' && b === a) return a;
         if (op === '??' && a?.optional && a.optional === b) return b;
         if (op === '+' && scalar(a) && scalar(b)) return a === b ? a : 'string';
         if (['-', '*', '/', '%'].includes(op) && a === 'number' && b === a) return a;
@@ -201,6 +210,23 @@ function localType(decl, env, ctx) {
     return { variants: [props] };
 }
 
+// A const assertion preserves literal subtypes, including those of local
+// aliases. Only accept direct primitive parameters before any narrowing,
+// or checked Math calls whose signatures guarantee a broad number.
+function readonlyTuple(value, env, ctx) {
+    const array = only(value);
+    if (array?.type !== 'array' || !plain(value, array, 'as', 'const') ||
+        !array.namedChildCount || array.namedChildCount > ctx.budget || !completeList(array)) return null;
+    const types = [];
+    for (const element of array.namedChildren) {
+        if (!id(element) && !(element.type === 'call_expression' && unaryMath(field(element, 'function')))) return null;
+        const type = expression(element, env, ctx);
+        if (!scalar(type) && type !== 'boolean') return null;
+        types.push(type);
+    }
+    return types;
+}
+
 function implementation(fn, ctx) {
     const params = field(fn, 'parameters'), body = field(fn, 'body');
     if (!plain(fn, 'function', field(fn, 'name'), params, body)) return null;
@@ -236,7 +262,12 @@ function implementation(fn, ctx) {
         if (!type) return null;
         env.set(key.text, type);
     }
-    const value = only(last), result = expression(value, tail, ctx);
+    const value = only(last);
+    if (!ctx.helper && !statements.length && value?.type === 'as_expression') {
+        const tuple = readonlyTuple(value, env, ctx);
+        return tuple && { params: inputs, result: tuple };
+    }
+    const result = expression(value, tail, ctx);
     // A broad final expression absorbs a literal on an earlier path. A
     // literal, local alias of one, or a discriminant alone cannot do so.
     if (!scalar(result) || (early && result !== early) ||
@@ -268,7 +299,11 @@ function stableResult(before, after) {
             'type_identifier', 'shorthand_property_identifier']).some(n => n.type === 'comment' || n.text.includes('\\')))) return false;
     const owner = field(after, 'name').text;
     const a = implementation(before, { scope, owner, budget: 128 });
-    return !!a && a.result === implementation(after, { scope, owner, budget: 128 })?.result;
+    if (!a) return false;
+    const b = implementation(after, { scope, owner, budget: 128 });
+    if (!Array.isArray(a.result)) return a.result === b?.result;
+    return Array.isArray(b?.result) && a.result.length === b.result.length &&
+        a.result.every((type, i) => type === b.result[i]);
 }
 
 module.exports = { stableResult };

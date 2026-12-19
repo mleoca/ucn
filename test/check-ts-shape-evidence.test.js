@@ -247,3 +247,57 @@ describe('fix #705: punctuation and indirect receivers in TypeScript proofs', ()
         compare({ before, after: before.replace('public id', 'public readonly id'), ready: false });
     });
 });
+
+describe('fix #710: broad string fallbacks and readonly tuple results', () => {
+    const text = 'export function title(raw: string) {\n  return raw.trim().toLowerCase();\n}\n';
+    const consumer = { 'use.ts': 'import {title} from "./lib";\nexport const size: number = title("a").length;\n' };
+    const fallback = text.replace('();', '() || "untitled";');
+    it('checks a plain string fallback on a broad call result in both directions', () => {
+        compare({ before: text, after: fallback, extra: consumer, ready: true });
+        compare({ file: 'lib.tsx', before: fallback, after: text, extra: consumer, ready: true });
+        for (const edit of ['null', '0', 'missing', '"\\1"']) {
+            compare({ before: text, after: fallback.replace('"untitled"', edit), extra: consumer, ready: false });
+        }
+        compare({ before: text, after: fallback.replace('trim()', 'trim(1)'), extra: consumer, ready: false });
+        compare({ before: text, after: fallback.replace('raw.trim().toLowerCase()', 'Math.round(0)'),
+            extra: consumer, ready: false });
+        compare({ before: text, after: fallback.replace('toLowerCase', 'toUpperCase'), extra: { ...consumer,
+            'other.ts': 'export {};\ndeclare global {interface String {toUpperCase(): number}}\n',
+        }, ready: false });
+    });
+
+    const bounds = 'export function bounds(name: string, low: number, high: number, open: boolean) {\n' +
+        '  return [name, low, high, open] as const;\n}\n';
+    const tuple = { 'use.ts': 'import {bounds} from "./lib";\n' +
+        'export const box: readonly [string, number, number, boolean] = bounds("x", 1, 2, false);\n' };
+    const rounded = bounds.replace('low, high', 'Math.floor(low), Math.ceil(high)');
+    it('compares each readonly position and allows a trailing comma', () => {
+        compare({ before: bounds, after: rounded, extra: tuple, ready: true });
+        compare({ before: rounded, after: rounded.replace('floor(low)', 'round(low,)').replace('open]', 'open,]'),
+            file: 'lib.tsx', extra: tuple, ready: true });
+        for (const after of [rounded.replace(' as const', ''), rounded.replace(', open]', ']'),
+            rounded.replace('name, Math.floor(low)', 'low, name'), rounded.replace('low), Math', 'low),, Math')]) {
+            compare({ before: bounds, after, extra: tuple, ready: false });
+        }
+    });
+
+    it('checks unary calls, shadowing and augmentation before accepting tuple elements', () => {
+        for (const edit of ['round()', 'round(,low)', 'round(low, high)', 'round(name)', 'round(missing)',
+            'round<number>(low)', 'unknown(low)']) {
+            compare({ before: bounds, after: rounded.replace('floor(low)', edit), extra: tuple, ready: false });
+        }
+        const shadow = s => s.replace('name: string', 'Math: string').replace('[name,', '[Math,');
+        compare({ before: shadow(bounds), after: shadow(rounded), extra: tuple, ready: false });
+        compare({ before: bounds, after: rounded, extra: { ...tuple,
+            'other.ts': 'export {};\ndeclare global {interface Math {floor(x: number): string}}\n',
+        }, ready: false });
+    });
+
+    it('keeps literal subtypes and aliases visible to retained consumers', () => {
+        const extra = { 'use.ts': 'import {bounds} from "./lib";\n' +
+            'export const low: 0 = bounds("x", 1, 2, false)[1];\n' };
+        compare({ before: bounds.replace('low, high', '0, high'), after: rounded, extra, ready: false });
+        const local = bounds.replace('return [name, low', 'const start = 0;\n  return [name, start');
+        compare({ before: local, after: local.replace('start = 0', 'start = Math.round(low)'), extra, ready: false });
+    });
+});
