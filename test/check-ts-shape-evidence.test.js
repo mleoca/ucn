@@ -332,6 +332,9 @@ describe('fix #718: preserve a constant through a TypeScript namespace re-export
     for (const [label, changed, ready] of [
         ['an independent export', { 'value.ts': extra['value.ts'] + 'export const other = 1;\n' }, true],
         ['a changed constant', { 'value.ts': 'export const hint: string = "one";\n' }, false],
+        ['fix #721: a duplicate export', {
+            'value.ts': extra['value.ts'] + 'const other = "oops"; export { other as hint };\n',
+        }, false],
         ['a different callee', { 'consume.ts': 'export function take(n: string) { return 1; }\n' }, false],
         ['a changed path', { 'index.ts': hub.replace('export * as', 'export type * as') }, false],
     ]) it(label, () => {
@@ -343,6 +346,35 @@ describe('fix #718: preserve a constant through a TypeScript namespace re-export
             const { worktree, staged } = answersFor(input, dir);
             assert.strictEqual(detailOf(worktree), detailOf(staged));
             assert.strictEqual(worktree.changed.find(item => item.name === 'invoke').verdict === 'ready', ready);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #721: conflicts at the caller or another export-star contributor', () => {
+    const header = 'import * as hub from "./index.js";\n';
+    const invoke = v => 'export function invoke(): number { return hub.take(' + v + '); }\n';
+    const before = header + invoke('hub.values.hint');
+    const after = header + 'import * as src from "./value.js";\n' + invoke('src.hint');
+    for (const [label, change] of [
+        ['a duplicate entry export', { 'entry.ts': after + 'export { invoke };\n' }],
+        ['an ambiguous star export', { 'another.ts': 'const x = 1; export { x as take };\n' }],
+        ['an ambiguous namespace export', { 'another.ts': 'export * as take from "./value.js";\n' }],
+    ]) it(label, () => {
+        const input = {
+            base: {
+                'index.ts': 'export * as values from "./value.js";\nexport * from "./consume.js";\n' +
+                    'export * from "./another.js";\n',
+                'value.ts': 'export const hint: number = 1;\n',
+                'consume.ts': 'export function take(n: number) { return n; }\n',
+                'another.ts': 'export {};\n', 'entry.ts': before,
+            },
+            after: { 'entry.ts': after, ...change },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            assert.strictEqual(worktree.changed.find(item => item.name === 'invoke').verdict, 'review');
         } finally { rm(dir); }
     });
 });

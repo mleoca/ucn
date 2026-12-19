@@ -96,6 +96,66 @@ function exported(root, name) {
         variable?.type === 'variable_declarator' && field(variable, 'value') && field(variable, 'type')) return item.text;
 }
 
+// Checking the selected declaration alone would miss a conflicting
+// export clause or a changed local dependency. Allow a single independent
+// literal constant to be added or removed, with its ordinary comments.
+function stableModule(a, b) {
+    if (a.text === b.text) return true;
+    const statements = root => root.namedChildren.filter(n => n.type !== 'comment' ||
+        n.text.startsWith('///') || n.text.includes('@ts-'));
+    let left = statements(a), right = statements(b);
+    if (left.length > right.length) [left, right] = [right, left];
+    if (right.length !== left.length + 1) return false;
+    const extra = right.findIndex((n, i) => n.text !== left[i]?.text);
+    if (!left.every((n, i) => n.text === right[i < extra ? i : i + 1].text)) return false;
+    const item = right[extra], decl = field(item, 'declaration'), variable = only(decl);
+    const id = field(variable, 'name'), value = field(variable, 'value'), type = only(field(variable, 'type'));
+    if (item.type !== 'export_statement' || decl?.firstChild.type !== 'const' || !validBinding(id) ||
+        !value || !['number', 'string', 'regex'].includes(value.type) ||
+        (type && type.text !== (value.type === 'regex' ? 'RegExp' : value.type))) return false;
+    return !left.some(n => n.descendantsOfType(['identifier', 'type_identifier']).some(t => t.text === id.text));
+}
+
+// Named and namespace re-exports can introduce ambiguity without any
+// change to the original declaration. Protect the entry point's export
+// clauses and the public names supplied by every export-star contributor.
+function exportList(root, names) {
+    const list = [];
+    for (const n of root.namedChildren) {
+        if (n.type !== 'export_statement') continue;
+        const decl = field(n, 'declaration');
+        if (!decl) list.push(n.text);
+        else if (names) {
+            const id = field(decl, 'name') || field(only(decl), 'name');
+            list.push(id ? [decl.type, id.text] : n.text);
+        }
+    }
+    return JSON.stringify(list);
+}
+
+function stableContributors(index, revision, start, root, current) {
+    const pending = [[start, root]], seen = new Set([start]);
+    for (const [file, node] of pending) {
+        for (const n of node.namedChildren) {
+            if (n.type !== 'export_statement' || n.child(1)?.type !== '*') continue;
+            const source = only(field(n, 'source'));
+            if (source?.type !== 'string_fragment' || seen.size > 64) return false;
+            const target = moduleFile(index, file, source.text, revision);
+            if (!target || index.files.get(file).moduleResolved?.[source.text] !== index.files.get(target).relativePath) return false;
+            if (seen.has(target)) continue;
+            seen.add(target);
+            const next = current(target);
+            if (!next) return false;
+            if (revision.base.has(target)) {
+                const before = parseRevision(revision.base.get(target), index.files.get(target).language);
+                if (!before || exportList(before, true) !== exportList(next, true)) return false;
+            }
+            pending.push([target, next]);
+        }
+    }
+    return true;
+}
+
 function sameNamespaceCall(index, definition, pair, issues, revision) {
     const [before, after] = pair;
     if (!revision || ![before, after].every(n => n?.type === 'function_declaration' && !n.hasError &&
@@ -123,7 +183,9 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     // Unrelated interfaces may use newer grammar. No recovery in the
     // changed function, its imports or any changed top-level error.
     const errors = root => root.namedChildren.filter(n => n.hasError).map(n => n.text);
-    if (JSON.stringify(errors(a)) !== JSON.stringify(errors(b)) ||
+    if (JSON.stringify(errors(a)) !== JSON.stringify(errors(b)) || exportList(a) !== exportList(b) ||
+        indirect.descendantsOfType(['identifier', 'type_identifier', 'shorthand_property_identifier'])
+            .some(n => n.text === edit.leaf) ||
         !bindings(direct, new Set([edit.leaf, edit.root])) || !bindings(indirect, new Set([edit.root]))) return false;
     const current = f => {
         const source = index._readFile(f);
@@ -132,7 +194,8 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     };
     const hub = current(barrel), target = current(leaf);
     const previous = revision.base.has(leaf) ? parseRevision(revision.base.get(leaf), index.files.get(leaf).language) : target;
-    if (!hub || !target || !previous || hub.hasError || target.hasError || previous.hasError) return false;
+    if (!hub || !target || !previous || hub.hasError || target.hasError || previous.hasError ||
+        !stableModule(previous, target)) return false;
     const spec = unique(hub.namedChildren.filter(n => n.type === 'export_statement')
         .map(n => route(n, 'namespace_export', edit.namespace)).filter(Boolean));
     if (moduleFile(index, barrel, spec, revision) !== leaf || !resolves(barrel, spec, leaf)) return false;
@@ -142,10 +205,14 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     }
     // A changed target, overload or absent declaration needs its own
     // argument check, even when the value route itself is identical.
-    return issues.every(i => {
+    const stable = issues.every(i => {
         const target = unique(index.symbols.get(i.name) || []);
         return target && !revision.base.has(target.file) && !revision.added.has(target.relativePath);
     });
+    if (!stable) return false;
+    const cache = revision.contributors || (revision.contributors = new Map());
+    if (!cache.has(barrel)) cache.set(barrel, stableContributors(index, revision, barrel, hub, current));
+    return cache.get(barrel);
 }
 
 module.exports = { sameNamespaceCall };
