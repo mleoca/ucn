@@ -1215,7 +1215,7 @@ function checkTarget(index, options, repoRoot, inventory) {
             } else {
                 const sourceFile = fn.filePath;
                 if (!valueProofs.has(sourceFile)) valueProofs.set(sourceFile,
-                    require('./stable-value').stableValues(index, sourceFile, baseSources.get(sourceFile)));
+                    require('./stable-value').stableValues(index, sourceFile, baseSources.get(sourceFile), baseSources));
                 const stable = valueProofs.get(sourceFile)?.has(item.name + '\0' + item.line);
                 item.verdict = stable ? 'ready' : 'review';
                 item.reasons = stable ? [] : [valueDeclaration ? 'value-change' : 'declaration-change'];

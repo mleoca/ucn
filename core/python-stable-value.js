@@ -129,11 +129,18 @@ function interpolated(index, file, declaration) {
     return true;
 }
 
-function python(a, b, index, file, { key, sameAround }) {
+function python(a, b, index, file, { key, sameAround, baseSources }) {
     if (a.type !== 'expression_statement' || b.type !== a.type) return;
     const old = only(a), current = only(b);
     if (current?.type !== 'assignment' || old?.type !== current.type || field(current, 'type')) return;
     const name = field(current, 'left'), left = field(old, 'right'), right = field(current, 'right');
+    if (name?.text === '__all__') {
+        try {
+            if (require('./python-exports').provesAddition(index, file, a.tree.rootNode, b.tree.rootNode,
+                { sameAround, baseSources, hiddenName })) return [key(name)];
+        } catch { /* an incomplete inventory cannot prove additions */ }
+        return;
+    }
     if (name?.type !== 'identifier' || ['__all__', '__slots__', '__match_args__'].includes(normalize(name.text))) return;
     const next = b.nextNamedSibling;
     if (next?.type === 'comment' && next.startPosition.row === b.endPosition.row) return;

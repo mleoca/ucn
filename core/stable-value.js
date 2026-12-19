@@ -158,10 +158,10 @@ function java(a, b) {
 const proofs = {
     go, typescript, java,
     rust: (a, b, index) => require('./rust-method-attributes').rust(a, b, index),
-    python: (a, b, index, file) => require('./python-stable-value').python(a, b, index, file, { key, sameAround }),
+    python: (a, b, index, file, baseSources) => require('./python-stable-value').python(a, b, index, file, { key, sameAround, baseSources }),
 };
 
-function stableValues(index, file, base) {
+function stableValues(index, file, base, baseSources) {
     const lang = index.files.get(file)?.language;
     const syntax = langTraits(lang)?.callExpressionSyntax;
     if (!Object.hasOwn(proofs, syntax) || !base || base.length > 256 * 1024) return;
@@ -174,7 +174,7 @@ function stableValues(index, file, base) {
     const left = before.namedChildren, right = after.namedChildren;
     const i = right.findIndex((n, j) => n.text !== left[j].text);
     if (i < 0) return;
-    const proof = proofs[syntax](left[i], right[i], index, file);
+    const proof = proofs[syntax](left[i], right[i], index, file, baseSources);
     if (proof) return new Set(proof);
 }
 

@@ -309,6 +309,7 @@ function settledPythonEdit(index, before, after, issues) {
         before.text.length + after.text.length > 64000 || !issues.every(i => ordinary.has(i.reason) &&
             ['unwritten-line', 'lines-replaced'].includes(i.reach) && i.span?.start >= after.startIndex &&
             i.span.end <= after.endIndex && i.span.start < i.span.end)) return false;
+    if (!issues.length && require('./python-body-proof').typeComment(before.tree.rootNode, after.tree.rootNode)) return true;
     if (interpolation(index, before, after, issues)) return true;
     return issues.every(i => i.reach === 'unwritten-line') &&
         (joinedText(before, after, issues) || addedOptions(index, before, after, issues) ||

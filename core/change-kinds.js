@@ -2100,7 +2100,8 @@ function moduleChange(before, after, traits) {
     const exported = explicit(before.fileEntry);
     return {
         removedNames,
-        checkingChanged: checkingContext(before.root, traits) !== checkingContext(after.root, traits),
+        checkingChanged: checkingContext(before.root, traits) !== checkingContext(after.root, traits) &&
+            !(traits.callExpressionSyntax === 'python' && require('./python-body-proof').typeComment(before.root, after.root)),
         removedExports: removedNames.filter(name => exported.has(name)),
         // The module passed on everything another module exports, and no
         // longer does: which names that took away is not written here.

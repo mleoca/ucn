@@ -241,3 +241,65 @@ it('fix #745: share only negative Python escape scans across a batch', () => {
     files.set('read.py', 'import lib\nprint(lib.VALUE)\n');
     assert.ok(!stableValues(index, 'VALUE.py', source('VALUE', 'old')));
 });
+
+describe('fix #748: Python export additions and local annotations', () => {
+    const old = '__all__ = ["Alpha"]\n';
+    const current = '__all__ = ["Alpha", "Beta"]\n';
+    const defs = 'class Alpha: pass\nclass Beta: pass\n';
+
+    it('requires an unconditional definition and a nonempty, ordered export list', () => {
+        check(old + defs, current + defs, true);
+        const annotated = 'from typing import Literal\n__all__ = [\n    "Alpha",\n]  # type: list[Literal["Alpha"]]\n';
+        check(annotated + defs, annotated.replace(']', '    "Beta",\n]') + defs, false);
+        check(old + defs, current.replace('Beta', 'Missing') + defs, false);
+        check(old + defs, current.replace('Alpha', 'Beta') + defs, false);
+        check(current + defs, old + defs, false);
+        check(old + defs, current + defs + 'del Beta\n', false);
+        const nested = defs.replace('class Beta', 'if False:\n    class Beta');
+        check(old + nested, current + nested, false);
+        check(old + defs, current + defs, false, {
+            'consumer.py': 'Beta: int = 2\nfrom lib import *\nx: int = Beta\n',
+        });
+        check(old + defs, current + defs, false, { 'consumer.pyi': 'from lib import *\n' });
+    });
+
+    function pair(ready, prefix = '', extra = {}, sourcePrefix = '') {
+        const files = text => ({
+            'pkg/__init__.py': prefix + 'from .worker import *\n' + text,
+            'pkg/worker.py': sourcePrefix + text + defs,
+        });
+        const edit = { base: { ...files(old), ...extra }, after: files(current) };
+        const dir = materialize(edit);
+        try {
+            const { worktree, staged } = answersFor(edit, dir);
+            assert.equal(answerOf(worktree), answerOf(staged));
+            assert.equal(detailOf(worktree), detailOf(staged));
+            assert.equal(answerOf(worktree) === 'READY_FOR_TOOLCHAIN', ready, detailOf(worktree));
+        } finally { rm(dir); }
+    }
+
+    it('follows exactly one package reexport and refuses collisions and further consumers', () => {
+        pair(true, '', { 'pkg/client.py': 'from .worker import Beta\nb = Beta()\n' });
+        pair(false, 'Ｂeta: int = 2\n');
+        pair(false, 'from .other import *\n', { 'pkg/other.py': '__all__ = ["Beta"]\nBeta = 2\n' });
+        pair(false, 'from .other import Alpha as Beta\n', { 'pkg/other.py': 'Alpha = 1\n' });
+        pair(false, 'def __getattr__(name: str) -> str: return name\n');
+        pair(false, '', { 'use.py': 'Beta: int = 2\nfrom pkg import *\nx: int = Beta\n' });
+        pair(false, '', { 'pkg/other.py': 'from .worker import Alpha\n' }, 'from .other import Alpha\n');
+    });
+
+    it('moves a single local type comment without erasing any other edit', () => {
+        const before = 'def f() -> list[str]:\n    out = []  # type: list[str]\n    out.append("a")\n    return out\n';
+        const after = before.replace('out = []  # type: list[str]', 'out: list[str] = []');
+        check(before, after, true);
+        check('class C:\n    """docs"""\n' + before, 'class C:\n    """new docs"""\n' + after, true);
+        check('class C:\n    """docs"""\n' + before, 'class C:\n    f"""{missing}"""\n' + after, false);
+        check('class C:\n    """docs"""\n' + before, 'class C:\n    """bad\0docs"""\n' + after, false);
+        check(before, after.replace('out: list[str]', 'out: list[int]'), false);
+        check(before, after.replace('out: list[str]', 'out: list[Missing]'), false);
+        check(before, after.replace('"a"', '0'), false);
+        check(before, after.replace('out:', 'other:'), false);
+        check(before, after.replace('    out:', '    if False:\n        out:'), false);
+        check(before + 'bad: str = 1  # type: ignore\n', after + 'bad: str = 1\n', false);
+    });
+});

@@ -104,4 +104,76 @@ function typedIncrement(a, b) {
     return !!decl && field(decl, 'type')?.text === 'int' && smallInteger(field(decl, 'right')) && builtin(b, 'int');
 }
 
-module.exports = { tupleExpansion, stableInference, typedIncrement };
+// Move the exact type of a local empty list from an inline type comment
+// to the assignment. Keep every other character, including indentation
+// and checker directives. A standalone class docstring is inert here.
+function classDocs(root) {
+    const docs = [];
+    for (const cls of root.namedChildren) {
+        if (cls.type !== 'class_definition') continue;
+        const expr = field(cls, 'body')?.firstNamedChild;
+        const doc = statement(expr, 'string');
+        if (doc?.firstNamedChild?.text === '"""' && doc.lastNamedChild?.text === '"""' &&
+            doc.namedChildren.every(n => ['string_start', 'string_content', 'string_end'].includes(n.type)) &&
+            !['\\', '\0', '\u2028', '\u2029', '\f'].some(c => doc.text.includes(c))) docs.push(doc);
+    }
+    return docs;
+}
+
+function erase(root, nodes) {
+    const text = root.text;
+    const out = [];
+    let start = 0;
+    for (const node of nodes.sort((a, b) => a.startIndex - b.startIndex)) {
+        out.push(text.slice(start, node.startIndex - root.startIndex), node.type === 'string' ?
+            [node.startPosition.row, node.endPosition.row] : null);
+        start = node.endIndex - root.startIndex;
+    }
+    out.push(text.slice(start));
+    return JSON.stringify(out);
+}
+
+function typeComment(before, after) {
+    if (!before || !after || before.type !== 'module' || after.type !== 'module' ||
+        [before, after].some(r => r.hasError || r.endIndex > 256 * 1024 || r.text.includes('\0') ||
+            r.text.replaceAll('\r\n', '').includes('\r'))) return false;
+    const directive = require('../languages/python').checkDirectiveComment;
+    const directives = root => root.descendantsOfType('comment').filter(c => directive(c.text));
+    const old = directives(before);
+    if (old.length !== 1 || directives(after).length) return false;
+    const note = old[0], stmt = note.previousNamedSibling;
+    const was = statement(stmt, 'assignment'), name = field(was, 'left');
+    const owner = note.parent.parent;
+    if (!id(name) || !['# type: list[str]', '# type: list[int]', '# type: list[bytes]'].includes(note.text) ||
+        owner?.type !== 'function_definition' || owner.parent.type !== 'module' ||
+        field(owner, 'return_type')?.text !== note.text.slice(8) ||
+        was.text !== name.text + ' = []' || stmt.endPosition.row !== note.startPosition.row ||
+        before.text.slice(stmt.endIndex - before.startIndex, note.startIndex - before.startIndex).trim() ||
+        owner.descendantsOfType(['global_statement', 'nonlocal_statement']).length) return false;
+    const normalized = name.text.normalize('NFKC');
+    if (owner.descendantsOfType('identifier').some(n => n.startIndex < name.startIndex &&
+        n.text.normalize('NFKC') === normalized)) return false;
+    const next = after.namedChildren.find(n => n.type === 'function_definition' &&
+        n.startPosition.row === owner.startPosition.row);
+    const now = statements(next).find(n => n.startPosition.row === stmt.startPosition.row);
+    const assignment = statement(now, 'assignment');
+    const annotation = note.text.slice(8);
+    if (!assignment || field(assignment, 'type')?.text !== annotation ||
+        assignment.text !== name.text + ': ' + annotation + ' = []' ||
+        result(statements(next).at(-1))?.text !== name.text ||
+        after.descendantsOfType('wildcard_import').length) return false;
+    // The grammar permits annotations on global, nonlocal and previously
+    // annotated names that Python or the checker can still reject.
+    const element = annotation.slice(5, -1);
+    for (const n of after.descendantsOfType('identifier')) {
+        const text = n.text.normalize('NFKC');
+        if (text !== 'list' && text !== element) continue;
+        let p = n.parent;
+        while (['generic_type', 'subscript', 'binary_operator'].includes(p.type)) p = p.parent;
+        if (p.type !== 'type' && !(p.type === 'tuple' && p.parent.type === 'argument_list')) return false;
+    }
+    return erase(before, [...classDocs(before), { startIndex: stmt.startIndex, endIndex: note.endIndex }]) ===
+        erase(after, [...classDocs(after), now]);
+}
+
+module.exports = { tupleExpansion, stableInference, typedIncrement, typeComment };
