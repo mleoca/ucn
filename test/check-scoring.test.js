@@ -244,3 +244,38 @@ describe('fix #511: the columns of a run', () => {
         assert.strictEqual(new Set(all).size, all.length, 'no case is listed twice');
     });
 });
+
+// The existing matrix shards check every answer against both git views.
+// Freeze the inputs and native judgments separately so adding easy cases,
+// changing a diagnostic, or dropping a change cannot improve this measure.
+describe('check review budget on the original 1,044 cases (fix #649)', () => {
+    const { CASES } = require('../eval/check-matrix-cases');
+    const original = CASES.slice(0, 1044);
+    const digest = value => require('node:crypto').createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+    it('keeps the cases from 3f45eb0 in place, with new controls appended separately', () => {
+        assert.strictEqual(digest(original.map(c => [c.id, c.lang, c.name, c.expect, c.base, c.after])),
+            '9449de3a27496376c0534bf4522dcae08d6e373757ab2f8833fc17317b33d23e');
+        assert.strictEqual(new Set(CASES.map(c => c.id)).size, CASES.length);
+    });
+
+    it('keeps every rejected edit out of READY and every accepted edit out of BLOCKED', () => {
+        for (const row of original) {
+            const allowed = row.expect === 'clean' ? ['READY_FOR_TOOLCHAIN', 'REVIEW_REQUIRED', 'NO-CHANGES']
+                : ['BLOCKED', 'REVIEW_REQUIRED'];
+            assert.ok(allowed.includes(row.answer), row.id);
+        }
+        // Preserve the original 165 proven breaks and three no-change cases.
+        assert.strictEqual(digest(original.filter(c => c.answer === 'BLOCKED' || c.answer === 'NO-CHANGES')
+            .map(c => [c.id, c.answer])), '93fc0b2b65c848e08582ce47c13e923d0127261b5e57e292bd84fe5308501e6e');
+    });
+
+    it('tracks clean reviews against the 35% goal on a fixed denominator', t => {
+        const accepted = original.filter(c => c.expect === 'clean');
+        const reviews = accepted.filter(c => c.answer === 'REVIEW_REQUIRED').length;
+        assert.strictEqual(accepted.length, 453);
+        const goal = Math.floor(accepted.length * 0.35);
+        t.diagnostic(`${reviews}/453 need review, ${225 - reviews} fewer than 3f45eb0, goal at most ${goal}`);
+        assert.ok(reviews <= 225);
+    });
+});
