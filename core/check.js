@@ -1130,6 +1130,18 @@ function checkTarget(index, options, repoRoot, inventory) {
             ? !!definition && carriesUnwrittenNames(index, definition, addedLinesByFile.get(definition.relativePath) || new Set())
             : (fn.deletedLines || []).length > 0;
         const result = outgoing(definition, fn.change, fn._kind === 'added', { replaced });
+        // Line-based additions can be old declarations in their entirety.
+        // Keep any independent call mismatch or registration in review.
+        if (fn._kind === 'added' && ['module', 'macro'].includes(definition?.type) &&
+            item.reasons?.length === 1 && item.reasons[0] === 'name-in-use' &&
+            !result.mismatches.length && langTraits(index.files.get(fn.filePath)?.language)?.callExpressionSyntax === 'rust' &&
+            require('./rust-declaration-edit').preservedDeclaration(index, fn.filePath, baseSources.get(fn.filePath), item, definition.type)) {
+            item.reasons = [];
+            item.verdict = 'ready';
+            delete item.sites;
+            delete item.orphan;
+            return item;
+        }
         // A guarded match can keep both its calls and its exit while
         // changing their syntactic holders. Settle the two together only
         // after checking the whole rewrite and every independent mismatch.

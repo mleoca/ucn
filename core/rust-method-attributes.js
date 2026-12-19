@@ -74,7 +74,7 @@ function sourceDependent(root) {
     return false;
 }
 
-function projectProof(index) {
+function projectProof(index, declarations) {
     const { opaque, textOnly } = universe(index);
     if (opaque.length || textOnly.some(item => item.relativePath.toLowerCase().endsWith('.rs'))) return false;
     let remaining = 4 * 1024 * 1024, files = 512;
@@ -96,19 +96,26 @@ function projectProof(index) {
             // The common #[inline] need not cause a parse.
             const source = text.includes('path') || text.includes('include') || text.includes('column') || text.includes('caller') ||
                 text.replaceAll('inline', '').includes('line');
-            if (!lints && !source) continue;
+            const orderSensitive = declarations && (text.includes('macro_use') || text.includes('expect'));
+            if (!lints && !source && !orderSensitive) continue;
             const root = index._getParsedTree(file, text, entry.language)?.rootNode;
             if (!root || root.hasError || (lints && sensitive(root)) || (source && sourceDependent(root))) return false;
+            // An inner macro_use exports macros into the parent at the
+            // position of the mod. A new doc can also defeat expect(missing_docs).
+            if (orderSensitive && root.descendantsOfType(['inner_attribute_item', 'attribute_item']).some(attr => {
+                const ids = identifiers(attr);
+                return attr.type === 'inner_attribute_item' && ids.includes('macro_use') || ids.includes('expect');
+            })) return false;
         }
     } catch { return false; }
     return true;
 }
 
-function projectAllowsEdit(index) {
+function projectAllowsEdit(index, declarations = false) {
     const cache = index._opMemo?.('rustMethodAttributes');
-    if (!cache) return projectProof(index);
-    if (!cache.has('project')) cache.set('project', projectProof(index));
-    return cache.get('project');
+    if (!cache) return projectProof(index, declarations);
+    if (!cache.has(declarations)) cache.set(declarations, projectProof(index, declarations));
+    return cache.get(declarations);
 }
 
 function simpleString(n) {

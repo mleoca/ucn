@@ -1864,6 +1864,12 @@ function moduleStatements(root, symbols, exportDetails, importDetails) {
                 visit(node);
                 continue;
             }
+            // An out-of-line mod declares a symbol AND loads a module.
+            // Its removal can strand qualified reads in the same file.
+            if (node.type === 'mod_item' && node.lastChild?.text === ';') {
+                imports.push(JSON.stringify(tokensOf(node)));
+                continue;
+            }
             if (overlapsDeclaration(node)) continue;
             const bucket = node.type.includes('export') || exportsHere(node) ? exports
                 : IMPORT_SHAPE.test(node.type) || importsHere(node) ? imports : code;
