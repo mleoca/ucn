@@ -220,6 +220,7 @@ For a diff, start at the location in each action. The affected line can be outsi
 
 | Reason | What to inspect |
 |--------|-----------------|
+| `local-call-type-conflict` | Compare the argument with the Go callback parameter. A local function can hide a package function of the same name. |
 | `local-callee-rebound` | An existing direct call after a local declaration or assignment changed. |
 | `literal-type-changed`, `guard-changed` | A Python or TypeScript return or comparison after a local literal changed type, an early exit changed, or an assertion changed. |
 | `local-use-removed` | A Go local declaration that may have lost its last use. |
@@ -256,7 +257,7 @@ A newly inserted call can deserve review even when its result stays on the inser
 | `possibly-undefined-receiver` | Check the object before calling its method. Passing `key.trim()` can fail before the receiving function runs. |
 | `this-rebound` | Inspect which object a nested TypeScript callback uses as `this`. An arrow inherits the outer receiver. |
 
-**Effects beyond the edit** also require review. UCN checks these first. A statement counts as written only if the change wrote every line of it. A new call whose value stays on written lines can be a note when the declaration lost no lines and UCN finds no other risk. A discarded result or a local used only on new lines can qualify. Review the following cases.
+**Effects beyond the edit** also require review. An unchanged call can depend on a binding or input the edit changed. Follow the suggestion in the action and use `check --all` for the other sites and their evidence codes. A statement counts as written only if the change wrote every line of it. A new call whose value stays on written lines can be a note when the declaration lost no lines and UCN finds no other risk. A discarded result or a local used only on new lines can qualify. Review the following cases.
 
 - A replacement or deletion can remove a use, assignment, narrowing or exception that existing code needs (`lines-replaced`). A renamed declaration can also keep an old body. A call on an unchanged line or a binding read from one can require review (`unwritten-line`, `read-on-unwritten-line`). This includes indirect reads and narrowing through assertion signatures, type predicates, `TypeGuard` or `TypeIs`.
 - Check writes to members, subscripts, globals or outer scopes (`member-write`, `outer-write`, `declaration-binding`). A new Python declaration can affect the type of an existing member or module name. A local TypeScript array initialized empty can acquire its type through calls.

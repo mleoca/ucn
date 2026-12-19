@@ -400,6 +400,24 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         assert.ok(output.formatPublicText('check', mixed.result, {}, { surface: 'mcp' }).includes(action));
     });
 
+    it('fix #639: orders a local conflict after a break and ahead of an unchanged call', () => {
+        const output = require('../core/output');
+        const source = 'package m\nfunc g(n int) int { return n }\nfunc f(a int) int {\n' +
+            ' h := func(s string) {}\n _ = h\n g(a)\n return a\n}\n';
+        const { result } = rowsOf({ 'lib.go': source },
+            { 'lib.go': source.replace('g(a)', 'h(a)\n g()\n g(a)') }, 'f');
+        assert.deepStrictEqual(result.actions.map(action => action.kind),
+            ['outgoing_call_mismatch', 'body_change', 'outgoing_calls_unverified']);
+        assert.match(result.actions[1].message, /compare the argument type with the local function parameter \(h at lib\.go:6:2\)/);
+        assert.match(result.actions[2].message, /g at lib\.go:8:2 \(call-requirements-unverified, unwritten-line\) — check whether/);
+        for (const surface of ['cli', 'mcp']) {
+            const text = output.formatPublicText('check', result, { all: true }, { surface });
+            assert.match(text, /lib\.go:6:2 {2}h: local-call-type-conflict/);
+            assert.match(text, /lib\.go:8:2 {2}g: call-requirements-unverified {2}\(unwritten-line\)/);
+            for (const action of result.actions) assert.ok(text.includes(action.message), text);
+        }
+    });
+
     it('a language with no checker of calls settles a new call that binds one declaration', () => {
         const lib = 'exports.scale = function scale(x) { return x * 2; };\n';
         const app = 'const { scale } = require("./lib");\nfunction use() {\n return 0;\n}\nexports.use = use;\n';

@@ -1443,6 +1443,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                     (made.length > shown.length ? ` (+${made.length - shown.length} more)` : ''),
             });
         }
+        const firstWarning = actions.length;
         if (it.outgoingCalls && it.outgoingCalls.notes < it.outgoingCalls.unverified) {
             actions.push({
                 severity: 'warn',
@@ -1490,10 +1491,14 @@ function checkTarget(index, options, repoRoot, inventory) {
                 const first = sites[0];
                 const detail = first ? `${first.name} at ${siteLocation(first, it.file)}` +
                     (sites.length > 1 ? ` +${sites.length - 1} more` : '') : moved;
-                actions.push({
+                const action = {
                     severity: 'warn', kind: 'body_change',
                     message: `${name}: ${BODY_TEXT[code]}${detail ? ` (${detail})` : ''}`,
-                });
+                };
+                // A local call can also pull unchanged calls into review.
+                // Lead with the conflicting site after any observed breaks.
+                if (code === 'local-call-type-conflict') actions.splice(firstWarning, 0, action);
+                else actions.push(action);
             }
             const moved = it.reasons.filter(code => CHANGE_TEXT[code]).map(code =>
                 code === 'header' && it.signatureChange ? 'signature changed' : CHANGE_TEXT[code]);

@@ -206,7 +206,25 @@ describe('fix #504: usable test selectors and qualified empty audit results', ()
             { ...site, line: 9, name: 'other' },
         ];
         assert.strictEqual(outgoingAction({ name: 'run', outgoingReview, outgoingCalls: outgoingSummary(outgoingReview) }),
-            'run: review Box at app.py:8:4 (call-interface-unverified, lines-replaced) (+1 more)');
+            'run: review Box at app.py:8:4 (call-interface-unverified, lines-replaced) (+1 more) — look for removed assignments, guards or uses');
+    });
+
+    it('fix #639: gives a next check for edits near a call without claiming the call changed', () => {
+        const { outgoingSummary, outgoingAction } = require('../core/output/check');
+        const site = { file: 'app.go', line: 8, name: 'send', reason: 'argument-compatibility-unverified', role: 'verdict' };
+        for (const [reach, hint] of [
+            ['unwritten-line', ' — check whether the edit affects the target or inputs'],
+            ['read-on-unwritten-line', ' — check which values existing code reads'],
+            ['binding-facts-unread', ' — trace where the result is stored or used'],
+            ['call-not-located', ' — match the call to its declaration manually'],
+            ['unknown', ''],
+        ]) {
+            const outgoingReview = [{ ...site, reach }];
+            const item = { name: 'run', className: 'App', outgoingReview, outgoingCalls: outgoingSummary(outgoingReview) };
+            const expected = `App.run: review send at app.go:8 (argument-compatibility-unverified, ${reach})${hint}`;
+            assert.strictEqual(outgoingAction(item), expected);
+            assert.deepStrictEqual(outgoingReview, [{ ...site, reach }]);
+        }
     });
 });
 

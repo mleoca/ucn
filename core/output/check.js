@@ -58,6 +58,16 @@ const CALL_ADVICE = new Map([
     ['this-rebound', 'check which object this refers to inside the callback'],
 ]);
 
+// Explain where verification stopped. Keep the codes and give
+// concrete risks priority over these suggestions.
+const REACH_HINT = new Map([
+    ['unwritten-line', 'check whether the edit affects the target or inputs'],
+    ['lines-replaced', 'look for removed assignments, guards or uses'],
+    ['read-on-unwritten-line', 'check which values existing code reads'],
+    ['binding-facts-unread', 'trace where the result is stored or used'],
+    ['call-not-located', 'match the call to its declaration manually'],
+]);
+
 // Prefer the first concrete risk in source order. Count distinct sites,
 // including earlier generic review sites, and never send a reader to a note.
 function outgoingAction(item) {
@@ -66,9 +76,10 @@ function outgoingAction(item) {
         rows.find(row => row.role !== 'note');
     const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
     const advice = CALL_ADVICE.get(first.reach);
+    const hint = REACH_HINT.get(first.reach);
     const why = first.reach && first.reach !== first.reason ? `${first.reason}, ${first.reach}` : first.reason;
     return `${checkItemName(item)}: review ${first.name} at ${siteLocation(first)} (${advice || why})` +
-        (more > 0 ? ` (+${more} more)` : '');
+        (more > 0 ? ` (+${more} more)` : '') + (hint ? ` — ${hint}` : '');
 }
 
 /**
