@@ -209,3 +209,35 @@ it('fix #742: a truncated declaration cannot prove that a retained import broke'
         }
     } finally { rm(dir); }
 });
+
+it('fix #745: share only negative Python escape scans across a batch', () => {
+    const { stableValues } = require('../core/stable-value');
+    const { parseRevision } = require('../core/change-kinds');
+    const names = ['VALUE', 'VARIANT', 'VERSION', 'VISIBLE'];
+    const source = (name, value) => name + ' = "' + value + '"\n';
+    const files = new Map(names.map(name => [name + '.py', source(name, 'new')]));
+    files.set('read.py', 'import lib\nprint(getattr(lib, "VER" "SION"))\n');
+    const memo = new Map(), reads = new Map();
+    const index = {
+        files: new Map([...files.keys()].map(relativePath => [relativePath, { relativePath, language: 'python' }])),
+        _sourceUniverse: { opaque: [], textOnly: [] },
+        _opMemo(key, make) {
+            if (!memo.has(key)) memo.set(key, make());
+            return memo.get(key);
+        },
+        _readFile: file => files.get(file),
+        _getParsedTree(file, text) {
+            reads.set(file, (reads.get(file) || 0) + 1);
+            return parseRevision(text, 'python').tree;
+        },
+    };
+    for (const name of names) {
+        const proof = stableValues(index, name + '.py', source(name, 'old'));
+        assert.strictEqual(!!proof, name !== 'VERSION');
+    }
+    assert.ok(names.every(name => reads.get(name + '.py') <= 2));
+    assert.ok(reads.get('read.py') >= 2);
+    memo.clear();
+    files.set('read.py', 'import lib\nprint(lib.VALUE)\n');
+    assert.ok(!stableValues(index, 'VALUE.py', source('VALUE', 'old')));
+});

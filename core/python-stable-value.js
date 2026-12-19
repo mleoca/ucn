@@ -89,6 +89,10 @@ function interpolated(index, file, declaration) {
     const python = f => ['.py', '.pyi', '.pyw'].some(ext => f.relativePath.toLowerCase().endsWith(ext));
     if (opaque.length || textOnly.some(python)) return false;
     const name = normalize(declaration.text);
+    // A batch can edit many distinct strings. Once a file has no way
+    // to hide a name in escapes or adjacent strings, a negative text
+    // search suffices for every later name in this operation.
+    const plainFiles = index._opMemo?.('plainPythonReferences', () => new Set());
     let remaining = 2 * 1024 * 1024;
     for (const [path, entry] of index.files) {
         if (langTraits(entry.language)?.callExpressionSyntax !== 'python') {
@@ -101,9 +105,13 @@ function interpolated(index, file, declaration) {
         // the next statement inside a comment, hiding a consumer.
         if (text.includes('\r') && text.replaceAll('\r\n', '').includes('\r')) return false;
         const mentions = normalize(text).includes(name);
-        if (!mentions && !text.includes('\\') && !text.includes(name[0])) continue;
+        if (!mentions && (plainFiles?.has(path) || (!text.includes('\\') && !text.includes(name[0])))) continue;
         const root = path === file ? declaration.tree.rootNode : index._getParsedTree(path, text, entry.language)?.rootNode;
-        if (!root || root.hasError || hiddenName(root, name)) return false;
+        if (!root || root.hasError) return false;
+        if (!plainFiles?.has(path)) {
+            if (plainFiles && !root.descendantsOfType(['escape_sequence', 'concatenated_string']).length) plainFiles.add(path);
+            else if (hiddenName(root, name)) return false;
+        }
         if (!mentions) continue;
         for (const n of root.descendantsOfType('identifier')) {
             if (normalize(n.text) === name && !sameNode(n, declaration) && !read(index, n)) return false;
