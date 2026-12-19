@@ -3,6 +3,7 @@
 // Verify has already ruled out an observed call mismatch. That alone
 // cannot settle a signature change: an indirect use may still depend on
 // the function type, and an overload may capture an existing call.
+const paths = require('node:path');
 const { sameNode } = require('../languages/utils');
 const { langTraits } = require('../languages');
 const { universe } = require('./source-universe');
@@ -54,6 +55,15 @@ function rootsFor(index, file, syntax, root) {
                 (syntax === 'typescript' ? text.includes('\\u') : text.includes('\\'))) return;
             const tree = path === file ? root : index._getParsedTree(path, text, entry.language)?.rootNode;
             if (!tree || tree.hasError) return;
+            if (['java', 'csharp'].includes(syntax) &&
+                tree.descendantsOfType(ids).some(id => !plainName(id.text))) return;
+            // Quoted includes can still resolve outside the project, where
+            // an unobserved macro can replace the new parameter name.
+            if (syntax === 'cpp' && tree.descendantsOfType('preproc_include').some(n => {
+                const header = field(n, 'path');
+                return header?.type !== 'string_literal' ||
+                    !index.files.has(paths.resolve(paths.dirname(path), header.text.slice(1, -1)));
+            })) return;
             roots.push(tree);
         } catch { return; }
     }
@@ -189,9 +199,8 @@ function ordinaryFunction(fn, syntax) {
     switch (syntax) {
         case 'typescript':
             return fn.type === 'function_declaration' && !field(fn, 'type_parameters') &&
-                (fn.parent.type === 'program' || (fn.parent.type === 'export_statement' &&
-                    owner?.type === 'program' && fn.parent.firstChild.type === 'export' &&
-                    fn.parent.child(1).type === 'function_declaration')) &&
+                fn.parent.type === 'export_statement' && owner?.type === 'program' &&
+                fn.parent.firstChild.type === 'export' && fn.parent.child(1).type === 'function_declaration' &&
                 !field(fn, 'body').namedChildren.some(c => c.type === 'expression_statement' &&
                     c.firstNamedChild?.type === 'string');
         case 'python': return fn.type === 'function_definition' && fn.parent.type === 'module';
@@ -231,6 +240,8 @@ function safeContext(tree, syntax) {
             // An expected diagnostic could be consumed by the new signature.
             return !has(['namespace_import', 'namespace_export', 'ambient_declaration', 'import_require_clause',
                 'export_clause', 'export_specifier', 'comment']) &&
+                tree.descendantsOfType('import_specifier').every(n => n.namedChildCount === 1 &&
+                    n.firstNamedChild.type === 'identifier') &&
                 !tree.descendantsOfType('import').some(n => n.isNamed) &&
                 !tree.descendantsOfType('export_statement').some(e => field(e, 'source'));
         case 'python':
@@ -241,7 +252,7 @@ function safeContext(tree, syntax) {
                     'lambda_expression', 'namespace_declaration', 'file_scoped_namespace_declaration']);
         case 'java':
             return !has(['superclass', 'super_interfaces', 'interface_declaration', 'import_declaration',
-                'package_declaration', 'annotation', 'marker_annotation', 'object_creation_expression']);
+                'package_declaration', 'annotation', 'marker_annotation', 'object_creation_expression', 'type_parameters']);
         case 'cpp':
             return !has(['preproc_if', 'preproc_ifdef', 'preproc_def', 'preproc_function_def', 'preproc_call',
                 'template_declaration', 'base_class_clause', 'using_declaration', 'noexcept_expression', 'operator_name']) &&
@@ -388,6 +399,13 @@ function extension(prior, next, roots, syntax) {
 }
 
 function compatibleHeader(index, prior, next, file, syntax) {
+    if (syntax === 'csharp') {
+        // Pattern-based invocation (foreach, await, using, etc.) does
+        // not supply a literal identifier for a direct-call scan.
+        const protocol = langTraits(index.files.get(file)?.language)?.languageProtocolMember;
+        if (protocol?.(name(next), { isMember: true }) ||
+            ['Dispose', 'DisposeAsync', 'Main', 'Add', 'AppendLiteral', 'AppendFormatted'].includes(name(next))) return false;
+    }
     if (syntax === 'go') return require('./go-compatible-header').compatibleHeader(index, prior, next, file);
     if (prior.tree.rootNode.hasError || next.tree.rootNode.hasError || prior.type !== next.type ||
         Math.max(prior.tree.rootNode.endIndex, next.tree.rootNode.endIndex) > 256 * 1024) return false;

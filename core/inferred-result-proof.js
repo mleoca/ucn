@@ -99,6 +99,10 @@ function branches(test, env, depth = 0) {
 function call(node, env, ctx, read) {
     const fn = field(node, 'function'), args = field(node, 'arguments');
     if (args?.type !== 'arguments' || !plain(node, fn, args)) return null;
+    // Argument holes are accepted by the grammar with no ERROR node.
+    // Require a value before each comma. A trailing comma is valid.
+    const inner = args.children.slice(1, -1);
+    if (!inner.every((n, i) => i % 2 === 0 ? n.isNamed : n.type === ',')) return null;
     const list = args.namedChildren;
     if (id(fn)) {
         if (fn.text === 'String' && list.length === 1 && scalar(read(list[0]))) return 'string';

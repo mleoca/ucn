@@ -393,7 +393,7 @@ function readonlyChange(owner, old) {
     const pos = param.child(1).startIndex - owner.startIndex;
     if (owner.text.slice(0, pos) + owner.text.slice(pos + 'readonly'.length).trimStart() !== old.text) return;
     const key = field(param, 'pattern').text;
-    if (owner.descendantsOfType(['this', 'this_type']).some(ref => ref.type !== 'this' || !simpleRead(ref, key))) return;
+    if (owner.descendantsOfType(['this', 'this_type', 'meta_property']).some(ref => ref.type !== 'this' || !simpleRead(ref, key))) return;
     const proof = new Map([
         [proofKey(ctor), new Set(['header'])],
         [key + '\0' + (param.startPosition.row + 1), new Set(['value-change'])],

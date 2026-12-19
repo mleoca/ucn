@@ -60,7 +60,7 @@ function python(a, b, owner, name) {
     const [item, loop, guard] = now.namedChildren, test = only(guard);
     return id(item) && item.text.normalize('NFKC') !== '__debug__' &&
         !require('./verify').isReservedWord('python', item.text.normalize('NFKC')) &&
-        loop.type === 'for_in_clause' && loop.firstChild.text === 'for' &&
+        loop.type === 'for_in_clause' && loop.childCount === 4 && loop.firstChild.text === 'for' &&
         id(field(loop, 'left')) === item.text && id(field(loop, 'right')) === source && guard.type === 'if_clause' &&
         test?.type === 'comparison_operator' && test.childCount === 3 && id(test.firstChild) === item.text &&
         ['<', '<=', '>', '>=', '==', '!='].includes(test.child(1).text) &&
@@ -81,7 +81,7 @@ function tupleProjection(x, y, owner) {
         if (!label || labels.has(label) || label.startsWith('Item') || label.includes('\\') || label.startsWith('@')) return false;
         labels.add(label);
         if (next.text === arg.text) return true;
-        return parameter(owner, param, 'int') && field(next, 'name')?.text === label &&
+        return next.childCount === 3 && parameter(owner, param, 'int') && field(next, 'name')?.text === label &&
             expr?.type === 'binary_expression' && id(field(expr, 'left')) === param &&
             ['+', '-', '*', '&', '|', '^'].includes(field(expr, 'operator')?.text) &&
             decimal(field(expr, 'right'), 2147483647);
@@ -191,6 +191,7 @@ function characterArray(a, b, owner, name) {
             !value.namedChildren.every(c => c.type === 'string_content') ||
             [...value.text].some(c => c.charCodeAt(0) > 127)) return 0;
         const size = field(array, 'size'), needed = value.text.length - 1;
+        if (array.childCount !== (size ? 4 : 3)) return 0;
         if (!size) return needed;
         return decimal(size, 65535) && Number(size.text) >= needed ? Number(size.text) : 0;
     };
@@ -277,6 +278,11 @@ function stableSource(before, after, syntax, sites, index) {
         [left, right].some(body => body.descendantsOfType(['comment', 'line_comment', 'block_comment']).length)) return false;
     const was = left.namedChildren, now = right.namedChildren;
     if (!was.length || !now.length) return false;
+    // Compiler name equivalence includes escaped and ignorable characters.
+    // The local scan compares identifier spellings without normalization.
+    if (['java', 'csharp'].includes(syntax) &&
+        (after.text.includes('\\') || after.descendantsOfType('identifier').some(n =>
+            !/^[a-zA-Z_$][a-zA-Z_$0-9]*$/.test(n.text)))) return false;
     if (syntax === 'cpp') {
         if (next.descendantsOfType(['preproc_def', 'preproc_include', 'preproc_function_def']).length ||
             was.length !== now.length) return false;

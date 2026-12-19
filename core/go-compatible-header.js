@@ -6,6 +6,10 @@ const field = (node, key) => node?.childForFieldName(key);
 const name = node => field(node, 'name')?.text;
 const primitive = new Set(['bool', 'string', 'int', 'int8', 'int16', 'int32', 'int64',
     'uint', 'uint8', 'uint16', 'uint32', 'uint64', 'uintptr', 'float32', 'float64', 'byte', 'rune']);
+// Declaring even a true alias can rebind predeclared names in other
+// files. Several of these names are not identifier nodes in the grammar.
+const predeclared = new Set([...primitive, ...('any comparable complex64 complex128 error true false iota nil ' +
+    'append cap clear close complex copy delete imag len make max min new panic print println real recover init').split(' ')]);
 const ids = ['identifier', 'type_identifier', 'field_identifier', 'package_identifier'];
 const single = n => n?.namedChildCount === 1 ? n.firstNamedChild : null;
 
@@ -116,7 +120,7 @@ function compatibleHeader(index, before, after, file) {
         if (decl.type !== 'type_declaration' || alias?.type !== 'type_alias' || prior.includes(decl.text)) continue;
         const target = field(alias, 'type');
         if (target?.type !== 'type_identifier' || !primitive.has(target.text) || field(alias, 'type_parameters') ||
-            aliases.has(name(alias)) || primitive.has(name(alias)) || name(alias) === '_') return false;
+            aliases.has(name(alias)) || predeclared.has(name(alias)) || name(alias) === '_') return false;
         aliases.set(name(alias), target.text);
         added.add(decl.startIndex);
     }
@@ -140,7 +144,7 @@ function compatibleHeader(index, before, after, file) {
     const tail = b.lastNamedChild, id = name(tail);
     if (tail.type !== 'variadic_parameter_declaration' || !id || id === '_' ||
         field(tail, 'type')?.text !== 'int' || name(after) === 'main' || name(after) === 'init' ||
-        ['int', 'len'].includes(id) || index.symbols.has('len') || index.symbols.has('int') ||
+        file.endsWith('_test.go') || predeclared.has(id) || index.symbols.has('len') || index.symbols.has('int') ||
         before.descendantsOfType(ids).some(n => [id, 'len'].includes(n.text))) return false;
     return tailBody(field(before, 'body'), field(after, 'body'), id) && onlyCalls(index, file, after, false);
 }

@@ -231,3 +231,19 @@ describe('fix #701: inspect the consumers of a modified public member', () => {
             'import {Data} from "./lib";\nexport const run = (d: Data) => d.slot?.toFixed();\n' }, ready: false });
     });
 });
+
+describe('fix #705: punctuation and indirect receivers in TypeScript proofs', () => {
+    it('requires every operand, including those inside a nested call', () => {
+        const before = 'export function show(n: number) { return String(n); }\n';
+        const extra = { 'app.ts': 'import { show } from "./lib"; export const x = show(1);\n' };
+        for (const edit of ['n.toFixed(,2)', 'String(Math.min(n,,2))', 'n.toFixed(,)']) {
+            compare({ before, after: before.replace('String(n)', edit), extra, ready: false });
+        }
+        compare({ before, after: before.replace('String(n)', 'n.toFixed(1,)'), extra, ready: true });
+    });
+
+    it('counts writes reached through new.target before accepting readonly', () => {
+        const before = 'export class Box {\n constructor(public id: number){\n  new.target.prototype.id = 3;\n }\n}\n';
+        compare({ before, after: before.replace('public id', 'public readonly id'), ready: false });
+    });
+});

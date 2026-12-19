@@ -118,3 +118,46 @@ describe('fix #698: compatible headers after call verification', () => {
         check('lib.rs', before + expose, after + expose, {}, false);
     });
 });
+
+describe('fix #704: retained consumers with no matching call token', () => {
+    it('keeps script functions whose types are reachable through indexed globals', () => {
+        const before = 'function job(a: number) { return a; }\njob(0);\n' +
+            'const arity: 1 = (null as any as Parameters<typeof globalThis["job"]>).length;\n';
+        check('main.ts', before, before.replace('a: number', 'a: number, tries = 1'), {}, false);
+    });
+
+    it('guards Go predeclared names used in another file', () => {
+        const before = 'package p\nfunc Value(a int) int { return a }\n';
+        const after = 'package p\ntype nil = int\nfunc Value(a nil) int { return a }\n';
+        check('lib.go', before, after, { 'client.go': 'package p\nvar ptr *int = nil\nvar count = Value(1)\n' }, false);
+    });
+
+    it('checks for generic type parameter shadows and C# pattern methods', () => {
+        const java = 'class Main<String> { static int rate(int i) { return i; } static int use() { return rate(1); } }';
+        check('Main.java', java, java.replace('int i)', 'int i, String... rest)'), {}, false);
+        const cs = 'class Data { public Data GetEnumerator() => this; public int Current => 0;\n' +
+            'public bool MoveNext() => false; public void Read(){ var x = this.GetEnumerator(); foreach (int i in this) {} } }';
+        check('Data.cs', cs, cs.replace('GetEnumerator()', 'GetEnumerator(int start = 1)'), {}, false);
+    });
+});
+
+describe('fix #704: names introduced in a declaration', () => {
+    it('does not shadow builtin values or change Go harness entry signatures', () => {
+        const before = 'package p\nfunc Value(a int) *int { return nil }\nvar _ = Value(1)\n';
+        check('lib.go', before, before.replace('a int)', 'a int, nil ...int)'), {}, false);
+        const test = 'package p\nimport "testing"\nfunc TestA(t *testing.T) {}\nfunc TestB(t *testing.T) { TestA(t) }\n';
+        check('lib_test.go', test, test.replace('TestA(t *testing.T)', 'TestA(t *testing.T, data ...int)'), {}, false);
+    });
+
+    it('keeps possible macros from a system header visible despite a quoted include', () => {
+        const source = '#include "stddef.h"\nstruct M { int rate(int a) { return a; } };\nint main(){ M m; return m.rate(2); }\n';
+        check('main.cpp', source, source.replace('int a)', 'int a, NULL = 1)'), {}, false);
+    });
+});
+
+it('fix #705: a quoted import can observe a callable type under another name', () => {
+    const source = 'export function same(n: number) { return n; }\nsame(1);\n';
+    check('lib.ts', source, source.replace('n: number', 'n: number, x = 0'), {
+        'app.ts': 'import { "same" as cb } from "./lib"; const fn: (x: number, s: string) => number = cb;',
+    }, false);
+});

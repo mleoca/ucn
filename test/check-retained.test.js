@@ -195,7 +195,8 @@ describe('fix #697: preserving the source of a retained read', () => {
         pair('python', 'def f(m: dict[int,list[int]]):\n    xs = m[2]\n    return len(xs)',
             'm[2]', 'm.get(2, [])', 'm.get(2, 0)', 'm.get(2, ["a"])');
         pair('python', 'def f(m: list[int]):\n    xs = m[:]\n    return len(xs)',
-            'm[:]', '[i for i in m if i >= 3]', '(i for i in m if i >= 3)', '[str(i) for i in m if i >= 3]');
+            'm[:]', '[i for i in m if i >= 3]', '(i for i in m if i >= 3)', '[str(i) for i in m if i >= 3]',
+            '[i for i in m, if i >= 3]', '[i for i in m,m if i >= 3]');
     });
 
     it('tracks Java nominal types and each use of a promoted array element', () => {
@@ -225,7 +226,7 @@ describe('fix #697: preserving the source of a retained read', () => {
         pair('cpp', 'int f(){\n int x = 1;\n int& y = x;\n return ++y;\n}',
             'int& y', 'auto& y', 'const auto& y');
         pair('cpp', 'int f(){\n char s[] = "tag";\n return s[1];\n}',
-            's[] = "tag"', 's[5] = "data"', 's[2] = "data"');
+            's[] = "tag"', 's[5] = "data"', 's[2] = "data"', 's[static 6] = "data"', 's[volatile 6] = "data"');
         const src = 'struct P { int k; }; int f(){\n auto p = P{1};\n return p.k;\n}';
         pair('cpp', src, 'P{1}', 'P{3}', 'P{2.1}', 'P{1, 2}');
         assert.ok(probe('cpp', src.replace('int k', 'unsigned char k'), 'P{1}', 'P{300}').length);
@@ -243,6 +244,17 @@ describe('fix #697: preserving the source of a retained read', () => {
         const owner = text => parseRevision(text, 'go').descendantsOfType('function_declaration')[0];
         assert.ok(!require('../core/local-source-proof').stableSource(owner(point), owner(broken), 'go',
             [{ name: 'm', reason: 'local-source-changed' }], { symbols: new Map() }));
+    });
+
+    it('fix #704: refuses ignorable name spellings and tuple modifiers', () => {
+        const java = 'class C { int read(){\n var ids = new int[2];\n int[] copy = i\u200cds;\n return ids[0] + 1;\n}}';
+        assert.ok(probe('java', java, 'new int[2]', 'new byte[2]').length);
+        const cs = 'class C { int read(int x, int y){\n var p = (x, y);\n return p.x;\n}}';
+        for (const modifier of ['ref', 'in', 'out']) {
+            assert.ok(probe('csharp', cs, '(x, y)', '(x: ' + modifier + ' x + 1, y)').length);
+        }
+        const invisible = cs.replaceAll('x', 'To\u200cString').replace('p.To\u200cString', 'p.Item1');
+        assert.ok(probe('csharp', invisible, '(To\u200cString, y)', '(To\u200cString: To\u200cString + 1, y)').length);
     });
 
     it('accepts a Rust comparison against a named, owned string, never a dangling slice', () => {
