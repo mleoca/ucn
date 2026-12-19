@@ -969,11 +969,12 @@ function checkTarget(index, options, repoRoot, inventory) {
     for (const moved of dr?.moduleChanges || []) {
         const outcome = assessModuleChange(index, moved, judge);
         if (outcome.verdict === 'ready') continue;
+        const codeLine = outcome.reasons[0] === 'module-level-code' && moved.codeLine;
         moduleItems.push({
             name: '(module)',
             file: moved.relativePath,
-            line: moved.codeLine || 1,
-            ...(moved.codeLine && { codeLine: moved.codeLine }),
+            line: codeLine || 1,
+            ...(codeLine && { codeLine }),
             kind: 'module',
             callerCount: 0,
             unverifiedCallerCount: 0,
