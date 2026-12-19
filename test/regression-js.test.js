@@ -18,6 +18,89 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #782: functions as test bodies and test titles', () => {
+    function cases(runner, lines, extension = 'js') {
+        const { createTestModel } = require('../core/test-units');
+        const file = 'callback.test.' + extension;
+        const dir = tmp({
+            'package.json': JSON.stringify({ scripts: { test: runner } }),
+            [file]: lines.join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            index._beginOp();
+            try {
+                const model = createTestModel(index);
+                const filePath = path.join(index.root, file);
+                const { tests, units } = model.unitsOf(filePath);
+                return { tests, units: units.map(unit => model.describe(filePath, unit)) };
+            } finally { index._endOp(); }
+        } finally { rm(dir); }
+    }
+
+    it('counts Node bodies that are local functions and protects the literal selectors they match', () => {
+        const { tests, units } = cases('node --test', [
+            "const { it, describe } = require('node:test');",
+            'function direct() {}',
+            'const renamed = function actual() {};',
+            'const inferred = () => {};',
+            'const alias = inferred;',
+            'it(direct);',
+            'it(renamed);',
+            'it(alias);',
+            'it(() => {});',
+            'it({ timeout: 100 }, function timed() {});',
+            "describe(function group() { it('inner', () => {}); });",
+            ...['direct', 'actual', 'inferred', '<anonymous>', 'timed', 'group inner', 'alias'].map(
+                title => `it('${title}', () => {});`),
+        ]);
+        assert.strictEqual(tests, 13);
+        for (const unit of units.slice(0, 5)) {
+            assert.ok(!unit.skipped);
+            assert.strictEqual(unit.selectorWithheld, 'name-not-literal');
+        }
+        for (const unit of units.slice(-7, -1)) assert.strictEqual(unit.selectorWithheld, 'name-not-unique', unit.name);
+        assert.ok(units.at(-1).selector);
+    });
+
+    it('uses the detected runner to distinguish a function title from a body', () => {
+        for (const runner of ['node --test --import tsx', 'jest', 'vitest']) {
+            const { units } = cases(runner, [
+                'const original = function actual() {};',
+                'const label = original;',
+                'it((label as unknown)!, () => {});',
+                "it('actual', () => {});",
+                "it('label', () => {});",
+            ], 'ts');
+            assert.strictEqual(units[0].selectorWithheld, 'name-not-literal', runner);
+            assert.ok(!units[0].skipped, runner);
+            assert.strictEqual(units[1].selectorWithheld, 'name-not-unique', runner);
+            assert.ok(units[2].selector, runner);
+        }
+        const { tests } = cases('vitest', ['function helper() {}', 'it(helper);', 'it(function body() {});']);
+        assert.strictEqual(tests, 0, 'Vitest creates placeholders and invokes neither function');
+        const mocha = cases('mocha', ['function helper() {}', "it('case', helper);", "it('helper', () => {});"]);
+        assert.strictEqual(mocha.tests, 2);
+        assert.ok(mocha.units.every(unit => unit.selector), 'Mocha requires a string title');
+    });
+
+    it('never promotes a name, a reassigned binding or an options object to a known callback', () => {
+        const { units } = cases('node --test', [
+            "const { it } = require('node:test');",
+            'const options = { timeout: 10 };',
+            "let changed = function earlier() {}; changed = 'label';",
+            "const text = 'literal';",
+            'it(options);',
+            'it(changed);',
+            'it(text);',
+            'it(unknown);',
+            ...['options', 'changed', 'earlier', 'text', 'unknown'].map(title => `it('${title}', () => {});`),
+        ]);
+        for (const unit of units.slice(0, 4)) assert.strictEqual(unit.selectorWithheld, 'name-not-literal');
+        for (const unit of units.slice(4)) assert.ok(unit.selector, unit.name);
+    });
+});
+
 describe('fix #778: JavaScript test selectors compare literal values', () => {
     function tests(lines, extension = 'js') {
         const file = 'work.test.' + extension;

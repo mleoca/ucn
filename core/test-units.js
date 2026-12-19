@@ -1842,6 +1842,7 @@ function createTestModel(index, options = {}) {
                 }
                 return lines;
             },
+            runnerId: model.runnerOf(filePath)?.id,
             collection: collectionFor(filePath, fileEntry),
             glob: globMatches,
             // What a reader keeps between two questions about one file.

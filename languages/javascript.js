@@ -6595,6 +6595,11 @@ function createTestBinder(helpers, root) {
         functionOf: node => functions.get(node.id) || null,
         /** What a name declared at the top of the file holds, or undefined. */
         bound: name => top.names.has(name) ? valueOfBinding(top.names.get(name)) : undefined,
+        /** A function's own name, with no assignments that could rename the value. */
+        declaresFunction: (node, scope) => {
+            const writes = lookup(scope, node.text)?.binding?.writes;
+            return writes?.length > 0 && writes.every(write => write.kind === 'fixed' && write.value.calls);
+        },
         /** The one value a name is bound to where it is used ({ node, scope }), or null. */
         valueAt: (node, scope) => {
             if (!node || node.type !== 'identifier') return null;
@@ -6665,8 +6670,9 @@ function literalTitle(node) {
     return result;
 }
 
-// Node substitutes the callback's name for an empty title. This is a
-// possible clash with a literal elsewhere, never a selector of its own.
+// Node names an unnamed test after its body. Jest and Vitest can use
+// a function as a title. These names are possible clashes with literals,
+// never selectors of their own.
 function testCallbackName(node, scope, binder) {
     let inferred = null;
     const seen = new Set();
@@ -6675,7 +6681,7 @@ function testCallbackName(node, scope, binder) {
         if (seen.has(node.id)) return null;
         seen.add(node.id);
         const held = binder.valueAt(node, scope);
-        if (!held) return binder.resolve(node, scope)?.calls ? decodeJsSpelling(node.text, false) : null;
+        if (!held) return binder.declaresFunction(node, scope) ? decodeJsSpelling(node.text, false) : null;
         inferred = node;
         node = unwrapValueExpression(held.node, true);
         scope = held.scope;
@@ -6996,11 +7002,21 @@ function testUnits(fileEntry, helpers) {
         // in what was meant to be a single argument.
         const literal = args?.hasError ? null : literalTitle(values[0]);
         const title = literal?.name ?? null;
-        // The first argument is the title, unless a body, options
-        // or a spread stands there (node: test(fn), test(options, fn)).
-        const rest = values[0] && (FUNCTION_NODES.has(values[0].type) || values[0].type === 'object' ||
-            values[0].type === 'spread_element') ? values : values.slice(1);
-        const callbackName = title === '' ? testCallbackName(rest.at(-1), call.scope, binder) : null;
+        const nodeTest = helpers.runnerId === 'node-test';
+        const first = unwrapValueExpression(values[0], true);
+        const functionName = title == null && !args?.hasError && !api.table &&
+            (nodeTest || helpers.runnerId === 'jest' || helpers.runnerId === 'vitest')
+            ? testCallbackName(first, call.scope, binder) : null;
+        // Node runs a function in the first position as the body. Jest
+        // and Vitest take its name and run the second argument instead.
+        // Retain options, spreads and otherwise unclassified inline bodies.
+        let rest;
+        if (functionName) rest = nodeTest ? [first] : values.slice(1);
+        else if (first && (FUNCTION_NODES.has(first.type) || first.type === 'object' || first.type === 'spread_element')) {
+            rest = [first, ...values.slice(1)];
+        } else rest = values.slice(1);
+        const callbackName = title === '' || (nodeTest && first?.type === 'object')
+            ? testCallbackName(rest.at(-1), call.scope, binder) : functionName;
         const kinds = rest.map(value => argumentKind(value, call.scope));
         const callback = rest.filter((value, i) => kinds[i] === 'function').pop() || null;
         const given = kinds.filter(kind => kind === 'expression').length;
