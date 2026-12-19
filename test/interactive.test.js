@@ -326,6 +326,32 @@ describe('fix #548: interactive session options and targets', () => {
     });
 });
 
+// Wait for each prompt before editing the project. Piping the whole
+// session at once would race its initial index build.
+async function interactiveSteps(target, steps) {
+    const child = spawn(process.execPath, [CLI_PATH, '--interactive', target], { timeout: 60000 });
+    const responses = [];
+    try {
+        let pending = '';
+        child.stdout.setEncoding('utf8');
+        for await (const chunk of child.stdout) {
+            pending += chunk;
+            if (!pending.endsWith('ucn> ')) continue;
+            responses.push(pending);
+            pending = '';
+            const step = steps[responses.length - 1];
+            if (step) {
+                step[1]?.();
+                child.stdin.write(step[0] + '\n');
+            } else child.stdin.end('quit\n');
+        }
+        assert.strictEqual(responses.length, steps.length + 1, responses.join(''));
+        return responses;
+    } finally {
+        if (child.exitCode == null) child.kill();
+    }
+}
+
 describe('fix #770: re-resolve project roots in an open file session', () => {
     it('keeps the selected file across nested project creation, edits and removal', async () => {
         const dir = tmp({
@@ -350,25 +376,8 @@ describe('fix #770: re-resolve project roots in an open file session', () => {
             ['rebuild', remove],
             ['source 1 --raw'],
         ];
-        const child = spawn(process.execPath, [CLI_PATH, '--interactive', target], { timeout: 60000 });
-        const responses = [];
         try {
-            // Wait for each prompt before editing the project. Piping the
-            // whole session at once would race its initial index build.
-            let pending = '';
-            child.stdout.setEncoding('utf8');
-            for await (const chunk of child.stdout) {
-                pending += chunk;
-                if (!pending.endsWith('ucn> ')) continue;
-                responses.push(pending);
-                pending = '';
-                const step = steps[responses.length - 1];
-                if (step) {
-                    step[1]?.();
-                    child.stdin.write(step[0] + '\n');
-                } else child.stdin.end('quit\n');
-            }
-            assert.strictEqual(responses.length, steps.length + 1, responses.join(''));
+            const responses = await interactiveSteps(target, steps);
             assert.match(responses[1], /^src\/lib\.js:1:work/m);
             assert.match(responses[2], /^lib\.js:1:work/m);
             assert.match(responses[4], /^src\/lib\.js:1:work/m);
@@ -377,9 +386,41 @@ describe('fix #770: re-resolve project roots in an open file session', () => {
             for (const i of [3, 5, 7, 9]) assert.match(responses[i], /return "edited"/);
             assert.doesNotMatch(responses.join(''), /return "(inner|outer)"/);
         } finally {
-            if (child.exitCode == null) child.kill();
             rm(dir);
         }
+    });
+});
+
+describe('fix #787: a selected file cannot silently become a suffix match', () => {
+    it('refuses a deleted or excluded file, permits explicit targets and resumes on restoration', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'src/entry.js': 'function work() { return "selected"; }',
+            'child/src/entry.js': 'function work() { return "different"; }',
+        });
+        const target = path.join(dir, 'src/entry.js');
+        const config = path.join(dir, '.ucn.json');
+        try {
+            const [, first, range, symbol, listing, alternate, restored, excluded, explicit, included] =
+                await interactiveSteps(target, [
+                    ['source 1 --raw'],
+                    ['source 1 --raw', () => fs.unlinkSync(target)],
+                    ['source work --raw'],
+                    ['find work --lines'],
+                    ['source child/src/entry.js:1:work --raw'],
+                    ['source work --raw', () => fs.writeFileSync(target, 'function work() { return "restored"; }')],
+                    ['source 1 --raw', () => fs.writeFileSync(config, '{"exclude":["src/entry.js"]}')],
+                    ['source work --raw --file=child/src/entry.js'],
+                    ['source 1 --raw', () => fs.unlinkSync(config)],
+                ]);
+            assert.match(first, /return "selected"/);
+            for (const response of [range, symbol, listing, excluded]) {
+                assert.match(response, /not found|not indexed|No files matched/i);
+                assert.doesNotMatch(response, /return "different"|child\/src\/entry\.js:1:work/);
+            }
+            for (const response of [alternate, explicit]) assert.match(response, /return "different"/);
+            for (const response of [restored, included]) assert.match(response, /return "restored"/);
+        } finally { rm(dir); }
     });
 });
 

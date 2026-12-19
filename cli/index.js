@@ -1032,8 +1032,7 @@ A command can override those defaults for one query. Use <command> --help for al
                 console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             }
             const iCanonical = resolveCommand(command, 'cli') || command;
-            const sessionFile = fileTarget && path.relative(index.root, fileTarget);
-            executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir, sessionFile);
+            executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir, fileTarget);
         } catch (e) {
             if (e instanceof FlagValidationError) {
                 console.log(e.message);
@@ -1063,10 +1062,12 @@ function executeInteractiveCommand(index, command, arg, iflags, rootDir, session
     }
     const params = buildPublicParams(command, arg, iflags);
     const publicParams = sessionFile
-        ? scopeProjectPaths(command, params, path.dirname(sessionFile))
+        ? scopeProjectPaths(command, params, path.relative(index.root, path.dirname(sessionFile)))
         : projectScopeFlags(rootDir, index, command, params);
     // A file session defaults to its selected file but still permits following
-    // a copied handle into another file in the same project.
+    // a copied handle into another file in the same project. Keep the
+    // default absolute through execute(): a relative path can match a
+    // suffix in a different directory after deletion or exclusion.
     if (sessionFile && FLAG_APPLICABILITY[command].includes('file') &&
         !publicParams.cycles && publicParams.file == null && publicParams.in == null && !looksLikeHandle(publicParams.name)) {
         publicParams.file = sessionFile;
