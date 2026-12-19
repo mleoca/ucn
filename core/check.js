@@ -782,7 +782,11 @@ function importsThatCanMean(index, added, addedLinesByFile) {
             const composed = (detail.names || []).map(name => (spelled.endsWith('.') ? spelled + name : `${spelled}.${name}`));
             const forms = specifierForms(entry, detail);
             const taken = resolved[spelled] === added || composed.some(name => resolved[name] === added);
-            const beside = !!resolved[spelled] && resolved[spelled] !== added && forms.loose.some(landsLoosely);
+            let beside = !!resolved[spelled] && resolved[spelled] !== added && forms.loose.some(landsLoosely);
+            if (beside) {
+                const competes = langTraits(entry.language)?.competesForModuleFile;
+                if (competes) beside = competes(path.join(index.root, entry.relativePath), entry, detail, path.join(index.root, added));
+            }
             if (taken || beside || forms.exact.some(lands)) {
                 sites.push({ file: entry.relativePath, line: detail.line, kind: 'import' });
             }

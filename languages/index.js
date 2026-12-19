@@ -1570,6 +1570,11 @@ const LANGUAGES = {
             // values and macros in separate namespaces (fix #422,
             // core/rust-names.js).
             itemScopeResolution: true,
+            // A file-based mod declaration searches specific layouts. Test
+            // the new path alone so a competing foo/mod.rs is visible even
+            // when the resolver finds the original foo.rs first.
+            competesForModuleFile: (file, entry, detail, added) => detail.type !== 'mod' ||
+                require('../core/imports').rustModDeclarationFiles(file, entry, candidate => candidate === added).has(detail.module),
             // Names every module sees without a `use` (the std prelude of
             // editions 2015-2024 and the primitive types): a name no `use`,
             // glob or item binds must be one of them, or come from a macro

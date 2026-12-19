@@ -2014,4 +2014,15 @@ for (const [lang, definition, consumer] of [
     });
 }
 
+// A matching filename in another module tree cannot compete for mod.
+for (const [file, expect] of [['outside/util.rs', 'clean'], ['util/mod.rs', 'break']]) {
+    CASES.push({
+        id: 'rs-mod-candidate-' + expect, lang: 'rs', expect,
+        base: { 'lib.rs': L('mod util;'), 'util.rs': L('pub fn first() {}') },
+        after: { [file]: L('pub fn fresh() {}') },
+        answer: expect === 'clean' ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: 'fresh:added=ready' + (expect === 'clean' ? '' : ' (module):module=review(module-name-in-use)'),
+    });
+}
+
 module.exports = { CASES };
