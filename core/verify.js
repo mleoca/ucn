@@ -585,39 +585,64 @@ const RECEIVER_NAME_NODES = new Set(['identifier', 'type_identifier', 'scoped_id
     'member_expression', 'attribute', 'selector_expression', 'field_expression',
     'member_access_expression', 'field_access', 'template_type', 'predefined_type', 'primitive_type']);
 
+// Return the part that actually names the target. For a chained member the
+// whole callee also contains earlier calls, which can spell the same name.
+function matchingCallName(node, funcName) {
+    if (node.type === 'object_creation_expression' || node.type === 'new_expression') {
+        const type = node.childForFieldName('constructor') || node.childForFieldName('type');
+        // Qualified or generic constructor: com.foo.Bar<T> -> Bar.
+        return type && type.text.replace(/<.*>$/, '').split('.').pop() === funcName ? type : null;
+    }
+    let fn = node.childForFieldName('function') || node.childForFieldName('name');
+    if (fn?.type === 'generic_function') { // process::<T>()
+        fn = fn.childForFieldName('function') || fn.namedChild(0);
+    }
+    if (!fn) return null;
+    let token = fn;
+    if (fn.type === 'member_expression' || fn.type === 'member_access_expression' ||
+        fn.type === 'selector_expression' || fn.type === 'field_expression' || fn.type === 'attribute') {
+        token = fn.childForFieldName('property') || fn.childForFieldName('name') ||
+            fn.childForFieldName('field') || fn.childForFieldName('attribute') || fn.namedChild(fn.namedChildCount - 1);
+    } else if (fn.type === 'scoped_identifier' || fn.type === 'qualified_identifier') {
+        token = fn.childForFieldName('name') || fn.namedChild(fn.namedChildCount - 1);
+    }
+    if (token?.text === funcName) return token;
+    if (fn.type === 'member_expression' && ['call', 'apply', 'bind'].includes(token?.text)) {
+        const object = fn.childForFieldName('object');
+        const target = object?.type === 'member_expression' ? object.childForFieldName('property') : object;
+        if (target?.text === funcName) return target;
+    }
+    return null;
+}
+
+function exactCallNode(root, callTypes, row, funcName, site) {
+    if (site.start < root.startIndex || site.end <= site.start || site.end > root.endIndex) return null;
+    // The span is either the whole call or the callee token. Descend once
+    // directly to that span rather than scanning all calls on the row for
+    // each site. A chained call can even share its start with another call.
+    for (let node = root.descendantForIndex(site.start, site.end); node; node = node.parent) {
+        if (!callTypes.has(node.type)) continue;
+        if (node.startPosition.row > row || node.endPosition.row < row) return null;
+        const token = matchingCallName(node, funcName);
+        if (!token) return null;
+        return (node.startIndex === site.start && node.endIndex === site.end) ||
+            (token.startIndex <= site.start && token.endIndex >= site.end) ? node : null;
+    }
+    return null;
+}
+
 /**
  * Find a call expression node at the target line matching funcName
  */
 function findCallNode(node, callTypes, targetRow, funcName, occurrence = 0, site = null) {
-    // Several same-name calls can share one line (`greet("a") + greet("b")`,
-    // f-strings) — fix #231: callers pass the site's per-line ordinal so each
-    // record is arg-checked against ITS OWN node, not the line's first.
-    // Records and this walk are both pre-order, so ordinals align; an
-    // out-of-range ordinal falls back to the first match (never worse than
-    // the pre-fix behavior when a parse shape hides a node).
-    const matches = _collectCallNodes(node, callTypes, targetRow, funcName, site ? Infinity : occurrence + 1);
-    if (Number.isInteger(site?.start)) {
-        // The resolver already identified the callee token. Preserve that
-        // identity through argument extraction, including aliases and several
-        // calls on one line (some of which may target another declaration).
-        // A site recorded as the whole call (`callStart`/`callEnd`) is that
-        // node: of two same-name calls on a line, or of a chain's calls that
-        // share a first token (`b.with(1).with()`), only one has both ends.
-        // Asked first: the callee of the chain's outer call contains the
-        // whole inner call.
-        if (Number.isInteger(site.end)) {
-            const whole = matches.filter(candidate =>
-                candidate.startIndex === site.start && candidate.endIndex === site.end);
-            if (whole.length === 1) return whole[0];
-        }
-        const exact = matches.filter(candidate => {
-            const callee = candidate.childForFieldName('function') ||
-                candidate.childForFieldName('name') ||
-                candidate.childForFieldName('constructor') || candidate.childForFieldName('type');
-            return callee && callee.startIndex <= site.start && callee.endIndex >= site.end;
-        });
-        if (exact.length === 1) return exact[0];
+    if (Number.isInteger(site?.start) && Number.isInteger(site.end)) {
+        // An explicit range must justify its own call. A name elsewhere on
+        // this row may belong to another receiver or declaration.
+        return exactCallNode(node, callTypes, targetRow, funcName, site);
     }
+    // With no range, callers can only supply the per-line ordinal (#231).
+    // Both the records and this walk are pre-order, including nested calls.
+    const matches = _collectCallNodes(node, callTypes, targetRow, funcName, occurrence + 1);
     return matches[occurrence] || matches[0] || null;
 }
 
@@ -627,60 +652,8 @@ function _collectCallNodes(node, callTypes, targetRow, funcName, limit, out = []
         return out; // Skip nodes that don't contain the target line
     }
 
-    if (callTypes.has(node.type) && node.startPosition.row <= targetRow && node.endPosition.row >= targetRow) {
-        // Java constructor: new ClassName(args) — name is in 'type' field
-        if (node.type === 'object_creation_expression') {
-            const typeNode = node.childForFieldName('type');
-            if (typeNode) {
-                // Strip generics and package qualifiers: com.foo.Bar<T> -> Bar
-                const typeName = typeNode.text.replace(/<.*>$/, '').split('.').pop();
-                if (typeName === funcName) out.push(node);
-            }
-        } else if (node.type === 'new_expression') {
-            // JS/TS constructor: new ClassName(args) — class is in 'constructor'
-            // field (fix #230: these sites used to fall out as "Could not
-            // parse call arguments" and every class verify went uncertain).
-            const ctorNode = node.childForFieldName('constructor') ||
-                node.childForFieldName('type');
-            if (ctorNode) {
-                const typeName = ctorNode.text.replace(/<.*>$/, '').split('.').pop();
-                if (typeName === funcName) out.push(node);
-            }
-        } else {
-            // Check if this call is for our target function
-            let funcNode = node.childForFieldName('function') ||
-                             node.childForFieldName('name'); // Java method_invocation uses 'name'
-            // Unwrap turbofish/generic_function: process::<T>() wraps the function in generic_function
-            if (funcNode && funcNode.type === 'generic_function') {
-                funcNode = funcNode.childForFieldName('function') || funcNode.namedChild(0);
-            }
-            if (funcNode) {
-                const memberProperty = funcNode.type === 'member_expression'
-                    ? funcNode.childForFieldName('property')
-                    : null;
-                const indirectKind = memberProperty &&
-                    ['call', 'apply', 'bind'].includes(memberProperty.text)
-                    ? memberProperty.text
-                    : null;
-                const indirectObject = indirectKind
-                    ? funcNode.childForFieldName('object')
-                    : null;
-                const indirectTarget = indirectObject?.type === 'member_expression'
-                    ? indirectObject.childForFieldName('property')?.text
-                    : indirectObject?.text;
-                const funcText = funcNode.type === 'member_expression' ||
-                    funcNode.type === 'member_access_expression' ||
-                    funcNode.type === 'selector_expression' ||
-                    funcNode.type === 'field_expression' || funcNode.type === 'attribute'
-                    ? (funcNode.childForFieldName('property') || funcNode.childForFieldName('name') ||
-                        funcNode.childForFieldName('field') || funcNode.childForFieldName('attribute') ||
-                        funcNode.namedChild(funcNode.namedChildCount - 1))?.text
-                    : funcNode.type === 'scoped_identifier' || funcNode.type === 'qualified_identifier'
-                    ? (funcNode.childForFieldName('name') || funcNode.namedChild(funcNode.namedChildCount - 1))?.text
-                    : funcNode.text;
-                if (funcText === funcName || indirectTarget === funcName) out.push(node);
-            }
-        }
+    if (callTypes.has(node.type) && matchingCallName(node, funcName)) {
+        out.push(node);
         if (out.length >= limit) return out;
     }
 
@@ -1772,6 +1745,7 @@ function computePlanCallSites(index, name, def, options = {}) {
             usageType: 'call',
             receiver: c.receiver,
             calledAs: c.calledAs,
+            destructured: c.destructured,
             callSite: c.provenance?.facts?.site,
             constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
         };
@@ -1926,7 +1900,9 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         const targetRow = call.line - 1; // tree-sitter is 0-indexed
 
         // Find the call expression at the target line matching funcName
-        const spelling = call.calledAs && call.calledAs !== 'bound' ? call.calledAs : funcName;
+        const spelling = call.destructured?.local ||
+            (call.calledAs && call.calledAs !== 'bound' ? call.calledAs : funcName);
+        const site = call.callSite || call.provenance?.facts?.site;
         const constructionSyntax = call.constructorSyntax || call.provenance?.facts?.constructorCall?.call?.syntax;
         const constructionShape = langTraits(language)?.constructorArgumentNodes?.[constructionSyntax];
         const constructionArguments = node => constructionShape?.argsField
@@ -1934,7 +1910,6 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
             : node.namedChildren.find(child => child.type === constructionShape?.argsNodeType);
         let constructionNode = null;
         if (constructionShape) {
-            const site = call.callSite || call.provenance?.facts?.site;
             if (site?.start != null) {
                 for (let node = tree.rootNode.descendantForIndex(site.start); node; node = node.parent) {
                     if (node.type === constructionShape.nodeType && node.startIndex <= site.start &&
@@ -1945,8 +1920,12 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
                 }
             }
         }
-        const callNode = constructionNode || findCallNode(tree.rootNode, callTypes, targetRow, spelling, occurrence,
-            call.callSite || call.provenance?.facts?.site);
+        // 'bound' labels Function.prototype indirection but can also be the
+        // literal spelling of an import alias. Only accept that spelling at
+        // the exact resolved site, never by ordinal on the same line.
+        const callNode = constructionNode || findCallNode(tree.rootNode, callTypes, targetRow, spelling, occurrence, site) ||
+            (call.calledAs === 'bound' && Number.isInteger(site?.start) && Number.isInteger(site.end) &&
+                exactCallNode(tree.rootNode, callTypes, targetRow, 'bound', site));
         if (!callNode) return { args: null, argCount: 0 };
 
         // Check if this is a method call (obj.func()) vs a direct call (func())
@@ -2604,6 +2583,7 @@ function verify(index, name, options = {}, direct = null) {
         receiver: c.receiver,
         isMethod: c.isMethod,
         calledAs: c.calledAs,
+        destructured: c.destructured,
         callSite: c.provenance?.facts?.site,
         constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
         // Preserve receiver identity through the usage-shaped adapter. Go

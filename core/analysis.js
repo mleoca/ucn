@@ -1336,8 +1336,7 @@ function impact(index, name, options = {}) {
     let callSites = [];
     try {
         for (const call of callerResults) {
-            // A destructured member can be called under a different local name.
-            const analysis = index.analyzeCallSite(call, call.destructured?.local || name);
+            const analysis = index.analyzeCallSite(call, name);
             callSites.push({
                 file: call.relativePath,
                 line: call.line,

@@ -105,6 +105,65 @@ describe('fix #791: detailed imports agree with graph resolution', () => {
     });
 });
 
+describe('fix #798: resolve call arguments at their own syntax nodes', () => {
+    const { computePlanCallSites, findCallNode } = require('../core/verify');
+
+    it('reaches exact spans on a dense line without rescanning the row or borrowing a nearby call', () => {
+        const { getParser, safeParse } = require('../languages');
+        const prefix = 'const note = "🍇"; other(99); ';
+        const calls = Array.from({ length: 64 }, (_, n) => `price(${n})`);
+        const code = prefix + calls.join('; ');
+        const root = safeParse(getParser('javascript'), code).rootNode;
+        const rangeOnly = {
+            startIndex: root.startIndex, endIndex: root.endIndex,
+            descendantForIndex: (start, end) => root.descendantForIndex(start, end),
+            get childCount() { assert.fail('a resolved span should not scan sibling nodes'); },
+        };
+        const target = new Set(['call_expression']);
+        let start = prefix.length;
+        for (const call of calls) {
+            for (const end of [start + call.length, start + 'price'.length]) {
+                const node = findCallNode(rangeOnly, target, 0, 'price', 0, { start, end });
+                assert.strictEqual(node?.text, call);
+            }
+            start += call.length + 2;
+        }
+        const other = prefix.indexOf('other');
+        assert.strictEqual(findCallNode(root, target, 0, 'price', 0, { start: other, end: other + 5 }), null);
+        assert.strictEqual(findCallNode(root, target, 0, 'price', 0, { start: code.length, end: code.length + 1 }), null);
+        assert.strictEqual(findCallNode(root, target, 0, 'price', 4, { line: 1 }).text, calls[4]);
+    });
+
+    it('keeps the first callee token in a chain attached to the inner call', () => {
+        const dir = tmp({ 'service.py': [
+            'class Service:',
+            ' def price(self, n): return self',
+            ' def pair(self): return self.price(2).price(3)',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const { def } = index.resolveSymbol('price', {});
+            const sites = computePlanCallSites(index, 'price', def).sites;
+            assert.deepStrictEqual(sites[0].args, ['2']);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes an import literally called bound from indirect invocation metadata', () => {
+        const dir = tmp({
+            'api.js': 'export function price(value) { return value; }',
+            'use.js': 'import { price as bound } from "./api.js";\nexport function pair() { return bound(2) + bound(3); }',
+        });
+        try {
+            const index = idx(dir);
+            const { def } = index.resolveSymbol('price', {});
+            const sites = computePlanCallSites(index, 'price', def).sites;
+            assert.deepStrictEqual(sites.map(s => s.args), [['2'], ['3']]);
+            assert.strictEqual(index.verify('price').valid, 2);
+            assert.deepStrictEqual(index.impact('price').byFile[0].sites.map(s => s.args), [['2'], ['3']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #794: impact preserves the resolved call site when extracting arguments', () => {
     function impact(index, params) {
         const answer = execute(index, 'impact', params);

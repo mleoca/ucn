@@ -2280,6 +2280,43 @@ describe('fix #585: check body review locations', () => {
     });
 });
 
+describe('fix #798: verify aliases against their own arguments', () => {
+    it('pins the same failing call in the worktree and a staged snapshot when a default disappears', () => {
+        const base = [
+            'class Service {',
+            '  price(x: number, bonus = 0) { return x + bonus; }',
+            '}',
+            'class Other { price(x: number) { return x; } }',
+            'export function pair() {',
+            '  const a = new Other(), b = new Service();',
+            '  const { price: quote } = b;',
+            '  return a.price(1) + quote(2) + b.price(3, 4);',
+            '}',
+        ].join('\n');
+        const dir = repo({ 'pricing.ts': base });
+        try {
+            edit(dir, 'pricing.ts', 'bonus = 0', 'bonus: number');
+            const index = idx(dir);
+            const trace = execute(index, 'trace', { name: 'pair', depth: 1 });
+            assert.ok(trace.ok, trace.error);
+            assert.match(output.formatTrace(trace.result), /price \(pricing\.ts:2\) 2x/);
+            const { def } = index.resolveSymbol('price', { className: 'Service' });
+            const sites = require('../core/verify').computePlanCallSites(index, 'price', def).sites;
+            assert.deepStrictEqual(sites.map(s => s.args), [['2'], ['3', '4']]);
+
+            const worktree = checked(dir);
+            git(dir, 'add', '-A');
+            write(dir, 'pricing.ts', base);
+            for (const result of [worktree, checked(dir, { staged: true })]) {
+                const change = result.changed[0];
+                assert.strictEqual(change.verdict, 'blocked');
+                assert.strictEqual(change.callerCount, 2);
+                assert.deepStrictEqual(change.mismatches.map(m => m.args), [['2']]);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #587: before and after signatures in diff reviews', () => {
     it('shows the same declaration pair in check and impact, including a staged return type edit', () => {
         const base = 'def quote(cents: int, qty: int) -> int:\n    return cents * qty\n';
