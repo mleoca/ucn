@@ -46,6 +46,64 @@ function projectOf(files) {
     return dir;
 }
 
+describe('fix #793: test site lookup in large files', () => {
+    it('preserves nesting and same-line ambiguity across out-of-order lookups', () => {
+        const tests = Array.from({ length: 60 }, (_, i) => `  test('case ${i}', () => target(${i}));`);
+        const siblings = "  test('right', () => target(1)); test('left', () => target(2));";
+        const source = [
+            "import { describe, test } from 'node:test';",
+            "describe('outer', () => {",
+            ...tests,
+            "  describe('nested', () => {",
+            siblings,
+            '  });',
+            '});',
+        ];
+        const dir = tmp({ 'pricing.test.js': source.join('\n') });
+        try {
+            const file = path.join(dir, 'pricing.test.js');
+            const model = createTestModel(idx(dir));
+            const line = source.indexOf(siblings) + 1;
+            const first = siblings.indexOf('target(1)');
+            const second = siblings.indexOf('target(2)');
+            const offset = source.slice(0, line - 1).join('\n').length + 1;
+            assert.strictEqual(model.unitAt(file, line), null);
+            assert.deepStrictEqual(model.unitsAt(file, line).map(unit => unit.name), ['left', 'right']);
+            assert.strictEqual(model.unitAt(file, { line, column: second }).name, 'left');
+            assert.strictEqual(model.unitAt(file, { line, callStart: offset + first }).name, 'right');
+            assert.strictEqual(model.unitAt(file, { line, provenance: { facts: { site: { start: offset + second } } } }).name, 'left');
+            assert.strictEqual(model.unitAt(file, 3).name, 'case 0');
+            assert.strictEqual(model.unitAt(file, line + 1).name, 'nested');
+            assert.strictEqual(model.unitAt(file, line - 2).name, 'case 59');
+            assert.strictEqual(model.unitAt(file, 2).name, 'outer');
+            assert.strictEqual(model.unitAt(file, 1), null);
+        } finally { rm(dir); }
+    });
+
+    it('skips disjoint ranges beneath one long suite, including inherited rows', () => {
+        const dir = tmp({ 'suite.test.js': 'test("one", () => {});' });
+        try {
+            const file = path.join(dir, 'suite.test.js');
+            const model = createTestModel(idx(dir));
+            let reads = 0;
+            const outer = { kind: 'suite', startLine: 1, endLine: 100000000 };
+            const tests = Array.from({ length: 1024 }, (_, i) => ({
+                kind: 'test',
+                get startLine() { reads++; return i + 2; },
+                endLine: i + 2,
+                inherited: i === 500,
+            }));
+            model.byFile.set(file, { units: [outer, ...tests] });
+            assert.strictEqual(model.unitAt(file, 2), tests[0]);
+            reads = 0;
+            assert.strictEqual(model.unitAt(file, 503), tests[501]);
+            assert.strictEqual(model.unitAt(file, 502), outer);
+            assert.strictEqual(model.unitAt(file, 99999999), outer);
+            assert.ok(reads < tests.length, `scanned unrelated units ${reads} times`);
+        } finally { rm(dir); }
+    });
+});
+
 /** The model's rows for one file of a project. */
 function rowsOf(index, relativePath) {
     index._beginOp();

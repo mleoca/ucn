@@ -43,6 +43,7 @@ const { langTraits, getParser, safeParse, getLanguageAdapter } = require('../lan
 const { codeUnitCompare, escapeRegExp } = require('./shared');
 const { createSignatures } = require('./member-signatures');
 const { csharpUsings } = require('./type-denotation');
+const { containsCall } = require('./callable-scope');
 
 const CONTAINER_KINDS = new Set(['class', 'struct', 'module', 'namespace', 'interface', 'impl',
     'record', 'enum', 'trait', 'object']);
@@ -1624,9 +1625,49 @@ function testSiteKey(site) {
 }
 
 function containsTestSite(row, site) {
-    const point = testSite(site);
-    if (row.startLine > point.line || row.endLine < point.line) return false;
-    return require('./callable-scope').containsCall(row, point) !== false;
+    const line = typeof site === 'number' ? site : site.line;
+    if (row.startLine > line || row.endLine < line) return false;
+    return containsCall(row, testSite(site)) !== false;
+}
+
+// unitsOf returns units ordered by start line. In a balanced tree over
+// those rows, the midpoint stores the latest end line of each subtree.
+// Even one suite spanning the whole file then costs one slot, not one
+// slot per line, and does not prevent skipping unrelated sibling ranges.
+function testUnitLookup(units) {
+    const scan = site => units.filter(unit => !unit.inherited && containsTestSite(unit, site));
+    if (units.length < 32 || units.some((unit, i) =>
+        !Number.isInteger(unit.startLine) || !Number.isInteger(unit.endLine) ||
+        (i > 0 && unit.startLine < units[i - 1].startLine))) return scan;
+
+    const maxEnd = new Float64Array(units.length);
+    function build(lo, hi) {
+        if (lo >= hi) return -Infinity;
+        const mid = (lo + hi) >>> 1;
+        maxEnd[mid] = Math.max(units[mid].endLine, build(lo, mid), build(mid + 1, hi));
+        return maxEnd[mid];
+    }
+    build(0, units.length);
+
+    return site => {
+        const point = testSite(site);
+        if (!Number.isInteger(point.line)) return scan(site);
+        const candidates = [];
+        function visit(lo, hi) {
+            if (lo >= hi || units[lo].startLine > point.line) return;
+            const mid = (lo + hi) >>> 1;
+            if (maxEnd[mid] < point.line) return;
+            visit(lo, mid);
+            const unit = units[mid];
+            if (unit.startLine > point.line) return;
+            if (!unit.inherited && unit.endLine >= point.line && containsCall(unit, point) !== false) {
+                candidates.push(unit);
+            }
+            visit(mid + 1, hi);
+        }
+        visit(0, units.length);
+        return candidates;
+    };
 }
 
 function containsTestUnit(outer, inner) {
@@ -3350,10 +3391,16 @@ function createTestModel(index, options = {}) {
         return ranges;
     };
 
+    const unitLookups = new WeakMap();
     /** Innermost units at a physical site. A line alone may be ambiguous. */
     model.unitsAt = (filePath, site) => {
-        const candidates = model.unitsOf(filePath).units.filter(unit =>
-            !unit.inherited && containsTestSite(unit, site));
+        const { units } = model.unitsOf(filePath);
+        let lookup = unitLookups.get(units);
+        if (!lookup) {
+            lookup = testUnitLookup(units);
+            unitLookups.set(units, lookup);
+        }
+        const candidates = lookup(site);
         return candidates.filter(unit => !candidates.some(other => other !== unit &&
             containsTestUnit(unit, other) &&
             (!containsTestUnit(other, unit) || (other.kind === 'test' && unit.kind !== 'test'))));
