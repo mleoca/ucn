@@ -1,5 +1,6 @@
 'use strict';
 
+const fs = require('node:fs');
 const path = require('node:path');
 const { langTraits, getParser, safeParse } = require('../languages');
 const { sameNode, visitNameNodes } = require('../languages/utils');
@@ -313,6 +314,25 @@ function declarationConflict(index, def, renameTo) {
     return null;
 }
 
+// A file move can collide with an ignored file, a directory or a dangling
+// symlink. lstat checks the directory entry without following its target.
+function destinationOccupied(index, { from, to }) {
+    const target = path.resolve(index.root, to);
+    if (index.files.has(target)) return true;
+    try {
+        const found = fs.lstatSync(target, { throwIfNoEntry: false });
+        if (!found) return false;
+        // On a case-insensitive volume a spelling change can address the
+        // source itself. A separate hard link still occupies the destination.
+        const source = fs.lstatSync(path.resolve(index.root, from));
+        if (source.dev !== found.dev || source.ino !== found.ino) return true;
+        return fs.readdirSync(path.dirname(target)).includes(path.basename(target));
+    } catch {
+        // The parent directory may no longer be readable.
+        return true;
+    }
+}
+
 /**
  * A partial rename leaves the program inconsistent. Preserve all planned
  * sites, their kinds and the account, but withhold every replacement until
@@ -323,8 +343,8 @@ function guardRenameDestination(index, { def, name, renameTo, changes, fileRenam
     // that exact destination even when the requested spelling omits it.
     const declaration = changes.find(change => change.isDefinition && change._edit?.oldName === name);
     if (declaration?._edit.newName) renameTo = declaration._edit.newName;
-    const occupied = fileRenames.find(rename => index.files.has(path.resolve(index.root, rename.to)));
-    let conflict = occupied ? { reason: CONFLICT, location: occupied.to, message: 'would overwrite an existing file' }
+    const occupied = fileRenames.find(rename => destinationOccupied(index, rename));
+    let conflict = occupied ? { reason: CONFLICT, location: occupied.to, message: 'needs a free destination path' }
         : declarationConflict(index, def, renameTo);
     if (!conflict) {
         const byFile = new Map();

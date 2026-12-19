@@ -2,6 +2,8 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
+const fs = require('node:fs');
+const path = require('node:path');
 const { tmp, rm, idx, runCli, McpClient } = require('./helpers');
 const { execute } = require('../core/execute');
 const { formatPlan, formatPlanJson } = require('../core/output');
@@ -35,6 +37,40 @@ function editable(plan) {
     assert.ok(plan.changes.some(change => change.newExpression), text);
     assert.ok(!plan.changes.some(change => change.reviewReason?.startsWith('rename-target-')), text);
 }
+
+describe('fix #812: Java file moves require a free destination on disk', () => {
+    it('protects paths excluded by the project or ignored by Git', () => {
+        for (const config of [{ '.ucn.json': '{"exclude":["After.java"]}' }, { '.gitignore': 'After.java\n' }]) {
+            const plan = rename({ ...config, 'Before.java': 'public class Before {}',
+                'After.java': 'class KeepMe {}', 'Use.java': 'class Use { Before field; }' }, 'Before', 'After');
+            withheld(plan, 'rename-target-conflict', 'After.java');
+            assert.ok(!plan.fileRenames?.length);
+        }
+    });
+
+    it('checks directory entries created since indexing, including dangling links', () => {
+        const dir = tmp({ 'Before.java': 'public class Before {}' });
+        try {
+            const index = idx(dir);
+            const plan = renameTo => execute(index, 'plan', { name: 'Before', renameTo }).result;
+            const target = path.join(dir, 'After.java');
+            editable(plan('After'));
+            editable(plan('before'));
+            fs.mkdirSync(target);
+            withheld(plan('After'), 'rename-target-conflict', 'After.java');
+            fs.rmdirSync(target);
+            fs.linkSync(path.join(dir, 'Before.java'), target);
+            withheld(plan('After'), 'rename-target-conflict', 'After.java');
+            fs.unlinkSync(target);
+            if (process.platform !== 'win32') {
+                fs.symlinkSync('absent.java', target);
+                withheld(plan('After'), 'rename-target-conflict', 'After.java');
+                fs.unlinkSync(target);
+            }
+            editable(plan('After'));
+        } finally { rm(dir); }
+    });
+});
 
 describe('fix #796: a rename checks the binding at its destination', () => {
     // All these programs call compute(3) for 4. A parameter supplied with
