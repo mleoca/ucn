@@ -128,6 +128,13 @@ function createLanguageAdapter(config) {
                 // (C/C++ recovery, fix #396).
                 ...(analyzeOptions.externalMacros && { externalMacros: analyzeOptions.externalMacros }),
             });
+            // A diff also needs the parser's original declarations, before
+            // IR normalization adds aliases and flattens class members.
+            // Its standalone parse has no include-supplied macro context.
+            if (analyzeOptions.onDeclarations && !analyzeOptions.externalMacros) {
+                const { functions, classes, stateObjects } = parsed;
+                analyzeOptions.onDeclarations(config.name, { functions, classes, stateObjects });
+            }
             const parseProvidesFacts = !!languageModule.parseProvidesAnalysisFacts;
             const imports = parseProvidesFacts
                 ? (parsed.imports || [])

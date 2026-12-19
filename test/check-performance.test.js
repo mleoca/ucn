@@ -404,6 +404,50 @@ describe('fix #595: batch base blobs for changed source files', () => {
         } finally { rm(dir); }
     });
 
+    it('fix #764: parses declarations once per modified or deleted base file', () => {
+        const old = 'class A:\n    def run(self, n: int) -> int:\n        return n + 1\n';
+        const gone = 'class B:\n    def run(self):\n        return 2\n';
+        const dir = repository({ 'lib.py': old, 'removed.py': gone });
+        const python = require('../languages/python');
+        const parse = python.parse;
+        try {
+            fs.unlinkSync(path.join(dir, 'removed.py'));
+            fs.writeFileSync(path.join(dir, 'lib.py'), old.replace('n + 1', 'n + 2'));
+            const index = idx(dir);
+            const reads = [];
+            python.parse = function(source, ...args) {
+                if (source === old || source === gone) reads.push(source);
+                return parse.call(this, source, ...args);
+            };
+            const result = check(index, false);
+            assert.deepStrictEqual(reads.sort(), [old, gone]);
+            assert.ok(result.changed.some(row => row.kind === 'modified'));
+            assert.ok(result.changed.some(row => row.kind === 'deleted'));
+            // Withhold the declaration callback to force the independent parse.
+            const entry = index.fileEntryForContent;
+            index.fileEntryForContent = (file, content) => entry.call(index, file, content);
+            reads.length = 0;
+            assert.deepStrictEqual(check(index, false), result);
+            assert.deepStrictEqual(reads.sort(), [old, old, gone, gone]);
+        } finally {
+            python.parse = parse;
+            rm(dir);
+        }
+    });
+
+    it('fix #764: an include-aware parse cannot stand in for literal declarations', () => {
+        const code = '#include "common.hpp"\nLIB_INLINE int get() { return 1; }\n';
+        const dir = tmp({ 'common.hpp': '#define LIB_INLINE inline\n', 'lib.cpp': code });
+        try {
+            const index = idx(dir);
+            assert.ok(index._macroDictionary);
+            let reused = false;
+            const entry = index.fileEntryForContent(path.join(dir, 'lib.cpp'), code, () => { reused = true; });
+            assert.ok(entry);
+            assert.strictEqual(reused, false);
+        } finally { rm(dir); }
+    });
+
     it('fix #598: shares base declarations across verifications only within this diff', () => {
         const signatures = suffix => Array.from({ length: 8 }, (_, i) =>
             `def operation_${i}(x${suffix}):\n    return x\n`).join('\n');

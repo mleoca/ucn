@@ -1228,10 +1228,11 @@ class ProjectIndex {
      * exports and bindings as the index records them, built from `content`
      * and attached to nothing. The index is not changed. Used to read a
      * base revision (a diff's old side) with the same eyes as the current
-     * one. Returns null for a file no language claims or a parse the
-     * adapter rejects.
+     * one. When the literal parse is available, onDeclarations receives
+     * its language and original declarations for read-only use. Returns
+     * null for a file no language claims or a parse the adapter rejects.
      */
-    fileEntryForContent(filePath, content) {
+    fileEntryForContent(filePath, content, onDeclarations) {
         const language = detectLanguage(filePath, this.root);
         if (!language || content == null) return null;
         try {
@@ -1239,8 +1240,7 @@ class ProjectIndex {
             const parser = getParser(language);
             const externalMacros = this._macroDictionary
                 ? require('./external-macros').contextFor(this._macroDictionary, language) : null;
-            const ir = adapter.analyze(content, parser, filePath,
-                externalMacros ? { externalMacros } : undefined);
+            const ir = adapter.analyze(content, parser, filePath, { externalMacros, onDeclarations });
             if (validateFileIR(ir).length > 0) return null;
             const fileEntry = createFileEntryFromIR({
                 ir,

@@ -2459,6 +2459,17 @@ function replacementPatch(index, change, before) {
     return rows[0];
 }
 
+// The parser and the detached index entry describe the same base blob.
+// Keep raw declaration order for overloads, and fall back to the standalone
+// parser when the adapter used another grammar or a different macro view.
+function baseFileFacts(index, file, content, language) {
+    let declarations;
+    const baseEntry = index.fileEntryForContent(file, content, (grammar, parsed) => {
+        if (grammar === language) declarations = parsed;
+    });
+    return { baseEntry, oldParsed: declarations ?? parse(content, language) };
+}
+
 /**
  * Diff-based impact analysis: find which functions changed and who calls them.
  *
@@ -2636,8 +2647,7 @@ function diffImpact(index, options = {}) {
             if (change.isDeleted) deletedFiles.push(change.relativePath);
             if (change.isDeleted && change.deletedLines.length > 0) {
                 const oldContent = getBase(change);
-                const oldParsed = parse(oldContent, lang);
-                const baseEntry = index.fileEntryForContent(change.filePath, oldContent);
+                const { oldParsed, baseEntry } = baseFileFacts(index, change.filePath, oldContent, lang);
                 collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options, baseEntry);
                 const removed = extractCallableSymbols(oldParsed);
                 const shared = sharedCallableOwners(removed);
@@ -2675,6 +2685,7 @@ function diffImpact(index, options = {}) {
         // line-arithmetic guess that was wrong for tightly-packed 1-line functions.
         let oldCallables = null;        // old symbols WITH ranges — deleted lines are old-file coordinates
         let oldParsed = null;
+        let baseEntry = null;
         let oldLines = null;
         let oldText = null;
         if (!change.isNew && !change.untracked && (change.recreated || change.deletedLines.length || change.addedLines.length)) {
@@ -2688,7 +2699,7 @@ function diffImpact(index, options = {}) {
                 change.addedLines = patch.addedLines;
                 change.deletedLines = patch.deletedLines;
             }
-            oldParsed = parse(oldContent, lang);
+            ({ oldParsed, baseEntry } = baseFileFacts(index, change.filePath, oldContent, lang));
             oldText = oldContent;
             oldLines = oldContent.split('\n');
             oldCallables = extractCallableSymbols(oldParsed);
@@ -2700,7 +2711,6 @@ function diffImpact(index, options = {}) {
 
         // Read the base file facts once for deletion, callable contracts
         // and the module's exports. Build syntax trees on first use.
-        const baseEntry = oldText != null ? index.fileEntryForContent(change.filePath, oldText) : null;
         collectNonCallableChanges(index, change, oldParsed, fileEntry.symbols, symbolChanges, oldLines, options, baseEntry);
         let baseRoot;
         let currentRoot;
