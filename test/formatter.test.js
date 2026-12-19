@@ -130,6 +130,22 @@ describe('fix #504: usable test selectors and qualified empty audit results', ()
         assert.match(output.formatCheck(result, { all: true }), /app\.ts:4:4 {2}scale: outgoing-target-unresolved/);
     });
 
+    it('fix #761: labels outgoing call totals for partial answers and keeps notes separate', () => {
+        const { outgoingSiteTotals } = require('../core/output/check');
+        const start = { file: 'a.ts', line: 4, column: 7, span: { start: 5, end: 9 } };
+        const rows = [
+            { ...start, role: 'note', reason: 'a' },
+            { ...start, role: 'verdict', reason: 'b' },
+            { ...start, role: 'verdict', reason: 'b' },
+            { ...start, span: { start: 5, end: 15 }, role: 'note', reason: 'a' },
+        ];
+        const outgoingSites = outgoingSiteTotals(rows);
+        assert.deepStrictEqual(outgoingSites, { verdict: 1, notes: 1, verdictReasons: [{ reason: 'b', calls: 1 }] });
+        const result = { base: 'HEAD', changed: [], totalChanged: 2, outgoingSites };
+        assert.match(output.formatCheck(result), /^Outgoing call sites · 1 for review · 1 note$/m);
+        assert.match(output.formatCheck({ ...result, truncated: true }), /^Outgoing call sites in listed changes · 1 for review · 1 note$/m);
+    });
+
     it('fix #506: unverified outgoing calls are one line per symbol, each call a row when all is asked for', () => {
         const rows = [
             { file: 'app.py', line: 4, column: 11, name: 'Box', reason: 'call-interface-unverified' },

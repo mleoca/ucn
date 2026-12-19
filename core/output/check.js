@@ -94,7 +94,7 @@ function outgoingAction(item) {
  * the change did not write). Reasons are in a fixed order: most sites
  * first, then by name.
  */
-function outgoingSummary(rows) {
+function outgoingSummary(rows, verdictReasonsOnly = false) {
     const sites = new Set();
     const holding = new Set();
     const byReason = new Map();
@@ -106,12 +106,20 @@ function outgoingSummary(rows) {
             : `${row.file}\0${row.line}\0${row.column ?? ''}`;
         sites.add(site);
         if (row.role !== 'note') holding.add(site);
+        else if (verdictReasonsOnly) continue;
         if (!byReason.has(row.reason)) byReason.set(row.reason, new Set());
         byReason.get(row.reason).add(site);
     }
     const reasons = [...byReason].map(([reason, held]) => ({ reason, calls: held.size }))
         .sort((a, b) => b.calls - a.calls || (a.reason < b.reason ? -1 : a.reason > b.reason ? 1 : 0));
     return { unverified: sites.size, reasons, notes: sites.size - holding.size };
+}
+
+// A changed method and its enclosing type may cover the very same call.
+// Count it once across the visible diff, including mixed note/verdict rows.
+function outgoingSiteTotals(rows) {
+    const { unverified, reasons, notes } = outgoingSummary(rows, true);
+    return { verdict: unverified - notes, notes, verdictReasons: reasons };
 }
 
 function sentence(text) {
@@ -252,6 +260,11 @@ function formatCheck(result, options = {}) {
         if (counts.length > 0 || details.length > 0) lines.push(`  ${[...counts, ...details].join(' · ')}`);
     }
 
+    const calls = result.outgoingSites;
+    if (calls?.verdict) {
+        const scope = result.truncated ? ' in listed changes' : '';
+        lines.push(`Outgoing call sites${scope} · ${calls.verdict} for review · ${calls.notes} note${calls.notes === 1 ? '' : 's'}`);
+    }
     const noun = items.some(it => it.symbolType) ? 'symbol' : 'function';
     if (result.truncated) {
         lines.push(`Changed: ${items.length} of ${result.totalChanged} ${noun}s`);
@@ -314,4 +327,4 @@ function formatCheckJson(result) {
     return JSON.stringify(result, null, 2);
 }
 
-module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation, checkItemName, firstHeldCall, CALL_ADVICE };
+module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSiteTotals, outgoingSummaryText, outgoingAction, siteLocation, checkItemName, firstHeldCall, CALL_ADVICE };

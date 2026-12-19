@@ -17,7 +17,7 @@
 
 'use strict';
 
-const { outgoingSummary } = require('../core/output/check');
+const { outgoingSummary, outgoingSiteTotals } = require('../core/output/check');
 
 const STATUS = Object.freeze({
     ready: 'READY_FOR_TOOLCHAIN',
@@ -169,8 +169,7 @@ function outgoingSites(items) {
             (holds && unverified === notes)) return null;
         for (const row of rows) calls.push(row);
     }
-    const held = outgoingSummary(calls.filter(r => r.role === 'verdict'));
-    return { verdict: held.unverified, notes: outgoingSummary(calls).notes, verdictReasons: held.reasons };
+    return outgoingSiteTotals(calls);
 }
 
 function soleReviewReason(row) {

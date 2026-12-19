@@ -214,6 +214,20 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
     const APP = 'from lib import Box, add, later, scale, typed\n\n\ndef use():\n    return scale(3)\n';
     const edit = body => ({ 'app.py': APP.replace('    return scale(3)\n', body) });
 
+    it('fix #761: separates notes from calls that need review across the diff', () => {
+        const added = APP.replace('    return scale(3)', '    Box(1, 2)\n    later(3)\n    return scale(3)');
+        const base = { 'lib.py': LIB, 'app.py': APP };
+        const { result } = rowsOf(base, { 'app.py': added }, 'use');
+        assert.deepStrictEqual(result.outgoingSites, {
+            verdict: 1, notes: 1, verdictReasons: [{ reason: 'result-use-unverified', calls: 1 }],
+        });
+        const spread = rowsOf(base, edit('    args = (1, 2)\n    return add(*args)\n'), 'use');
+        assert.match(spread.item.reviewGuide.nextStep, /spread or unpacked values/);
+        assert.deepStrictEqual(spread.result.outgoingSites, {
+            verdict: 1, notes: 0, verdictReasons: [{ reason: 'argument-count-not-static', calls: 1 }],
+        });
+    });
+
     it('an argument into a parameter with no written type needs no proof', () => {
         for (const body of ['    return scale(3, 5)\n', '    return scale(x=[1], factor=1)\n', '    return add(object(), None)\n']) {
             const { item } = rowsOf({ 'lib.py': LIB, 'app.py': APP }, edit(body), 'use');

@@ -46,7 +46,7 @@ const { providedNames, addedLocalCallRisks } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { holderTypeSite, carriesUnwrittenNames } = require('./call-fit');
 const { guideFor } = require('./review-guide');
-const { outgoingSummary, outgoingAction, siteLocation, checkItemName, firstHeldCall, CALL_ADVICE } = require('./output/check');
+const { outgoingSummary, outgoingSiteTotals, outgoingAction, siteLocation, checkItemName, firstHeldCall, CALL_ADVICE } = require('./output/check');
 const fs = require('fs');
 const path = require('path');
 const { isValueDefinition, isTestPath, codeUnitCompare } = require('./shared');
@@ -1783,6 +1783,7 @@ function checkTarget(index, options, repoRoot, inventory) {
     const truncated = !!(limit && allChanged.length > limit);
     const worst = items.reduce((rank, it) => Math.max(rank, VERDICT_RANK[it.verdict] || 0), truncated ? 1 : 0);
     const callerItems = open.filter(it => it.kind !== 'deleted' && it.kind !== 'module');
+    const outgoingRows = items.flatMap(it => it.outgoingReview || []);
 
     return {
         base: options.base || 'HEAD',
@@ -1791,6 +1792,7 @@ function checkTarget(index, options, repoRoot, inventory) {
         status: 'checked',
         ...pathCounts,
         changed: items,
+        ...(outgoingRows.length && { outgoingSites: outgoingSiteTotals(outgoingRows) }),
         totalChanged: allChanged.length + deleted.length + moduleItems.length,
         truncated,
         testFiles,

@@ -68,7 +68,14 @@ function guideFor(item, call, advice, bodyText) {
             'this may refer to a different object', advice);
         if (call.reach === 'possibly-undefined-receiver') return at(call, call.reach, 'a defined receiver',
             'accessing this member may throw before the call runs', advice);
-        const uncertain = ['possible-dispatch', 'method-ambiguous', 'no-import-link'].includes(call.reason);
+        if (!advice && call.reason === 'argument-count-not-static') return at(call, call.reason,
+            `the arguments expanded into ${call.name}`, 'the expanded values may miss a required parameter or supply an extra one',
+            'compare the spread or unpacked values with the required parameters and any variadic tail');
+        if (!advice && call.reason === 'macro-expanded-call') return at(call, call.reason,
+            `the expanded call to ${call.name}`, 'the macro may supply different arguments from those visible at this site',
+            'inspect the expansion and compare its arguments with the selected declaration');
+        const uncertain = ['possible-dispatch', 'method-ambiguous', 'no-import-link', 'uncertain-receiver',
+            'inherited-unresolved', 'self-attr-unresolved', 'ambiguous-binding'].includes(call.reason);
         const result = call.reason === 'result-use-unverified';
         return at(call, call.reason,
             uncertain ? `which declaration handles ${call.name}` : result ? `the type returned by ${call.name}` :
