@@ -78,6 +78,32 @@ function noConsumer(index, name) {
     return true;
 }
 
+// A public module name can survive only in __all__, including a tuple
+// or a later mutation. Allow unrelated literal entries. A computed or
+// escaped export list is not evidence that the binding is private.
+function privateImport(root, name) {
+    const unrelated = entry => {
+        const key = literal(entry);
+        return key !== undefined && key !== name;
+    };
+    for (const token of names(root, '__all__')) {
+        const parent = token.parent;
+        let value;
+        if (['assignment', 'augmented_assignment'].includes(parent.type) && sameNode(field(parent, 'left'), token)) {
+            value = field(parent, 'right');
+        } else if (parent.type === 'attribute' && sameNode(field(parent, 'object'), token) &&
+            sameNode(field(parent.parent, 'function'), parent)) {
+            const method = field(parent, 'attribute')?.text;
+            value = one(field(parent.parent, 'arguments'));
+            if (method === 'append' && value && unrelated(value)) continue;
+            if (method !== 'extend') return false;
+        } else return false;
+        if (!['list', 'tuple'].includes(value?.type) ||
+            !value.namedChildren.every(n => n.type === 'comment' || unrelated(n))) return false;
+    }
+    return true;
+}
+
 // Every former use must still resolve to the very same module. Allow
 // exactly one old file import, and only unconditional function imports
 // preceding the first use in their own body. No alias, writes or shadows.
@@ -120,6 +146,7 @@ function deferredImport(index, a, b) {
             b.text.slice(node.endIndex - b.startIndex, end).trim() ||
             b.text.slice(0, start) + b.text.slice(end) !== a.text) continue;
         if (!movedBinding(a.tree.rootNode, name, false) || !movedBinding(b.tree.rootNode, name, true) ||
+            !privateImport(b.tree.rootNode, name) ||
             !external(index, name)) return false;
         const memo = index._opMemo?.('pythonImportConsumers');
         if (memo?.has(name)) return memo.get(name);

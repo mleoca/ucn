@@ -49,6 +49,19 @@ describe('fix #716: retain Python calls through a complete local edit', () => {
         ]) move('', '', false, { 'user.py': consumer });
     });
 
+    it('fix #729: checks __all__ assignments and mutations before moving an import', () => {
+        const strict = '# pyright: strict\n';
+        for (const exported of [
+            '__all__ = ("run", "json")',
+            '__all__ = ["run"]\n__all__.append("json")',
+            '__all__ = ["run"]\n__all__.extend(["json"])',
+            '__all__ = ["run"]\n__all__ += ["json"]',
+            '__all__ = ["run"]\n__all__.append("j\\x73on")',
+        ]) move(strict + exported + '\n');
+        move(strict + '__all__ = ("run",)\n', '', true);
+        move(strict + '__all__ = ["run"]\n__all__.append("keep")\n', '', true);
+    });
+
     it('accepts a warning stacklevel but rejects bad options and shadowed bindings', () => {
         const before = 'import warnings\n' + header + '    message = str(n)\n' +
             '    warnings.warn(message, DeprecationWarning)\n    return keep(message)\n';
