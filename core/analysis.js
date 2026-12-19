@@ -9,7 +9,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { execFileSync } = require('child_process');
+const { execFileSync, spawnSync } = require('child_process');
 const { UcnError } = require('./errors');
 const { readBaseBlobs } = require('./base-blobs');
 const { sharesExportedName } = require('./deletion');
@@ -2345,14 +2345,15 @@ function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file)
     const source = new Map();
     for (let i = 0; i < records.length; i += 2) {
         const gitRelativePath = records[i + 1];
-        const header = /^:\d+ (\d+) ([0-9a-f]+) [0-9a-f]+ ([A-Z])$/.exec(records[i]);
+        const header = /^:(\d+) (\d+) ([0-9a-f]+) [0-9a-f]+ ([A-Z])$/.exec(records[i]);
         if (!header || !gitRelativePath) throw new UcnError('git diff failed — invalid path inventory');
         if (projectPrefix && !gitRelativePath.startsWith(projectPrefix + '/')) continue;
         const relativePath = projectPrefix ? gitRelativePath.slice(projectPrefix.length + 1) : gitRelativePath;
         const filePath = path.join(index.root, relativePath);
-        const [, newMode, oldOid, status] = header;
+        const [, oldMode, newMode, oldOid, status] = header;
         const change = { filePath, relativePath, gitRelativePath, addedLines: [], deletedLines: [],
             ...(status === 'A' ? { isNew: true } : { oldOid }),
+            ...(status === 'D' && oldMode === '120000' && { oldSymlink: true }),
             ...(newMode === '120000' && { symlink: true }),
             ...(status === 'D' && { isDeleted: true }), ...(status === 'T' && { typeChanged: true }) };
         changes.push(change);
@@ -2405,6 +2406,40 @@ function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file)
         }
     }
     return changes;
+}
+
+// A staged deletion and an untracked replacement share a path. Git's
+// tracked patch describes only the deletion. Compare the exact base blob
+// with the new file to preserve which lines the worktree actually wrote.
+function replacementPatch(index, change, before) {
+    const message = `git diff failed — could not compare recreated source: ${change.relativePath}`;
+    let file;
+    try {
+        // A symlink blob is a path, not the contents of its old target.
+        // An identical link has no edit. A different target cannot be
+        // compared to that path as if it were the old source.
+        if (change.oldSymlink) {
+            if (fs.readlinkSync(change.filePath) === before) return null;
+            throw new Error('the base blob contains a link target');
+        }
+        file = fs.realpathSync(change.filePath);
+        if (!fs.statSync(file).isFile()) throw new Error('not a regular file');
+        if (index._readFile(change.filePath) === before) return null;
+    } catch (error) {
+        throw new UcnError(message, { cause: error });
+    }
+    // --no-index returns 1 for differences AND for some read errors.
+    // Require a complete source patch and reject truncated process output.
+    const result = spawnSync('git', ['diff', '--no-index', ...SOURCE_DIFF_FLAGS, '--text', '--unified=0',
+        '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--', '-', file], {
+        cwd: index.root, input: before, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+    });
+    if (result.error || result.status !== 1) throw new UcnError(message, { cause: result.error });
+    const rows = parseDiff(result.stdout, index.root);
+    if (rows.length !== 1 || (!rows[0].addedLines.length && !rows[0].deletedLines.length)) {
+        throw new UcnError(message);
+    }
+    return rows[0];
 }
 
 /**
@@ -2485,9 +2520,16 @@ function diffImpact(index, options = {}) {
             if (file) lsArgs.push('--', file);
             untracked = readChangeOutput(repoRoot, lsArgs).split('\0').filter(Boolean);
         }
-        const known = new Set(changes.map(c => c.relativePath));
+        const known = new Map(changes.map(c => [c.relativePath, c]));
         for (const localRel of untracked.sort(codeUnitCompare)) {
-            if (known.has(localRel)) continue;
+            const tracked = known.get(localRel);
+            if (tracked) {
+                if (tracked.isDeleted) {
+                    tracked.isDeleted = false;
+                    tracked.recreated = true;
+                }
+                continue;
+            }
             const filePath = path.join(index.root, localRel);
             const fileEntry = index.files.get(filePath);
             if (!fileEntry || !detectLanguage(filePath)) {
@@ -2550,8 +2592,9 @@ function diffImpact(index, options = {}) {
 
     // Use the object IDs of this exact diff. A later ref lookup might
     // already describe a different tree. Skip paths needing no base read.
+    let unchangedReplacements = 0;
     const getBase = readBaseBlobs(repoRoot, changes.filter(change =>
-        change.oldOid && (change.addedLines.length || change.deletedLines.length) &&
+        change.oldOid && (change.recreated || change.addedLines.length || change.deletedLines.length) &&
         (index.files.has(change.filePath) || (change.isDeleted && index.languageOf(change.filePath)))));
 
     for (const change of changes) {
@@ -2565,6 +2608,9 @@ function diffImpact(index, options = {}) {
 
         // Handle deleted files: entire file was removed, all functions are deleted
         if (!fileEntry) {
+            if (change.recreated) {
+                throw new UcnError(`git diff failed — recreated source could not be indexed: ${change.relativePath}`);
+            }
             // A retargeted symlink is M and a new one A. Only a change
             // between a regular file and a link is T.
             if (change.typeChanged || change.symlink) {
@@ -2616,8 +2662,17 @@ function diffImpact(index, options = {}) {
         let oldParsed = null;
         let oldLines = null;
         let oldText = null;
-        if (!change.isNew && !change.untracked && (change.deletedLines.length > 0 || change.addedLines.length > 0)) {
+        if (!change.isNew && !change.untracked && (change.recreated || change.deletedLines.length || change.addedLines.length)) {
             const oldContent = getBase(change);
+            if (change.recreated) {
+                const patch = replacementPatch(index, change, oldContent);
+                if (!patch) {
+                    unchangedReplacements++;
+                    continue;
+                }
+                change.addedLines = patch.addedLines;
+                change.deletedLines = patch.deletedLines;
+            }
             oldParsed = parse(oldContent, lang);
             oldText = oldContent;
             oldLines = oldContent.split('\n');
@@ -3149,7 +3204,7 @@ function diffImpact(index, options = {}) {
     }
     const report = Object.defineProperty({
         base: staged ? '(staged)' : base,
-        changedPaths: changes.length,
+        changedPaths: changes.length - unchangedReplacements,
         nonSourcePaths,
         untrackedPaths,
         functions,

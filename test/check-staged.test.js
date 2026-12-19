@@ -835,3 +835,93 @@ describe('fix #601 / fix #603: unreadable source symlinks', () => {
         });
     }
 });
+
+describe('fix #617: a staged deletion and an untracked replacement at the same path', () => {
+    it('checks a new call in a recreated file but keeps the staged deletion', () => {
+        const dir = repo({ 'app/package.json': '{}', 'app/lib.py': LIB, 'app/new.py': '', 'outside.py': LIB });
+        try {
+            const project = path.join(dir, 'app');
+            git(project, 'update-index', '--force-remove', '--', 'new.py');
+            write(project, 'new.py', 'from lib import widened\n\ndef fresh():\n    return widened()\n');
+            const index = idx(project);
+            for (const options of [{}, { file: 'new.py' }]) {
+                const result = check(index, options);
+                assert.strictEqual(result.trust?.status, 'BLOCKED', result.error);
+                assert.strictEqual(result.changedPaths, 1);
+                assert.deepStrictEqual(result.changed.map(item => [item.name, item.kind]), [['fresh', 'added']]);
+                assert.strictEqual(result.changed[0].mismatches[0].line, 4);
+                const impact = execute(index, 'impact', options).result;
+                assert.deepStrictEqual(impact.addedFiles, []);
+                assert.deepStrictEqual(impact.deletedFiles, []);
+                assert.deepStrictEqual(impact.newFunctions.map(fn => fn.name), ['fresh']);
+            }
+            assert.strictEqual(check(index, { file: 'lib.py' }).changedPaths, 0);
+            const staged = execute(index, 'impact', { staged: true }).result;
+            assert.deepStrictEqual(staged.deletedFiles, ['new.py']);
+            assert.deepStrictEqual(staged.newFunctions, []);
+        } finally { rm(dir); }
+    });
+
+    it('matches an ordinary edit including the old signature, caller and exact changed lines', () => {
+        const dir = repo({ 'lib.py': LIB + '\ndef untouched():\n    return 1\n', 'use.py': USE,
+            '.gitattributes': '*.py -diff\n' });
+        try {
+            write(dir, 'lib.py', 'def widened(a, b):\n    return a\n\ndef untouched():\n    return 1\n');
+            const normal = idx(dir);
+            const expected = check(normal);
+            assert.strictEqual(expected.trust.status, 'BLOCKED');
+            git(dir, 'update-index', '--force-remove', '--', 'lib.py');
+            const index = idx(dir);
+            assert.deepStrictEqual(check(index), expected);
+            const diff = execute(index, 'impact', {}).result;
+            assert.deepStrictEqual(diff.functions.map(row => [row.name, row.addedLines, row.deletedLines]),
+                [['widened', [1], [1]]]);
+            assert.deepStrictEqual(diff.newFunctions, []);
+            assert.deepStrictEqual(diff.deletedFunctions, []);
+        } finally { rm(dir); }
+    });
+
+    it('omits an identical source replacement and counts a changed document once', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE, 'readme.md': 'before\n' });
+        try {
+            git(dir, 'update-index', '--force-remove', '--', 'lib.py', 'readme.md');
+            write(dir, 'readme.md', 'after\n');
+            const index = idx(dir);
+            const answer = check(index);
+            assert.deepStrictEqual([answer.empty, answer.changedPaths, answer.nonSourcePaths], [true, 1, 1]);
+            assert.strictEqual(check(index, { file: 'lib.py' }).changedPaths, 0);
+            assert.deepStrictEqual(execute(index, 'impact', { staged: true }).result.deletedFiles, ['lib.py']);
+        } finally { rm(dir); }
+    });
+
+    it('refuses to infer deletion or a clean change from an unreadable source replacement', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        try {
+            git(dir, 'update-index', '--force-remove', '--', 'lib.py');
+            fs.unlinkSync(path.join(dir, 'lib.py'));
+            fs.symlinkSync('missing.py', path.join(dir, 'lib.py'));
+            const index = idx(dir);
+            const answer = check(index);
+            assert.deepStrictEqual([answer.ok, answer.status], [false, 'diff-failed']);
+            assert.match(answer.error, /lib\.py/);
+            assert.strictEqual(execute(index, 'impact', {}).ok, false);
+        } finally { rm(dir); }
+    });
+
+    it('does not parse a symlink target name as the old source', () => {
+        const dir = repo({ 'lib.py': LIB, 'other.py': USE });
+        const link = path.join(dir, 'alias.py');
+        try {
+            fs.symlinkSync('lib.py', link);
+            git(dir, 'add', 'alias.py');
+            git(dir, 'commit', '-qm', 'alias');
+            git(dir, 'update-index', '--force-remove', '--', 'alias.py');
+            assert.strictEqual(check(idx(dir)).changedPaths, 0);
+            fs.unlinkSync(link);
+            fs.symlinkSync('other.py', link);
+            const result = check(idx(dir));
+            assert.strictEqual(result.status, 'diff-failed');
+            assert.match(result.error, /alias\.py/);
+        } finally { rm(dir); }
+    });
+});
