@@ -381,6 +381,116 @@ function repo(index, params = {}) {
     return response.result;
 }
 
+describe('fix #563: entry files and shared dependencies in repo', () => {
+    const project = {
+        'package.json': '{}',
+        'a/cli.js': 'require("./one"); require("./two"); function main() {} main();',
+        'a/main.js': 'require("./one"); require("./two"); function main() {} main();',
+        'a/one.js': 'module.exports = 1;',
+        'a/two.js': 'module.exports = 2;',
+        'src/cli.js': 'require("./lib"); require("./lib");\nfunction main() {}\nmain();',
+        'src/lib.js': 'require("./lib"); module.exports = 3;',
+        'web/server.js': 'require("../src/lib");\nfunction main() {}\nfunction init() {}\ninit(); main();',
+        'test/cli.js': 'require("../src/lib"); function main() {} main();',
+    };
+
+    it('prefers dependencies shared across entry directories and counts distinct files', () => {
+        const dir = tmp(project);
+        const cacheDir = tmp({});
+        try {
+            const index = idx(dir);
+            const params = { top: 2 };
+            const result = repo(index, params);
+            const map = result.summary.navigation;
+            assert.strictEqual(map.entryFileCount, 4);
+            assert.deepStrictEqual(map.entryFiles, [
+                { file: 'src/cli.js', count: 1, line: 2, handle: 'src/cli.js:2:main', dependencies: 1 },
+                { file: 'web/server.js', count: 2, dependencies: 1 },
+            ]);
+            assert.strictEqual(map.sharedCount, 3);
+            assert.deepStrictEqual(map.shared, [
+                { file: 'a/one.js', dependents: 2, fromEntries: [] },
+                { file: 'src/lib.js', dependents: 2, fromEntries: ['src/cli.js', 'web/server.js'] },
+            ]);
+            assert.strictEqual(map.dependencyFile, 'src/cli.js');
+            const { formatPublicText } = require('../core/output/public');
+            for (const surface of ['cli', 'mcp']) {
+                const text = formatPublicText('repo', result, params, { surface });
+                assert.match(text, /Entry files \(2 of 4\)/);
+                assert.match(text, /src\/lib.js · 2 files including src\/cli.js, web\/server.js/);
+                assert.match(text, surface === 'cli'
+                    ? /Next: ucn deps src\/cli.js --depth=1/
+                    : /Next: command=deps file=src\/cli.js depth=1/);
+                assert.ok(text.indexOf('SHARED DEPENDENCIES') < text.indexOf('HOT ('));
+            }
+            const cachePath = path.join(cacheDir, 'index.json');
+            index.saveCache(cachePath);
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache(cachePath));
+            assert.deepStrictEqual(repo(loaded, params).summary.navigation, map);
+        } finally { rm(dir); rm(cacheDir); }
+    });
+
+    it('applies scope to both ends, ignores self edges and respects limits', () => {
+        const dir = tmp(project);
+        try {
+            const index = idx(dir);
+            const map = params => repo(index, params).summary.navigation;
+            const local = map({ in: 'src' });
+            assert.deepStrictEqual(local.entryFiles, [
+                { file: 'src/cli.js', count: 1, line: 2, handle: 'src/cli.js:2:main', dependencies: 1 },
+            ]);
+            assert.deepStrictEqual(local.shared, []);
+            assert.strictEqual(local.sharedCount, 0);
+            const source = map({ file: 'cli.js' });
+            assert.deepStrictEqual(source.entryFiles.map(item => item.dependencies), [0, 0]);
+            assert.strictEqual(source.dependencyFile, undefined);
+            const noWeb = map({ exclude: ['web'] });
+            assert.deepStrictEqual(noWeb.shared.map(row => row.file), ['a/one.js', 'a/two.js']);
+            assert.strictEqual(map({ top: 1 }).shared[0].file, 'src/lib.js');
+            assert.strictEqual(map({}).entryFiles.length, 3);
+        } finally { rm(dir); }
+    });
+
+    it('shows shared dependencies in a library without detected entry points', () => {
+        const dir = tmp({
+            'reader.py': 'import helpers',
+            'writer.py': 'import helpers',
+            'helpers.py': 'def parse(x): return x',
+        });
+        try {
+            const map = repo(idx(dir)).summary.navigation;
+            assert.deepStrictEqual(map.entryFiles, []);
+            assert.deepStrictEqual(map.shared, [{ file: 'helpers.py', dependents: 2, fromEntries: [] }]);
+            assert.strictEqual(map.dependencyFile, 'helpers.py');
+        } finally { rm(dir); }
+    });
+
+    it('points to a standalone entry before its frequently called helper', () => {
+        const dir = tmp({
+            'cli.js': 'function helper() {}\nfunction main() { helper(); helper(); }\nmain();',
+        });
+        try {
+            const summary = repo(idx(dir)).summary;
+            assert.strictEqual(summary.hot.items[0].name, 'helper');
+            assert.strictEqual(summary.suggest, 'cli.js:2:main');
+        } finally { rm(dir); }
+    });
+
+    it('does not insert unsafe paths into a suggested shell command', () => {
+        const dir = tmp({
+            'space & echo/cli.js': 'require("../lib"); function main() {} main();',
+            'lib.js': 'module.exports = 1;',
+        });
+        try {
+            const summary = repo(idx(dir)).summary;
+            assert.strictEqual(summary.navigation.entryFiles[0].dependencies, 1);
+            assert.strictEqual(summary.navigation.dependencyFile, undefined);
+            assert.strictEqual(summary.suggest, null);
+        } finally { rm(dir); }
+    });
+});
+
 describe('the HOT ranking is computed once per index state', () => {
     it('a second request on the same index runs no caller query and answers the same', () => {
         const dir = tmp(HOT_PROJECT);

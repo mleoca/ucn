@@ -1193,7 +1193,7 @@ function computeEvidenceProfile(index, { sampleSize, matchInFilter }) {
 
 /**
  * orient — one-call cold-repo orientation: size + language mix, densest
- * directories, most-called functions, entry-point counts, and the doctor
+ * directories, entry files and shared dependencies, most-called functions, and the doctor
  * trust verdict. Composes existing engine reads; counts and pointers only
  * (no caller claims, so no account — the toc/stats category).
  */
@@ -1212,6 +1212,82 @@ const STATS_HOT_WORK_BUDGET = 8000000;
 // spent completing the ranking in fair-share order.
 const HOT_COMPLETION_BUDGET_SHARE = 0.5;
 
+// Use the same one-hop file edges as deps. An import can mean a package
+// dependency (or even a whole namespace), never evidence of a call.
+function orientationMap(index, files, entries, { top, includeTests }) {
+    const roots = new Map();
+    for (const entry of entries) {
+        const file = files.get(entry.absoluteFile);
+        if (!file) continue;
+        const previous = roots.get(entry.absoluteFile);
+        if (!previous) {
+            roots.set(entry.absoluteFile, { file, count: 1, entry, dir: path.dirname(file), links: [] });
+        } else {
+            previous.count++;
+        }
+    }
+
+    const targets = new Map();
+    for (const file of files.keys()) {
+        const root = roots.get(file);
+        for (const dependency of index.importGraph.get(file) || []) {
+            if (file === dependency || !files.has(dependency)) continue;
+            let target = targets.get(dependency);
+            if (!target) {
+                target = { file: files.get(dependency), dependents: 0, fromEntries: [] };
+                targets.set(dependency, target);
+            }
+            target.dependents++;
+            if (root) {
+                root.links.push(target);
+                target.entryDir ??= root.dir;
+                if (target.entryDir !== root.dir) target.crossesDirs = true;
+            }
+        }
+    }
+
+    // Favor entry files that meet at dependencies across directories.
+    // A folder full of related scripts should not crowd out other surfaces.
+    // Choose the samples by rank, then present them in canonical path order.
+    const byPath = (a, b) => codeUnitCompare(a.file, b.file);
+    const ranked = [...roots.values()];
+    for (const root of ranked) root.shared = root.links.filter(t => t.crossesDirs).length;
+    ranked.sort((a, b) => b.shared - a.shared || b.links.length - a.links.length || byPath(a, b));
+    const shown = ranked.slice(0, top || 3);
+    const shared = [...targets.values()].filter(target => target.dependents > 1);
+    for (const root of shown) {
+        for (const target of root.links) target.fromEntries.push(root.file);
+    }
+    shared.sort((a, b) => b.fromEntries.length - a.fromEntries.length ||
+        b.dependents - a.dependents || byPath(a, b));
+    const dependencies = shared.slice(0, top || 4);
+    // The suggestion is pasted into a shell. Only suggest a file shown
+    // here, and prefer a detected entry with local dependencies.
+    const safe = row => /^[a-zA-Z0-9_./-]+$/.test(row.file) && !row.file.startsWith('-');
+    const start = shown.find(row => row.links.length && safe(row)) || dependencies.find(safe);
+    const entryFiles = shown.sort(byPath).map(({ file, count, entry, links }) => {
+        const row = { file, count, dependencies: links.length };
+        // A callback or a route may point at registration syntax. Only
+        // suggest a symbol if that location pins a unique declaration.
+        if (count === 1) {
+            row.line = entry.line;
+            const matches = (index.symbols.get(entry.name) || []).filter(symbol =>
+                symbol.file === entry.absoluteFile && symbol.startLine === entry.line);
+            if (matches.length === 1) row.handle = formatSymbolHandle(matches[0]);
+        }
+        return row;
+    });
+    return {
+        excludeTests: includeTests !== true,
+        entryFileCount: roots.size,
+        entryFiles,
+        sharedCount: shared.length,
+        shared: dependencies.sort(byPath).map(({ file, dependents, fromEntries }) =>
+            ({ file, dependents, fromEntries: fromEntries.sort(codeUnitCompare) })),
+        ...(start && { dependencyFile: start.file }),
+    };
+}
+
 function orient(index, options = {}) {
     const top = options.top || 8;
     const scope = {
@@ -1220,12 +1296,19 @@ function orient(index, options = {}) {
         exclude: options.exclude,
     };
     const { isTestPath } = lazySharedModule();
-    const hasProductionFiles = [...index.files.values()].some(fileEntry => {
-        const relativePath = fileEntry.relativePath;
-        return relativePath &&
-            matchesReportingScope(index, relativePath, scope) &&
-            !isTestPath(relativePath);
-    });
+    const files = new Map();
+    const dirMap = new Map();
+    for (const [file, fe] of index.files) {
+        const rp = fe.relativePath;
+        if (!rp || !matchesReportingScope(index, rp, scope)) continue;
+        if (options.includeTests === true || !isTestPath(rp)) files.set(file, rp);
+        const slash = rp.lastIndexOf('/');
+        const dir = slash === -1 ? '.' : rp.slice(0, slash);
+        const e = dirMap.get(dir) || { dir, files: 0, symbols: 0 };
+        e.files += 1;
+        e.symbols += (fe.symbols || []).length;
+        dirMap.set(dir, e);
+    }
     const stats = getStats(index, {
         ...scope,
         hot: true,
@@ -1233,7 +1316,7 @@ function orient(index, options = {}) {
         // A production-only call count is useful only when the selected scope
         // actually contains production files. In an all-test repository it
         // would erase the raw ranking that orient promises as its fallback.
-        productionCallsOnly: options.includeTests !== true && hasProductionFiles,
+        productionCallsOnly: options.includeTests !== true && files.size > 0,
         ...(Number.isInteger(options.hotRefineBudget) && options.hotRefineBudget > 0 &&
             { maxRefine: options.hotRefineBudget }),
         workBudget: Number.isFinite(options.hotWorkBudget) && options.hotWorkBudget > 0
@@ -1242,23 +1325,13 @@ function orient(index, options = {}) {
     const health = doctor(index, scope);
 
     // Densest directories (leaf dirname rollup — "where does the code live")
-    const dirMap = new Map();
-    for (const [, fe] of index.files) {
-        const rp = fe.relativePath;
-        if (!rp || !matchesReportingScope(index, rp, scope)) continue;
-        const slash = rp.lastIndexOf('/');
-        const dir = slash === -1 ? '.' : rp.slice(0, slash);
-        const e = dirMap.get(dir) || { dir, files: 0, symbols: 0 };
-        e.files += 1;
-        e.symbols += (fe.symbols || []).length;
-        dirMap.set(dir, e);
-    }
     const dirs = [...dirMap.values()]
         .sort((a, b) => b.symbols - a.symbols || codeUnitCompare(a.dir, b.dir))
         .slice(0, top);
 
     // Entry-point counts by type — orientation must not fail on detection
     let entrypoints = null;
+    let entries = [];
     try {
         const { detectEntrypoints } = require('./entrypoints');
         const { addTestExclusions } = lazySharedModule();
@@ -1280,6 +1353,7 @@ function orient(index, options = {}) {
                 index, entry.relativePath || entry.file, scope))
             : detected;
         if (Array.isArray(eps)) {
+            entries = eps;
             const byType = new Map();
             for (const e of eps) byType.set(e.type, (byType.get(e.type) || 0) + 1);
             entrypoints = {
@@ -1304,13 +1378,17 @@ function orient(index, options = {}) {
     const prodHot = allHot.filter(i => i.file && !isTestPath(i.file));
     const production = prodHot.length > 0;
     const hotItems = (production ? prodHot : allHot).slice(0, top);
-    const hottestProd = hotItems[0] || null;
-    let suggest = hottestProd?.name || null;
+    const navigation = orientationMap(index, files, entries, options);
+    const hottestProd = hotItems[0];
+    let suggest = hottestProd?.name;
     if (suggest && index.symbols.get(suggest)?.length > 1) {
-        const handle = formatSymbolHandle({ ...hottestProd, startLine: hottestProd.line });
-        // The recommendation is also pasted into a shell command.
-        if (handle && /^[a-zA-Z0-9_./:-]+$/.test(handle) && !handle.startsWith('-')) suggest = handle;
+        suggest = formatSymbolHandle({ ...hottestProd, startLine: hottestProd.line });
     }
+    // A standalone program may have no local imports. Prefer the actual
+    // entry to a frequent helper if there is a unique, pinnable declaration.
+    suggest = navigation.entryFiles.find(root => root.handle)?.handle || suggest;
+    // The suggestion is also pasted into a shell command.
+    if (!suggest || !/^[a-zA-Z0-9_./:-]+$/.test(suggest) || suggest.startsWith('-')) suggest = null;
 
     return {
         root: stats.root,
@@ -1337,6 +1415,7 @@ function orient(index, options = {}) {
             items: hotItems,
         },
         entrypoints,
+        navigation,
         trust: {
             level: health.trust,
             projectLanguage: health.projectLanguage,

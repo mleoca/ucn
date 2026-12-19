@@ -109,7 +109,8 @@ function presentationHints(surface = 'cli') {
             expandUnverified: 'expand_unverified=true',
             includeMethods: 'Use include_methods=true to show them.',
             nextRepo: result => [
-                ...(result.suggest ? [`command=show name=${result.suggest}`] : []),
+                ...(result.navigation?.dependencyFile ? [`command=deps file=${result.navigation.dependencyFile} depth=1`]
+                    : result.suggest ? [`command=show name=${result.suggest}`] : []),
                 'command=repo sections=files detailed=true',
                 'command=repo sections=stats hot=true top=20',
                 'command=repo sections=health deep=true',
@@ -128,7 +129,8 @@ function presentationHints(surface = 'cli') {
         expandUnverified: '--expand-unverified',
         includeMethods: 'Use --include-methods to show them.',
         nextRepo: result => [
-            ...(result.suggest ? [`ucn show ${result.suggest}`] : []),
+            ...(result.navigation?.dependencyFile ? [`ucn deps ${result.navigation.dependencyFile} --depth=1`]
+                : result.suggest ? [`ucn show ${result.suggest}`] : []),
             'ucn repo --sections=files --detailed',
             'ucn repo --sections=stats --hot --top=20',
             'ucn repo --sections=health --deep',
@@ -304,6 +306,7 @@ function formatRepo(result, params = {}, hints = presentationHints()) {
         parts.push(legacy.formatOrient(result.summary, {
             healthHint: hints.health,
             nextHints: hints.nextRepo,
+            top: params.top,
         }));
     }
     if (result.files) {

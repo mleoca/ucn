@@ -5,6 +5,7 @@ const path = require('path');
 
 const {
     lineRange,
+    formatScopePath,
     dynamicImportsNote,
     formatFunctionSignature,
     formatClassSignature,
@@ -527,6 +528,35 @@ function formatOrient(result, options = {}) {
         `language mix by symbols: ${langStr || 'none'}`);
     lines.push('');
 
+    const map = result.navigation;
+    if (result.entrypoints) {
+        const byType = result.entrypoints.byType
+            .map(t => `${t.type} ${t.count}`).join(', ');
+        lines.push(`ENTRY POINTS: ${result.entrypoints.total}${byType ? ` — ${byType}` : ''}`);
+    } else {
+        lines.push('ENTRY POINTS: (detection unavailable)');
+    }
+    const scope = map?.excludeTests ? ' excluding test paths' : '';
+    if (map?.entryFiles.length) {
+        lines.push(`  Entry files (${map.entryFiles.length} of ${map.entryFileCount}) · direct dependencies${scope}`);
+        for (const entry of map.entryFiles) {
+            const location = entry.count === 1 ? entry.handle || `${entry.file}:${entry.line}`
+                : `${entry.file} · ${entry.count} entries`;
+            lines.push(`  ${formatScopePath(location)} · ${entry.dependencies} file${entry.dependencies === 1 ? '' : 's'}`);
+        }
+    }
+    if (map?.shared.length) {
+        lines.push('');
+        lines.push(`SHARED DEPENDENCIES (${map.shared.length} of ${map.sharedCount}) · direct dependents${scope}`);
+        for (const dep of map.shared) {
+            const entries = dep.fromEntries.length > 2
+                ? `${dep.fromEntries.length} of ${map.entryFiles.length} entry files shown`
+                : dep.fromEntries.map(file => formatScopePath(file)).join(', ');
+            lines.push(`  ${formatScopePath(dep.file)} · ${dep.dependents} files${dep.fromEntries.length ? ' including ' + entries : ''}`);
+        }
+    }
+    lines.push('');
+
     if (result.dirs?.length) {
         lines.push('TOP DIRS (by symbols):');
         const width = Math.max(...result.dirs.map(d => d.dir.length));
@@ -545,20 +575,13 @@ function formatOrient(result, options = {}) {
             : result.hot.maxRefine !== undefined
                 ? `; refinement budget ${result.hot.maxRefine} reached — ranking approximate, exact list: ucn repo --sections=stats --hot`
                 : `; refinement budget reached after ${result.hot.refined} of ${result.hot.total} candidates (${result.hot.work} call records) — ranking approximate, narrow with --in=<dir> for an exact list`;
-        lines.push(`HOT (most-called ${scope}, top ${result.hot.items.length} of ${population}${budgetNote}):`);
-        for (const h of result.hot.items) {
+        const items = map?.dependencyFile && !options.top ? result.hot.items.slice(0, 2) : result.hot.items;
+        lines.push(`HOT (most-called ${scope}, top ${items.length} of ${population}${budgetNote}):`);
+        for (const h of items) {
             const label = h.className ? `${h.className}.${h.name}` : h.name;
             lines.push(`  ${label} — ${h.callCount} call(s) · ${h.file}:${h.line}`);
         }
         lines.push('');
-    }
-
-    if (result.entrypoints) {
-        const byType = result.entrypoints.byType
-            .map(t => `${t.type} ${t.count}`).join(', ');
-        lines.push(`ENTRY POINTS: ${result.entrypoints.total}${byType ? ` — ${byType}` : ''}`);
-    } else {
-        lines.push('ENTRY POINTS: (detection unavailable)');
     }
 
     const bs = result.trust?.blindSpots || {};
@@ -597,7 +620,8 @@ function formatOrient(result, options = {}) {
     const next = options.nextHints
         ? options.nextHints(result)
         : [
-            ...(result.suggest ? [`ucn show ${result.suggest}`] : []),
+            ...(map?.dependencyFile ? [`ucn deps ${map.dependencyFile} --depth=1`]
+                : result.suggest ? [`ucn show ${result.suggest}`] : []),
             'ucn repo --sections=files --detailed',
             'ucn repo --sections=stats --hot --top=20',
             'ucn repo --sections=health --deep',
