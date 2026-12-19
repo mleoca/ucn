@@ -232,7 +232,8 @@ function retainedCalls(before, after, syntax, issues, index) {
             for (const name of index.symbols.keys()) if (name.includes('\\')) return true;
             return false;
         };
-        if (index._opMemo?.('possiblyAugmentedPrimitives', augmented) ?? augmented()) return false;
+        const proof = index._opMemo?.('possiblyAugmentedPrimitives', () => ({ found: augmented() }));
+        if (proof?.found ?? augmented()) return false;
     }
     if (after.tree.rootNode.descendantsOfType(['interface_declaration', 'ambient_declaration']).some(n =>
         ['Number', 'String', 'RegExp'].includes(field(n, 'name')?.text))) return false;

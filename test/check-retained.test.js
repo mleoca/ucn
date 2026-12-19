@@ -68,6 +68,22 @@ describe('fix #674: only unrelated calls survive a proved local substitution', (
         assert.ok(!paired(before, code('/^foo/i.test(key)').replace('keep(key)', 'keep(1)'), 'typescript'));
     });
 
+    it('scans an unaugmented symbol table only once per operation', () => {
+        const { ProjectIndex } = require('../core/project');
+        const index = new ProjectIndex(__dirname);
+        let scans = 0;
+        index.symbols.keys = function() { scans++; return Map.prototype.keys.call(this); };
+        const before = 'function f(key: string) { if (key.startsWith("A")) return; keep(key); }';
+        const after = before.replace('key.startsWith("A")', '/^foo/.test(key)');
+        for (let op = 1; op <= 2; op++) {
+            index._beginOp();
+            try {
+                for (let i = 0; i < 3; i++) assert.ok(paired(before, after, 'typescript', index));
+                assert.strictEqual(scans, op);
+            } finally { index._endOp(); }
+        }
+    });
+
     it('requires a number default in the same argument position', () => {
         const code = value => 'function f(x: number, precision?: number) { keep(x); const a = x.toFixed(' + value + '); }';
         assert.ok(paired(code('precision || 2'), code('precision ?? 2'), 'typescript'));
