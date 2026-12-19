@@ -1997,6 +1997,69 @@ describe('fix #586: a literal result under a fixed written signature', () => {
     });
 });
 
+describe('fix #637: literal results under a single TypeScript satisfies check', () => {
+    for (const language of ['typescript', 'tsx']) {
+        function change(source, next = source.replace('return 1;', 'return 42;')) {
+            const contract = text => callableContract(parseRevision(text, language), language,
+                { startLine: 1, endLine: text.split('\n').length },
+                { boundReturnType: written => written.text === 'Handler' ? 'number' : null });
+            return classifyChange(contract(source), contract(next), language);
+        }
+
+        it(language + ': only a widened number or string literal under the same signature', () => {
+            const alias = 'type Handler = () => number;\n';
+            for (const binding of [
+                'const h = ((() => { return 1; }) satisfies Handler);',
+                'const h = function() { return 1; } satisfies Handler;',
+                'const h = (() => { return 1; }) satisfies () => number;',
+                'const box = { h: () => { return 1; } } satisfies { h: Handler };',
+                'const box = { h() { return 1; } } satisfies { h: Handler };',
+            ]) {
+                const source = alias + binding;
+                assert.strictEqual(change(source).kind, 'inert', binding);
+                assert.ok(change(source, source.replace('return 1;', 'return "bad";')).reasons
+                    .includes('inferred-return-contract'), binding);
+            }
+            const string = 'const h = (() => { return "a"; }) satisfies () => string;';
+            assert.strictEqual(change(string, string.replace('"a"', '"b"')).kind, 'inert');
+            for (const escape of ['"\\8"', '"\\009"', '"\\u{110000}"']) {
+                assert.ok(change(string, string.replace('"a"', escape)).reasons
+                    .includes('inferred-return-contract'), escape);
+            }
+            const number = 'const h = (() => { return 1; }) satisfies () => number;';
+            for (const literal of ['00', '008', '010', '0_9', '1n']) {
+                assert.ok(change(number, number.replace('return 1;', 'return ' + literal + ';')).reasons
+                    .includes('inferred-return-contract'), literal);
+            }
+            for (const literal of ['0', '0.5', '0x10', '1_000']) {
+                assert.strictEqual(change(number, number.replace('return 1;', 'return ' + literal + ';')).kind,
+                    'inert', literal);
+            }
+        });
+
+        it(language + ': retains review for narrow, nested, ambiguous or changed checks', () => {
+            const boolean = 'const h = (() => { return true; }) satisfies () => boolean; const flag: true = h();';
+            assert.ok(change(boolean, boolean.replace('return true;', 'return false;')).reasons
+                .includes('inferred-return-contract'));
+            const alias = 'type Handler = () => number;\n';
+            const checked = 'const h = (() => { return 1; }) satisfies Handler;';
+            for (const source of [
+                'type Handler = () => 1 | 42;\n' + checked,
+                'type Handler<T = unknown> = () => number;\n' + checked,
+                'import { Handler } from "./lib";\n' + checked,
+                'const h = (() => { return 1; }) satisfies () => 1 | 42;',
+                alias + 'const h = ((() => { return 1; }) satisfies () => 1) satisfies Handler;',
+                alias + 'const h: () => 1 = (() => { return 1; }) satisfies Handler;',
+                alias + 'const box = { h() { return 1; } } satisfies { other: Handler };',
+                alias + 'const box = { h() { return 1; }, tag: 1 } satisfies { h: Handler, tag: number };',
+            ]) assert.ok(change(source).reasons.includes('inferred-return-contract'), source);
+            const updated = checked.replace('return 1;', 'return 42;');
+            assert.ok(change(alias + checked, 'type Handler = (x: number) => number;\n' + updated)
+                .reasons.includes('inferred-return-contract'));
+        });
+    }
+});
+
 describe('fix #509: a callable held by a typed binding is held to the type it returns', () => {
     const lines = (...rows) => rows.join('\n') + '\n';
     const contract = (code, start, end, context = null) =>

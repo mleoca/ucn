@@ -655,9 +655,27 @@ module.exports = [
         "detail": "handle:modified=review(inferred-return-contract,path-end-changed)"
     },
     ...checkedExpressions.flatMap(([id, head, tail]) => [
-        checkedResult(`${id}-number`, head, tail, '42', 'clean'),
+        checkedResult(`${id}-number`, head, tail, '42', 'clean', true),
         checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),
     ]),
+    // A literal under a single satisfies check widens for string and
+    // number, but a caller may still rely on a boolean literal (#637).
+    ...[
+        ['string-result', 'string', '"a"', '"b"', 'string', true],
+        ['wrong-result', 'string', '"a"', '42', 'string', false],
+        ['legacy-escape', 'string', '"a"', '"\\8"', 'string', false],
+        ['legacy-number', 'number', '1', '008', 'number', false],
+        ['boolean-caller', 'boolean', 'true', 'false', 'true', false],
+    ].map(([id, type, before, after, seen, ready]) => {
+        const source = result => ({
+            'lib.ts': `export const h = (() => {\n  return ${result};\n}) satisfies () => ${type};\nconst value: ${seen} = h();\n`,
+        });
+        return {
+            id: `bindret-ts-satisfies-${id}`, lang: 'ts', base: source(before), after: source(after),
+            expect: ready ? 'clean' : 'break', answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+            detail: ready ? 'h:modified=ready' : 'h:modified=review(inferred-return-contract)',
+        };
+    }),
     ...fixedResultBindings.flatMap(([id, head, tail]) => [
         checkedResult(`${id}-number`, head, tail, '42', 'clean', true),
         checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),

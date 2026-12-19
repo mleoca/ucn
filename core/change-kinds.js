@@ -609,10 +609,9 @@ function serializedDerivation({ kept, slice }, maskResults) {
     }));
 }
 
-// Only parentheses and a single assertion can lead from a callable to a
-// written return type here. `satisfies` checks the value but leaves its
-// inferred type visible to callers. An enclosing annotation cannot replace
-// a check on the way out.
+// Only parentheses and a single assertion or satisfies check can lead
+// from a callable to a written return type. An enclosing annotation
+// cannot replace a check on the way out.
 function wrappedResultBinding(node, rules) {
     const outer = expression => {
         while (expression.parent?.type === 'parenthesized_expression') expression = expression.parent;
@@ -620,9 +619,23 @@ function wrappedResultBinding(node, rules) {
     };
     const children = expression => expression.namedChildren.filter(child => !COMMENT_NODES.has(child.type));
     let value = outer(node);
+    // A one-member object checked against a one-property object type
+    // gives the member a direct contextual signature too (fix #637).
+    let key;
+    if (value.parent?.type === 'pair' || node.type === 'method_definition') {
+        const member = node.type === 'method_definition' ? node : value.parent;
+        const object = member.parent;
+        if (object?.type !== 'object' || children(object).length !== 1) return null;
+        if (member.type === 'pair' && !sameNode(member.childForFieldName('value'), value)) return null;
+        key = member.childForFieldName(member.type === 'pair' ? 'key' : 'name');
+        if (key?.type !== 'property_identifier' || key.text.includes('\\')) return null;
+        value = outer(object);
+    }
     const assertion = value.parent;
+    const satisfies = assertion?.type === 'satisfies_expression';
+    if (key && !satisfies) return null;
     let target = null;
-    if (assertion?.type === 'as_expression' || assertion?.type === 'type_assertion') {
+    if (satisfies || assertion?.type === 'as_expression' || assertion?.type === 'type_assertion') {
         const parts = children(assertion);
         const angle = assertion.type === 'type_assertion';
         if (parts.length !== 2 || !sameNode(parts[angle ? 1 : 0], value)) return null;
@@ -630,13 +643,29 @@ function wrappedResultBinding(node, rules) {
         if (types.length !== 1) return null;
         target = types[0];
         value = outer(assertion);
+        if (key) {
+            if (target.type !== 'object_type') return null;
+            const fields = children(target);
+            const field = fields[0];
+            if (fields.length !== 1 || field.type !== 'property_signature' ||
+                field.childForFieldName('name')?.text !== key.text) return null;
+            target = field.childForFieldName('type')?.firstNamedChild;
+            if (!target) return null;
+        }
     }
     const holder = value.parent;
     if (!holder || !rules.holders.includes(holder.type) || holder.hasError ||
         !sameNode(holder.childForFieldName('value'), value)) return null;
     const annotation = holder.childForFieldName('type');
     if (target && annotation) return null;
-    return { holder, written: target || annotation?.namedChild(0) };
+    if (satisfies) {
+        if (holder.type !== 'variable_declarator' || holder.childForFieldName('name')?.type !== 'identifier' ||
+            node.childForFieldName('type_parameters')) return null;
+        let statement = holder.parent;
+        if (statement?.parent?.type === 'export_statement') statement = statement.parent;
+        if (statement?.parent?.type !== 'program') return null;
+    }
+    return { holder, written: target || annotation?.namedChild(0), satisfies };
 }
 
 // For a new wrapped proof, recover the same signature in each revision.
@@ -682,7 +711,8 @@ function wrappedSignature(holder, written, rules) {
 function boundReturnOf(node, derivation, traits, readType) {
     const rules = traits.bindingCallInterface;
     if (!rules || !rules.keywordTypes || typeof rules.resultFits !== 'function') return null;
-    if (!rules.callables.includes(node.type)) return null;
+    if (!rules.callables.includes(node.type) &&
+        !(node.type === 'method_definition' && node.parent?.type === 'object')) return null;
     const holder = node.parent;
     const direct = holder && rules.holders.includes(holder.type) && sameNode(holder.childForFieldName('value'), node);
     const wrapped = direct ? null : wrappedResultBinding(node, rules);
@@ -723,6 +753,19 @@ function boundReturnOf(node, derivation, traits, readType) {
         // it, including guards and statements outside the result slice.
         const literal = results.length === 1 && results[0].expression;
         if (!DIRECT_LITERAL_NODES.has(literal?.type) || !['number', 'string', 'boolean'].includes(type)) return null;
+        // Unlike a cast, satisfies keeps the inferred return visible. A
+        // number or string literal widens under its matching keyword,
+        // but true can stay true even under () => boolean (fix #637).
+        if (wrapped.satisfies) {
+            if (type === 'boolean') return null;
+            // Tree-sitter also accepts legacy leading zeros and escapes
+            // TypeScript rejects, even in otherwise valid expressions.
+            if (literal.type === 'string' && literal.text.includes('\\')) return null;
+            if (literal.type === 'number') {
+                const text = literal.text;
+                if (text[0] === '0' && text.length > 1 && '0123456789_'.includes(text[1])) return null;
+            }
+        }
         const signature = wrappedSignature(wrapped.holder, written, rules);
         const returned = signature?.childForFieldName('return_type');
         if (!rules.keywordTypes.includes(returned?.type) || returned.text !== type ||
