@@ -56,6 +56,8 @@ describe('fix #674: only unrelated calls survive a proved local substitution', (
         assert.ok(!paired(guard('key.startsWith("A")'), guard('/^foo/.test(key)'), 'typescript'));
         const early = test => 'function f(key: string) { if (!isCode(key)) return; if (' + test + ') keep(key); }';
         assert.ok(!paired(early('key.startsWith("A")'), early('/^foo/.test(key)'), 'typescript'));
+        const escaped = test => early(test).replace('isCode(key)', 'isCode(\\u006bey)');
+        assert.ok(!paired(escaped('key.startsWith("A")'), escaped('/^foo/.test(key)'), 'typescript'));
         const project = { symbols: new Map([['String', [{}]]]) };
         assert.ok(!paired(before, code('/^foo/i.test(key)'), 'typescript', project));
         for (const test of ['/^foo/i.test(other)', '/^foo/.test<number>(key)', '/[a-z]/.test(key)', '/^foo/.test(key) && other']) {

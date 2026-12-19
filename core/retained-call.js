@@ -219,6 +219,10 @@ function retainedCalls(before, after, syntax, issues, index) {
         return paired(before, after, 'escape_sequence', escapeSpelling, issues) ||
             paired(before, after, 'string', pythonMessage, issues);
     }
+    // Spelled identifiers and their escaped forms bind to the same name.
+    // Avoid reasoning about shadowing from raw names in that case.
+    if (after.tree.rootNode.descendantsOfType(['identifier', 'type_identifier', 'property_identifier'])
+        .some(n => n.text.includes('\\'))) return false;
     // Ambient declarations may add a predicate overload in another module.
     if (['Number', 'String', 'RegExp'].some(name => index?.symbols.has(name))) return false;
     if (after.tree.rootNode.descendantsOfType(['interface_declaration', 'ambient_declaration']).some(n =>
