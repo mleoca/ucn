@@ -52,6 +52,9 @@ module.exports = [
         ['missing', 'h()', 'break', 'local-call-arity-conflict'],
         ['extra', 'h("hi", "again")', 'break', 'local-call-arity-conflict'],
         ['inferred', 'x := -1; h(x)', 'break'],
+        ['grouped', '((h))(a)', 'break'],
+        ['grouped-count', '(h)()', 'break', 'local-call-arity-conflict'],
+        ['grouped-valid', '(h)("ok")', 'clean'],
         ['compatible', 'x := "hi"; h(x)', 'clean'],
     ].map(([id, call, expect, reason = 'local-call-type-conflict']) => {
         const source = use => [

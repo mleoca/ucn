@@ -1149,7 +1149,13 @@ const REASSIGNMENT = new Set(['assignment_expression', 'assignment_statement']);
 function localCallees(calls, declarations, language) {
     const sites = new Map();
     for (const call of calls) {
-        const callee = call.node.childForFieldName('function');
+        let callee = call.node.childForFieldName('function');
+        // Grouping alone does not change a local binding. Unwrap one
+        // expression at a time, never a tuple, member or sequence.
+        while (callee?.type === 'parenthesized_expression') {
+            const values = callee.namedChildren.filter(child => !COMMENT_NODES.has(child.type));
+            callee = values.length === 1 ? values[0] : null;
+        }
         if (callee?.type !== 'identifier') continue;
         const name = callee.text;
         call.bare = { name, line: callee.startPosition.row + 1, column: callee.startPosition.column };

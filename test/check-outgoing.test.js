@@ -988,3 +988,40 @@ describe('fix #636: Go calls through local function values', () => {
         assert.deepStrictEqual(Object.keys(calls[2].localRisk), ['name', 'reason']);
     });
 });
+
+describe('fix #645: grouped names still call the local binding', () => {
+    const { callableContract, classifyChange, parseRevision } = require('../core/change-kinds');
+    const samples = {
+        javascript: 'function f() { const h = a; ((h))(1); }',
+        typescript: 'function f() { const h = a; ((h))(1); }',
+        tsx: 'function f() { const h = a; ((h))(1); }',
+        python: 'def f():\n    h = a\n    ((h))(1)\n',
+        go: 'package m\nfunc f() { h := a; ((h))(1) }\n',
+        rust: 'fn f() { let h = a; ((h))(1); }',
+        c: 'void f() { int (*h)(int) = a; ((h))(1); }',
+        cpp: 'void f() { auto h = a; ((h))(1); }',
+        csharp: 'class A { void F() { Action<int> h = a; ((h))(1); } }',
+    };
+    for (const [language, code] of Object.entries(samples)) {
+        it(language + ': locates the wrapped identifier and retains its declaration', () => {
+            const contract = source => callableContract(parseRevision(source, language), language,
+                { startLine: language === 'go' ? 2 : 1, endLine: source.split('\n').length });
+            const before = contract(code);
+            const after = contract(code.replace('= a', '= b'));
+            const sites = classifyChange(before, after, language).shadowedCalls;
+            const lines = code.split('\n');
+            const line = lines.findIndex(text => text.includes('((h))'));
+            assert.deepStrictEqual(sites, [{ name: 'h', line: line + 1, column: lines[line].indexOf('((h))') + 2 }]);
+            assert.deepStrictEqual(classifyChange(before, before, language).shadowedCalls, []);
+        });
+    }
+
+    it('never promotes a member or sequence to the same-named local', () => {
+        for (const callee of ['(obj.h)', '(other, h)', '(cond ? h : other)']) {
+            const source = samples.javascript.replace('((h))', callee);
+            const contract = callableContract(parseRevision(source, 'javascript'), 'javascript', { startLine: 1, endLine: 1 });
+            assert.strictEqual(contract.outgoingCalls.length, 1);
+            assert.strictEqual(contract.outgoingCalls[0].bare, undefined);
+        }
+    });
+});
