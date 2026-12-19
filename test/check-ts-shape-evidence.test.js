@@ -134,3 +134,68 @@ describe('fix #676: concrete TypeScript member implementations', () => {
         });
     });
 });
+
+describe('fix #699: primitive results of complete TypeScript implementations', () => {
+    // All uses, including the final return, must still type check. A
+    // widened return alone cannot settle the local declarations or calls.
+    for (const [label, before, prior, next, broken] of [
+        ['a nullable receiver checked before a wider early exit',
+            'type Row = { name: string };\nexport function trim(row: Row | null, skip: boolean) {\n' +
+            '  if (!row) return "";\n  return row.name.trim();\n}\n',
+            '!row', '!row || !skip', '!row && !skip'],
+        ['narrowing by a union tag',
+            'type Event = {tag: "start"; id: number} | {tag: "end"; note: string};\n' +
+            'export function report(e: Event) {\n  if (e.tag === "start") return "";\n  return e.note.trim();\n}\n',
+            '=== "start"', '!== "end"', '=== "end"'],
+        ['both sides of a key test',
+            'type Event = {id: number} | {cost: number};\nexport function price(e: Event) {\n' +
+            '  if ("id" in e) return e.id;\n  return e.cost;\n}\n',
+            'return e.id', 'return Math.max(0, e.id)', 'return Math.max(0, e.cost)'],
+        ['a copy of a readonly array',
+            'export function format(queue: readonly string[]) {\n  const values = queue.slice();\n' +
+            '  return values.reverse().join();\n}\n',
+            'queue.slice()', 'queue.slice(-2)', 'queue'],
+        ['the accumulator binding and callback result',
+            'export function show(points: number[]) {\n  const n = points.reduce((a, b) => a + b, 0);\n  return n.toFixed();\n}\n',
+            'a + b, 0', 'a + Math.min(b, 5), 0', 'a + b, ""'],
+        ['required record fields',
+            'export function normalize(amount: number) {\n  const data = {amount};\n  return data.amount.toFixed();\n}\n',
+            '{amount}', '{amount: amount / 10}', '{other: amount / 10}'],
+        ['typed positional defaults',
+            'export function trim(n: string, count?: number) {\n  const end = count === undefined ? 2 : count;\n' +
+            '  return n.slice(0, end);\n}\n',
+            'count === undefined ? 2 : count', 'count ?? 3', 'count ?? null'],
+        ['primitive arguments into a closed helper',
+            'function clean(name: string) { return name.trim(); }\nexport function show(n: number) {\n' +
+            '  const value = String(n);\n  return clean(value);\n}\n',
+            'String(n)', 'n.toFixed(2)', 'Math.min(n, 2)'],
+        ['a spread still has a fixed tuple type',
+            'function sub(a: number, b: number) { return a - b; }\nexport function calc(a: number, b: number) {\n' +
+            '  const pair: [number, number] = [a, b];\n  return sub(...pair);\n}\n',
+            'pair: [number, number] = [a, b]', 'pair = [b, a] as const', 'pair = [b, a]'],
+    ]) it(label, () => {
+        compare({ before, after: before.replace(prior, next), ready: true });
+        compare({ before, after: before.replace(prior, broken), ready: false });
+    });
+
+    const source = 'export function print(n: number) {\n  return n.toFixed(2);\n}\n';
+    const extra = { 'use.ts': 'import { print } from "./lib";\nexport const width: number = print(1).length;\n' };
+    it('applies to TSX and rejects a different widened result', () => {
+        compare({ file: 'lib.tsx', before: source, after: source.replace('2', '1'), ready: true });
+        compare({ before: source, after: source.replace('n.toFixed(2)', 'n + 1'), extra, ready: false });
+    });
+
+    it('requires unaugmented, unshadowed and unambiguous calls', () => {
+        const after = source.replace('2', '1');
+        compare({ before: source, after, ready: false, extra: { ...extra,
+            'extra.ts': 'export {};\ndeclare global {interface Number {toFixed(n: 1): never}}\n',
+        } });
+        for (const prefix of ['export function print(n: number): string;\n', 'const String = (x: number) => x;\n',
+            'const Str\\u0069ng = (x: number) => x;\n']) {
+            compare({ before: prefix + source, after: prefix + source.replace('n.toFixed(2)', 'String(n)'), extra, ready: false });
+        }
+        for (const edit of ['n.toFixed<string>(1)', 'n.toFixed(1, 2)', 'n.toFixed("1")', 'Math.min(n, missing)']) {
+            compare({ before: source, after: source.replace('n.toFixed(2)', edit), ready: false });
+        }
+    });
+});

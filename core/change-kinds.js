@@ -1680,9 +1680,15 @@ function classifyChange(before, after, language) {
         // the named signatures or their inputs. Check only for a match.
         return key !== null && key === after.arrowResult() && after.closedTypeContext?.();
     };
+    let provedBody = false;
     if ((before.inferred || after.inferred) && before.derivation !== after.derivation &&
         !boundResultsFit(before, after) && !sameArrowResult() && !proves('stableInference') && !proves('tupleExpansion')) {
-        reasons.push('inferred-return-contract');
+        // Check the whole implementation, including local bindings and
+        // every call, before asking about project-wide augmentations.
+        provedBody = !reasons.length && traits.callExpressionSyntax === 'typescript' &&
+            require('./inferred-result-proof').stableResult(before.callContextNode, after.callContextNode) &&
+            after.closedTypeContext?.();
+        if (!provedBody) reasons.push('inferred-return-contract');
     }
     if ((before.memberBindings || null) !== (after.memberBindings || null) && !proves('typedIncrement')) reasons.push('inferred-member-type');
     const change = { kind: reasons.length > 0 ? 'contract' : 'inert', reasons };
@@ -1732,7 +1738,7 @@ function classifyChange(before, after, language) {
     // A language can prove that the only edit leaves every call and
     // its checks intact, even across statements sharing the same names.
     if (!reasons.length && changedCalls.length &&
-        traits.equivalentCallContext?.(before.callContextNode, after.callContextNode)) changedCalls.length = 0;
+        (provedBody || traits.equivalentCallContext?.(before.callContextNode, after.callContextNode))) changedCalls.length = 0;
     if (reasons.length === 1 && reasons[0] === 'header' && traits.compatibleHeader &&
         before.callContextNode && after.callContextNode) {
         Object.defineProperty(change, 'compatibleHeader', {
@@ -1744,7 +1750,7 @@ function classifyChange(before, after, language) {
             value: [before.callContextNode, after.callContextNode],
         });
     }
-    if (traits.callExpressionSyntax && before.callContextNode && after.callContextNode) {
+    if (!provedBody && traits.callExpressionSyntax && before.callContextNode && after.callContextNode) {
         Object.defineProperty(change, 'retainedUses', {
             value: (written, index, file) => require('./retained-use').retainedUses(before.callContextNode,
                 after.callContextNode, traits.callExpressionSyntax, written, index, file),
