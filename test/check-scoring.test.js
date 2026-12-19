@@ -270,12 +270,12 @@ describe('check review budget on the original 1,044 cases (fix #649)', () => {
             .map(c => [c.id, c.answer])), '93fc0b2b65c848e08582ce47c13e923d0127261b5e57e292bd84fe5308501e6e');
     });
 
-    it('tracks clean reviews against the 35% goal on a fixed denominator', t => {
+    it('tracks clean reviews against the 30% goal on a fixed denominator', t => {
         const accepted = original.filter(c => c.expect === 'clean');
         const reviews = accepted.filter(c => c.answer === 'REVIEW_REQUIRED').length;
         assert.strictEqual(accepted.length, 453);
-        const goal = Math.floor(accepted.length * 0.35);
+        const goal = Math.floor(accepted.length * 0.30);
         t.diagnostic(`${reviews}/453 need review, ${225 - reviews} fewer than 3f45eb0, goal at most ${goal}`);
-        assert.ok(reviews <= goal, `${reviews} clean reviews exceed the 35% budget (${goal})`);
+        assert.ok(reviews <= goal, `${reviews} clean reviews exceed the 30% budget (${goal})`);
     });
 });
