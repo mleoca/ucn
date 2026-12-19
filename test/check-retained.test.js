@@ -170,3 +170,85 @@ describe('fix #684: changes reaching existing reads', () => {
         }
     });
 });
+
+describe('fix #697: preserving the source of a retained read', () => {
+    const { retainedUses } = require('../core/retained-use');
+    function probe(syntax, code, from, to, symbols = new Map()) {
+        const owner = text => {
+            const root = parseRevision(text, syntax);
+            assert.ok(!root.hasError, text);
+            return root.descendantsOfType(['method_declaration', 'function_definition', 'function_declaration', 'function_item']).at(-1);
+        };
+        const revised = code.replace(from, to);
+        const written = new Set(revised.split('\n').map((line, i) => code.split('\n').includes(line) ? 0 : i + 1));
+        return retainedUses(owner(code), owner(revised), syntax, written, { symbols, root: '/' }, '/unit.go');
+    }
+    function pair(syntax, code, from, good, ...bad) {
+        assert.deepStrictEqual(probe(syntax, code, from, good), [], good);
+        for (const edit of bad) assert.ok(probe(syntax, code, from, edit).length, edit);
+    }
+
+    it('requires the builtin container, a matching fallback and the same subscription key', () => {
+        const code = 'def f(m: dict[str, str]):\n    v = m["a"]\n    return v.upper()';
+        pair('python', code, 'm["a"]', 'm.get("a", "")', 'm.get("a")', 'm.get("b", "")', 'm.get("a", b"x")');
+        assert.ok(probe('python', 'from other import dict\n' + code, 'm["a"]', 'm.get("a", "")').length);
+        pair('python', 'def f(m: dict[int,list[int]]):\n    xs = m[2]\n    return len(xs)',
+            'm[2]', 'm.get(2, [])', 'm.get(2, 0)', 'm.get(2, ["a"])');
+        pair('python', 'def f(m: list[int]):\n    xs = m[:]\n    return len(xs)',
+            'm[:]', '[i for i in m if i >= 3]', '(i for i in m if i >= 3)', '[str(i) for i in m if i >= 3]');
+    });
+
+    it('tracks Java nominal types and each use of a promoted array element', () => {
+        pair('java', 'class F { int size(){\n StringBuilder b = new StringBuilder();\n return b.length();\n}}',
+            'StringBuilder b', 'var b', 'Object b');
+        const code = 'class F { int size(){\n var a = new int[2];\n return a[1] + 1;\n}}';
+        pair('java', code, 'int[2]', 'short[2]', 'short[2][1]', 'double[2]');
+        assert.ok(probe('java', code.replace('return', 'int[] copy = a; return'), 'int[2]', 'byte[2]').length);
+        pair('java', 'class F { String s; int len(){\n\n return s.length();\n}}',
+            '\n\n', '\n String s = this.s;\n', '\n Object s = this.s;\n');
+    });
+
+    it('keeps C# tuple names, element width and yield conversions', () => {
+        pair('csharp', 'class C { int Count(int x, int n) {\n var t = (x, n);\n return t.x;\n}}',
+            '(x, n)', '(x: x + 1, n)', '(x + 1, n)', '(z: x + 1, n)', '(x: x + 1L, n)');
+        assert.ok(probe('csharp', 'class C { int Count(int x) {\n var t = (x, x);\n return t.Item1;\n}}',
+            '(x, x)', '(x: x + 1, x: x + 2)').length);
+        pair('csharp', 'class C { int Count(bool ok) {\n var n = ok ? 1 : 0;\n return n;\n}}',
+            '? 1', '? 10', '? 2147483648', '? 1L');
+        pair('csharp', 'class C { IEnumerable<int> Read() {\n var a = new int[] {1};\n foreach (var n in a) yield return n;\n}}',
+            'int[] {1}', 'byte[] {9}', 'byte[] {256}', 'double[] {9}');
+    });
+
+    it('does not drop C++ qualifiers, array bounds or aggregate structure', () => {
+        pair('cpp', 'int f(){\n int xs[] = {2};\n for(int& x : xs){\n  x++;\n }\n return xs[0];\n}',
+            'int& x', 'auto& x', 'const auto& x');
+        pair('cpp', 'int f(){\n int x = 1;\n int& y = x;\n return ++y;\n}',
+            'int& y', 'auto& y', 'const auto& y');
+        pair('cpp', 'int f(){\n char s[] = "tag";\n return s[1];\n}',
+            's[] = "tag"', 's[5] = "data"', 's[2] = "data"');
+        const src = 'struct P { int k; }; int f(){\n auto p = P{1};\n return p.k;\n}';
+        pair('cpp', src, 'P{1}', 'P{3}', 'P{2.1}', 'P{1, 2}');
+        assert.ok(probe('cpp', src.replace('int k', 'unsigned char k'), 'P{1}', 'P{300}').length);
+    });
+
+    it('checks map entry identity, pointer depth and the builtin make', () => {
+        const code = 'package p\nfunc Get(n *int) int {\n m := map[int]*int{1: n}\n return *m[1]\n}';
+        const init = 'map[int]*int{1: n}', next = 'make(map[int]*int)\n m[1] = n';
+        pair('go', code, init, next, next.replace('*int', 'int'), next.replace('[1]', '[2]'));
+        assert.ok(probe('go', code, init, next, new Map([['make', [{}]]])).length);
+        const alias = 'package p\ntype m int\nfunc Get() int {\n m := map[int]m{1: m(2)}\n return int(m[1])\n}';
+        assert.ok(probe('go', alias, 'map[int]m{1: m(2)}', 'make(map[int]m)\n m[1] = m(2)').length);
+        const point = 'package p\ntype P struct{ x, y int }\nfunc Get() int {\n m := map[int]P{1: {2,3}}\n return m[1].x\n}';
+        const broken = point.replace('map[int]P{1: {2,3}}', 'make(map[int]P)\n m[1] = {2,3}');
+        const owner = text => parseRevision(text, 'go').descendantsOfType('function_declaration')[0];
+        assert.ok(!require('../core/local-source-proof').stableSource(owner(point), owner(broken), 'go',
+            [{ name: 'm', reason: 'local-source-changed' }], { symbols: new Map() }));
+    });
+
+    it('accepts a Rust comparison against a named, owned string, never a dangling slice', () => {
+        const code = 'fn same(s: &str) -> bool {\n let k = s.trim();\n k == "hi"\n}';
+        const from = 'let k = s.trim();', next = 'let temp = s.to_uppercase();\n let k = temp.trim();';
+        pair('rust', code, from, next, 'let k = s.to_uppercase().trim();');
+        assert.ok(probe('rust', code.replace('bool', '&str').replace('k == "hi"', 'k'), from, next).length);
+    });
+});
