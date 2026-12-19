@@ -1349,8 +1349,9 @@ function jsRunnerConfig(model, runner) {
         if (runner.id === 'vitest') {
             const dir = keys.get('dir').strings();
             if (!dir || dir.length !== 1 || path.posix.isAbsolute(dir[0]) || dir[0].includes('..')) return { state: 'unread' };
-            const under = dir[0].replace(/^\.\//, '').replace(/\/$/, '');
-            return { state: 'modeled', ownPattern: false, accepts: file => !under || file.startsWith(`${under}/`) };
+            const normalized = path.posix.normalize(dir[0]).replace(/\/$/, '');
+            const testDir = normalized === '.' ? '' : normalized;
+            return { state: 'modeled', ownPattern: false, testDir, accepts: file => !testDir || file.startsWith(`${testDir}/`) };
         }
         return { state: 'unread' };
     })();
@@ -1485,8 +1486,10 @@ const SELECTORS = {
         if (config.state === 'unread') return withheld('runner-config-not-read');
         if (config.state === 'modeled' && !config.accepts(file)) return withheld('outside-runner-config');
         if (!lookedFor('vitest', file)) return withheld('runner-config-not-read');
-        // vitest runs every file whose path contains the one given.
-        if (model.pathsContaining(runner.dir, file) > 1) return withheld('path-not-unique');
+        // Vitest also tries the filter relative to test.dir. With dir
+        // "tests", "tests/sum.test.js" can match "tests/checksum.test.js".
+        const scope = [runner.dir, config.testDir].filter(Boolean).join('/');
+        if (!model.uniqueVitestPath(scope, relativeTo(config.testDir, file))) return withheld('path-not-unique');
         // vitest refuses a focused test where CI is set unless told to
         // allow it (measured).
         const focus = model.declared(filePath)?.focus ? ['--allowOnly'] : [];
@@ -1643,15 +1646,29 @@ function createTestModel(index, options = {}) {
         return model.relPaths.has(relativePath);
     };
 
-    /** How many indexed files under `dir` have a path that contains `part`. */
-    model.pathsContaining = (dir, part) => {
-        model.hasFile('');
-        let count = 0;
-        for (const relativePath of model.relPaths) {
-            const inside = relativeTo(dir, relativePath);
-            if (inside != null && inside.includes(part)) count++;
+    // Match Vitest's locale-aware lowercasing of both the path and the
+    // filter. Share this check between the file and all its unit selectors.
+    const vitestScopes = new Map();
+    model.uniqueVitestPath = (dir, part) => {
+        if (!vitestScopes.has(dir)) {
+            model.hasFile('');
+            const paths = [];
+            for (const relativePath of model.relPaths) {
+                const file = relativeTo(dir, relativePath);
+                if (file != null && lookedFor('vitest', file)) paths.push(file.toLocaleLowerCase());
+            }
+            vitestScopes.set(dir, { paths, unique: new Map() });
         }
-        return count;
+        const { paths, unique } = vitestScopes.get(dir);
+        const filter = part.toLocaleLowerCase();
+        if (!unique.has(filter)) {
+            let count = 0;
+            for (const file of paths) {
+                if (file.includes(filter) && ++count > 1) break;
+            }
+            unique.set(filter, count === 1);
+        }
+        return unique.get(filter);
     };
 
     model.runnerOf = filePath => {

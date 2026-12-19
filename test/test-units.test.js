@@ -693,6 +693,58 @@ describe('fix #771: unique selectors use each runner’s view of a title', () =>
     });
 });
 
+describe('fix #774: Vitest filters paths inside its configured test directory', () => {
+    const manifest = '{"name":"example","scripts":{"test":"vitest run"}}\n';
+    const code = "import { test } from 'vitest';\ntest('adds', () => {});\ntest('edits', () => {});\n";
+
+    it('does not share file or unit filter results across packages or test roots', () => {
+        const dir = tmp({
+            'packages/shop/package.json': manifest,
+            'packages/shop/vitest.config.js': "export default { test: { dir: '././tests//' } };\n",
+            'packages/shop/tests/unit/cart.test.ts': code,
+            'packages/shop/tests/legacy/unit/CART.test.ts': code,
+            'packages/shop/tests/unit/pay.test.ts': code,
+            'packages/shop/src/unit/PAY.test.ts': code,
+            'packages/admin/package.json': manifest,
+            'packages/admin/vitest.config.js': "export default { test: { dir: 'tests' } };\n",
+            'packages/admin/tests/unit/cart.test.ts': code,
+        });
+        try {
+            const index = idx(dir);
+            index._beginOp();
+            try {
+                const model = createTestModel(index);
+                const links = name => linkFile(model, index, path.join(index.root, 'packages', name), [2, 3]);
+                const clash = links('shop/tests/unit/cart.test.ts');
+                assert.strictEqual(clash.runWithheld, 'path-not-unique');
+                assert.deepStrictEqual(clash.units.map(u => u.selectorWithheld), ['path-not-unique', 'path-not-unique']);
+                for (const [pkg, name] of [['admin', 'cart'], ['shop', 'pay']]) {
+                    const file = `tests/unit/${name}.test.ts`;
+                    const linked = links(`${pkg}/${file}`);
+                    assert.deepStrictEqual(linked.run, { command: `npx vitest run ${file}`, cwd: `packages/${pkg}` });
+                    assert.ok(linked.units.every(u => u.selector && u.selector.cwd === `packages/${pkg}`));
+                }
+            } finally { index._endOp(); }
+        } finally { rm(dir); }
+    });
+
+    it('refreshes the path filter after just the configuration changes', () => {
+        const dir = tmp({
+            'package.json': manifest,
+            'vitest.config.js': "export default { test: { dir: 'tests' } };\n",
+            'tests/sum.test.js': code,
+            'tests/checksum.test.js': code,
+        });
+        try {
+            const index = idx(dir);
+            const run = () => rowsOf(index, 'tests/sum.test.js').facts;
+            assert.strictEqual(run().runWithheld, 'path-not-unique');
+            fs.writeFileSync(path.join(dir, 'vitest.config.js'), "export default { test: { dir: '.' } };\n");
+            assert.strictEqual(selectorText(run().run), 'npx vitest run tests/sum.test.js');
+        } finally { rm(dir); }
+    });
+});
+
 describe('test units: one declaration is one test', () => {
     it('two tests of one name are two tests, and neither has a command of its own', () => {
         const dir = projectOf({

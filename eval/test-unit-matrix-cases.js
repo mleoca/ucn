@@ -1029,6 +1029,26 @@ it('outside', () => { mark('src/nested.test.js::outside'); });
 
     // ------------------------------------------------------------------ vitest
     {
+        id: 'vitest-path-filter-dir', runner: 'vitest',
+        files: {
+            'package.json': '{ "name": "x", "type": "module", "scripts": { "test": "vitest run" } }\n',
+            'vitest.config.js': "export default { test: { dir: './tests/' } };\n",
+            'tests/sum.test.js': `${ESM}import { it } from 'vitest';\nit('sum', () => { mark('tests/sum.test.js::sum'); });\n`,
+            'tests/checksum.test.js': `${ESM}import { it } from 'vitest';\nit('sum', () => { mark('tests/checksum.test.js::sum'); });\n`,
+        },
+    },
+    {
+        id: 'vitest-path-filter-current-directory', runner: 'vitest',
+        files: {
+            'package.json': '{ "name": "x", "type": "module", "scripts": { "test": "vitest run" } }\n',
+            'vitest.config.js': "export default { test: { dir: '.' } };\n",
+            'test/orders.test.js': `${ESM}import { it } from 'vitest';\nit('save', () => { mark('test/orders.test.js::save'); });\n`,
+            'old/test/ORDERS.test.js': `${ESM}import { it } from 'vitest';\nit('save', () => { mark('old/test/ORDERS.test.js::save'); });\n`,
+            'test/total.test.js': `${ESM}import { it } from 'vitest';\nit('total', () => { mark('test/total.test.js::total'); });\n`,
+            'old/test/total.test.js/helpers.js': 'export const helper = 1;\n',
+        },
+    },
+    {
         id: 'vitest-dependency', runner: 'vitest',
         sometimes: ['src/sum.test.ts::other > conditional'],
         files: {

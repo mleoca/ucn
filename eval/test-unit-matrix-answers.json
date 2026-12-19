@@ -3589,6 +3589,23 @@
     "  T outside [skipped] => npx vitest run --allowOnly src/nested.test.js -t '^outside$'",
     "all: npx vitest run --allowOnly src/nested.test.js"
   ],
+  "vitest-path-filter-current-directory": [
+    "old/test/ORDERS.test.js [tests] vitest  run: npx vitest run old/test/ORDERS.test.js",
+    "  T save => npx vitest run old/test/ORDERS.test.js -t '^save$'",
+    "old/test/total.test.js/helpers.js [support] vitest",
+    "test/orders.test.js [tests] vitest  run: (withheld: path-not-unique)",
+    "  T save => (withheld: path-not-unique)",
+    "test/total.test.js [tests] vitest  run: npx vitest run test/total.test.js",
+    "  T total => npx vitest run test/total.test.js -t '^total$'",
+    "all: npx vitest run old/test/ORDERS.test.js test/total.test.js"
+  ],
+  "vitest-path-filter-dir": [
+    "tests/checksum.test.js [tests] vitest  run: npx vitest run tests/checksum.test.js",
+    "  T sum => npx vitest run tests/checksum.test.js -t '^sum$'",
+    "tests/sum.test.js [tests] vitest  run: (withheld: path-not-unique)",
+    "  T sum => (withheld: path-not-unique)",
+    "all: npx vitest run tests/checksum.test.js"
+  ],
   "vitest-path-that-names-two-files": [
     "src/checksum.test.js [tests] vitest  run: npx vitest run src/checksum.test.js",
     "  T adds => npx vitest run src/checksum.test.js -t '^adds$'",
