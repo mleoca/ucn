@@ -39,6 +39,7 @@ const os = require('os');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
+const { withGitInput } = require('./git-input');
 
 // Compare the source bytes UCN parses. Git's configured diff and textconv
 // helpers are external programs and can present different content.
@@ -247,10 +248,10 @@ function exportIndex(gitRoot, exportRoot) {
         const skipped = git(gitRoot, ['ls-files', '-v', '-z'], env).split('\0')
             .filter(record => record[0] === 'S' || record[0] === 's').map(record => record.slice(2));
         if (skipped.length > 0) {
-            execFileSync('git', ['update-index', '--no-skip-worktree', '-z', '--stdin'], {
-                cwd: gitRoot, input: skipped.join('\0') + '\0', env: { ...process.env, ...env },
-                stdio: ['pipe', 'pipe', 'pipe'],
-            });
+            withGitInput(skipped.join('\0') + '\0', options =>
+                execFileSync('git', ['update-index', '--no-skip-worktree', '-z', '--stdin'], {
+                    ...options, cwd: gitRoot, env: { ...process.env, ...env },
+                }));
         }
         git(gitRoot, ['checkout-index', '--all', '--force', prefix], env);
     } finally {

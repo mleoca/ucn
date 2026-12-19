@@ -12,6 +12,7 @@ const path = require('path');
 const { execFileSync, spawnSync } = require('child_process');
 const { UcnError } = require('./errors');
 const { readBaseBlobs } = require('./base-blobs');
+const { withGitInput } = require('./git-input');
 const { sharesExportedName } = require('./deletion');
 const { assertGitBaseRef, SOURCE_DIFF_FLAGS, flaggedPaths } = require('./snapshot');
 const { paramFact } = require('./registry');
@@ -2437,11 +2438,12 @@ function replacementPatch(index, change, before) {
     }
     // --no-index returns 1 for differences AND for some read errors.
     // Require a complete source patch and reject truncated process output.
-    const result = spawnSync('git', ['diff', '--no-index', ...SOURCE_DIFF_FLAGS, '--text', '--unified=0',
-        '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--', '-', file], {
-        cwd: index.root, input: before, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
-        env: { ...process.env, LANGUAGE: 'C' },
-    });
+    const result = withGitInput(before, options =>
+        spawnSync('git', ['diff', '--no-index', ...SOURCE_DIFF_FLAGS, '--text', '--unified=0',
+            '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--', '-', file], {
+            ...options, cwd: index.root, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+            env: { ...process.env, LANGUAGE: 'C' },
+        }));
     // Git can normalize CRLF to the original LF blob and exit 0. An
     // optional clean filter can fail with that same exit status. Accept
     // Git's line-ending warnings, but never call a failed comparison clean.

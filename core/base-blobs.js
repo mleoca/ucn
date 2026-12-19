@@ -2,6 +2,7 @@
 
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
+const { withGitInput } = require('./git-input');
 
 const MAX_FILE = 10 * 1024 * 1024;
 const MAX_BATCH = 2 * MAX_FILE;
@@ -19,11 +20,12 @@ function batch(root, wanted, sizesOnly = false) {
     const first = wanted.values().next().value;
     let output;
     try {
-        output = execFileSync('git', ['cat-file', sizesOnly ? '--batch-check' : '--batch'], {
-            cwd: root, input: [...wanted.keys()].join('\n') + '\n',
-            maxBuffer: 128 * wanted.size + (sizesOnly ? 0 : Math.min(MAX_BATCH, MAX_FILE * wanted.size)),
-            stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
-        });
+        const input = [...wanted.keys()].join('\n') + '\n';
+        output = withGitInput(input, options =>
+            execFileSync('git', ['cat-file', sizesOnly ? '--batch-check' : '--batch'], {
+                ...options, cwd: root, windowsHide: true,
+                maxBuffer: 128 * wanted.size + (sizesOnly ? 0 : Math.min(MAX_BATCH, MAX_FILE * wanted.size)),
+            }));
     } catch (error) {
         // Never consume a partial reply, even for complete-looking rows.
         if (!sizesOnly && error.code === 'ENOBUFS') return null;

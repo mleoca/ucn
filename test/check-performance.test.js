@@ -598,3 +598,43 @@ describe('fix #630: Python operator peers use a single site lookup table', () =>
         } finally { rm(dir); }
     });
 });
+
+describe('fix #786: synchronous Git readers always receive EOF', () => {
+    const { withGitInput } = require('../core/git-input');
+
+    it('uses the normal stdin pipe outside macOS', () => {
+        const input = Buffer.from('path\0other\0');
+        const options = withGitInput(input, value => value, 'linux');
+        assert.strictEqual(options.input, input);
+        assert.deepStrictEqual(options.stdio, ['pipe', 'pipe', 'pipe']);
+    });
+
+    it('delivers an unnamed regular file from byte zero, including binary and empty input',
+        { skip: process.platform === 'win32' }, () => {
+            for (const input of ['', 'abc123\n', 'sub/δ\0new\nline\0', Buffer.alloc(1024 * 1024 + 1, 0xfd)]) {
+                let fd;
+                const actual = withGitInput(input, options => {
+                    fd = options.stdio[0];
+                    const stat = fs.fstatSync(fd);
+                    assert.ok(stat.isFile());
+                    assert.strictEqual(stat.nlink, 0);
+                    assert.strictEqual(options.input, undefined);
+                    return execFileSync(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], {
+                        ...options, timeout: 10000, maxBuffer: 2 * 1024 * 1024,
+                    });
+                }, 'darwin');
+                assert.throws(() => fs.fstatSync(fd), { code: 'EBADF' });
+                assert.deepStrictEqual(actual, Buffer.from(input));
+            }
+        });
+
+    it('closes the descriptor when the command fails', { skip: process.platform === 'win32' }, () => {
+        let fd;
+        const failure = new Error('test Git failure');
+        assert.throws(() => withGitInput('HEAD\n', options => {
+            fd = options.stdio[0];
+            throw failure;
+        }, 'darwin'), error => error === failure);
+        assert.throws(() => fs.fstatSync(fd), { code: 'EBADF' });
+    });
+});
