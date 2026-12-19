@@ -7393,24 +7393,43 @@ function withoutParens(node) {
     return node;
 }
 
+// The grammar also calls a parameter named undefined an undefined node.
+// Never infer that a value is present by comparing it to a local binding.
+function globalUndefined(node) {
+    if (node?.type !== 'undefined' || declarationVisibleAt(node, 'undefined')) return false;
+    for (let up = node.parent; up; up = up.parent) {
+        if (FUNCTION_NODE_TYPES.has(up.type)) {
+            const params = up.childForFieldName('parameters');
+            if (up.childForFieldName('parameter')?.type === 'undefined' ||
+                params?.namedChildren.some(p => p.childForFieldName('pattern')?.type === 'undefined')) return false;
+        }
+        if (up.type === 'switch_body' && up.namedChildren.some(c => statementListBindings(c).has('undefined'))) return false;
+    }
+    return true;
+}
+
+// The receiver of a direct optional read had to exist if the result
+// is present. A comparison like k?.length !== 0 does not establish that.
+function optionalReadReceiver(test) {
+    const member = test?.type === 'call_expression' ? withoutParens(test.childForFieldName('function')) : test;
+    if (member?.type !== 'member_expression' || !member.childForFieldName('optional_chain') ||
+        test.descendantsOfType(TS_ASSIGNMENTS).length) return null;
+    const object = withoutParens(member.childForFieldName('object'));
+    return object?.type === 'identifier' ? object.text : null;
+}
+
 // Recognize a simple presence test on the branch that executes the call.
 // Reading the parameter elsewhere (e.g. logging it) does not narrow it.
 function presentOnBranch(test, truthy) {
     test = withoutParens(test);
-    if (truthy && test?.type === 'identifier') return test.text;
     if (truthy) {
+        if (test?.type === 'identifier') return test.text;
         if (test?.type === 'assignment_expression') {
             const target = withoutParens(test.childForFieldName('left'));
             if (target?.type === 'identifier') return target.text;
         }
-        // A truthy optional read had to reach its receiver. This does
-        // not apply to a comparison like k?.length !== 0.
-        const member = test?.type === 'call_expression' ? withoutParens(test.childForFieldName('function')) : test;
-        if (member?.type === 'member_expression' && member.childForFieldName('optional_chain') &&
-            !test.descendantsOfType(TS_ASSIGNMENTS).length) {
-            const object = withoutParens(member.childForFieldName('object'));
-            if (object?.type === 'identifier') return object.text;
-        }
+        const receiver = optionalReadReceiver(test);
+        if (receiver) return receiver;
     }
     const op = test?.childForFieldName('operator')?.text;
     if (!['===', '!==', '==', '!='].includes(op)) return null;
@@ -7418,8 +7437,11 @@ function presentOnBranch(test, truthy) {
     const left = withoutParens(test.childForFieldName('left'));
     const right = withoutParens(test.childForFieldName('right'));
     for (const [subject, value] of [[left, right], [right, left]]) {
-        if (subject?.type === 'identifier' && !equal &&
-            (value?.type === 'undefined' || (value?.type === 'null' && op.length === 2))) return subject.text;
+        if (!equal && (globalUndefined(value) || (value?.type === 'null' && op.length === 2))) {
+            if (subject?.type === 'identifier') return subject.text;
+            const receiver = optionalReadReceiver(subject);
+            if (receiver) return receiver;
+        }
         if (subject?.type === 'identifier' && equal && primitiveLiteral(value)) return subject.text;
         if (subject?.childForFieldName('operator')?.text === 'typeof' && value?.type === 'string') {
             const name = withoutParens(subject.childForFieldName('argument'));
@@ -7588,15 +7610,18 @@ function primitiveLiteral(node) {
     }
 }
 
-function primitiveAt(node, { index, callable, definition }) {
+// Nullish literals matter for arguments, including const initializers,
+// but cannot establish presence after a write (fix #627).
+function argumentLiteral(node) {
     node = withoutParens(node);
     if (node?.type === 'null') return { type: 'null' };
-    if (node?.type === 'undefined') {
-        // The grammar spells even a parameter named undefined this way.
-        if (definition.paramsStructured?.some(p => p.name === 'undefined') || riskBinding(node)) return null;
-        return { type: 'undefined' };
-    }
-    if (node?.type !== 'identifier') return primitiveLiteral(node);
+    if (globalUndefined(node)) return { type: 'undefined' };
+    return primitiveLiteral(node);
+}
+
+function primitiveAt(node, { index, callable, definition }) {
+    node = withoutParens(node);
+    if (node?.type !== 'identifier') return argumentLiteral(node);
     const binding = riskBinding(node);
     if (binding?.kind === 'declarator') {
         // A block-local constant wins even if a parameter has the same name.
@@ -7607,7 +7632,7 @@ function primitiveAt(node, { index, callable, definition }) {
             const type = annotation.firstNamedChild?.text;
             return TS_PRIMITIVES.has(type) ? { type } : null;
         }
-        return primitiveLiteral(binding.value);
+        return argumentLiteral(binding.value);
     }
     if (binding?.kind !== 'param') return null;
     const parameter = definition.paramsStructured?.find(p => p.name === node.text);

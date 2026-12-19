@@ -820,3 +820,27 @@ describe('fix #620: TypeScript written literals, optional receivers and local re
         ['assigned', param, 'if ((k = "v")) audit(k);'],
     ], 'function count(n: number): void {}\nfunction accept(v?: string): void {}\nfunction fallback(k: string = ""): void {}\n');
 });
+
+describe('fix #627: TypeScript nullish constants and shadowed undefined guards', () => {
+    const absent = 'possibly-undefined-argument';
+    const wrong = 'argument-type-conflict';
+    const param = 'k?: string';
+    const shadow = 'undefined: string, k?: string';
+    assertWrittenArguments([
+        ['missingConst', param, 'const foo = (undefined); audit(foo);', absent],
+        ['nullConst', param, 'const foo = null; audit(foo);', wrong],
+        ['missingShadow', param, 'if (k) { const k = undefined; audit(k); }', absent],
+        ['nullShadow', param, 'if (k) { const k = null; audit(k); }', wrong],
+        ['localValue', param, 'const undefined = "v"; const foo = undefined; audit(foo);'],
+        ['localGuard', param, 'const undefined = "v"; if (k !== undefined) audit(k);', absent],
+        ['paramGuard', shadow, 'if (undefined !== k) audit(k);', absent],
+        ['exitGuard', shadow, 'if (k === undefined) return 1; audit(k);', absent],
+        ['shadowValue', shadow, 'const foo = undefined; audit(foo);'],
+        ['realGuard', param, 'if (undefined !== k) audit(k);'],
+        ['realExitGuard', param, 'if (k === undefined) return 1; audit(k);'],
+        ['optionalRead', param, 'if (k?.trim() !== undefined) audit(k);'],
+        ['optionalShadow', shadow, 'if (k?.trim() !== undefined) audit(k);', absent],
+        ['reset', param, 'if (!k) return 1; k = undefined; audit(k);', absent],
+        ['conditionalReset', param, 'k = flag ? "v" : undefined; audit(k);', absent],
+    ]);
+});
