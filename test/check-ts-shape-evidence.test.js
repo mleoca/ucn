@@ -654,11 +654,44 @@ describe('fix #757: TypeScript guard edits with retained calls', () => {
         const move = text => text.replace('if (value ===', 'if (key === "skip" || value ===')
             .replace(' && key !== "skip"', '');
         compare({ before: source, after: move(source), ready: true });
+        compare({ before: source, after: move(source), ready: true,
+            extra: { 'codes.ts': 'export enum Code { Error = 1 }\n' } });
         for (const before of [
             source.replace('key: string', 'key: "skip" | "emit"'),
             source.replace('  emit(key)', '  key = "emit"\n  emit(key)'),
         ]) compare({ before, after: move(before), ready: false });
         compare({ before: source, after: move(source).replace('emit(key)', 'emit(value)'), ready: false });
+    });
+
+    it('fix #765: a lifted filter cannot widen a narrowed argument on the throw path', () => {
+        const source = [
+            'function narrow(k: string): k is "skip" | "ok" { return k === "skip" || k === "ok" }',
+            'function make(row: {key: "ok"}) { return row.key }',
+            'function tag(parts: TemplateStringsArray, k: "ok") { return k }',
+            'function message(k: "bad ok") { return k }',
+            'function emit(s: string | null): void {}',
+            'export function update(key: string, value: unknown): void {',
+            '  if (value === null || value === undefined) { return }',
+            '  if (narrow(key)) {',
+            '    if (!key.startsWith("on") && key !== "skip") {',
+            '      throw EXPR',
+            '    }',
+            '    return',
+            '  }',
+            '  emit(key)',
+            '}', '',
+        ].join('\n');
+        for (const expr of [
+            'make({key})', 'make({k\\u0065y})', 'tag`bad ${key}`', 'message(`bad ${key}`)',
+            'new Error(message(`bad ${key}`))', 'new Error(tag`bad ${key}`)',
+            'new Error(`bad ${key}`)',
+        ]) {
+            const shadow = expr === 'new Error(`bad ${key}`)' ? 'class Error { constructor(s: "bad ok") {} }\n' : '';
+            const before = shadow + source.replace('EXPR', expr);
+            const after = before.replace('if (value ===', 'if (key === "skip" || value ===')
+                .replace(' && key !== "skip"', '');
+            compare({ before, after, ready: false });
+        }
     });
 });
 

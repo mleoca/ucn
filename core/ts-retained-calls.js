@@ -146,11 +146,32 @@ function descriptorLoops(index, a, b) {
     return sameOutside(a, b, intervals) && !index.symbols.has('PropertyDescriptor') && builtin(index, b, 'Object');
 }
 
+// Removing a test inside a narrowed branch can widen the value at the
+// throw. Even a template literal may supply a literal-typed argument.
+// Allow only a direct interpolation into a standard error message.
+function diagnosticThrow(index, terminal, key) {
+    const uses = terminal.descendantsOfType(['identifier', 'shorthand_property_identifier']);
+    if (uses.some(n => n.text.includes('\\'))) return false;
+    const reads = uses.filter(n => n.text === key);
+    if (!reads.length) return true;
+    const statement = only(terminal);
+    const expr = only(statement);
+    const message = only(field(expr, 'arguments'));
+    // Enum members and class fields do not bind the bare constructor.
+    const shadows = index.symbols.get('Error')?.some(def => def.type !== 'field' || !def.className);
+    if (expr?.type !== 'new_expression' || field(expr, 'constructor')?.text !== 'Error' ||
+        message?.type !== 'template_string' || shadows || index.symbols.has('ErrorConstructor')) return false;
+    const root = terminal.tree.rootNode;
+    if (root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']).some(n =>
+        n.text.includes('\\') || (n.text === 'Error' && !sameNode(field(n.parent, 'constructor'), n)))) return false;
+    return reads.every(n => n.parent.type === 'template_substitution' && sameNode(n.parent.parent, message));
+}
+
 // A required string parameter can be filtered at the entry return
 // instead of an inner throw. Excluding one literal leaves the general
 // string type on the fallthrough path. A union or narrowing assignment
 // would not have that property.
-function earlyFilter(before, after, parameter) {
+function earlyFilter(index, before, after, parameter) {
     if (only(field(after, 'return_type'))?.text !== 'void') return false;
     const a = field(before, 'body'), b = field(after, 'body');
     const first = code(a)[0], entry = code(b)[0];
@@ -181,10 +202,7 @@ function earlyFilter(before, after, parameter) {
             field(right[i], 'alternative') || !sameNode(code(block)[0], right[i]) ||
             code(block).length !== 2 || code(block)[1].type !== 'return_statement' ||
             code(block)[1].namedChildCount || only(terminal)?.type !== 'throw_statement') return false;
-        // A project predicate in the removed condition must not now
-        // narrow a name used by the throw expression.
-        if (terminal.descendantsOfType('identifier').some(n => n.text === key.text &&
-            n.parent.type !== 'template_substitution')) return false;
+        if (!diagnosticThrow(index, terminal, key.text)) return false;
         return sameOutside(before.tree.rootNode, after.tree.rootNode,
             [[a.firstNamedChild, old, b.firstNamedChild, now], [x, x, y, y]]);
     }
@@ -226,7 +244,7 @@ function guardedCalls(index, before, after, issues, revision, file, parameter) {
     const descriptors = before.descendantsOfType('non_null_expression').some(n =>
         field(only(n), 'function')?.text === 'Object.getOwnPropertyDescriptor') && descriptorLoops(index, a, b);
     if (!descriptors && !emptySpread(index, before, after, issues) &&
-        !earlyFilter(before, after, parameter)) return false;
+        !earlyFilter(index, before, after, parameter)) return false;
     if (!otherEdits(index, revision, file, descriptors)) return false;
     if (descriptors) proved?.set(after.tree, before.tree);
     return true;
