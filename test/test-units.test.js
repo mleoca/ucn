@@ -634,6 +634,65 @@ describe('test units: a runner bound under another name is still the runner', ()
     });
 });
 
+describe('fix #771: unique selectors use each runner’s view of a title', () => {
+    it('checks a linked test against unlinked tests in the same file only', () => {
+        const dir = tmp({
+            'package.json': '{"scripts":{"test":"jest"}}\n',
+            'lib.js': 'exports.target = function target() { return 1; };\n',
+            'test/orders.test.js': [
+                "const { target } = require('../lib');",
+                "describe('order', () => {",
+                "    it('adds', () => { target(); });",
+                "    it('edits', () => { target(); });",
+                '});',
+                "it('Order Adds', () => {});",
+            ].join('\n'),
+            'test/other.test.js': "it('order edits', () => {});\n",
+        });
+        try {
+            const result = execute(idx(dir), 'tests', { name: 'target' });
+            assert.ok(result.ok, result.error);
+            const file = result.result.find(f => f.file === 'test/orders.test.js');
+            assert.deepStrictEqual(file.units.map(unit => [unitLabel(unit), unit.selectorWithheld || 'command']),
+                [['order > adds', 'name-not-unique'], ['order > edits', 'command']]);
+            assert.strictEqual(selectorText(file.run), 'npx jest --runTestsByPath test/orders.test.js');
+        } finally { rm(dir); }
+    });
+
+    it('uses the case folding of the Jest pattern, including literal punctuation and Unicode', () => {
+        const names = ['É.+', 'é.+', 'éabc', 'straße', 'STRASSE', 'ſ', 's'];
+        const { units } = answerFor({
+            'package.json': '{"scripts":{"test":"jest"}}\n',
+            'test/labels.test.js': names.map(name => `it('${name}', () => {});`).join('\n'),
+        }, 'test/labels.test.js');
+        assert.deepStrictEqual(units.filter(u => u.selectorWithheld).map(u => u.name), ['É.+', 'é.+']);
+        assert.deepStrictEqual(units.filter(u => u.selector).map(u => u.name), names.slice(2));
+    });
+
+    it('indexes a large file once instead of comparing every pair of titles', () => {
+        const dir = tmp({
+            'test/list.test.js': "const { test } = require('node:test');\n" +
+                Array.from({ length: 100 }, (_, i) => `test('case ${i}', () => {});`).join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            index._beginOp();
+            try {
+                const model = createTestModel(index), file = path.join(index.root, 'test/list.test.js');
+                const { units } = model.unitsOf(file);
+                assert.strictEqual(units.length, 100);
+                let reads = 0;
+                for (const unit of units) {
+                    const name = unit.name;
+                    Object.defineProperty(unit, 'name', { get() { reads++; return name; } });
+                }
+                for (const unit of units) assert.ok(model.selectorOf(file, unit).selector);
+                assert.ok(reads < units.length * 12, `read ${reads} test names for ${units.length} selectors`);
+            } finally { index._endOp(); }
+        } finally { rm(dir); }
+    });
+});
+
 describe('test units: one declaration is one test', () => {
     it('two tests of one name are two tests, and neither has a command of its own', () => {
         const dir = projectOf({

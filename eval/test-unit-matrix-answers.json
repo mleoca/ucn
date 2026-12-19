@@ -839,6 +839,16 @@
     "  T plain [conditional] => npx jest --runTestsByPath test/c.test.js -t '^plain$'",
     "all: npx jest --runTestsByPath test/a.test.js test/b.test.js test/c.test.js"
   ],
+  "jest-title-collisions": [
+    "test/orders.test.js [tests] jest  run: npx jest --runTestsByPath test/orders.test.js",
+    "  T order adds => (withheld: name-not-unique)",
+    "  T order => npx jest --runTestsByPath test/orders.test.js -t '^order$'",
+    "  S order",
+    "  T order > adds => (withheld: name-not-unique)",
+    "  T ship => (withheld: name-not-unique)",
+    "  T SHIP => (withheld: name-not-unique)",
+    "all: npx jest --runTestsByPath test/orders.test.js"
+  ],
   "js-runner-not-modeled": [
     "test/a.test.js [tests] no runner: runner-not-modeled  run: (withheld: runner-not-modeled)",
     "  T b => (withheld: runner-not-modeled)"
@@ -1645,6 +1655,16 @@
     "  T crossed group > inside [skipped] => npx mocha test/skips.test.js --grep '^crossed group inside$'",
     "all: npx mocha test/skips.test.js"
   ],
+  "mocha-title-collisions": [
+    "test/orders.test.js [tests] mocha  run: npx mocha test/orders.test.js",
+    "  T order adds => (withheld: name-not-unique)",
+    "  T order => npx mocha test/orders.test.js --grep '^order$'",
+    "  S order",
+    "  T order > adds => (withheld: name-not-unique)",
+    "  T ship => npx mocha test/orders.test.js --grep '^ship$'",
+    "  T SHIP => npx mocha test/orders.test.js --grep '^SHIP$'",
+    "all: npx mocha test/orders.test.js"
+  ],
   "node-test-binding-at-the-call": [
     "test/bound.test.js [tests] node-test  run: node --test test/bound.test.js  [holds more tests]",
     "  T real => node --test --test-name-pattern='^real$' test/bound.test.js",
@@ -1878,6 +1898,16 @@
     "  T grouped > renamed on the way out => node --test --test-name-pattern='^grouped renamed on the way out$' test/through.test.mjs",
     "  T a constant of the module => node --test --test-name-pattern='^a constant of the module$' test/through.test.mjs",
     "all: node --test test/through.test.mjs"
+  ],
+  "node-test-title-collisions": [
+    "test/orders.test.js [tests] node-test  run: node --test test/orders.test.js",
+    "  T order adds => (withheld: name-not-unique)",
+    "  T order => (withheld: name-not-unique)",
+    "  S order",
+    "  T order > adds => (withheld: name-not-unique)",
+    "  T ship => node --test --test-name-pattern='^ship$' test/orders.test.js",
+    "  T SHIP => node --test --test-name-pattern='^SHIP$' test/orders.test.js",
+    "all: node --test test/orders.test.js"
   ],
   "node-test-typescript-by-script-option": [
     "test/typed.test.ts [tests] node-test  run: node --test --experimental-strip-types test/typed.test.ts",
@@ -3618,5 +3648,15 @@
     "  T no body [skipped] => npx vitest run test/a.test.js -t '^no body$'",
     "  T plain => npx vitest run test/a.test.js -t '^plain$'",
     "all: npx vitest run test/a.test.js"
+  ],
+  "vitest-title-collisions": [
+    "test/orders.test.js [tests] vitest  run: npx vitest run test/orders.test.js",
+    "  T order adds => (withheld: name-not-unique)",
+    "  T order => npx vitest run test/orders.test.js -t '^order$'",
+    "  S order",
+    "  T order > adds => (withheld: name-not-unique)",
+    "  T ship => npx vitest run test/orders.test.js -t '^ship$'",
+    "  T SHIP => npx vitest run test/orders.test.js -t '^SHIP$'",
+    "all: npx vitest run test/orders.test.js"
   ]
 }

@@ -1397,8 +1397,43 @@ function lookedFor(runnerId, relativePath) {
     return DEFAULT_TEST_FILES[runnerId].some(pattern => pattern.test(relativePath));
 }
 
+function fullTitle(unit) {
+    return [...unit.suite, unit.name].join(' ');
+}
+
 function titlePattern(unit) {
-    return `^${regexLiteral([...unit.suite, unit.name].join(' '))}$`;
+    return `^${regexLiteral(fullTitle(unit))}$`;
+}
+
+// Jest passes the pattern to RegExp with 'i' but without 'u'. Such a
+// regexp folds one UTF-16 unit at a time, never expanding ß to SS or
+// turning a non-ASCII character such as the long s into ASCII.
+function titleKey(title, runner) {
+    if (runner !== 'jest') return title;
+    let key = '';
+    for (let i = 0; i < title.length; i++) {
+        const c = title[i], upper = c.toUpperCase();
+        key += upper.length === 1 && !(c >= '\x80' && upper < '\x80') ? upper : c;
+    }
+    return key;
+}
+
+// A literal title "cart adds" and describe("cart") > it("adds") match
+// the same pattern. Node also tries a unit's own name, and matching a
+// suite runs all its children. The other runners match only test titles.
+function titleClashes(units, runner) {
+    const seen = new Set(), clashes = new Set();
+    const add = key => {
+        if (seen.has(key)) clashes.add(key);
+        else seen.add(key);
+    };
+    for (const unit of units) {
+        if (unit.name == null || (runner !== 'node-test' && unit.kind !== 'test')) continue;
+        const full = fullTitle(unit);
+        add(titleKey(full, runner));
+        if (runner === 'node-test' && unit.name !== full) add(unit.name);
+    }
+    return clashes;
 }
 
 const SELECTORS = {
@@ -1413,7 +1448,7 @@ const SELECTORS = {
         if (!unit) return command(runner, ['pytest', shellWord(file)]);
         return command(runner, ['pytest', shellWord([file, ...unit.suite, unit.name].join('::'))]);
     },
-    'node-test'(model, runner, fileEntry, unit, filePath) {
+    'node-test'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
         const options = runner.evidence === 'package-script' || runner.script
@@ -1423,19 +1458,7 @@ const SELECTORS = {
         // A typed file runs only with what the project's own command loads.
         if (typed && (!options || options.length === 0)) return withheld('loader-unknown');
         const words = ['node', '--test', ...(options || []).map(shellWord)];
-        if (unit) {
-            // node tries a pattern on a test's own name and on its full
-            // path (ancestors joined by spaces), and a matching suite runs
-            // all it holds: the full path selects one test unless another
-            // name in the file reads the same.
-            const full = [...unit.suite, unit.name].join(' ');
-            const key = [...unit.suite, unit.name].join('\0');
-            const clash = model.unitsOf(filePath).units.some(other => other !== unit && other.name != null &&
-                (other.name === full || [...other.suite, other.name].join(' ') === full) &&
-                [...other.suite, other.name].join('\0') !== key);
-            if (clash) return withheld('name-not-unique');
-            words.push(`--test-name-pattern=${shellWord(`^${regexLiteral(full)}$`)}`);
-        }
+        if (unit) words.push(`--test-name-pattern=${shellWord(titlePattern(unit))}`);
         words.push(shellWord(file));
         return command(runner, words);
     },
@@ -3333,6 +3356,9 @@ function createTestModel(index, options = {}) {
         return 'support';
     };
 
+    // Build the title index once per file. A listing can request every
+    // selector in a file, and a single-site query must still see siblings.
+    const clashesByFile = new Map();
     /** The command that runs a unit (or the file when `unit` is null). */
     model.selectorOf = (filePath, unit) => {
         const fileEntry = index.files.get(filePath);
@@ -3343,9 +3369,12 @@ function createTestModel(index, options = {}) {
         if (unit && unit.kind !== 'test') return withheld('not-a-test');
         if (unit && unit.name == null) return withheld('name-not-literal');
         if (unit && unit.dynamic) return withheld(unit.dynamic);
-        // Runners select by name: two declarations of one name in one
-        // suite are one selection.
-        if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
+        if (unit && MODELED_JS.has(runner.id)) {
+            if (!clashesByFile.has(filePath)) {
+                clashesByFile.set(filePath, titleClashes(model.unitsOf(filePath).units, runner.id));
+            }
+            if (clashesByFile.get(filePath).has(titleKey(fullTitle(unit), runner.id))) return withheld('name-not-unique');
+        } else if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
             other.name === unit.name && other.suite.length === unit.suite.length &&
             other.suite.every((name, i) => name === unit.suite[i]) &&
             !(other.inherited && unit.inherited && other.startLine !== unit.startLine))) {

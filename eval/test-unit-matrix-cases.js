@@ -580,6 +580,28 @@ def test_under_an_annotated_switch():
         },
     },
 
+    // Title filters flatten suite names. Only Node matches a suite itself
+    // and only Jest ignores case. Every body records a different line.
+    ...[
+        ['node-test', 'node --test', CJS + "const { describe, it } = require('node:test');\n"],
+        ['jest', 'jest', CJS],
+        ['mocha', 'mocha', CJS],
+        ['vitest', 'vitest run', ESM + "import { describe, it } from 'vitest';\n"],
+    ].map(([runner, script, head]) => ({
+        id: `${runner}-title-collisions`, runner,
+        files: {
+            'package.json': JSON.stringify({ name: 'x', scripts: { test: script } }),
+            'test/orders.test.js': `${head}it('order adds', () => { mark('test/orders.test.js::order adds'); });
+it('order', () => { mark('test/orders.test.js::order'); });
+describe('order', () => {
+    it('adds', () => { mark('test/orders.test.js::order > adds'); });
+});
+it('ship', () => { mark('test/orders.test.js::ship'); });
+it('SHIP', () => { mark('test/orders.test.js::SHIP'); });
+`,
+        },
+    })),
+
     // --------------------------------------------------------------- node:test
     {
         id: 'node-test-script', runner: 'node-test',
