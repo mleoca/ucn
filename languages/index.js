@@ -584,6 +584,7 @@ const STRUCTURAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    classMethodShapeSafe: null,
     callExpressionSyntax: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
@@ -957,6 +958,7 @@ const NOMINAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    classMethodShapeSafe: null,
     callExpressionSyntax: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
@@ -1233,6 +1235,7 @@ const LANGUAGES = {
             reflectionApi: JS_REFLECTION_API,
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
+            classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),
             universalObjectInterface: 'Object',
@@ -1281,6 +1284,7 @@ const LANGUAGES = {
             reflectionApi: JS_REFLECTION_API,
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
+            classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),
             universalObjectInterface: 'Object',

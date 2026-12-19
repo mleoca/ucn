@@ -2737,3 +2737,47 @@ describe('fix #644: a parser-inserted semicolon can detach a return value', () =
         });
     }
 });
+
+describe('fix #650: a TypeScript method can leave every observed shape compatible', () => {
+    const method = 'fresh(): number { return 1; }';
+    const product = 'export const item = new Item();';
+    const typed = arrow => 'export const item: Item = { "fr\\u0065sh": ' + arrow + ' };';
+
+    for (const [label, body, use, added, expected, other, file = 'main.ts'] of [
+        ['an unobserved product in TSX', 'private n = 0; read() { return this.n; }', product, method, 'ready', null, 'main.tsx'],
+        ['an existing compatible escaped key', '', typed('() => 3'), method, 'ready'],
+        ['a static factory leaves instances alone', '', 'export const item: Item = {};',
+            'static make(): Item { return new Item(); }', 'ready'],
+        ['a wrong result behind the same key', '', typed('() => "3"'), method, 'review'],
+        ['an async result behind the same key', '', typed('async () => 3'), method, 'review'],
+        ['an assertion is not a value witness', '', 'export const item: Item = {} as Item;', method, 'review'],
+        ['a checker directive with a compatible key', '', '// @ts-ignore\n' + typed('() => 3'), method, 'review'],
+        ['a constructor dependency through new.target',
+            'constructor() { const C = new.target; const k: Record<keyof InstanceType<typeof C>, boolean> = {}; }',
+            product, method, 'review'],
+        ['an instance index signature', '[name: string]: number;', product, method, 'review'],
+        ['a mapped type over the inferred product', '', product + '\nconst k: Record<keyof typeof item, number> = {};',
+            method, 'review'],
+        ['a constructor type is distinct from an instance type', '', 'export const C: typeof Item = class {};',
+            'static make(): Item { return new Item(); }', 'review'],
+        ['a type-only import of the inferred product', '', product, method, 'review',
+            'type Keys = keyof typeof import("./main").item;\nexport const keys: Record<Keys, boolean> = {};'],
+        ['a definite missing required member', 'read() { return 1; }',
+            'export const item: Item = { read: () => 1 };', method, 'blocked'],
+    ]) {
+        it(label, () => {
+            const dir = repo({ [file]: 'class Item {\n' + body + '\n}\n' + use + '\n',
+                ...(other && { 'other.ts': other }) });
+            try {
+                edit(dir, file, 'class Item {\n', 'class Item {\n' + added + '\n');
+                const live = checked(dir);
+                git(dir, 'add', file);
+                const staged = checked(dir, { staged: true, forceStagedSnapshot: true });
+                assert.deepStrictEqual(verdicts(live), verdicts(staged));
+                const item = live.changed.find(row => row.kind === 'added');
+                assert.strictEqual(item?.verdict, expected, verdicts(live).join(' '));
+                if (expected !== 'ready') assert.ok(item.reasons.includes('shape-of-existing-type'));
+            } finally { rm(dir); }
+        });
+    }
+});

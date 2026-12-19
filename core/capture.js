@@ -187,10 +187,11 @@ function newOwnerUnreached(index, definition, addedLinesByFile) {
 function treeReader(index) {
     const { parseRevision } = require('./change-kinds');
     const roots = new Map();
-    return file => {
+    return (file, retain = true) => {
         if (!roots.has(file)) {
             let root;
             try { root = parseRevision(index._readFile(file), index.files.get(file)?.language); } catch (_) { root = null; }
+            if (!retain) return root;
             roots.set(file, root);
         }
         return roots.get(file);
@@ -222,8 +223,8 @@ function treeReader(index) {
  *               virtual member where that changes what the type is (trait
  *               `virtualMemberChangesShape`);
  *   null        nothing: a private or protected INSTANCE member of a class
- *               that already declares one, which no other code can hold,
- *               name or enumerate.
+ *               that already declares one, or a method whose class has
+ *               only uses proved compatible with that precise addition.
  *
  * "Declares one of its own" is asked of the class AS IT WAS: members on
  * lines the change added are left out (the first private member of a class
@@ -244,6 +245,15 @@ function shapeChangeOf(index, definition, addedLinesByFile = null) {
         const node = root && classNodeAt(root, owner);
         const member = node ? traits.classMemberRole(node, definition.name, definition.startLine) : null;
         if (!member) { change = 'shape'; continue; }
+        // A shape can be observed through a module or instance without a
+        // spelling of the new method. Demand complete source for this proof.
+        if (typeof traits.classMethodShapeSafe === 'function' && definition.isMethod) {
+            try {
+                const { textOnly, opaque } = require('./source-universe').universe(index);
+                if (!textOnly.length && !opaque.length &&
+                    traits.classMethodShapeSafe({ index, rootOf, owner, node, definition, member })) continue;
+            } catch (_) { /* no proof: retain the ordinary required-member and literal checks */ }
+        }
         const added = (addedLinesByFile && addedLinesByFile.get(owner.relativePath)) || null;
         const ownDeclaration = !traits.classComparedByShape(node, added);
         // The constructor's type is its own contract: a static member is
