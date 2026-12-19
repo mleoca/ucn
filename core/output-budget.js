@@ -303,7 +303,7 @@ function sectionAwareCut(text, budget, lineCost = line => line.length, options =
         // Impact lists sites without numbers. Its two optional summaries
         // can exceed the remaining budget before even one location fits.
         const first = section.header.startsWith('UNVERIFIED CALL SITES (')
-            ? section.body.findIndex(line => !/^  by (?:reason|receiver spelling)\b/.test(line))
+            ? section.body.findIndex(line => !line.startsWith('  by reason,') && !line.startsWith('  by receiver spelling '))
             : section.body.findIndex(line => /^\s+\[\d+\]/.test(line));
         const order = [];
         if (first > 0) {
