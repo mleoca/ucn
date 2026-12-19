@@ -265,9 +265,12 @@ function typedByHolder(index, definition) {
     let held = false;
     const callable = ownCallableNode(index, definition);
     if (callable && (FUNCTION_VALUE_NODES.has(callable.type) || callable.parent?.type === 'object')) {
+        const checkedExpressions = langTraits(index.files.get(definition.file)?.language)?.bindingCallInterface?.checkedExpressions;
         // Up through what holds the value, to the statement that holds it.
+        // `satisfies` and type assertions have no "type" field. A checker
+        // can still reject the value there, even through parentheses.
         for (let up = callable.parent; up; up = up.parent) {
-            if (up.childForFieldName('type')) { held = true; break; }
+            if (up.childForFieldName('type') || checkedExpressions?.includes(up.type)) { held = true; break; }
             if (isUnit(up) || BLOCK_NODES.has(up.type) || up.type === 'arguments') break;
         }
     }

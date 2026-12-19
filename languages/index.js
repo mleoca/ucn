@@ -107,6 +107,9 @@ const JAVA_LANG_NOT_SERIALIZABLE = ['Object', 'Runnable', 'AutoCloseable', 'Comp
 const TS_BINDING_CALL_INTERFACE = Object.freeze({
     holders: ['variable_declarator', 'public_field_definition'],
     callables: ['arrow_function', 'function_expression', 'function'],
+    // These expressions can reject a changed result even when the binding
+    // has no annotation. They do not prove which results are admissible.
+    checkedExpressions: ['satisfies_expression', 'as_expression', 'type_assertion'],
     annotation: 'type_annotation',
     functionTypes: ['function_type'],
     callSignatures: ['call_signature'],

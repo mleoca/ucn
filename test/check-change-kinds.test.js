@@ -1835,6 +1835,21 @@ describe('fix #506: what a decorator registers, and which reflection reaches an 
     });
 });
 
+describe('fix #577: checked callable expressions in TSX', () => {
+    for (const operator of ['satisfies', 'as']) {
+        it(`keeps an uncalled arrow under ${operator} for review through parentheses`, () => {
+            const dir = repo({
+                'lib.tsx': 'type Handler = (c: number) => number;\n' +
+                    `const h = (((c: number) => {\n  return 1;\n}) ${operator} Handler);\nexport {};\n`,
+            });
+            try {
+                edit(dir, 'lib.tsx', 'return 1;', 'return "bad";');
+                assert.deepStrictEqual(verdicts(checked(dir)), ['h:modified=review(inferred-return-contract)']);
+            } finally { rm(dir); }
+        });
+    }
+});
+
 describe('fix #509: a callable held by a typed binding is held to the type it returns', () => {
     const lines = (...rows) => rows.join('\n') + '\n';
     const contract = (code, start, end, context = null) =>

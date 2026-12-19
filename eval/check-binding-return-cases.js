@@ -17,6 +17,30 @@
  */
 'use strict';
 
+// A check or assertion on the expression can fail on an untouched line
+// even when nobody calls h. Unlike a plain binding annotation, the wrapper
+// is not a proof of which result values fit (fix #577).
+function checkedResult(id, head, tail, result, expect, ready = false) {
+    const source = value => ({
+        'lib.ts': `type Handler = (c: number) => number;\n${head}\n  return ${value};\n${tail}\nexport {};\n`,
+    });
+    return {
+        id: `bindret-ts-${id}`, lang: 'ts', base: source('1'), after: source(result), expect,
+        answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: ready ? 'h:modified=ready' : 'h:modified=review(inferred-return-contract)',
+    };
+}
+
+const checkedExpressions = [
+    ['satisfies-arrow', 'const h = ((c: number) => {', '}) satisfies Handler;'],
+    ['satisfies-parenthesized', 'const h = (((c: number) => {', '}) satisfies Handler);'],
+    ['satisfies-function', 'const h = function(c: number) {', '} satisfies Handler;'],
+    ['satisfies-property', 'const box = { h: (c: number) => {', '} } satisfies { h: Handler };'],
+    ['satisfies-method', 'const box = { h(c: number) {', '} } satisfies { h: Handler };'],
+    ['as-assertion', 'const h = ((c: number) => {', '}) as Handler;'],
+    ['angle-assertion', 'const h = <Handler>((c: number) => {', '});'],
+];
+
 module.exports = [
     {
         "id": "bindret-ts-alias-string-concat",
@@ -572,5 +596,11 @@ module.exports = [
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
         "detail": "handle:modified=review(inferred-return-contract,path-end-changed)"
-    }
+    },
+    ...checkedExpressions.flatMap(([id, head, tail]) => [
+        checkedResult(`${id}-number`, head, tail, '42', 'clean'),
+        checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),
+    ]),
+    checkedResult('plain-annotation', 'const h: Handler = (c: number) => {', '};', '42', 'clean', true),
+    checkedResult('parentheses-only', 'const h = (((c: number) => {', '}));', '"ok"', 'clean', true),
 ];
