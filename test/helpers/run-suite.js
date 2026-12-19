@@ -9,5 +9,13 @@ const files = process.argv.slice(2);
 if (!files.length || new Set(files).size !== files.length) throw Error('Expected distinct test files');
 
 const results = run({ files, concurrency: true });
+let passed = false;
+results.on('test:pass', () => { passed = true; });
+results.on('end', () => {
+    if (!passed) {
+        console.error('The suite ran no passing tests.');
+        process.exitCode = 1;
+    }
+});
 results.on('test:fail', () => { process.exitCode = 1; });
 results.compose(spec).pipe(process.stdout);
