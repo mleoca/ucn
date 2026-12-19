@@ -1834,6 +1834,12 @@ function moduleStatements(root, symbols, exportDetails, importDetails) {
     const imports = [];
     const exports = [];
     const code = [];
+    const sites = new Map();
+    const record = (key, node) => {
+        code.push(key);
+        // Repeated identical statements cannot identify the edited copy.
+        sites.set(key, sites.has(key) ? null : node.startPosition.row + 1);
+    };
     const visit = container => {
         for (const node of container.namedChildren) {
             if (COMMENT_NODES.has(node.type)) continue;
@@ -1841,18 +1847,20 @@ function moduleStatements(root, symbols, exportDetails, importDetails) {
                 // The condition decides what the build holds; the body is
                 // more module-level statements.
                 const first = node.namedChildren[0];
-                code.push(JSON.stringify([node.type, first ? tokensOf(first) : []]));
+                record(JSON.stringify([node.type, first ? tokensOf(first) : []]), node);
                 visit(node);
                 continue;
             }
             if (overlapsDeclaration(node)) continue;
             const bucket = node.type.includes('export') || exportsHere(node) ? exports
                 : IMPORT_SHAPE.test(node.type) || importsHere(node) ? imports : code;
-            bucket.push(JSON.stringify(tokensOf(node)));
+            const key = JSON.stringify(tokensOf(node));
+            if (bucket === code) record(key, node);
+            else bucket.push(key);
         }
     };
     if (root) visit(root);
-    return { imports: imports.sort(), exports: exports.sort(), code: code.sort() };
+    return { imports: imports.sort(), exports: exports.sort(), code: code.sort(), sites };
 }
 
 /**
@@ -2015,6 +2023,8 @@ function moduleChange(before, after, traits) {
         side.fileEntry && side.fileEntry.exportDetails, side.fileEntry && side.fileEntry.importDetails);
     const beforeStatements = statementsOf(before);
     const afterStatements = statementsOf(after);
+    const addedCode = removedFrom(afterStatements.code, beforeStatements.code);
+    const changedCodeLines = addedCode.map(key => afterStatements.sites.get(key)).filter(Boolean).sort((a, b) => a - b);
     const locals = entry => new Set(((entry && entry.importBindings) || [])
         .filter(binding => binding.lexicalScopeStartLine == null).map(binding => binding.alias || binding.name));
     const hadLocals = locals(before.fileEntry);
@@ -2045,8 +2055,8 @@ function moduleChange(before, after, traits) {
         importsRemoved: removedFrom(beforeStatements.imports, afterStatements.imports).length,
         importsAdded: removedFrom(afterStatements.imports, beforeStatements.imports).length,
         addedBindings: [...hasLocals].filter(name => !hadLocals.has(name)).sort(),
-        codeChanged: removedFrom(beforeStatements.code, afterStatements.code).length > 0 ||
-            removedFrom(afterStatements.code, beforeStatements.code).length > 0,
+        codeChanged: addedCode.length > 0 || removedFrom(beforeStatements.code, afterStatements.code).length > 0,
+        ...(changedCodeLines.length && { codeLine: changedCodeLines[0] }),
     };
 }
 

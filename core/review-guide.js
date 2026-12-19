@@ -17,15 +17,13 @@ const local = {
     'returned-callable-changed': ['the returned function signature', 'a consumer may invoke it with incompatible arguments'],
 };
 
-function guideFor(item, call, advice, bodyText, written) {
+function guideFor(item, call, advice, bodyText) {
     const reasons = item.reasons || [];
     const site = item.reviewSite || item.candidateSite || item.typeSite || item.sites?.find(s => s.line);
     const at = (location, reason, missingEvidence, effect, nextStep) => {
         let point = location?.line > 0 ? location : item;
         if (point === item && item.kind === 'module') {
-            let first;
-            for (const n of written || []) if (!first || n < first) first = n;
-            point = { file: item.file, line: first };
+            point = { file: item.file, line: reason === 'module-level-code' ? item.codeLine : null };
         }
         return {
             file: point.file || item.file, line: point.line > 0 ? point.line : 1,

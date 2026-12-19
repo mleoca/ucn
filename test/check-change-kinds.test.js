@@ -889,6 +889,9 @@ describe('check: what a change did to a module outside its declarations', () => 
             const items = result.changed.filter(item => item.kind === 'module');
             assert.deepStrictEqual(items.map(item => [item.file, item.reasons]), [['lib.py', ['module-level-code']]]);
             assert.deepStrictEqual([items[0].reviewGuide.file, items[0].reviewGuide.line], ['lib.py', 5]);
+            write(dir, 'lib.py', 'def keep():\n    return 3\n\n\nprint(keep() + 1)\n');
+            const module = checked(dir).changed.find(item => item.kind === 'module');
+            assert.strictEqual(module.reviewGuide.line, 5);
         } finally { rm(dir); }
     });
 

@@ -972,7 +972,8 @@ function checkTarget(index, options, repoRoot, inventory) {
         moduleItems.push({
             name: '(module)',
             file: moved.relativePath,
-            line: 1,
+            line: moved.codeLine || 1,
+            ...(moved.codeLine && { codeLine: moved.codeLine }),
             kind: 'module',
             callerCount: 0,
             unverifiedCallerCount: 0,
@@ -1716,7 +1717,7 @@ function checkTarget(index, options, repoRoot, inventory) {
     for (const item of open) {
         if (item.verdict !== 'review') continue;
         const call = firstHeldCall(item);
-        item.reviewGuide = guideFor(item, call, CALL_ADVICE.get(call?.reach), BODY_TEXT, addedLinesByFile.get(item.file));
+        item.reviewGuide = guideFor(item, call, CALL_ADVICE.get(call?.reach), BODY_TEXT);
     }
     const blocked = items.filter(it => it.verdict === 'blocked').length;
     const review = items.filter(it => it.verdict === 'review').length;
