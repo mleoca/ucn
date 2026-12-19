@@ -2433,8 +2433,16 @@ function replacementPatch(index, change, before) {
     const result = spawnSync('git', ['diff', '--no-index', ...SOURCE_DIFF_FLAGS, '--text', '--unified=0',
         '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/', '--', '-', file], {
         cwd: index.root, input: before, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+        env: { ...process.env, LANGUAGE: 'C' },
     });
-    if (result.error || result.status !== 1) throw new UcnError(message, { cause: result.error });
+    // Git can normalize CRLF to the original LF blob and exit 0. An
+    // optional clean filter can fail with that same exit status. Accept
+    // Git's line-ending warnings, but never call a failed comparison clean.
+    if (result.error || result.stderr.split('\n').some(line => line && !line.startsWith('warning:'))) {
+        throw new UcnError(message, { cause: result.error });
+    }
+    if (result.status === 0 && result.stdout === '') return null;
+    if (result.status !== 1) throw new UcnError(message);
     const rows = parseDiff(result.stdout, index.root);
     if (rows.length !== 1 || (!rows[0].addedLines.length && !rows[0].deletedLines.length)) {
         throw new UcnError(message);

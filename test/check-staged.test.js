@@ -925,3 +925,43 @@ describe('fix #617: a staged deletion and an untracked replacement at the same p
         } finally { rm(dir); }
     });
 });
+
+describe('fix #621: Git normalization of a recreated source file', () => {
+    for (const setting of ['eol=crlf', 'eol=lf', 'core.autocrlf']) {
+        it(`honors ${setting} for both unchanged text and a real signature edit`, () => {
+            const dir = repo({ 'lib.py': LIB, 'use.py': USE,
+                '.gitattributes': setting === 'core.autocrlf' ? '' : `lib.py text ${setting}\n` });
+            try {
+                if (setting === 'core.autocrlf') git(dir, 'config', setting, 'true');
+                git(dir, 'update-index', '--force-remove', '--', 'lib.py');
+                const crlf = LIB.replaceAll('\n', '\r\n');
+                write(dir, 'lib.py', crlf);
+                const before = idx(dir);
+                assert.strictEqual(check(before).changedPaths, 0);
+                assert.strictEqual(execute(before, 'impact', {}).result.changedPaths, 0);
+                assert.deepStrictEqual(execute(before, 'impact', { staged: true }).result.deletedFiles, ['lib.py']);
+
+                write(dir, 'lib.py', crlf.replace('widened(a)', 'widened(a, b)'));
+                const after = idx(dir);
+                assert.strictEqual(check(after).trust.status, 'BLOCKED');
+                const edit = execute(after, 'impact', {}).result.functions[0];
+                assert.deepStrictEqual([edit.name, edit.addedLines, edit.deletedLines], ['widened', [1], [1]]);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not trust an empty diff after a failing clean filter', () => {
+        const dir = repo({ 'lib.py': LIB, '.gitattributes': 'lib.py text eol=crlf filter=unavailable\n' });
+        try {
+            git(dir, 'update-index', '--force-remove', '--', 'lib.py');
+            write(dir, 'lib.py', LIB.replaceAll('\n', '\r\n'));
+            git(dir, 'config', 'filter.unavailable.clean', 'false');
+            const index = idx(dir);
+            for (const required of ['false', 'true']) {
+                git(dir, 'config', 'filter.unavailable.required', required);
+                assert.strictEqual(check(index).status, 'diff-failed');
+                assert.strictEqual(execute(index, 'impact', {}).ok, false);
+            }
+        } finally { rm(dir); }
+    });
+});
