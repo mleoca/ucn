@@ -15,19 +15,36 @@ function family(type) {
     return NUMERIC.has(name) ? 'number' : name === 'string' || name === 'bool' ? name : null;
 }
 
+function ungroup(node) {
+    while (node?.type === 'parenthesized_expression') node = single(node);
+    return node;
+}
+
 function argumentFamily(arg, lookup, names) {
-    while (arg?.type === 'parenthesized_expression') arg = single(arg);
-    switch (arg?.type) {
-        case 'identifier': {
-            const type = lookup(arg.text)?.type;
-            if (family(type)) names.push(type.text);
-            return family(type);
+    arg = ungroup(arg);
+    if (arg?.type === 'identifier') {
+        const type = lookup(arg.text)?.type;
+        const declared = family(type);
+        if (declared) {
+            names.push(type.text);
+            return declared;
         }
+        // A single literal initializer fixes the local's family. Do not
+        // follow an identifier here, it may refer to a different scope.
+        arg = ungroup(type);
+    }
+    let signed = false;
+    while (arg?.type === 'unary_expression' && ['+', '-'].includes(arg.childForFieldName('operator')?.type)) {
+        signed = true;
+        arg = ungroup(arg.childForFieldName('operand'));
+    }
+    if (['int_literal', 'float_literal', 'imaginary_literal', 'rune_literal'].includes(arg?.type)) return 'number';
+    if (signed) return null;
+    switch (arg?.type) {
         case 'true': case 'false':
             names.push(arg.text);
             return 'bool';
         case 'interpreted_string_literal': case 'raw_string_literal': return 'string';
-        case 'int_literal': case 'float_literal': case 'imaginary_literal': case 'rune_literal': return 'number';
         default: return null;
     }
 }
@@ -64,7 +81,7 @@ function bindings(block, owner) {
                 child.type === 'var_spec_list' ? child.namedChildren : [child]);
             for (const spec of specs) {
                 const names = spec.childrenForFieldName('name');
-                const type = spec.type === 'var_spec' && (spec.childForFieldName('type') ||
+                const type = (spec.type === 'var_spec' || spec.type === 'const_spec') && (spec.childForFieldName('type') ||
                     (names.length === 1 && single(spec.childForFieldName('value'))));
                 add(names, type, spec.endIndex);
             }
@@ -77,6 +94,14 @@ function bindings(block, owner) {
 // can introduce implicit scopes with different declaration rules.
 const OTHER_SCOPES = new Set(['if_statement', 'for_statement', 'expression_switch_statement',
     'type_switch_statement', 'select_statement', 'func_literal']);
+
+function risk(call, reason, names = []) {
+    const site = { ...call.bare, reason };
+    // check resolves possible namesakes in sibling files. Argument counts
+    // do not depend on the meaning of any predeclared type name.
+    Object.defineProperty(site, 'typeNames', { value: names });
+    return site;
+}
 
 function localCallRisks(body, calls) {
     const owner = body.parent;
@@ -109,9 +134,16 @@ function localCallRisks(body, calls) {
         const formal = target.childForFieldName('parameters').namedChildren;
         if (formal.some(p => p.type === 'variadic_parameter_declaration')) continue;
         const args = call.node.childForFieldName('arguments').namedChildren.filter(a => a.type !== 'comment');
+        if (args.some(arg => arg.type === 'variadic_argument')) continue;
         const types = formal.filter(p => p.type === 'parameter_declaration')
             .flatMap(p => Array(Math.max(1, p.childrenForFieldName('name').length)).fill(p.childForFieldName('type')));
-        if (types.length !== args.length) continue;
+        if (types.length !== args.length) {
+            // A sole call can supply multiple values. The grammar also
+            // parses a generic call like pair[int](x) as a conversion.
+            if (args.length === 1 && ['call_expression', 'type_conversion_expression'].includes(ungroup(args[0])?.type)) continue;
+            call.localRisk = risk(call, 'local-call-arity-conflict');
+            continue;
+        }
         for (let i = 0; i < args.length; i++) {
             const expected = family(types[i]);
             if (!expected) continue;
@@ -120,9 +152,7 @@ function localCallRisks(body, calls) {
             if (!actual || expected === actual || names.some(lookup)) continue;
             packageNames ??= bindings(body.tree.rootNode, null);
             if (names.some(name => packageNames.has(name))) continue;
-            call.localRisk = { ...call.bare, reason: 'local-call-type-conflict' };
-            // check resolves possible namesakes in sibling files.
-            Object.defineProperty(call.localRisk, 'typeNames', { value: names });
+            call.localRisk = risk(call, 'local-call-type-conflict', names);
             break;
         }
     }

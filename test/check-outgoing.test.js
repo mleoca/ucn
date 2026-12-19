@@ -889,7 +889,6 @@ describe('fix #629: defined defaults are initial evidence for primitive unions',
 });
 
 describe('fix #636: Go calls through local function values', () => {
-    const reason = 'local-call-type-conflict';
     const header = 'package m\nfunc g(n int) int { return n }\nfunc h(n int) int { return n }\n';
     const local = 'h := func(s string) {}; _ = h';
     const cases = [
@@ -910,7 +909,7 @@ describe('fix #636: Go calls through local function values', () => {
         ['branch', 'a int', local + '; if a := "ok"; a != "" {', 'h(a)', false, '}'],
     ];
 
-    function exercise(rows, extra = {}) {
+    function exercise(rows, extra = {}, reason = 'local-call-type-conflict') {
         const source = changed => header + rows.map(([name, parameters, body, replacement, , end = '']) =>
             `func ${name}(${parameters}) int {\n ${body}\n ${changed ? replacement : 'g(1)'}\n ${end}\n return a\n}\n`).join('');
         const base = { 'lib.go': source(false), ...extra };
@@ -939,5 +938,52 @@ describe('fix #636: Go calls through local function values', () => {
     it('reviews disjoint builtin families and respects lexical shadows', () => exercise(cases));
     it('does not assume a predeclared type when a sibling defines an alias', () => {
         exercise([['alias', 'a int', local, 'h(a)']], { 'alias.go': 'package m\ntype string = int\n' });
+    });
+
+    it('fix #642: compares direct local literals and explicitly typed constants', () => {
+        const callback = 'a int, h func(string)';
+        exercise([
+            ['shortNumber', callback, 'x := 1; _ = x', 'h(x)', true],
+            ['varNumber', callback, 'var x = 1; _ = x', 'h(x)', true],
+            ['typedConstant', callback, 'const x int = 1', 'h(x)', true],
+            ['negative', callback, '', 'h(-1)', true],
+            ['signedNumber', callback, 'x := -(+1); _ = x', 'h((x))', true],
+            ['literalString', 'a int, h func(int)', 'const x = "text"', 'h(x)', true],
+            ['boolLocal', callback, 'var x = false; _ = x', 'h(x)', true],
+            ['localString', callback, 'x := ("ok"); _ = x', 'h(x)'],
+            ['shadowConstant', callback, 'type int = string; const x int = "ok"', 'h(x)'],
+            ['shadowLiteral', callback, 'false := "ok"; x := false; _ = x', 'h(x)'],
+            ['innerValue', callback, 'x := 1; _ = x; { x := "ok"; _ = x', 'h(x)', false, '}'],
+            ['copyBeforeShadow', callback, 'x := "ok"; y := x; _ = y; { x := 1; _ = x', 'h(y)', false, '}'],
+        ]);
+    });
+
+    it('fix #642: counts fixed callback slots unless a single call could supply multiple results', () => {
+        const pair = 'a int, h func(int, int), values func() (int, int)';
+        exercise([
+            ['tooFew', 'a int', local, 'h()', true],
+            ['tooMany', 'a int, h func()', '', 'h(a)', true],
+            ['missingGrouped', 'a int, h func(x, y int)', '', 'h(a)', true],
+            ['extraGrouped', 'a int, h func(x, y int)', '', 'h(1, a, 3)', true],
+            ['exactGrouped', 'a int, h func(x, y int)', '', 'h(a, /* second */ 1)'],
+            ['multipleValues', pair, '', 'h(values())'],
+            ['parenthesizedValues', pair, '', 'h(((values())))'],
+            ['variadicValues', 'a int, h func(...int)', '', 'h([]int{a, 2}...)'],
+            ['nestedSlotCount', 'a int, h func(int, int)', '{ h := func() {}; _ = h', 'h()', false, '}'],
+        ], {}, 'local-call-arity-conflict');
+    });
+
+    it('fix #642: skips spread syntax and ambiguous generic conversions before counting', () => {
+        const { getParser } = require('../languages');
+        const { localCallRisks } = require('../core/go-local-call');
+        const source = 'package m\nfunc changed(h func(int, int), args []int) { h(args...); h((pair[int](1))); h(1) }';
+        const body = getParser('go').parse(source).rootNode.lastNamedChild.childForFieldName('body');
+        const calls = body.descendantsOfType('call_expression').map(node => ({
+            node, start: node.startIndex, bare: { name: node.childForFieldName('function').text },
+        }));
+        localCallRisks(body, calls);
+        assert.deepStrictEqual(calls.map(call => call.localRisk?.reason), [undefined, undefined, 'local-call-arity-conflict']);
+        assert.deepStrictEqual(calls[2].localRisk.typeNames, []);
+        assert.deepStrictEqual(Object.keys(calls[2].localRisk), ['name', 'reason']);
     });
 });

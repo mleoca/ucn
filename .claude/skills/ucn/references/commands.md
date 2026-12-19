@@ -220,6 +220,7 @@ For a diff, start at the location in each action. The affected line can be outsi
 
 | Reason | What to inspect |
 |--------|-----------------|
+| `local-call-arity-conflict` | Compare the number of arguments with the fixed parameter list of a local Go callback. |
 | `local-call-type-conflict` | Compare the argument with the Go callback parameter. A local function can hide a package function of the same name. |
 | `local-callee-rebound` | An existing direct call after a local declaration or assignment changed. |
 | `literal-type-changed`, `guard-changed` | A Python or TypeScript return or comparison after a local literal changed type, an early exit changed, or an assertion changed. |

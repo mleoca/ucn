@@ -71,6 +71,7 @@ const OUTGOING_REASONS = new Set(['outgoing-signature-mismatch', 'outgoing-call-
 // What a change did inside a callable's own body that its callers cannot
 // see and the toolchain can: the item is reviewed whoever depends on it.
 const BODY_TEXT = Object.freeze({
+    'local-call-arity-conflict': 'compare the argument count with the local function parameters',
     'local-call-type-conflict': 'compare the argument type with the local function parameter',
     'local-callee-rebound': 'a local binding changed for an existing call',
     'local-use-removed': 'check the local declaration after its last apparent use was removed',
@@ -1443,7 +1444,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                     (made.length > shown.length ? ` (+${made.length - shown.length} more)` : ''),
             });
         }
-        const firstWarning = actions.length;
+        let firstWarning = actions.length;
         if (it.outgoingCalls && it.outgoingCalls.notes < it.outgoingCalls.unverified) {
             actions.push({
                 severity: 'warn',
@@ -1497,8 +1498,9 @@ function checkTarget(index, options, repoRoot, inventory) {
                 };
                 // A local call can also pull unchanged calls into review.
                 // Lead with the conflicting site after any observed breaks.
-                if (code === 'local-call-type-conflict') actions.splice(firstWarning, 0, action);
-                else actions.push(action);
+                if (code === 'local-call-type-conflict' || code === 'local-call-arity-conflict') {
+                    actions.splice(firstWarning++, 0, action);
+                } else actions.push(action);
             }
             const moved = it.reasons.filter(code => CHANGE_TEXT[code]).map(code =>
                 code === 'header' && it.signatureChange ? 'signature changed' : CHANGE_TEXT[code]);

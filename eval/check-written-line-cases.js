@@ -49,7 +49,11 @@ module.exports = [
     ...[
         ['forwarded', 'h(a)', 'break'],
         ['literal', 'h("ok")', 'clean'],
-    ].map(([id, call, expect]) => {
+        ['missing', 'h()', 'break', 'local-call-arity-conflict'],
+        ['extra', 'h("hi", "again")', 'break', 'local-call-arity-conflict'],
+        ['inferred', 'x := -1; h(x)', 'break'],
+        ['compatible', 'x := "hi"; h(x)', 'clean'],
+    ].map(([id, call, expect, reason = 'local-call-type-conflict']) => {
         const source = use => [
             'package m', 'func g(n int) int { return n }', 'func h(n int) int { return n }',
             'func f(a int) int {', '  h := func(s string) {}', '  _ = h', '  ' + use, '  return a', '}', '',
@@ -59,7 +63,7 @@ module.exports = [
             base: { 'go.mod': 'module example.com/m\n\ngo 1.21\n', 'a.go': source('g(a)') },
             after: { 'a.go': source(call) },
             answer: expect === 'break' ? 'REVIEW_REQUIRED' : 'READY_FOR_TOOLCHAIN',
-            detail: expect === 'break' ? 'f:modified=review(local-call-type-conflict)' : 'f:modified=ready',
+            detail: expect === 'break' ? 'f:modified=review(' + reason + ')' : 'f:modified=ready',
         };
     }),
     {
