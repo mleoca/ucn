@@ -6919,6 +6919,12 @@ function plan(index, name, options = {}) {
         }
     }
 
+    if (options.renameTo) {
+        require('./rename-conflicts').guardRenameDestination(index, {
+            def, name, renameTo: options.renameTo, changes, fileRenames,
+        });
+    }
+
     const changeSummary = {
         // editKind is a partition: a public declaration that is also an
         // export remains one definition edit, never two summary buckets.
