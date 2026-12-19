@@ -50,7 +50,11 @@ function outgoingSummary(rows) {
     const holding = new Set();
     const byReason = new Map();
     for (const row of rows) {
-        const site = `${row.file}\0${row.line}\0${row.column ?? ''}`;
+        // Calls in one chain can share a start, and a constructor and
+        // initializer can describe one site with two different names.
+        const site = Number.isInteger(row.span?.start) && Number.isInteger(row.span.end)
+            ? `${row.file}\0span:${row.span.start}:${row.span.end}`
+            : `${row.file}\0${row.line}\0${row.column ?? ''}`;
         sites.add(site);
         if (row.role !== 'note') holding.add(site);
         if (!byReason.has(row.reason)) byReason.set(row.reason, new Set());

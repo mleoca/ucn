@@ -306,6 +306,15 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         assert.ok(!messages.some(message => /object literal|its signature|outgoing-signature-mismatch/.test(message)), JSON.stringify(messages));
     });
 
+    it('fix #576: identical arity errors on one line keep both call spans', () => {
+        const base = 'export function add(x: number, y: number) { return x + y; }\nexport function f() { return 0; }\n';
+        const after = base.replace('return 0', 'return add(1) + add(1)');
+        const { item } = rowsOf({ 'lib.ts': base }, { 'lib.ts': after }, 'f');
+        assert.strictEqual(item.signatureMismatches, 2);
+        assert.deepStrictEqual(item.mismatches.map(row => row.span),
+            [after.indexOf('add(1)'), after.lastIndexOf('add(1)')].map(start => ({ start, end: start + 'add(1)'.length })));
+    });
+
     it('the summary counts calls, the rows stay in the result, and the text lists them only on request', () => {
         const output = require('../core/output');
         // Inserted above the kept `return`: nothing is replaced.
@@ -315,6 +324,10 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         // by the change and stays on its lines: notes (fix #511), counted
         // under a READY item and left to the toolchain.
         assert.strictEqual(item.outgoingReview.length, 5);
+        const construction = item.outgoingReview.filter(row => row.name === 'Box' || row.name === '__init__');
+        assert.deepStrictEqual(construction.map(row => row.name), ['Box', '__init__']);
+        assert.ok(construction[0].span);
+        assert.deepStrictEqual(construction[0].span, construction[1].span);
         assert.strictEqual(item.verdict, 'ready');
         assert.ok(item.outgoingReview.every(row => row.role === 'note'), JSON.stringify(item.outgoingReview));
         assert.deepStrictEqual(item.outgoingCalls, { unverified: 4, reasons: [
@@ -451,6 +464,19 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
         broken('ts-chain-receiver-call-wrong-count', ['walk: expected 1 arg(s), got 0']);
         broken('py-chain-receiver-call-wrong-count', ['walk: expected 1 arg(s), got 0']);
         broken('cpp-chain-receiver-call-wrong-count', ['walk: expected 1 arg(s), got 0']);
+    });
+
+    it('fix #576: outgoing reviews distinguish calls sharing a start, even with repeated names', () => {
+        const at = (fixture, row) => fixture.after[row.file].slice(row.span.start, row.span.end);
+        const chain = answerOf('ts-chain-receiver-call');
+        assert.deepStrictEqual(chain.item.outgoingReview.map(row => at(chain.fixture, row)),
+            ['node.root()', 'node.root().walk(args)']);
+        assert.strictEqual(chain.item.outgoingCalls.unverified, 2);
+        const repeated = answerOf('ts-same-name-twice-in-a-chain');
+        const methods = repeated.item.outgoingReview.filter(row => row.name === 'with');
+        assert.deepStrictEqual(methods.map(row => at(repeated.fixture, row)),
+            ['new Box().with(1)', 'new Box().with(1).with(2)']);
+        assert.strictEqual(repeated.item.outgoingCalls.unverified, 3); // includes the construction
     });
 
     it('two calls of one name on a line, or in one chain, are two sites', () => {

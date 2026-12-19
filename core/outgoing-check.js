@@ -19,6 +19,12 @@ const recordSite = call => ({
     start: call.callStart ?? call.callSite?.start,
     end: call.callEnd ?? call.callSite?.end,
 });
+// Keep the site through row deduplication and summary counting. verify's
+// mismatch.span is non-enumerable, so spreading a mismatch alone loses it.
+const rowLocation = (site, record, span = record && recordSite(record)) => ({
+    column: site.column ?? record?.callSite?.column,
+    ...(Number.isInteger(span?.start) && Number.isInteger(span.end) && { span }),
+});
 
 /** One reader and result cache for a check, including all changed symbols. */
 function outgoingChecker(index, judge, addedLinesByFile) {
@@ -108,7 +114,7 @@ function outgoingChecker(index, judge, addedLinesByFile) {
                         : 'call-not-located';
                 } catch (_) { reach = 'call-not-located'; }
             }
-            unsettled.push({ file: relative, line: site.line, column: site.column, name, reason,
+            unsettled.push({ file: relative, line: site.line, ...rowLocation(site, record), name, reason,
                 role: reach ? 'verdict' : 'note', ...(reach && { reach }) });
         };
         // Every (declaration, site) the change's calls are checked against.
@@ -186,7 +192,7 @@ function outgoingChecker(index, judge, addedLinesByFile) {
                 else if (flexible) uncertain(site, callee.name, 'call-arity-not-enforced', record, [callee]);
                 else if (openFamily) uncertain(site, callee.name, 'overload-compatibility-unverified', record, [callee]);
                 else issues.push({ family, site, callee, record, mismatch: {
-                    ...mismatch, column: site.column, target: callee.name, ...(suppressed && { unchecked: true }),
+                    ...mismatch, ...rowLocation(site, record, mismatch.span), target: callee.name, ...(suppressed && { unchecked: true }),
                 } });
             }
             if (result.valid > 0 || result.uncertain > 0) possibleFamilies.add(family);
@@ -231,6 +237,7 @@ function outgoingChecker(index, judge, addedLinesByFile) {
         }
         const unique = rows => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()]
             .sort((a, b) => a.line - b.line || (a.column || 0) - (b.column || 0) ||
+                (a.span?.start ?? 0) - (b.span?.start ?? 0) || (a.span?.end ?? 0) - (b.span?.end ?? 0) ||
                 order(a.name || a.target || '', b.name || b.target || '') || order(a.reason || '', b.reason || ''));
         return { mismatches: unique(mismatches), unsettled: unique(unsettled) };
     };
