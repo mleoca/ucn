@@ -101,23 +101,26 @@ when the task needs every occurrence, including those that are not calls.
 
 ## Code navigation and change analysis
 
-`show` gives a symbol's summary, callers, and callees by default. Select
-`--sections` to request source, tests, or related context, or set an output
-budget to keep the answer focused. `trace` follows the call graph across files, down into callees
-or up through callers toward entry points. Unverified relationships remain
-visible, and the tree's accounting reports where exploration stopped.
+Start with `ucn repo` to see entry files and the dependencies they share.
+Follow a file with `ucn deps <file> --depth=1`. For a symbol, copy its
+`path:line:name` handle from `find` into `show`.
 
-`impact` connects a symbol or Git diff to its callers. `tests` follows indexed
-call and reference paths to identify statically linked tests, including links
-several hops away. `plan` previews a rename or signature change with source
-locations and review items; it does not edit files. `plan --delete` assesses a
-deletion from static evidence: `no-static-dependents`, `has-static-dependents`
-with the first use, or `review` with the reason. Together these commands
-support code exploration, refactoring, and change review from a terminal or
-an AI agent.
-Each linked test is named by its file, suites and name, and where the test
-runner is proven by the project's own files, `tests` and `check` print the
-command that runs it.
+`show` gives a summary, callers and callees by default. When you need one
+direction, use `--sections=callers` or `--sections=callees` to skip the
+other lookup. Only the requested directions carry counts and accounting.
+For repeated unresolved calls such as `factory().read()`, an `inspect`
+handle points to a candidate factory declaration. Use `source` to check
+what it returns. The calls remain unverified.
+
+`trace` follows calls across files. `impact` connects a symbol or Git diff
+to its callers. `tests <handle> --depth=3` ranks test files within each evidence tier
+by how directly they link to the target. A test that calls a wrapper can
+skip the changed branch. Check possible links too. Where UCN can establish
+the runner, `tests` and `check` print commands for running linked tests.
+
+`plan` previews a rename or signature change without editing files.
+`plan --delete` reports `no-static-dependents`, `has-static-dependents`
+with the first use, or `review` with the reason.
 
 ## What an answer establishes
 

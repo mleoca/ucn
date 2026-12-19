@@ -16,6 +16,8 @@ Use this reference when an agent, CI job, or script will make decisions from UCN
 
 ## Trust lines
 
+In `show`, check the requested directions first. `--sections=callers` returns the caller account. A callees-only request omits it. JSON `data.context.omittedSections` identifies any direction skipped in a relationship query. An absent account cannot satisfy a policy requiring that account.
+
 Caller, callee and trace views carry the applicable trust lines below, preserved through truncation. Source, definition and test-reference lists do not supply a caller account; request `show` or `impact` when one is needed.
 
 - `ACCOUNT` partitions every line where the name occurs: confirmed, unverified, non-call (import, definition, reference, other text), other-target, unanalyzed (a line in source UCN reads without analyzing), unaccounted.
@@ -43,6 +45,8 @@ Even when all five hold, `account.contract.semanticComplete` remains false. Use 
 
 ## Numeric fields
 
+For unresolved caller candidates in `show` and `impact`, the `by reason` counts (JSON `meta.unverifiedReasons`) include release-board observations where available. `often`, `sometimes` and `rarely` describe how many scored sites with this reason were real on that sample. `not measured` includes reasons below the sample minimum. Use these labels to prioritize review. They establish nothing about any particular site.
+
 `evidenceScore` (and the `confidence` alias where present) is an ordinal weight used for ordering and thresholding evidence classes. `scoreKind` is `ordinal-evidence-not-probability`. Never display it as measured accuracy or use it as a probability in risk calculations.
 
 ## Provenance
@@ -58,6 +62,8 @@ Releases are gated on pinned real repositories against independent oracles (ts-m
 Performance gates cover throughput, memory and per-class query latency on the reference host. Existing capabilities compare against the previous release. A newly introduced reference band or declaration inventory compares the complete command against its first working revision, under the same limits: a class fails only above both 20% and 100 ms, or 15% and 50 ms once either time reaches a second. The original release comparison stays visible; extra proof work or changed confidence alone does not qualify for a new baseline. Passing these sampled gates is evidence for the measured static evidence classes, not complete runtime knowledge of dynamic dispatch, generated code, reflection or external dependencies.
 
 ## Truncation
+
+The CLI and MCP reserve enough room for both versions of native guidance when selecting whole lines under a budget. A full-size notice counts its own text. Truncation preserves the candidate count for `deadcode` and the verdict for `plan --delete` with the trust lines. `show` and `impact` reserve space across evidence tiers. Follow up on omitted rows even when all trust lines fit.
 
 CLI and MCP text share the same 10K targeted / 3K broad default budgets and 100K ceiling. Room for every trust line (ACCOUNT, CONTRACT, WARNING, FILTERED, CALLEE ACCOUNT, TREE ACCOUNT) is reserved before any body text, and truncation appends the ones the kept body does not show. A limit that cannot hold them withholds the answer: the text states how many trust lines it shows and the budget that carries all of them, and never shows body text without them. MCP results may additionally include:
 
