@@ -96,7 +96,7 @@ const CHANGE_TEXT = Object.freeze({
     'callable-kind': 'its body now makes it a different kind of callable',
     'inferred-return-contract': 'its return contract is taken from its body, and what it returns changed',
     'inferred-member-type': 'it assigns to a member of its receiver, and a member\'s type is what the class assigns to it',
-    'contract-unreadable': 'its contract before the change could not be read',
+    'contract-unreadable': 'its contract could not be read in one or both revisions',
     'site-not-checked': 'the sites that no longer fit are under a comment that tells the toolchain not to check them: they are listed, and a build will not show them',
 });
 
@@ -1068,6 +1068,18 @@ function checkTarget(index, options, repoRoot, inventory) {
     const changedShapes = new Set(allChanged.filter(fn => fn._nonCallable && fn._kind === 'modified').map(fn => fn.filePath));
     const memberProofs = new Map();
     const valueProofs = new Map();
+    // A NUL can truncate the parser's view of a modified source file.
+    // A missing declaration then cannot establish that its imports broke.
+    const incomplete = new Map();
+    const unreadableEdit = file => {
+        if (!baseSources.has(file) || !index.files.has(file)) return false;
+        if (!incomplete.has(file)) {
+            let text;
+            try { text = index._readFile(file); } catch { /* unreadable */ }
+            incomplete.set(file, text == null || text.includes('\0'));
+        }
+        return incomplete.get(file);
+    };
     const withOutgoing = (item, fn) => {
         const result = settleCalls(item, fn);
         if (result.verdict === 'ready' && fn._kind === 'modified' && fn.change?.retainedUses) {
@@ -1183,6 +1195,9 @@ function checkTarget(index, options, repoRoot, inventory) {
                 item.verdict = outcome.verdict;
                 item.reasons = outcome.reasons;
                 if (outcome.outside) item.sites = outcome.outside;
+            } else if (fn._kind === 'deleted' && unreadableEdit(fn.filePath)) {
+                item.verdict = 'review';
+                item.reasons = ['contract-unreadable'];
             } else if (fn._kind === 'deleted') {
                 // Kinds the dead-code rule does not audit (fields, constants,
                 // aliases) are never cleared: what remains is the name's
@@ -1310,7 +1325,8 @@ function checkTarget(index, options, repoRoot, inventory) {
                 const definition = definitionOf(index, fn);
                 let dependents;
                 try { dependents = definition ? assessDeletion(index, definition) : null; } catch (_) { dependents = null; }
-                const independent = dependents?.verdict === 'no-static-dependents' &&
+                // Even an uncalled function must have a readable body.
+                const independent = change.kind !== 'unknown' && dependents?.verdict === 'no-static-dependents' &&
                     !change.reasons.includes('inferred-member-type');
                 const typeSite = independent && holderTypeSite(index, definition);
                 if (independent && !typeSite) {
@@ -1381,7 +1397,9 @@ function checkTarget(index, options, repoRoot, inventory) {
     // Deleted callables: the base revision's declaration, assessed against
     // what the snapshot still holds.
     for (const d of deleted) {
-        const outcome = assessRemoval(index, d, judge);
+        const outcome = unreadableEdit(d.filePath || d.declaration?.file)
+            ? { verdict: 'review', reasons: ['contract-unreadable'] }
+            : assessRemoval(index, d, judge);
         items.push({
             name: d.name || '(unnamed)',
             ...(d.className != null && { className: d.className }),

@@ -97,6 +97,9 @@ function interpolated(index, file, declaration) {
         }
         const text = index._readFile(path);
         if (text == null || (remaining -= text.length) < 0) return false;
+        // Python accepts bare CR as a line end. The grammar may keep
+        // the next statement inside a comment, hiding a consumer.
+        if (text.includes('\r') && text.replaceAll('\r\n', '').includes('\r')) return false;
         const mentions = normalize(text).includes(name);
         if (!mentions && !text.includes('\\') && !text.includes(name[0])) continue;
         const root = path === file ? declaration.tree.rootNode : index._getParsedTree(path, text, entry.language)?.rootNode;
@@ -127,7 +130,7 @@ function python(a, b, index, file, { key, sameAround }) {
     const next = b.nextNamedSibling;
     if (next?.type === 'comment' && next.startPosition.row === b.endPosition.row) return;
     const plain = n => n?.type === 'string' && ['"', "'"].includes(n.firstNamedChild?.text) &&
-        n.text.length <= 128 && !n.text.includes('\\');
+        n.text.length <= 128 && !['\\', '\r', '\n', '\0'].some(c => n.text.includes(c));
     if (!plain(left) || !plain(right) || !sameAround(left, right)) return;
     try {
         if (interpolated(index, file, name)) return [key(name)];

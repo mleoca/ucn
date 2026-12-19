@@ -364,12 +364,47 @@ function distinctTerms(node, group, seen, depth = 0) {
         distinctTerms(field(node, 'right'), op, terms, depth + 1);
 }
 
+// The Go scanner inserts a semicolon after a completed operand, even
+// when the newline was inside a block comment. Tree-sitter can accept
+// that gap, and also accepts more whitespace than Go. Check the gaps
+// between real tokens, keeping comments and literal contents separate.
+const continuation = new Set(['(', '[', '{', ',', ':', '!', '&&', '||', '==', '!=', '<', '>', '<=', '>=']);
+function validLayout(node, expression = false) {
+    const source = node.text;
+    if (['\0', '\ufeff', '\ufffd'].some(c => source.includes(c))) return false;
+    const pending = [node];
+    let cursor = 0, prior;
+    while (pending.length) {
+        const n = pending.pop();
+        if (n.childCount && !strings.includes(n.type) && !['rune_literal', 'comment'].includes(n.type)) {
+            for (let i = n.childCount - 1; i >= 0; i--) pending.push(n.child(i));
+            continue;
+        }
+        const start = n.startIndex - node.startIndex;
+        for (; cursor < start; cursor++) if (!' \t\r\n'.includes(source[cursor])) return false;
+        cursor = n.endIndex - node.startIndex;
+        if (n.type === 'comment') {
+            if (['+build', '//go:', '//line ', '/*line '].some(tag => n.text.includes(tag))) return false;
+            continue;
+        }
+        if (expression && prior && prior.endPosition.row < n.startPosition.row && !continuation.has(prior.type)) return false;
+        prior = n;
+    }
+    return cursor === source.length;
+}
+
+function conditionFits(stmt) {
+    const condition = field(stmt, 'condition');
+    return condition.endPosition.row === field(stmt, 'consequence').startPosition.row && validLayout(condition, true);
+}
+
 function conditionEdit(a, b) {
     const x = a.descendantsOfType('if_statement'), y = b.descendantsOfType('if_statement');
     if (x.length !== y.length) return false;
     for (let i = 0; i < x.length; i++) {
         const old = field(x[i], 'condition'), now = field(y[i], 'condition');
         if (old.text === now.text) continue;
+        if (!conditionFits(y[i])) return false;
         return (sameAround(a, b, old, now) && samePredicate(old, now) && distinctTerms(now)) || extendedPredicate(a, b, old, now);
     }
     return false;
@@ -407,9 +442,11 @@ function tableEdit(a, b) {
             field(value, 'type').type === 'slice_type') return body(value);
     };
     const x = table(a), y = table(b);
-    if (!x || !y || !sameAround(a, b, x, y)) return false;
+    if (!x || !y || !sameAround(a, b, x, y) || !validLayout(y, true)) return false;
     const rows = value => value.namedChildren.filter(n => n.type !== 'comment');
     const before = rows(x), after = rows(y);
+    const entries = y.children.slice(1, -1).filter(n => n.type !== 'comment');
+    if (!entries.every((n, i) => n.type === (i % 2 ? ',' : 'literal_element'))) return false;
     // A positional insertion can collide with a later explicit index,
     // even when that indexed row itself was left unchanged.
     if (after.length <= before.length || after.some(row => row.type !== 'literal_element')) return false;
@@ -436,7 +473,7 @@ function cutGuard(a, b) {
         if (!['Cut', 'CutPrefix', 'CutSuffix'].some(key => call(split, 'strings', key))) continue;
         const ids = field(init, 'left').namedChildren.map(name), guard = field(n, 'consequence').firstNamedChild;
         if (ids.length !== 2 || !ids[0] || guard?.type !== 'if_statement' || field(guard, 'initializer') ||
-            field(guard, 'alternative') || field(guard, 'condition').text !== ids[0] + ' == ""') continue;
+            field(guard, 'alternative') || field(guard, 'condition').text !== ids[0] + ' == ""' || !conditionFits(guard)) continue;
         const stmt = only(field(guard, 'consequence')), invoke = only(stmt);
         if (stmt?.type !== 'expression_statement' || name(field(invoke, 'function')) !== 'panic' ||
             stmt.text !== only(field(prev, 'consequence'))?.text ||
@@ -472,10 +509,8 @@ function settledGoEdit(index, definition, before, after, issues) {
     const stableHeader = sameImports && !conditional(before.parent) && !conditional(after.parent);
     if (stableHeader && issues.every(i => (ordinary.has(i.reason) && ['unwritten-line', 'lines-replaced'].includes(i.reach)) ||
             (i.reach === 'unwritten-line' && ['single-owner', 'uncertain-receiver'].includes(i.reason))) &&
-        !after.descendantsOfType('comment').some(n => n.text.includes('+build') ||
-            ['//go:', '//line ', '/*line '].some(tag => n.text.startsWith(tag))) &&
         (conditionEdit(before, after) || bufferWrites(before, after) ||
-            tableEdit(before, after) || cutGuard(before, after))) return true;
+            tableEdit(before, after) || cutGuard(before, after)) && validLayout(after)) return true;
     if (stableHeader && issues.every(i => (ordinary.has(i.reason) ||
         (i.reason === 'single-owner' && i.reach === 'unwritten-line')) &&
         ['unwritten-line', 'lines-replaced'].includes(i.reach)) &&

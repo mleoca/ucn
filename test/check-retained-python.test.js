@@ -165,6 +165,13 @@ describe('fix #737: Python module strings read as interpolated text', () => {
         });
     });
 
+    it('treats a bare carriage return as a possible hidden statement', () => {
+        const use = 'from lib import TAG\n# note\rtext: Literal["blue"] = TAG\n';
+        check(before, after, false, { 'read.py': literal + use });
+        check(before, 'TAG = "r\rose"\n', false);
+        check(before, after, true, { 'read.py': 'from lib import TAG\r\ntext = f"{TAG}"\r\n' });
+    });
+
     it('never takes a delayed or rebound receiver as an external import', () => {
         const head = literal + 'def check(x: Literal["blue"] | bool): pass\n' +
             'try:\n    import typing as pkg\nexcept ImportError:\n    pass\nelse:\n    fn = ';
@@ -185,4 +192,20 @@ describe('fix #737: Python module strings read as interpolated text', () => {
             'pyrightconfig.json': '{"extraPaths":[".."]}',
         });
     });
+});
+
+it('fix #742: a truncated declaration cannot prove that a retained import broke', () => {
+    const edit = {
+        base: { 'lib.py': 'TAG = "test"\n', 'read.py': 'from lib import TAG\ntext = f"{TAG}"\n' },
+        after: { 'lib.py': 'TAG = "x\0x"\n' },
+    };
+    const dir = materialize(edit);
+    try {
+        const { worktree, staged } = answersFor(edit, dir);
+        assert.strictEqual(detailOf(worktree), detailOf(staged));
+        for (const result of [worktree, staged]) {
+            assert.strictEqual(answerOf(result), 'REVIEW_REQUIRED');
+            assert.match(detailOf(result), /contract-unreadable/);
+        }
+    } finally { rm(dir); }
 });
