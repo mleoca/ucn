@@ -213,6 +213,7 @@ function sameTests(before, after, issues) {
 function retainedCalls(before, after, syntax, issues, index) {
     if (syntax === 'python' && issues.every(i => i.reason === 'argument-count-not-static') &&
         require('./python-body-proof').tupleExpansion(before, after)) return true;
+    if (syntax === 'python' && require('./python-retained-calls').settledPythonEdit(index, before, after, issues)) return true;
     if (!['typescript', 'python'].includes(syntax) || before.tree.rootNode.hasError || after.tree.rootNode.hasError ||
         before.text.length + after.text.length > 64000 || !issues.every(i => i.reach === 'unwritten-line' && i.span)) return false;
     if (syntax === 'python') {
