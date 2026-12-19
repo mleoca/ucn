@@ -592,6 +592,14 @@ function linkList(names, options) {
     return `${names.slice(0, MAX_LINKS).join(', ')}, +${names.length - MAX_LINKS} more`;
 }
 
+function linkDistance(file) {
+    const link = file.nearestLink;
+    if (!link) return '';
+    const path = link.hops === 1 ? 'direct link' : `${link.hops} hops via ${link.via.name}`;
+    const uncertainty = link.unverifiedEdges ? `, ${link.unverifiedEdges} unverified` : '';
+    return ` · ${path}${uncertainty}`;
+}
+
 function renderAffectedTestEvidence(lines, file, options) {
     // A single source row can hold several tests, or a test's title can
     // be on another line. Use the same units that JSON reports.
@@ -641,13 +649,16 @@ function formatAffectedTests(result, options = {}) {
         // A count is exact only where every test of the files is listed:
         // "at least" says a file holds tests that are not.
         const total = testCountText(summary.totalTests, summary.moreTests, summary.conditionalTests);
+        if (runnable.length && runnable.every(tf => tf.nearestLink?.hops > 1)) {
+            lines.push(`Only indirect links to ${result.root} are confirmed in the listed test files. The tests may run without reaching it.`);
+        }
         lines.push(`Test files to run (${runnable.length})${total ? `, ${total}` : ''}:`);
         lines.push('');
         for (const tf of displayFiles) {
             const counted = testCountText(tf.testCount, tf.moreTests, tf.conditionalTests);
             const count = counted ? ` · ${counted}` : '';
             const refusal = tf.runWithheld ? ` · no command: ${tf.runWithheld}` : '';
-            lines.push(`  ${tf.file} (links: ${linkList(tf.linkedFunctions, options)})${count}${refusal}`);
+            lines.push(`  ${tf.file} (links: ${linkList(tf.linkedFunctions, options)})${count}${refusal}${linkDistance(tf)}`);
             renderAffectedTestEvidence(lines, tf, options);
         }
         if (truncatedFiles > 0) {
@@ -678,19 +689,26 @@ function formatAffectedTests(result, options = {}) {
         lines.push('');
         const pa = result.possiblyAffected || [];
         lines.push(`POSSIBLY AFFECTED (${pa.length}) — reachable only through unverified call edges:`);
-        if (pa.length > 0) {
-            lines.push(`  ${pa.join(', ')}`);
-        }
         const pat = result.possiblyAffectedTests || [];
         if (pat.length > 0) {
             lines.push(`  Test files with possible links (${pat.length}):`);
             const MAX_POSSIBLE = options.all ? Infinity : 10;
             for (const tf of pat.slice(0, MAX_POSSIBLE)) {
-                lines.push(`    ${tf.file} (links: ${linkList(tf.linkedFunctions, options)})`);
+                const extra = tf.linkedFunctions.length - 1;
+                const names = tf.nearestLink && !options.all
+                    ? (extra > 0 ? ` (+${extra} other linked name${extra === 1 ? '' : 's'})` : '')
+                    : ` (links: ${linkList(tf.linkedFunctions, options)})`;
+                lines.push(`    ${tf.file}${linkDistance(tf)}${names}`);
             }
             if (pat.length > MAX_POSSIBLE) {
                 lines.push(`    ... ${pat.length - MAX_POSSIBLE} more (${options.allHint || 'use --all'})`);
+            } else if (!options.all && pat.some(tf => tf.nearestLink && tf.linkedFunctions.length > 1)) {
+                lines.push(`    For all linked names, ${options.allHint || 'use --all'}.`);
             }
+        }
+        if (pa.length > 0) {
+            const cut = !options.all && pa.length > 8 ? ` (${options.allHint || 'use --all'})` : '';
+            lines.push(`  Functions: ${linkList(pa, options)}${cut}`);
         }
     }
 

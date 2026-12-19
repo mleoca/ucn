@@ -542,6 +542,7 @@ function blast(index, name, options = {}) {
                         ...u,
                         ...(expandUnverified && u.callerName ? { expanded: true } : {}),
                     });
+                    collect?.onFrontier?.(frontier.at(-1), funcDef);
                 }
 
                 const callerEntries = _resolveCallerEntries(index, callers, []);
@@ -550,6 +551,7 @@ function blast(index, name, options = {}) {
                 }
 
                 for (const { def: cDef, callSites, referenceSites, referenceUses } of callerEntries.slice(0, maxChildren)) {
+                    collect?.onEdge?.(funcDef, cDef);
                     const childTree = buildCallerTree(cDef, currentDepth + 1, chainUnverified);
                     if (childTree) {
                         childTree.callSites = callSites;
@@ -910,6 +912,69 @@ function reverseTrace(index, name, options = {}) {
     } finally { index._endOp(); }
 }
 
+// Rank the links the selection actually found. Never use a spelling to
+// join paths: two overloads (even on one source line) are separate nodes.
+// The graph is private to this operation and contains no extra queries.
+function testLinkRanking() {
+    const nodes = new Map(), candidates = new Map();
+    const nodeOf = def => {
+        const key = declarationKey(def);
+        if (!nodes.has(key)) nodes.set(key, { def, callers: new Map(), files: new Set() });
+        return nodes.get(key);
+    };
+    const edge = (from, to, uncertain = 0) => {
+        const { callers } = nodeOf(from), child = nodeOf(to);
+        callers.set(child, Math.min(callers.get(child) ?? 1, uncertain));
+    };
+    const site = (row, def, uncertain) => {
+        const node = nodeOf(def);
+        node.files.add(row.file);
+        if (!candidates.has(row)) candidates.set(row, new Map());
+        const links = candidates.get(row);
+        links.set(node, Math.min(links.get(node) ?? 1, uncertain));
+    };
+    const compare = (a, b) => a.hops - b.hops || a.unverifiedEdges - b.unverifiedEdges ||
+        a.linkedFiles - b.linkedFiles;
+    const finish = root => {
+        // blast visits depth-first. Process one level at a time so a shorter
+        // route, or a later tie with fewer uncertain edges, reaches every
+        // descendant before we score its files.
+        const start = nodeOf(root);
+        start.depth = start.uncertain = 0;
+        const queue = [start];
+        for (const parent of queue) {
+            for (const [child, uncertain] of parent.callers) {
+                if (child.depth === undefined) {
+                    child.depth = parent.depth + 1;
+                    child.uncertain = parent.uncertain + uncertain;
+                    queue.push(child);
+                } else if (child.depth === parent.depth + 1) {
+                    child.uncertain = Math.min(child.uncertain, parent.uncertain + uncertain);
+                }
+            }
+        }
+        for (const [row, links] of candidates) {
+            for (const [node, uncertain] of links) {
+                const { def } = node;
+                const link = {
+                    hops: node.depth + 1, unverifiedEdges: node.uncertain + uncertain,
+                    via: { name: def.name, file: def.relativePath, line: def.startLine },
+                    linkedFiles: node.files.size,
+                };
+                const best = row.nearestLink;
+                if (!best || (compare(link, best) || codeUnitCompare(link.via.file, best.via.file) ||
+                    link.via.line - best.via.line || codeUnitCompare(link.via.name, best.via.name)) < 0) {
+                    row.nearestLink = link;
+                }
+            }
+        }
+    };
+    const order = (a, b) => Number(a.role === 'support') - Number(b.role === 'support') ||
+        Number(!a.nearestLink) - Number(!b.nearestLink) ||
+        (a.nearestLink && compare(a.nearestLink, b.nearestLink)) || codeUnitCompare(a.file, b.file);
+    return { edge, site, finish, order };
+}
+
 /**
  * Find tests affected by a change to the given function.
  * Composes blast() (transitive callers) with test file scanning.
@@ -935,11 +1000,16 @@ function affectedTests(index, name, options = {}) {
         const callerCache = options._callerCache || new Map();
         const definitions = new Map();
         const keyOf = declarationKey;
+        const rank = options._testSitesOnly ? null : testLinkRanking();
+        const parents = new Map();
         const blastResult = index.blast(name, {
             depth: maxDepth, file: options.file, className: options.className,
             line: options.line, _callerCache: callerCache, _pinDefinitions: true,
             all: true, exclude: options.exclude, includeMethods: options.includeMethods,
-            _collect: { onNode: def => definitions.set(keyOf(def), def) },
+            _collect: {
+                onNode: def => definitions.set(keyOf(def), def),
+                ...(rank && { onEdge: rank.edge, onFrontier: (site, def) => parents.set(site, def) }),
+            },
             _testSitesOnly: options._testSitesOnly,
         });
         if (!blastResult) return null;
@@ -969,7 +1039,8 @@ function affectedTests(index, name, options = {}) {
         const absoluteOf = new Map();
         const confirmedRows = new Map();
         const possibleRows = new Map();
-        const addSite = (site, functionName, confirmed) => {
+        const addSite = (site, def, confirmed, uncertain = 0) => {
+            const functionName = def.name;
             const filePath = site.file || site.callerFile;
             const info = testInfo(filePath);
             if (!info || (info.ranges && !lineInRanges(site.line, info.ranges)) ||
@@ -981,6 +1052,7 @@ function affectedTests(index, name, options = {}) {
                 row = { file: info.entry.relativePath, linkedFunctions: [], matches: [] };
                 rows.set(row.file, row);
             }
+            rank?.site(row, def, uncertain);
             if (!row.linkedFunctions.includes(functionName)) row.linkedFunctions.push(functionName);
             if (!row.matches.some(match => testSiteKey(match) === testSiteKey(site) && match.functionName === functionName)) {
                 row.matches.push({
@@ -1021,19 +1093,22 @@ function affectedTests(index, name, options = {}) {
             return row;
         });
         const queue = [];
-        const enqueue = (site, depth) => {
+        const enqueue = (site, depth, parent, uncertain) => {
             if (!site.callerName || !site.callerFile || depth > maxDepth) return;
             if (excludeArr.length && !index.matchesFilters(site.relativePath, { exclude: excludeArr })) return;
             const def = callerDefinition(index, site);
             // Anonymous/module sites are test evidence but not declarations
             // whose spelling can seed another production traversal.
-            if (def) queue.push({ def, depth });
+            if (def && !definitions.has(keyOf(def))) {
+                rank.edge(parent, def, uncertain);
+                queue.push({ def, depth });
+            }
         };
         for (const def of definitions.values()) {
             const { confirmed, unverified } = _contractCallers(index, def, { includeMethods, callerCache, pin: true });
-            for (const site of confirmed) addSite(site, def.name, true);
+            for (const site of confirmed) addSite(site, def, true);
             if (!options._testSitesOnly) {
-                for (const site of unverified) addSite(site, def.name, false);
+                for (const site of unverified) addSite(site, def, false, 1);
             }
             // Possible descendants are seeded by blast's bounded frontier
             // below, never by the extra boundary site inspection.
@@ -1046,21 +1121,26 @@ function affectedTests(index, name, options = {}) {
             // units, inherited rows and commands that check discards.
             return { testFiles: finishRows(confirmedRows) };
         }
+        const root = definitions.values().next().value;
         for (const site of blastResult.unverifiedFrontier || []) {
-            addSite(site, site.atNode?.name || name, false);
-            enqueue(site, site.hop);
+            // Only ground lines appended by rootCallerAccount lack a parent.
+            const parent = parents.get(site) || root;
+            addSite(site, parent, false, 1);
+            enqueue(site, site.hop, parent, 1);
         }
         const visited = new Set();
         for (let next = 0; next < queue.length; next++) {
             const { def, depth } = queue[next];
             const key = keyOf(def);
-            if (visited.has(key) || definitions.has(key)) continue;
+            if (visited.has(key)) continue;
             visited.add(key);
             possiblyNames.add(def.name);
             const { confirmed, unverified } = _contractCallers(index, def, { includeMethods, callerCache, pin: true });
-            for (const site of [...confirmed, ...unverified]) {
-                addSite(site, def.name, false);
-                if (depth < maxDepth) enqueue(site, depth + 1);
+            for (const [sites, uncertain] of [[confirmed, 0], [unverified, 1]]) {
+                for (const site of sites) {
+                    addSite(site, def, false, uncertain);
+                    if (depth < maxDepth) enqueue(site, depth + 1, def, uncertain);
+                }
             }
         }
         for (const n of affectedNames) possiblyNames.delete(n);
@@ -1133,9 +1213,9 @@ function affectedTests(index, name, options = {}) {
         describeBand(results, true);
         describeBand(possibleResults, false);
 
-        // Sort by linkage breadth then alphabetically
-        results.sort((a, b) => b.linkedFunctions.length - a.linkedFunctions.length || codeUnitCompare(a.file, b.file));
-        possibleResults.sort((a, b) => b.linkedFunctions.length - a.linkedFunctions.length || codeUnitCompare(a.file, b.file));
+        rank.finish(root);
+        results.sort(rank.order);
+        possibleResults.sort(rank.order);
 
         // Compute static-linkage stats.
         // Filter out test function names from affectedNames — they are callers,

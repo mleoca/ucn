@@ -3445,8 +3445,122 @@ describe('fix #503 correction: same-line callers are not self-recursion', () => 
             const index = idx(dir);
             assert.deepStrictEqual(index.affectedTests('leaf', { file: 'lib.js', depth: 1 }).testFiles.map(row => row.file), ['test/second.test.js']);
             const deeper = index.affectedTests('leaf', { file: 'lib.js', depth: 2 });
-            assert.deepStrictEqual(deeper.testFiles.map(row => row.file), ['test/first.test.js', 'test/second.test.js']);
+            assert.deepStrictEqual(deeper.testFiles.map(row => row.file), ['test/second.test.js', 'test/first.test.js']);
+            assert.deepStrictEqual(deeper.testFiles.map(row => row.nearestLink.hops), [2, 3]);
             assert.strictEqual(deeper.treeAccount.recursiveEdges, 0);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #562: rank test files by their nearest static link', () => {
+    const calls = (...names) => [
+        "import test from 'node:test';",
+        `import {${names.join(', ')}} from '../lib.js';`,
+        `test('uses the library', () => { ${names.map(name => name + '();').join(' ')} });`,
+    ].join('\n');
+
+    it('prefers direct links and specific callers over broad files, with no change to the selected tests', () => {
+        const dir = tmp({
+            'package.json': '{"type":"module"}',
+            'lib.js': [
+                'export function leaf() {}',
+                'export function common() { leaf(); }',
+                'export function popular() { leaf(); }',
+                'export function specific() { leaf(); }',
+            ].join('\n'),
+            'test/a.test.js': calls('common', 'popular'),
+            'test/b.test.js': calls('common'),
+            'test/c.test.js': calls('popular'),
+            'test/d.test.js': calls('specific'),
+            'test/e.test.js': calls('leaf'),
+        });
+        try {
+            const index = idx(dir);
+            const result = index.affectedTests('leaf', { depth: 1 });
+            assert.deepStrictEqual(result.testFiles.map(row => row.file),
+                ['test/e.test.js', 'test/d.test.js', 'test/a.test.js', 'test/b.test.js', 'test/c.test.js']);
+            assert.deepStrictEqual(result.testFiles[1].nearestLink, {
+                hops: 2, unverifiedEdges: 0, via: { name: 'specific', file: 'lib.js', line: 4 }, linkedFiles: 1,
+            });
+            assert.strictEqual(result.testFiles[2].nearestLink.linkedFiles, 2);
+            assert.strictEqual(result.summary.totalTests, 5);
+            assert.deepStrictEqual(result, index.affectedTests('leaf', { depth: 1 }));
+            assert.doesNotMatch(output.formatAffectedTests(result), /Only indirect/);
+        } finally { rm(dir); }
+    });
+
+    it('uses the shorter path through a diamond even when the longer one was seen first', () => {
+        const dir = tmp({
+            'package.json': '{"type":"module"}',
+            'lib.js': [
+                'export function leaf() {}',
+                'function middle() { leaf(); }',
+                'function join() { middle(); leaf(); }',
+                'export function caller() { join(); }',
+            ].join('\n'),
+            'test/x.test.js': calls('caller'),
+        });
+        try {
+            const result = idx(dir).affectedTests('leaf', { depth: 3 });
+            assert.strictEqual(result.testFiles[0].nearestLink.hops, 3);
+            for (const surface of ['cli', 'mcp']) {
+                const text = output.formatPublicText('tests', result, {}, { surface });
+                assert.match(text, /3 hops via caller/);
+                assert.match(text, /Only indirect links to leaf[\s\S]+\nRun:/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('propagates the better equal-length path to descendants without promoting a possible link', () => {
+        const dir = tmp({
+            'package.json': '{"type":"module"}',
+            'lib.js': [
+                'export class Service { save() {} }',
+                'export class Writer { write(v) { v.save(); } }',
+                'export function send(v) { v.save(); }',
+                'export function shared(v) { v.write(v); send(v); }',
+                'export function other(v) { v.write(v); }',
+                'export function child(v) { shared(v); }',
+                'export function many(v) { other(v); }',
+            ].join('\n'),
+            'test/a.test.js': calls('many'),
+            'test/z.test.js': calls('child'),
+            'test/dual.test.js': "import test from 'node:test';\nimport {Service} from '../lib.js';\n" +
+                "test('dual', () => { new Service().save(); let v; v.save(); });",
+        });
+        try {
+            const result = idx(dir).affectedTests('save', { depth: 3 });
+            assert.deepStrictEqual(result.testFiles.map(row => row.file), ['test/dual.test.js']);
+            assert.deepStrictEqual(result.possiblyAffectedTests.map(row =>
+                [row.file, row.nearestLink.hops, row.nearestLink.unverifiedEdges]), [
+                ['test/dual.test.js', 1, 1], ['test/z.test.js', 4, 1], ['test/a.test.js', 4, 2],
+            ]);
+            assert.deepStrictEqual(result.commands, ['node --test test/dual.test.js']);
+            const text = output.formatAffectedTests(result);
+            assert.match(text, /4 hops via child, 1 unverified/);
+            assert.match(text, /test\/z\.test\.js[\s\S]+Functions: /);
+        } finally { rm(dir); }
+    });
+
+    it('keeps possible test files ahead of a long frontier and recovers every linked name with all', () => {
+        const names = Array.from({ length: 10 }, (_, i) => `caller${i}`);
+        const dir = tmp({
+            'package.json': '{"type":"module"}',
+            'lib.js': ['export class Service { save() {} }',
+                ...names.map(name => `export function ${name}(receiver) { receiver.save(); }`)].join('\n'),
+            'test/x.test.js': calls(...names),
+        });
+        try {
+            const result = idx(dir).affectedTests('save', { depth: 1 });
+            assert.deepStrictEqual(result.possiblyAffectedTests[0].linkedFunctions, names);
+            assert.strictEqual(result.testFiles.length, 0);
+            const text = output.formatPublicText('tests', result, {}, { surface: 'mcp' });
+            assert.match(text, /test\/x\.test\.js · 2 hops via caller0, 1 unverified \(\+9 other linked names\)/);
+            assert.match(text, /Functions: caller0, .*\+2 more \(use all=true\)/);
+            assert.doesNotMatch(text, /caller9/);
+            const full = output.formatPublicText('tests', result, { all: true }, { surface: 'mcp' });
+            assert.ok(full.includes(`(links: ${names.join(', ')})`));
+            assert.ok(full.includes(`Functions: ${names.join(', ')}`));
         } finally { rm(dir); }
     });
 });
