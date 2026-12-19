@@ -144,6 +144,8 @@ describe('fix #502: outgoing calls in changed code', () => {
             assert.ok(item.mismatches.length > 0);
             assert.ok(item.mismatches.every(row => row.unchecked));
             assert.deepStrictEqual(item.reasons, ['site-not-checked']);
+            assert.strictEqual(item.reviewGuide.line, 5);
+            assert.match(item.reviewGuide.missingEvidence, /compute/);
             git(dir, 'add', '-A');
             write(dir, { 'lib.py': source });
             const staged = check(dir, { staged: true });
@@ -271,10 +273,12 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         assert.deepStrictEqual(discarded.roles, ['verdict']);
         assert.strictEqual(discarded.item.outgoingReview[0].reach, 'discarded-coroutine');
         assert.strictEqual(discarded.item.verdict, 'review');
+        assert.match(discarded.item.reviewGuide.effect, /never run/);
         // A name nothing binds holds the verdict, inserted or not.
         const unbound = rowsOf({ 'lib.py': LIB, 'app.py': APP }, insert('    scalee(3)\n'), 'use');
         assert.deepStrictEqual(unbound.item.outgoingReview.map(row => [row.name, row.role, row.reach]), [['scalee', 'verdict', 'unresolved-callee']]);
         assert.strictEqual(unbound.item.verdict, 'review');
+        assert.match(unbound.item.reviewGuide.nextStep, /spelling/);
     });
 
     it('fix #511: a call whose value reaches a line the change did not write holds the verdict', () => {

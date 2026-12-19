@@ -20,6 +20,12 @@ function registerCases(cases) {
             const dir = materialize(testCase);
             try {
                 const { worktree, staged } = answersFor(testCase, dir);
+                const guides = result => (result.changed || []).filter(it => it.verdict === 'review').map(it => it.reviewGuide);
+                assert.deepStrictEqual(guides(worktree), guides(staged), 'same review evidence in both Git views');
+                for (const guide of guides(worktree)) {
+                    assert.ok(guide?.file && !path.isAbsolute(guide.file) && Number.isInteger(guide.line) && guide.line > 0);
+                    for (const key of ['reason', 'missingEvidence', 'effect', 'nextStep']) assert.ok(guide[key]?.trim(), key);
+                }
                 assert.deepStrictEqual([answerOf(worktree), detailOf(worktree)], [testCase.answer, testCase.detail]);
                 assert.deepStrictEqual([answerOf(staged), detailOf(staged)], [testCase.answer, testCase.detail],
                     'the staged tree answers as the worktree does');

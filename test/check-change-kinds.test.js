@@ -888,6 +888,7 @@ describe('check: what a change did to a module outside its declarations', () => 
             const result = checked(dir);
             const items = result.changed.filter(item => item.kind === 'module');
             assert.deepStrictEqual(items.map(item => [item.file, item.reasons]), [['lib.py', ['module-level-code']]]);
+            assert.deepStrictEqual([items[0].reviewGuide.file, items[0].reviewGuide.line], ['lib.py', 5]);
         } finally { rm(dir); }
     });
 
@@ -1243,6 +1244,8 @@ describe('check: what the project\'s own judge looks at', () => {
             assert.deepStrictEqual([result.trust.status, item.verdict, item.reasons, item.signatureMismatches, item.mismatches.map(m => [m.line, m.unchecked])],
                 ['REVIEW_REQUIRED', 'review', ['site-not-checked', 'header'], 0, [[3, true]]]);
             assert.match(output.formatCheck(result), /↳ use\.ts:3 .*\(not checked by the toolchain\)/);
+            assert.deepStrictEqual([item.reviewGuide.file, item.reviewGuide.line], ['use.ts', 3]);
+            assert.match(output.formatCheck(result), /Verify a type check for the call to f at use\.ts:3/);
             // One site the checker does look at is enough.
             write(dir, 'use.ts', 'import { f } from "./lib";\n// @ts-ignore\nexport const n: number = f(1);\nexport const m: number = f(2);\n');
             git(dir, 'add', '-A');

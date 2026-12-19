@@ -70,10 +70,14 @@ const REACH_HINT = new Map([
 
 // Prefer the first concrete risk in source order. Count distinct sites,
 // including earlier generic review sites, and never send a reader to a note.
-function outgoingAction(item) {
-    const rows = item.outgoingReview;
-    const first = rows.find(row => row.role !== 'note' && CALL_ADVICE.has(row.reach)) ||
+function firstHeldCall(item) {
+    const rows = item.outgoingReview || [];
+    return rows.find(row => row.role !== 'note' && CALL_ADVICE.has(row.reach)) ||
         rows.find(row => row.role !== 'note');
+}
+
+function outgoingAction(item) {
+    const first = firstHeldCall(item);
     const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
     const advice = CALL_ADVICE.get(first.reach);
     const hint = REACH_HINT.get(first.reach);
@@ -109,6 +113,10 @@ function outgoingSummary(rows) {
     return { unverified: sites.size, reasons, notes: sites.size - holding.size };
 }
 
+function sentence(text) {
+    return text.charAt(0).toUpperCase() + text.slice(1) + '.';
+}
+
 function itemLines(it, options = {}) {
     const tags = [];
     if (it.kind && it.kind !== 'changed') tags.push(it.kind.toUpperCase());
@@ -130,6 +138,12 @@ function itemLines(it, options = {}) {
         tags.push('ACCOUNT-INCOMPLETE');
     }
     const lines = [`  ${checkItemName(it)} (${it.file}:${it.line})${tags.length ? ` [${tags.join(', ')}]` : ''}  ${callersText(it)}`.trimEnd()];
+    if (it.reviewGuide) {
+        const g = it.reviewGuide;
+        const where = siteLocation(g) + (g.revision === 'base' ? ' (base)' : g.scope === 'file' ? ' (whole file)' : '');
+        lines.push(`    Verify ${g.missingEvidence} at ${where}. ${sentence(g.effect)} ${sentence(g.nextStep)}`
+            .replace(/[\r\n]/g, ' '));
+    }
     if (it.symbolType) {
         lines.push(`    Dependencies: ${it.dependencyCount || 0} confirmed, ${it.unverifiedDependencyCount || 0} unverified`);
     }
@@ -299,4 +313,4 @@ function formatCheckJson(result) {
     return JSON.stringify(result, null, 2);
 }
 
-module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation, checkItemName };
+module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction, siteLocation, checkItemName, firstHeldCall, CALL_ADVICE };
