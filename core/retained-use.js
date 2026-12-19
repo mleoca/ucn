@@ -85,8 +85,10 @@ function bindings(body, syntax) {
             const cond = field(n, 'condition');
             if (!cond) continue;
             // A type test can narrow on the path that follows the branch.
-            const tests = [cond, ...cond.descendantsOfType(['call', 'is_pattern_expression', 'instanceof_expression'])];
-            for (const test of new Set(tests)) {
+            // descendantsOfType includes the node itself when it matches.
+            // Prepending cond can count it twice when tree-sitter returns
+            // another wrapper for the same node in the second lookup.
+            for (const test of cond.descendantsOfType(['call', 'is_pattern_expression', 'instanceof_expression'])) {
                 if (test.type === 'call' && ['isinstance', 'issubclass'].includes(field(test, 'function')?.text)) {
                     add(field(test, 'arguments')?.firstNamedChild, cond, cond.text, 'guard-changed');
                 } else if (['is_pattern_expression', 'instanceof_expression'].includes(test.type)) {

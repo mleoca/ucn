@@ -19,6 +19,34 @@ function check(before, after, ready, extra = {}) {
 
 const header = 'def keep(value: str) -> str:\n    return value\n\ndef run(n: int) -> str:\n';
 
+describe('fix #767: one guard fact per syntax node', () => {
+    const { parseRevision } = require('../core/change-kinds');
+    const { retainedUses } = require('../core/retained-use');
+    const read = text => parseRevision(text, 'python').firstNamedChild;
+    const source = 'def f(value):\n    a = 1\n    if isinstance(value, str):\n        return value.upper()\n';
+
+    it('does not report a retained guard when the traversal returns a fresh wrapper', () => {
+        const before = read(source), after = read(source.replace('a = 1', 'a = 2'));
+        const cond = after.descendantsOfType('if_statement')[0].childForFieldName('condition');
+        const original = cond.descendantsOfType;
+        // The native binding may reuse a wrapper until garbage collection.
+        // Model a fresh wrapper without relying on collection timing.
+        cond.descendantsOfType = function (...args) {
+            return original.apply(this, args).map(node => Object.create(node));
+        };
+        assert.deepEqual(retainedUses(before, after, 'python', new Set([2])), []);
+    });
+
+    it('still finds changed root and nested type tests', () => {
+        for (const before of [source, source.replace('str):', 'str) and flag:')]) {
+            const after = before.replace('str)', 'int)');
+            assert.deepEqual(retainedUses(read(before), read(after), 'python', new Set([3])), [
+                { reason: 'guard-changed', name: 'value', line: 4, column: 15, sourceLine: 3 },
+            ]);
+        }
+    });
+});
+
 describe('fix #716: retain Python calls through a complete local edit', () => {
     const use = '    return keep(json.dumps(n))\n';
     const moved = '    import json\n';
