@@ -597,6 +597,9 @@ describe('fix #757: TypeScript guard edits with retained calls', () => {
 
     it('declines tuple, generic, escaped, shadowed and otherwise observed alternatives', () => {
         for (const before of [
+            'const {u:undefined} = {u:1}\n' + spread,
+            spread.replace('show(input:', 'show(undefined: number, input:'),
+            spread.replace('show(input:', 'show(und\\u0065fined: number, input:'),
             spread.replace('...args: string[]', '...args: [...string[]]'),
             spread.replace('(tag:', '<T extends string>(tag:').replace('...args: string[]', '...args: T[]'),
             spread.replaceAll('items', 'it\\u0065ms'),
@@ -656,5 +659,26 @@ describe('fix #757: TypeScript guard edits with retained calls', () => {
             source.replace('  emit(key)', '  key = "emit"\n  emit(key)'),
         ]) compare({ before, after: move(before), ready: false });
         compare({ before: source, after: move(source).replace('emit(key)', 'emit(value)'), ready: false });
+    });
+});
+
+describe('fix #763: a settled outgoing call cannot validate a new guard', () => {
+    const before = [
+        'function use(x: string): void {}',
+        'export function example(arg: string): void {',
+        '    if (arg === "exit") return',
+        '    use(arg)',
+        '}', '',
+    ].join('\n');
+    it('checks names and scalar method reads in the changed condition itself', () => {
+        for (const [condition, ready] of [
+            ['missing === "exit"', false],
+            ['"exit" === missing', false],
+            ['arg === "exit" || unknownFlag !== 0', false],
+            ['arg.noSuch("exit")', false],
+            ['arg.length()', false],
+            ['arg.endsWith("exit")', true],
+            ['arg === "other"', true],
+        ]) compare({ before, after: before.replace('arg === "exit"', condition), ready });
     });
 });

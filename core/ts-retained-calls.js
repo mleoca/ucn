@@ -31,7 +31,8 @@ function sameOutside(a, b, intervals) {
 function builtin(index, root, name) {
     if (index.symbols.has(name) || index.symbols.has(name + 'Constructor')) return false;
     return root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern', 'type_identifier'])
-        .every(n => n.text !== name || (n.parent.type === 'member_expression' && sameNode(field(n.parent, 'object'), n)));
+        .every(n => !n.text.includes('\\') && (n.text !== name ||
+            (n.parent.type === 'member_expression' && sameNode(field(n.parent, 'object'), n))));
 }
 
 // A literal empty fallback supplies zero extra arguments. It cannot
@@ -88,6 +89,10 @@ function emptySpread(index, before, after, issues) {
     const prior = field(old, 'right');
     return !!prior && sameOutside(before.tree.rootNode, root, [[prior, prior, next, next]]) &&
         builtin(index, root, 'Array') && !index.symbols.has('undefined') &&
+        // A parameter or destructuring binding named undefined can parse
+        // as a keyword. Require a known non-binding role across the module.
+        root.descendantsOfType('undefined').every(n => ['literal_type', 'binary_expression'].includes(n.parent.type) ||
+            (n.parent.type === 'variable_declarator' && sameNode(field(n.parent, 'value'), n))) &&
         !root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']).some(n => n.text === 'undefined');
 }
 
@@ -227,4 +232,76 @@ function guardedCalls(index, before, after, issues, revision, file, parameter) {
     return true;
 }
 
-module.exports = { guardedCalls };
+// Keep this independent of the Node version and any extensions installed
+// on the host's prototypes. In particular, length is not callable.
+const objectMethods = ['hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable', 'toLocaleString', 'toString', 'valueOf'];
+const primitiveMethods = new Map([
+    ['boolean', new Set(objectMethods)],
+    ['number', new Set([...objectMethods, 'toExponential', 'toFixed', 'toPrecision'])],
+    ['string', new Set([...objectMethods, 'at', 'charAt', 'charCodeAt', 'codePointAt', 'concat', 'endsWith',
+        'includes', 'indexOf', 'isWellFormed', 'lastIndexOf', 'localeCompare', 'match', 'matchAll', 'normalize',
+        'padEnd', 'padStart', 'repeat', 'replace', 'replaceAll', 'search', 'slice', 'split', 'startsWith', 'substr',
+        'substring', 'toLocaleLowerCase', 'toLocaleUpperCase', 'toLowerCase', 'toUpperCase', 'toWellFormed',
+        'trim', 'trimEnd', 'trimLeft', 'trimRight', 'trimStart'])],
+]);
+
+// A retained call can check out even when a new guard cannot be
+// evaluated. There is then no unsettled call for the outgoing pass to
+// report. Find direct, newly unaccounted names on the written condition.
+// Missing evidence adds a review only. Existing names do not prove fit.
+function guardRisks(index, before, after, written) {
+    const body = field(after, 'body');
+    if (!index || !written?.size || body?.type !== 'statement_block' || body.hasError ||
+        body.endIndex - body.startIndex > 64000 || before.hasError) return [];
+    const guards = body.descendantsOfType('if_statement');
+    if (!guards.length) return [];
+    const parameters = new Map();
+    for (const p of field(after, 'parameters')?.namedChildren || []) {
+        const name = field(p, 'pattern'), type = field(p, 'type')?.lastNamedChild;
+        if (id(name) && type?.type === 'predefined_type' && primitiveMethods.has(type.text)) {
+            parameters.set(name.text, primitiveMethods.get(type.text));
+        }
+    }
+    const root = after.tree.rootNode;
+    const bare = node => {
+        if (!id(node) || node.text.includes('\\') || index.symbols.has(node.text) || parameters.has(node.text) ||
+            root.endIndex > 256 * 1024) return false;
+        const memo = index._opMemo?.('tsGuardOccurrences');
+        let occurrences = memo?.get(after.tree);
+        if (!occurrences) {
+            occurrences = new Map();
+            for (const n of root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])) {
+                occurrences.set(n.text, (occurrences.get(n.text) || 0) + 1);
+            }
+            memo?.set(after.tree, occurrences);
+        }
+        return occurrences.get(node.text) === 1;
+    };
+    const seen = new Set(), risks = [];
+    function mark(n) {
+        const line = n.startPosition.row + 1;
+        if (!written.has(line) || seen.has(n.startIndex)) return;
+        seen.add(n.startIndex);
+        risks.push({ reason: 'guard-changed', name: n.text, line, column: n.startPosition.column });
+    }
+    for (const guard of guards) {
+        const condition = field(guard, 'condition');
+        for (const test of condition.descendantsOfType(['binary_expression', 'call_expression'])) {
+            if (test.type === 'binary_expression') {
+                if (!['===', '!==', '==', '!='].includes(field(test, 'operator')?.text)) continue;
+                for (const n of [field(test, 'left'), field(test, 'right')]) {
+                    if (written.has(n.startPosition.row + 1) && bare(n)) mark(n);
+                }
+            } else {
+                const member = field(test, 'function'), receiver = field(member, 'object'), property = field(member, 'property');
+                const methods = id(receiver) && parameters.get(receiver.text);
+                // An unknown method is only a reason to review.
+                // Ambient declarations can extend a primitive's interface.
+                if (methods && property?.type === 'property_identifier' && !methods.has(property.text)) mark(property);
+            }
+        }
+    }
+    return risks.sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
+module.exports = { guardedCalls, guardRisks };

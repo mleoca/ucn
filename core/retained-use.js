@@ -171,6 +171,9 @@ function changedReads(before, after, syntax, written) {
 function retainedUses(before, after, syntax, written, index, file) {
     let sites = changedReads(before, after, syntax, written);
     if (sites.length && require('./local-source-proof').stableSource(before, after, syntax, sites, index)) sites = [];
+    if (syntax === 'typescript' && !sites.length) {
+        return require('./ts-retained-calls').guardRisks(index, before, after, written);
+    }
     if (syntax === 'rust') {
         const borrows = require('./rust-borrow-change').borrowChanges(before, after);
         return [...sites, ...borrows].sort((a, b) => a.line - b.line || (a.column ?? 0) - (b.column ?? 0));
