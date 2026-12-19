@@ -2510,11 +2510,14 @@ function recoveryRange(recovered, start, end) {
 /**
  * The tree a recovery selects for `code`, rebuilt from its persisted blank
  * ranges with one parse (null when the recovery changed nothing: the literal
- * tree is the recovered tree). Kept in the tree cache per content.
+ * tree is the recovered tree). Identical header bytes can have different
+ * macro definitions in different include closures. The persisted ranges,
+ * including keyword replacements, identify that view (fix #614).
  */
 function treeFromRecoveryBlanks(parser, code, blanks) {
     if (blanks.length === 0) return null;
-    const cacheKey = `blanks:${treeCacheKey(code)}`;
+    const view = createHash('sha256').update(JSON.stringify(blanks)).digest('base64url');
+    const cacheKey = `blanks:${treeCacheKey(code)}:${view}`;
     const cached = cachedCFamilyTree(parser, cacheKey);
     if (cached) return cached;
     let source = '';

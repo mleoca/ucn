@@ -8784,3 +8784,53 @@ describe('fix #515: a C# local or lambda parameter spelled like a class is that 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #614: persisted C/C++ recovery trees depend on the complete blank ranges', () => {
+    const { LANGUAGES } = require('../languages');
+    for (const language of ['c', 'cpp']) {
+        it(`${language}: keeps both views of identical header bytes in either query order`, () => {
+            const { recoveredTree } = LANGUAGES[language].module();
+            const parser = getParser(language);
+            const declarations = tree => tree.rootNode.namedChildren.map(node => node.text);
+            for (const reverse of [false, true]) {
+                const code = 'int alpha; int delta;' + (reverse ? '\n\n' : '\n');
+                const views = [[[0, 10], 'int delta;'], [[11, 21], 'int alpha;']];
+                if (reverse) views.reverse();
+                const trees = views.map(([range, expected]) => {
+                    const tree = recoveredTree(code, parser, [range]);
+                    assert.deepStrictEqual(declarations(tree), [expected]);
+                    return tree;
+                });
+                assert.strictEqual(recoveredTree(code, parser, []), null);
+                assert.deepStrictEqual(declarations(recoveredTree(code, parser)), ['int alpha;', 'int delta;']);
+                assert.strictEqual(recoveredTree(code, parser, [[...views[0][0]]]), trees[0]);
+            }
+        });
+
+        it(`${language}: honors different keyword replacements for the same range`, () => {
+            const { recoveredTree } = LANGUAGES[language].module();
+            const code = 'void run(int x) { GUARD (x) { --x; } }\n';
+            const at = code.indexOf('GUARD');
+            const ranges = [[at, at + 5]];
+            for (const keyword of ['if', 'while', 'if']) {
+                ranges[0][2] = keyword.padEnd(5);
+                const tree = recoveredTree(code, getParser(language), ranges);
+                assert.strictEqual(tree.rootNode.hasError, false);
+                assert.strictEqual(tree.rootNode.descendantsOfType(keyword + '_statement').length, 1);
+            }
+        });
+    }
+
+    it('isolates parser caches and rebuilds the same view after eviction', () => {
+        const recover = (language, name) => LANGUAGES[language].module().recoveredTree(
+            `int alpha; int ${name};\n`, getParser(language), [[0, 10]]);
+        const c = recover('c', 'first');
+        const cpp = recover('cpp', 'first');
+        assert.notStrictEqual(c, cpp);
+        for (let i = 0; i < 130; i++) recover('cpp', 'other' + i);
+        const rebuilt = recover('cpp', 'first');
+        assert.notStrictEqual(rebuilt, cpp);
+        assert.strictEqual(rebuilt.rootNode.text.trim(), 'int first;');
+        assert.strictEqual(recover('c', 'first'), c);
+    });
+});
