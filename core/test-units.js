@@ -3583,8 +3583,11 @@ function linkFile(model, index, filePath, lines, extra = []) {
  */
 function linkFiles(model, index, linesByFile) {
     const carriedInto = new Map(); // absolute path -> { units: Map, from: Set }
+    const own = new Map();
     for (const [filePath, lines] of linesByFile) {
-        for (const run of linkFile(model, index, filePath, lines).carried) {
+        const linked = linkFile(model, index, filePath, lines);
+        own.set(filePath, linked);
+        for (const run of linked.carried) {
             let held = carriedInto.get(run.filePath);
             if (!held) {
                 held = { units: new Map(), from: new Set() };
@@ -3598,8 +3601,11 @@ function linkFiles(model, index, linesByFile) {
     const all = new Set([...linesByFile.keys(), ...carriedInto.keys()]);
     for (const filePath of [...all].sort(codeUnitCompare)) {
         const held = carriedInto.get(filePath);
-        const linked = linkFile(model, index, filePath, linesByFile.get(filePath) || [],
-            held ? [...held.units.values()] : []);
+        // Only a file receiving tests from elsewhere needs a second
+        // projection. Reuse the complete answer for every other file.
+        const linked = held
+            ? linkFile(model, index, filePath, linesByFile.get(filePath) || [], [...held.units.values()])
+            : own.get(filePath);
         if (held) linked.from = [...held.from].sort(codeUnitCompare);
         out.set(filePath, linked);
     }

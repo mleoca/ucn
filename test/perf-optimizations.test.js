@@ -44,6 +44,96 @@ module.exports = { main };
 `,
 };
 
+describe('fix #564: bounded test recognition work', () => {
+    const { createTestModel, linkFiles } = require('../core/test-units');
+
+    it('uses one batched walk for declarations and exports from the same file', () => {
+        const { getParser, safeParse } = require('../languages');
+        const { testUnits, testExport } = require('../languages/javascript');
+        const source = "const t = require('node:test'); t('a',()=>{}); module.exports = { t };";
+        const root = safeParse(getParser('javascript'), source).rootNode;
+        const descendants = root.descendantsOfType;
+        let visits = 0;
+        root.descendantsOfType = function(...args) {
+            visits++;
+            return descendants.apply(this, args);
+        };
+        const helpers = { cache: new Map(), tree: () => ({ rootNode: root }) };
+        assert.strictEqual(testExport({}, helpers, 't').callable, 'test');
+        assert.strictEqual(testUnits({}, helpers).units[0].name, 'a');
+        assert.strictEqual(visits, 1);
+    });
+
+    for (const ext of ['js', 'ts', 'tsx']) {
+        it(`${ext}: batched declarations and the recovery walk agree across scopes and re-exports`, () => {
+            const body = [
+                "import {example as register} from './runner';",
+                "const alias = register, second = alias;",
+                "second('plain', () => {});",
+                "function shadow(register) { register('parameter', () => {}); }",
+                "{ const second = () => {}; second('block', () => {}); }",
+                "function nested(a = alias('default', () => {})) {",
+                "  for (const alias of [register]) { alias('loop', () => {}); }",
+                "  try {} catch (register) { register('caught', () => {}); }",
+                "  register('nested', () => {});",
+                "}",
+                "const run = () => alias('arrow', () => {});",
+                "class Outer { static { second('static', () => {}); } }",
+                "Object.assign(globalThis, { it: fake }); it('global', () => {});",
+                "second.each([[1]])('table', () => {});",
+                "second('last', () => {});",
+            ].join('\n');
+            const dir = tmp({
+                'package.json': '{"type":"module"}',
+                'runner.js': "export {it as example} from 'node:test';\n",
+                [`clean.test.${ext}`]: body,
+                [`recovered.test.${ext}`]: body + '\nconst dangling =',
+            });
+            try {
+                const index = idx(dir);
+                const read = (model, file) => model.declared(path.join(index.root, `${file}.test.${ext}`));
+                const model = createTestModel(index);
+                const clean = read(model, 'clean');
+                assert.deepStrictEqual(clean.units.map(unit => unit.name),
+                    ['plain', 'default', 'nested', 'arrow', 'static', 'table', 'last']);
+                assert.deepStrictEqual(read(model, 'recovered'), clean);
+
+                fs.writeFileSync(path.join(dir, 'runner.js'), 'export function example() {}\n');
+                index.build(null, { quiet: true });
+                assert.deepStrictEqual(read(createTestModel(index), 'clean').units, []);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('projects ordinary files once and still joins local and inherited tests', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\n',
+            'tests/__init__.py': '',
+            'tests/base.py': 'class Cases:\n    def test_shared(self):\n        pass\n',
+            'tests/test_child.py': 'from tests.base import Cases\nclass TestGroup(Cases):\n    def test_own(self):\n        pass\n',
+            'tests/test_plain.py': 'def test_plain():\n    pass\n',
+        });
+        try {
+            const index = idx(dir), model = createTestModel(index);
+            const file = name => path.join(index.root, 'tests', name + '.py');
+            const runsAt = model.runsAt;
+            let plainVisits = 0;
+            model.runsAt = (filePath, site) => {
+                if (filePath === file('test_plain')) plainVisits++;
+                return runsAt(filePath, site);
+            };
+            const rows = linkFiles(model, index, new Map([
+                [file('test_child'), [4]], [file('test_plain'), [2]], [file('base'), [3]],
+            ]));
+            assert.strictEqual(plainVisits, 1);
+            assert.strictEqual(rows.get(file('test_plain')).tests, 1);
+            const child = rows.get(file('test_child'));
+            assert.deepStrictEqual(child.from, ['tests/base.py']);
+            assert.deepStrictEqual(child.units.map(unit => unit.name).sort(), ['test_own', 'test_shared']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #502: apply proven name reach before novelty scans', () => {
     it('keeps direct and namespace imports while skipping foreign namesakes', () => {
         const { occurrencesOutsideChange } = require('../core/capture');

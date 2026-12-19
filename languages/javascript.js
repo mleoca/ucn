@@ -6060,7 +6060,6 @@ function patternNames(pattern, out = []) {
  */
 function createTestBinder(helpers, root) {
     const literal = node => node && node.type === 'string' ? node.text.slice(1, -1) : null;
-    const scopes = new Map(); // id of the node that opens a scope -> scope
     // Every call of the file in source order, with the scope it stands in
     // and the function it stands in; every function, with the one around it.
     const calls = [];
@@ -6151,6 +6150,31 @@ function createTestBinder(helpers, root) {
         }
     };
 
+    // Batch the named nodes that can affect a binding. Tree-sitter returns
+    // them in preorder, so child scopes consume their own ranges, and
+    // the outer walk skips anything the binder deliberately leaves unread
+    // (e.g. ambient declarations or a declaration's left-hand side).
+    // Recovery can produce empty or overlapping ranges. Walk the actual
+    // children there, without relying on ranges.
+    const candidates = root.hasError ? null : root.descendantsOfType([...BINDER_NODES]);
+    let cursor = 0;
+    const within = (parent, scope, varScope, fn, includeParent = false) => {
+        if (!candidates) {
+            if (includeParent) build(parent, scope, varScope, fn);
+            else for (const child of parent.namedChildren) build(child, scope, varScope, fn);
+            return;
+        }
+        const start = parent.startIndex, end = parent.endIndex;
+        while (cursor < candidates.length && candidates[cursor].startIndex < end) {
+            const node = candidates[cursor++];
+            if (node.startIndex < start || !node.isNamed ||
+                (!includeParent && node.startIndex === start && sameNode(node, parent))) continue;
+            const limit = node.endIndex;
+            build(node, scope, varScope, fn);
+            while (cursor < candidates.length && candidates[cursor].startIndex < limit) cursor++;
+        }
+    };
+
     const buildFunction = (node, scope, varScope, around) => {
         const fn = { parent: around };
         functions.set(node.id, fn);
@@ -6173,18 +6197,16 @@ function createTestBinder(helpers, root) {
             bindingIn(outer, name.text).writes.push(fixed({ other: true, calls: true }));
         }
         const own = newScope(outer);
-        scopes.set(node.id, own);
         const parameters = node.childForFieldName('parameters') || node.childForFieldName('parameter');
         for (const parameter of patternNames(parameters)) bindingIn(own, parameter).writes.push({ kind: 'parameter' });
-        if (parameters) for (const child of parameters.namedChildren) build(child, own, own, fn);
+        if (parameters) within(parameters, own, own, fn);
         const body = node.childForFieldName('body');
         if (body && body.type === 'statement_block') {
             const inner = newScope(own);
             inner.bodyOf = own;
-            scopes.set(body.id, inner);
-            for (const child of body.namedChildren) build(child, inner, own, fn);
+            within(body, inner, own, fn);
         } else if (body) {
-            build(body, own, own, fn);
+            within(body, own, own, fn, true);
         }
     };
 
@@ -6194,7 +6216,7 @@ function createTestBinder(helpers, root) {
         if (node.namedChildCount === 0) return;
         const type = node.type;
         if (!BINDER_NODES.has(type)) {
-            for (const child of node.namedChildren) build(child, scope, varScope, fn);
+            within(node, scope, varScope, fn);
             return;
         }
         if (AMBIENT_NODES.has(type)) return;
@@ -6207,23 +6229,20 @@ function createTestBinder(helpers, root) {
             let inner = scope;
             if (name && type === 'class') {
                 inner = newScope(scope);
-                scopes.set(node.id, inner);
                 bindingIn(inner, name.text).writes.push(fixed(OTHER));
             } else if (name) {
                 bindingIn(scope, name.text).writes.push(fixed(OTHER));
             }
-            for (const child of node.namedChildren) build(child, inner, varScope, fn);
+            within(node, inner, varScope, fn);
             return;
         }
         if (type === 'class_static_block') {
             const own = newScope(scope);
-            scopes.set(node.id, own);
-            for (const child of node.namedChildren) build(child, own, own, fn);
+            within(node, own, own, fn);
             return;
         }
         if (BLOCK_SCOPES.has(type)) {
             const own = newScope(scope);
-            scopes.set(node.id, own);
             if (type === 'catch_clause') {
                 for (const name of patternNames(node.childForFieldName('parameter'))) {
                     bindingIn(own, name).writes.push(fixed(OTHER));
@@ -6238,15 +6257,14 @@ function createTestBinder(helpers, root) {
                     else bindingIn(kind.text === 'var' ? varScope : own, name).writes.push(from);
                 }
             }
-            for (const child of node.namedChildren) build(child, own, varScope, fn);
+            within(node, own, varScope, fn);
             return;
         }
         if (type === 'with_statement') {
             // Any name inside may be a property of the object.
             const own = newScope(scope);
             own.dynamic = true;
-            scopes.set(node.id, own);
-            for (const child of node.namedChildren) build(child, own, varScope, fn);
+            within(node, own, varScope, fn);
             return;
         }
         if (type === 'import_statement') {
@@ -6259,7 +6277,7 @@ function createTestBinder(helpers, root) {
                 if (declarator.type !== 'variable_declarator') continue;
                 const value = declarator.childForFieldName('value');
                 declarePattern(target, declarator.childForFieldName('name'), value, scope);
-                if (value) build(value, scope, varScope, fn);
+                if (value) within(value, scope, varScope, fn, true);
             }
             return;
         }
@@ -6303,13 +6321,13 @@ function createTestBinder(helpers, root) {
             // where the names are not written out, is not read. Any other
             // call handed the global object is taken to leave the
             // runner's functions alone.
-            const args = node.childForFieldName('arguments');
-            const values = (args && args.namedChildren) || [];
-            const target = values[0];
             const method = callee && callee.type === 'member_expression' &&
                 /^(Object|Reflect)$/.test(callee.childForFieldName('object')?.text || '')
                 ? callee.childForFieldName('property')?.text : null;
-            if (method && target && target.type === 'identifier' && GLOBAL_OBJECTS.has(target.text)) {
+            const args = method && node.childForFieldName('arguments');
+            const target = args && args.firstNamedChild;
+            if (target && target.type === 'identifier' && GLOBAL_OBJECTS.has(target.text)) {
+                const values = args.namedChildren;
                 const keysOf = object => object.namedChildren.map(member =>
                     member.type === 'shorthand_property_identifier' ? member.text
                         : member.type === 'pair' && member.childForFieldName('key')?.type !== 'computed_property_name'
@@ -6323,11 +6341,10 @@ function createTestBinder(helpers, root) {
                 for (const name of names || []) pending.push({ global: name, object: target.text, scope });
             }
         }
-        for (const child of node.namedChildren) build(child, scope, varScope, fn);
+        within(node, scope, varScope, fn);
     };
 
-    scopes.set(root.id, top);
-    for (const child of root.namedChildren) build(child, top, top, null);
+    within(root, top, top, null);
     for (const entry of pending) {
         if (entry.write) {
             const found = lookup(entry.scope, entry.name);
