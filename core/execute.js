@@ -703,27 +703,12 @@ const HANDLERS = {
         }
         if (selected.has('callers') || selected.has('callees')) {
             const response = run('relationships', 'context', {
-                ...targetParams, separateReferences: true,
+                ...targetParams, separateReferences: true, relationshipSections: selected,
                 exclude: applyTestExclusions(p.exclude, p.includeTests !== false),
             });
             if (response) {
-            // Apply the projection in the engine result so text and JSON
-            // expose the same sections. ACCOUNT/CONTRACT metadata stays
-            // attached even when one relationship direction is omitted.
-            result.context = { ...response.result };
-            if (!selected.has('callers')) {
-                delete result.context.callers;
-                delete result.context.unverifiedCallers;
-                delete result.context.callableReferences;
-            }
-            if (!selected.has('callees')) {
-                delete result.context.callees;
-                delete result.context.unverifiedCallees;
-            }
-            result.context.omittedSections = [
-                ...(!selected.has('callers') ? ['callers'] : []),
-                ...(!selected.has('callees') ? ['callees'] : []),
-            ];
+                result.context = response.result;
+                result.context.omittedSections = ['callers', 'callees'].filter(s => !selected.has(s));
             }
         }
         if (selected.has('source')) {
@@ -940,6 +925,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const result = index.context(p.name, {
             ...buildCallerOptions(p), separateReferences: p.separateReferences,
+            relationshipSections: p.relationshipSections,
             maxCallers: num(p.top, undefined),
             maxCallees: num(p.top, undefined),
             unreachableOnly: !!p.unreachableOnly,

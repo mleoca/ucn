@@ -80,6 +80,106 @@ module.exports = { standalone };
 `,
 };
 
+describe('fix #560: show resolves only requested relationships', () => {
+    const files = {
+        'app.js': [
+            'function child(x) { return x; }',
+            'function target(obj) { child(obj); setTimeout(child); obj.dance(); }',
+            'function run() { target({}); }',
+            'function second() { target({}); }',
+            'function unknown(obj) { obj.target(0); }',
+            'function listener() { setTimeout(target); }',
+            'class Box { read() { return 1; } }',
+            'function box() { return new Box(); }',
+            'class Dancer { dance() {} }',
+        ].join('\n'),
+        'test/app.test.js': 'function testCall() { target({}); }',
+    };
+    function show(index, params) {
+        const answer = execute(index, 'show', params);
+        assert.ok(answer.ok, answer.error);
+        assert.ok(answer.result.context, answer.note);
+        return answer.result;
+    }
+
+    it('callers and default line listings skip callee resolution and preserve caller evidence', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const params = { name: 'app.js:2:target', top: 1, includeTests: false };
+            const both = show(index, params).context;
+            index.findCallees = () => assert.fail('unexpected callee pass');
+            const result = show(index, { ...params, sections: 'summary,callers' });
+            const ctx = result.context;
+            assert.deepStrictEqual(ctx.omittedSections, ['callees']);
+            assert.strictEqual(ctx.meta.callerTotal, 2);
+            assert.strictEqual(ctx.callers.length, 1);
+            assert.ok(ctx.unverifiedCallers.length && ctx.callableReferences.length);
+            assert.ok(ctx.meta.account.conserved && ctx.meta.account.filtered.total > 0);
+            for (const key of ['callers', 'unverifiedCallers', 'callableReferences', 'callerHistogram']) {
+                assert.deepStrictEqual(ctx[key], both[key]);
+            }
+            assert.deepStrictEqual(ctx.meta.account, both.meta.account);
+            const json = JSON.parse(output.formatPublicJson('show', result)).data.context;
+            for (const key of ['callees', 'unverifiedCallees', 'calleeHistogram', 'initializerReviews']) {
+                assert.ok(!(key in json));
+            }
+            assert.ok(!('calleeAccount' in json.meta) && !('calleeTotal' in json.meta));
+            const text = output.formatPublicText('show', result);
+            assert.match(text, /^CONTRACT:/m);
+            assert.doesNotMatch(text, /^CALLEE/m);
+            const listing = show(index, { name: 'target', lines: true });
+            assert.deepStrictEqual(listing.context.omittedSections, ['callees']);
+            assert.match(output.formatPublicText('show', listing, { lines: true }), /^# ACCOUNT:/m);
+        } finally { rm(dir); }
+    });
+
+    it('callees skip caller resolution and preserve callable references, totals and accounting', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const params = { name: 'target', includeMethods: true, minConfidence: 0.1 };
+            const both = show(index, params).context;
+            index.findCallers = () => assert.fail('unexpected caller pass');
+            const result = show(index, { ...params, sections: ['callees'] });
+            const ctx = result.context;
+            assert.deepStrictEqual(ctx.omittedSections, ['callers']);
+            assert.ok(ctx.meta.calleeAccount.conserved);
+            assert.strictEqual(ctx.meta.calleeAccount.referenceSites, 1);
+            assert.ok(ctx.unverifiedCallees.length);
+            for (const key of ['callees', 'unverifiedCallees', 'calleeHistogram']) {
+                assert.deepStrictEqual(ctx[key], both[key]);
+            }
+            assert.deepStrictEqual(ctx.meta.calleeAccount, both.meta.calleeAccount);
+            assert.strictEqual(ctx.meta.calleeTotal, both.meta.calleeTotal);
+            const json = JSON.parse(output.formatPublicJson('show', result)).data.context;
+            for (const key of ['callers', 'unverifiedCallers', 'callerHistogram', 'callableReferences', 'ambiguityCandidates']) {
+                assert.ok(!(key in json));
+            }
+            assert.ok(!('account' in json.meta) && !('callerTotal' in json.meta));
+            const text = output.formatPublicText('show', result);
+            assert.match(text, /^CALLEE ACCOUNT:/m);
+            assert.doesNotMatch(text, /^(?:CALLERS|ACCOUNT:|CONTRACT:)/m);
+            const lines = { name: 'target', lines: true, sections: 'callees' };
+            assert.match(output.formatPublicText('show', show(index, lines), lines), /^# CALLEE ACCOUNT:/m);
+        } finally { rm(dir); }
+    });
+
+    it('type projections keep their members without counting unrequested construction sites', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const full = index.context('Box');
+            assert.strictEqual(full.meta.account.confirmed, 1);
+            index.findCallers = () => assert.fail('unexpected caller pass');
+            const result = show(index, { name: 'Box', sections: 'callees' });
+            assert.deepStrictEqual(result.context.methods, full.methods);
+            assert.ok(!('account' in result.context.meta));
+            assert.doesNotMatch(output.formatPublicText('show', result), /^(?:CALLERS|ACCOUNT:)/m);
+        } finally { rm(dir); }
+    });
+});
+
 // ── Group 1: Simple commands ─────────────────────────────────────────────────
 
 describe('stats command', () => {

@@ -361,6 +361,24 @@ function context(index, name, options = {}) {
     const includeMethods = options.includeMethods ??
         !!(def.isMethod || def.type === 'method' || def.className);
 
+    // show selects the work before resolution. Direct context queries still
+    // request both directions. An omitted direction has no rows, histogram,
+    // totals or account in the answer, even when the other direction is empty.
+    const wantCallers = options.relationshipSections?.has('callers') ?? true;
+    const wantCallees = options.relationshipSections?.has('callees') ?? true;
+    const stats = { uncertain: 0 };
+    const rawCallers = wantCallers ? index.findCallers(name, {
+        includeMethods,
+        includeUncertain: options.includeUncertain,
+        stats,
+        separateReferences: options.separateReferences,
+        targetDefinitions: [def],
+        collectAccount: true,
+        // --all lifts the unverified enrichment cap (content + caller
+        // lookup), --top moves it with the rows it prints.
+        unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.maxCallers),
+    }) : [];
+
     // Special handling for class/struct/interface types
     if (['class', 'struct', 'interface', 'type', 'enum', 'record', 'trait', 'namespace']
         .includes(def.type)) {
@@ -374,20 +392,14 @@ function context(index, name, options = {}) {
             (!ownerDefinitionOf(index, symbol) ||
                 classKeyOf(index, ownerDefinitionOf(index, symbol)) === typeKey));
 
-        // Pin caller resolution to the resolved class definition — same as the
-        // function path below. Without this, same-name classes in other files
-        // conflate (their usages attribute to whichever def displays).
-        let typeCallers = index.findCallers(name, { includeMethods, includeUncertain: options.includeUncertain, collectAccount: true, separateReferences: options.separateReferences, targetDefinitions: [def],
-            unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.maxCallers) });
-        const rawTypeCallers = typeCallers;
         const typeFilteredByFlag = { exclude: 0, minConfidence: 0, unreachableOnly: 0 };
         // Tier partition — same contract as the function path: constructor/usage
         // sites without evidence are visible as unverified, never hidden.
         let typeUnverified = [
-            ...typeCallers.filter(c => c.tier === 'unverified'),
-            ...(rawTypeCallers.unverifiedEntries || []),
+            ...rawCallers.filter(c => c.tier === 'unverified'),
+            ...(rawCallers.unverifiedEntries || []),
         ];
-        typeCallers = typeCallers.filter(c => c.tier !== 'unverified');
+        let typeCallers = rawCallers.filter(c => c.tier !== 'unverified');
         // Apply exclude filter
         if (options.exclude && options.exclude.length > 0) {
             const before = typeCallers.length + typeUnverified.length;
@@ -401,9 +413,9 @@ function context(index, name, options = {}) {
             if (fa !== fb) return codeUnitCompare(fa, fb);
             return (a.line || 0) - (b.line || 0);
         };
-        const callableReferences = callableReferenceSites(index, rawTypeCallers.accountRaw, { exclude: options.exclude }, typeFilteredByFlag);
-        const typeAccount = composeAccount(index, name, rawTypeCallers,
-            typeFilteredByFlag.exclude > 0 ? { total: typeFilteredByFlag.exclude, byFlag: typeFilteredByFlag } : undefined);
+        const callableReferences = callableReferenceSites(index, rawCallers.accountRaw, { exclude: options.exclude }, typeFilteredByFlag);
+        const typeAccount = wantCallers ? composeAccount(index, name, rawCallers,
+            typeFilteredByFlag.exclude > 0 ? { total: typeFilteredByFlag.exclude, byFlag: typeFilteredByFlag } : undefined) : undefined;
         typeUnverified.push(...callNotResolvedEntries(index, typeAccount, options));
 
         typeCallers = [...typeCallers].sort(byFileLine);
@@ -437,12 +449,11 @@ function context(index, name, options = {}) {
             })),
             // Also include places where the type is used in function parameters/returns
             ...(callableReferences.length && { callableReferences }),
-            callers: typeCallers,
-            unverifiedCallers: typeUnverified,
+            ...(wantCallers && { callers: typeCallers, unverifiedCallers: typeUnverified }),
             ...(typeAmbiguityCandidates && {
                 ambiguityCandidates: typeAmbiguityCandidates,
             }),
-            meta: { account: typeAccount, callerTotal,
+            meta: { ...(wantCallers && { account: typeAccount, callerTotal }),
                 ...(options.all && { all: true }),
                 ...(options.maxCallers > 0 && { top: options.maxCallers }) }
         };
@@ -454,26 +465,16 @@ function context(index, name, options = {}) {
         return result;
     }
 
-    const stats = { uncertain: 0 };
-    let callers = index.findCallers(name, {
-        includeMethods,
-        includeUncertain: options.includeUncertain,
-        stats,
-        separateReferences: options.separateReferences,
-        targetDefinitions: [def],
-        collectAccount: true,
-        // --all lifts the unverified enrichment cap (content + caller
-        // lookup), --top moves it with the rows it prints.
-        unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.maxCallers),
-    });
     // Callee side runs the contract too (v4): uncertain/unresolved calls in
     // the def's scope become VISIBLE unverifiedCallees entries + a conserved
     // per-node calleeAccount instead of silently dropping (#223 machinery).
-    let callees = index.findCallees(def, { includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true });
-    const rawCallees = callees;
+    const rawCallees = wantCallees ? index.findCallees(def, {
+        includeMethods, includeUncertain: options.includeUncertain, stats, collectAccount: true,
+    }) : [];
+    let callees = rawCallees;
     // Where callers separate references, the callee side names them too: a
     // function this one hands over stays listed, labeled and counted apart.
-    const calleeReferences = options.separateReferences
+    const calleeReferences = wantCallees && options.separateReferences
         ? require('./reference-edges').calleeReferenceEdges(index, def, rawCallees) : null;
     if (calleeReferences?.edges.size) {
         callees = callees.map(callee => calleeReferences.edges.has(callee)
@@ -481,17 +482,16 @@ function context(index, name, options = {}) {
     }
     // Pre-display-filter result for the conservation account (filters below
     // build new arrays and would lose the non-enumerable accountRaw).
-    const rawCallers = callers;
     const filteredByFlag = { exclude: 0, minConfidence: 0, unreachableOnly: 0 };
 
     // Tier partition (tiered caller contract): `callers` = confirmed tier
     // only; unverified-tier entries (name match without binding/receiver
     // evidence) render in their own section — visible, never silently hidden.
     let unverifiedCallers = [
-        ...callers.filter(c => c.tier === 'unverified'),
+        ...rawCallers.filter(c => c.tier === 'unverified'),
         ...(rawCallers.unverifiedEntries || []),
     ];
-    callers = callers.filter(c => c.tier !== 'unverified');
+    let callers = rawCallers.filter(c => c.tier !== 'unverified');
 
     // Apply exclude filter
     if (options.exclude && options.exclude.length > 0) {
@@ -560,15 +560,15 @@ function context(index, name, options = {}) {
     // ground set (pre-display truth; display-filter hides reported separately).
     const callableReferences = callableReferenceSites(index, rawCallers.accountRaw, options, filteredByFlag);
     const filteredTotal = filteredByFlag.exclude + filteredByFlag.minConfidence + filteredByFlag.unreachableOnly;
-    const account = composeAccount(index, name, rawCallers,
-        filteredTotal > 0 ? { total: filteredTotal, byFlag: filteredByFlag } : undefined);
+    const account = wantCallers ? composeAccount(index, name, rawCallers,
+        filteredTotal > 0 ? { total: filteredTotal, byFlag: filteredByFlag } : undefined) : undefined;
     const ctxNotResolved = callNotResolvedEntries(index, account, options);
     if (ctxNotResolved.length > 0) {
         unverifiedCallers = [...unverifiedCallers, ...ctxNotResolved].sort(byFileLine);
     }
 
-    const callerHistogram = buildHistogram(callers);
-    const calleeHistogram = buildHistogram(callees);
+    const callerHistogram = wantCallers && buildHistogram(callers);
+    const calleeHistogram = wantCallees && buildHistogram(callees);
     const ambiguityCandidates = buildAmbiguityCandidates(
         index, name, def, unverifiedCallers);
     const callerTotal = callers.length;
@@ -596,15 +596,14 @@ function context(index, name, options = {}) {
         endLine: def.endLine,
         params: def.params,
         returnType: def.returnType,
-        callers,
+        ...(wantCallers && { callers }),
         ...(callableReferences.length && { callableReferences }),
-        unverifiedCallers,
+        ...(wantCallers && { unverifiedCallers }),
         ...(ambiguityCandidates && { ambiguityCandidates }),
-        callees,
-        unverifiedCallees: rawCallees.unverifiedCallees || [],
+        ...(wantCallees && { callees, unverifiedCallees: rawCallees.unverifiedCallees || [] }),
         ...(rawCallees.initializerReviews?.length && { initializerReviews: rawCallees.initializerReviews }),
-        callerHistogram,
-        calleeHistogram,
+        ...(wantCallers && { callerHistogram }),
+        ...(wantCallees && { calleeHistogram }),
         meta: {
             complete: stats.uncertain === 0 && dynamicImports === 0 && confidenceFiltered === 0,
             skipped: 0,
@@ -613,11 +612,11 @@ function context(index, name, options = {}) {
             confidenceFiltered,
             includeMethods: !!includeMethods,
             projectLanguage: index._getPredominantLanguage(),
-            account,
-            calleeAccount: calleeReferences?.siteCount
-                ? { ...rawCallees.calleeAccount, referenceSites: calleeReferences.siteCount } : rawCallees.calleeAccount,
-            callerTotal,
-            calleeTotal,
+            ...(wantCallers && { account }),
+            ...(wantCallees && { calleeAccount: calleeReferences?.siteCount
+                ? { ...rawCallees.calleeAccount, referenceSites: calleeReferences.siteCount } : rawCallees.calleeAccount }),
+            ...(wantCallers && { callerTotal }),
+            ...(wantCallees && { calleeTotal }),
             // No detected entry points (e.g. library code) — reachability
             // markers are meaningless and suppressed by formatters. Omit the
             // field when the optional enrichment was not requested.
@@ -636,7 +635,7 @@ function context(index, name, options = {}) {
     // A constructor handle lists the constructions that select it (fix
     // #417). Only a constructor whose declaring class is unresolved cannot
     // receive them; its class handle still has the sites (fix #421).
-    const unownedHint = unownedConstructorHint(index, def, callers.length);
+    const unownedHint = wantCallers && unownedConstructorHint(index, def, callers.length);
     if (unownedHint) warnings.push(unownedHint);
 
     if (warnings.length > 0) {
