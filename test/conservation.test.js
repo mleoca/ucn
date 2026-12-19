@@ -22,6 +22,93 @@ const fs = require('fs');
 const { tmp, rm, idx, forEachLanguage } = require('./helpers');
 const { computeGroundSet, buildAccount } = require('../core/account');
 
+describe('fix #789: display filters count unresolved ground calls', () => {
+    const { execute } = require('../core/execute');
+    const { formatPublicJson, formatPublicText } = require('../core/output/public');
+    const files = {
+        'pricing.go': 'package pricing\nfunc quoteOrder(order int) int { return order * 100 }',
+        'adapter.go': 'package pricing\nfunc run(quoteOrder func(int) int, order int) int { return quoteOrder(order) }',
+        'adapter_test.go': 'package pricing\nfunc runTest(quoteOrder func(int) int, order int) int { return quoteOrder(order) }',
+    };
+
+    it('reconciles omitted, partial and unfiltered listings in text, lines and JSON', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const [command, options] of [
+                ['show', { sections: 'callers' }], ['show', { lines: true }],
+                ['impact', {}], ['impact', { lines: true }],
+                ['trace', { direction: 'callers' }], ['trace', { direction: 'callers', to: 'entrypoints' }],
+            ]) {
+                for (const [scope, hidden] of [[{}, 0], [{ exclude: 'test' }, 1], [{ exclude: 'adapter' }, 2]]) {
+                    const params = { name: 'quoteOrder', all: true, ...options, ...scope };
+                    const response = execute(index, command, { ...params });
+                    assert.ok(response.ok, response.error);
+                    const text = formatPublicText(command, response.result, params, response);
+                    const json = JSON.parse(formatPublicJson(command, response.result, params, response)).data;
+                    const account = json.context?.meta.account || json.account;
+                    assert.strictEqual(account.unverified, 2);
+                    assert.strictEqual(account.conserved, true);
+                    assert.strictEqual(account.filtered?.total || 0, hidden, text);
+                    assert.strictEqual(account.filtered?.byFlag.exclude || 0, hidden);
+                    assert.strictEqual(text.includes('FILTERED:'), hidden > 0);
+                    assert.strictEqual(text.includes('adapter_test.go:2'), hidden === 0);
+                    assert.strictEqual(text.includes('adapter.go:2'), hidden < 2);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('adds hidden ground calls to existing exclusions, including type and about accounts', () => {
+        const dir = tmp({ ...files, 'adapter_direct.go': 'package pricing\nfunc direct(x int) int { return quoteOrder(x) }' });
+        try {
+            const index = idx(dir);
+            const options = { exclude: ['adapter'] };
+            const name = 'quoteOrder';
+            for (const account of [
+                index.about(name, options).account,
+                index.context(name, options).meta.account,
+                index.impact(name, options).account,
+            ]) {
+                assert.strictEqual(account.filtered.total, 3);
+                assert.strictEqual(account.filtered.byFlag.exclude, 3);
+                assert.strictEqual(account.confirmed, 1);
+                assert.strictEqual(account.unverified, 2);
+            }
+            const response = execute(index, 'show', { name, sections: 'callers', includeTests: false });
+            assert.strictEqual(response.result.context.meta.account.filtered.total, 1);
+            assert.strictEqual(response.result.context.unverifiedCallers.length, 1);
+            const down = execute(index, 'show', { name, sections: 'callees,dependencies', exclude: 'adapter' });
+            assert.strictEqual(down.result.context.meta.account, undefined);
+            assert.ok(down.result.dependencies.meta.calleeAccount.conserved);
+
+            fs.writeFileSync(path.join(dir, 'pricing.go'), 'package pricing\ntype quoteOrder int');
+            index.build(null, { quiet: true });
+            const type = index.context(name, options);
+            assert.strictEqual(type.meta.account.filtered.total, 3);
+            assert.strictEqual(type.unverifiedCallers.length, 0);
+        } finally { rm(dir); }
+    });
+
+    it('counts hidden candidates beyond the enrichment cap once per applied filter', () => {
+        const many = { ...files };
+        for (let i = 0; i < 8; i++) {
+            many[`adapter_${i}.go`] = `package pricing\nfunc direct${i}(x int) int { return quoteOrder(x) }`;
+        }
+        const dir = tmp(many);
+        try {
+            const index = idx(dir);
+            const hidden = index.about('quoteOrder', { maxCallers: 1, exclude: ['adapter'] });
+            assert.strictEqual(hidden.account.filtered.total, 10);
+            const options = { maxCallers: 1, minConfidence: 1, exclude: ['test'] };
+            const about = index.about('quoteOrder', options);
+            assert.strictEqual(about.confidenceFiltered, 8);
+            assert.strictEqual(about.account.filtered.total, 9);
+            assert.deepStrictEqual(about.account.filtered, index.context('quoteOrder', options).meta.account.filtered);
+        } finally { rm(dir); }
+    });
+});
+
 describe('account record eligibility', () => {
     it('classifies only matching unclaimed constructions while preserving aliases and non-call kinds', () => {
         const callers = require('../core/callers');

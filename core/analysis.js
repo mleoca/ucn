@@ -323,6 +323,18 @@ function callNotResolvedEntries(index, account, options = {}) {
     });
 }
 
+// Ground-only calls are known only after the account has been built. Add
+// their hidden rows before finalizing display counts. The ground partition
+// itself stays unchanged, including every unverified line.
+function finishCallerListing(index, account, options, byFlag) {
+    if (!account) return [];
+    const visible = callNotResolvedEntries(index, account, options);
+    byFlag.exclude += account.callNotResolved.length - visible.length;
+    const total = Object.values(byFlag).reduce((sum, count) => sum + count, 0);
+    if (total) account.filtered = { total, byFlag };
+    return visible;
+}
+
 /**
  * Context: quick caller/callee view for a symbol.
  *
@@ -417,9 +429,8 @@ function context(index, name, options = {}) {
             return (a.line || 0) - (b.line || 0);
         };
         const callableReferences = callableReferenceSites(index, rawCallers.accountRaw, { exclude: options.exclude }, typeFilteredByFlag);
-        const typeAccount = wantCallers ? composeAccount(index, name, rawCallers,
-            typeFilteredByFlag.exclude > 0 ? { total: typeFilteredByFlag.exclude, byFlag: typeFilteredByFlag } : undefined) : undefined;
-        typeUnverified.push(...callNotResolvedEntries(index, typeAccount, options));
+        const typeAccount = wantCallers ? composeAccount(index, name, rawCallers) : undefined;
+        typeUnverified.push(...finishCallerListing(index, typeAccount, options, typeFilteredByFlag));
 
         typeCallers = [...typeCallers].sort(byFileLine);
         typeUnverified = [...typeUnverified].sort(byFileLine);
@@ -563,10 +574,8 @@ function context(index, name, options = {}) {
     // Conservation account: reconciles the caller answer against the text
     // ground set (pre-display truth; display-filter hides reported separately).
     const callableReferences = callableReferenceSites(index, rawCallers.accountRaw, options, filteredByFlag);
-    const filteredTotal = filteredByFlag.exclude + filteredByFlag.minConfidence + filteredByFlag.unreachableOnly;
-    const account = wantCallers ? composeAccount(index, name, rawCallers,
-        filteredTotal > 0 ? { total: filteredTotal, byFlag: filteredByFlag } : undefined) : undefined;
-    const ctxNotResolved = callNotResolvedEntries(index, account, options);
+    const account = wantCallers ? composeAccount(index, name, rawCallers) : undefined;
+    const ctxNotResolved = finishCallerListing(index, account, options, filteredByFlag);
     if (ctxNotResolved.length > 0) {
         unverifiedCallers = [...unverifiedCallers, ...ctxNotResolved].sort(byFileLine);
     }
@@ -1535,17 +1544,15 @@ function impact(index, name, options = {}) {
             else confirmedEntries.push(cl);
         }
         const excludedEntries = impactAccountRaw?.excludedEntries || [];
-        const filteredTotal = impactFilteredByFlag.exclude + impactFilteredByFlag.unreachableOnly;
         return buildAccount(index, name, {
             groundSet,
             confirmedEntries,
             unverifiedEntries,
             excludedEntries, referenceEntries: impactAccountRaw?.referenceEntries,
-            filtered: filteredTotal > 0 ? { total: filteredTotal, byFlag: impactFilteredByFlag } : undefined,
         });
     })();
     // Impact's unverified sites carry relative paths in `file`
-    const impactNotResolved = callNotResolvedEntries(index, impactAccount, options)
+    const impactNotResolved = finishCallerListing(index, impactAccount, options, impactFilteredByFlag)
         .map(e => ({
             file: e.relativePath, line: e.line, expression: e.content,
             callerName: null, tier: 'unverified', reason: e.reason,
@@ -1892,9 +1899,13 @@ function about(index, name, options = {}) {
         let shadowSurvivors = shadowCallers;
         if (options.exclude && options.exclude.length > 0) {
             shadowSurvivors = shadowSurvivors.filter(c => index.matchesFilters(c.relativePath, { exclude: options.exclude }));
+            aboutFilteredByFlag.exclude += shadowCallers.length - shadowSurvivors.length;
         }
         if (options.minConfidence > 0) {
+            const before = shadowSurvivors.length;
             shadowSurvivors = shadowSurvivors.filter(c => (c.confidence || 0) >= options.minConfidence);
+            aboutFilteredByFlag.minConfidence += before - shadowSurvivors.length;
+            aboutConfFiltered += before - shadowSurvivors.length;
         }
         const unverifiedShadowCount = shadowSurvivors.filter(s => s.tier === 'unverified').length;
         shadowSurvivors = shadowSurvivors.filter(s => s.tier !== 'unverified');
@@ -1913,14 +1924,13 @@ function about(index, name, options = {}) {
             // matches the historical behavior where un-enriched callers had no reachability info).
             // We exclude all shadows here since unreachableOnly is a niche flag and the cost of
             // building a perfect estimate isn't justified.
+            aboutFilteredByFlag.unreachableOnly += shadowSurvivors.length;
             shadowSurvivors = []; // conservative — drop shadows for unreachableOnly mode
         }
         // Conservation account: claims from the PRE-filter rawCallers (+shadows);
         // display-filter hides are explanatory metadata, outside the invariant.
-        const aboutFilteredTotal = aboutFilteredByFlag.exclude + aboutFilteredByFlag.minConfidence + aboutFilteredByFlag.unreachableOnly;
-        aboutAccount = composeAccount(index, symbolName, rawCallers,
-            aboutFilteredTotal > 0 ? { total: aboutFilteredTotal, byFlag: aboutFilteredByFlag } : undefined);
-        unverifiedPool.push(...callNotResolvedEntries(index, aboutAccount, options));
+        aboutAccount = composeAccount(index, symbolName, rawCallers);
+        unverifiedPool.push(...finishCallerListing(index, aboutAccount, options, aboutFilteredByFlag));
         // The USAGES fast path hardcodes references:0 (counting them needs a
         // text scan) — but the account just DID that scan and classified the
         // reference lines. Reconcile so the USAGES header never contradicts
