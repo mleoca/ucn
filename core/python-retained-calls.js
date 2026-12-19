@@ -13,6 +13,10 @@ const inBody = node => node?.parent?.type === 'block' && node.parent.parent.type
 const names = (root, name) => root.descendantsOfType('identifier').filter(n => n.text.normalize('NFKC') === name);
 
 function unchanged(a, b, x, y, issues) {
+    // Wrapping a call can strand a line-specific type suppression.
+    if (x.endPosition.row - x.startPosition.row !== y.endPosition.row - y.startPosition.row &&
+        a.tree.rootNode.descendantsOfType('comment').some(n => n.startPosition.row >= x.startPosition.row &&
+            n.startPosition.row <= x.endPosition.row)) return false;
     return !issues.some(({ span }) => span.start < y.endIndex && y.startIndex < span.end) &&
         a.text.slice(0, x.startIndex - a.startIndex) === b.text.slice(0, y.startIndex - b.startIndex) &&
         a.text.slice(x.endIndex - a.startIndex) === b.text.slice(y.endIndex - b.startIndex);
@@ -79,7 +83,7 @@ function noConsumer(index, name) {
 // preceding the first use in their own body. No alias, writes or shadows.
 function movedBinding(root, name, local) {
     if (root.descendantsOfType('wildcard_import').length) return false;
-    const owners = new Set();
+    const owners = new Set(), used = new Set();
     for (const n of names(root, name)) {
         const decl = n.parent.parent;
         if (simpleImport(decl) === name) {
@@ -95,9 +99,11 @@ function movedBinding(root, name, local) {
             while (scope && !inBody(scope)) scope = scope.parent;
             if (!scope) return false;
         }
-        if (!owners.has(local ? scope.parent.startIndex : root.startIndex)) return false;
+        const key = local ? scope.parent.startIndex : root.startIndex;
+        if (!owners.has(key)) return false;
+        used.add(key);
     }
-    return owners.size > 0;
+    return owners.size > 0 && owners.size === used.size;
 }
 
 function deferredImport(index, a, b) {
@@ -172,6 +178,7 @@ function directImport(owner, mod, method, name) {
     const root = owner.tree.rootNode;
     if (root.descendantsOfType('wildcard_import').length) return false;
     let imported = false;
+    const calls = [], shadows = [];
     for (const n of names(root, name)) {
         const decl = n.parent.parent;
         if (n.parent.type === 'aliased_import' && sameNode(field(n.parent, 'alias'), n) &&
@@ -179,16 +186,20 @@ function directImport(owner, mod, method, name) {
             field(decl, 'module_name')?.text === mod && decl.parent.type === 'module' && decl.endIndex < owner.startIndex) {
             if (imported) return false;
             imported = true;
-        } else if (!sameNode(n, field(n.parent, 'function'))) {
+        } else if (sameNode(n, field(n.parent, 'function'))) {
+            calls.push(n.startIndex);
+        } else {
             // A tuple unpack into a throwaway name in an unrelated
             // function is not a binding in the changed owner.
             if (n.parent.type !== 'pattern_list') return false;
             let fn = decl;
             while (fn && fn.type !== 'function_definition') fn = fn.parent;
             if (!fn || fn.startIndex < owner.endIndex && fn.endIndex > owner.startIndex) return false;
+            shadows.push(fn);
         }
     }
-    return imported;
+    // Removing the final read would leave an unused import in strict mode.
+    return imported && calls.some(at => shadows.every(fn => at < fn.startIndex || at >= fn.endIndex));
 }
 
 function jsonOptions(args) {
@@ -220,9 +231,30 @@ function addedOptions(index, a, b, issues) {
     return false;
 }
 
-// Removing a translation around the same local in a plain f-string
-// interpolation still produces str. A different input, a conversion,
-// a format specifier or any other change to the string stays held.
+// Without a nonliteral component an f-string can narrow to LiteralString
+// after removing gettext. Require an unchanged second component from a
+// plain local function declared to return str, directly or via the local
+// assigned in the immediately preceding statement (fix #723).
+function ordinaryString(part, assign) {
+    const pieces = part.parent.namedChildren.filter(n => n.type === 'interpolation');
+    if (pieces.length !== 2 || !sameNode(part, pieces[0]) || pieces[1].childCount !== 3) return false;
+    let call = one(pieces[1]);
+    if (id(call)) {
+        const prev = one(assign.parent.previousNamedSibling);
+        if (prev?.type !== 'assignment' || field(prev, 'type') || field(prev, 'left')?.text !== call.text) return false;
+        call = field(prev, 'right');
+    }
+    const callee = field(call, 'function');
+    if (call?.type !== 'call' || !id(callee)) return false;
+    const root = part.tree.rootNode;
+    const defs = names(root, callee.text).filter(n => !sameNode(n, field(n.parent, 'function')));
+    const fn = defs[0]?.parent;
+    if (defs.length !== 1 || fn.type !== 'function_definition' || fn.parent.type !== 'module' ||
+        field(fn, 'return_type')?.text !== 'str' || root.descendantsOfType('type_alias_statement').length) return false;
+    return names(root, 'str').every(n =>
+        ['type', 'subscript', 'argument_list', 'call', 'binary_operator', 'list'].includes(n.parent.type));
+}
+
 function interpolation(index, a, b, issues) {
     const was = a.descendantsOfType('interpolation'), now = b.descendantsOfType('interpolation');
     if (was.length !== now.length) return false;
@@ -233,9 +265,10 @@ function interpolation(index, a, b, issues) {
         const parent = now[i].parent.parent;
         const assign = parent.type === 'conditional_expression' ? parent.parent : parent;
         return assign.type === 'assignment' && field(assign, 'left')?.text === y.text &&
+            (parent.type !== 'conditional_expression' || parent.namedChild(1)?.text === y.text) &&
             id(fn) && id(value) && value.text === y.text && was[i].childCount === 3 && now[i].childCount === 3 &&
             unchanged(a, b, x, y, issues) && external(index, 'gettext') &&
-            [a, b].every(owner => directImport(owner, 'gettext', 'gettext', fn.text));
+            [a, b].every(owner => directImport(owner, 'gettext', 'gettext', fn.text)) && ordinaryString(now[i], assign);
     }
     return false;
 }

@@ -56,6 +56,8 @@ describe('fix #716: retain Python calls through a complete local edit', () => {
         check(before, option(before, 'stacklevel=2'), true);
         check(before, option(before, 'stacklevel="bad"'), false);
         check(before, option(before, 'stacklevel=2').replace('keep(message)', 'keep(n)'), false);
+        const ignored = before.replace('warn(message, DeprecationWarning)', 'warn(n, DeprecationWarning) # type: ignore');
+        check(ignored, option(ignored, '\n        stacklevel=2'), false);
         const shadow = 'class Sink:\n    @staticmethod\n    def warn(msg: str, cls: object) -> None: pass\n' +
             before.replace('    warnings.warn', '    warnings = Sink()\n    warnings.warn');
         check(shadow, option(shadow, 'stacklevel=2'), false);
@@ -79,13 +81,20 @@ describe('fix #716: retain Python calls through a complete local edit', () => {
         check(before, withArgs('allow_nan=True, allow_nan=False'), false);
     });
 
-    it('checks the other interpolation even when it shares the changed line', () => {
+    it('fix #723: preserves the last translation read and the inferred string type', () => {
         const before = 'from gettext import gettext as translate\n' + header + '    text = str(n)\n' +
             '    text = f"{translate(text)} {keep(text)}"\n    return keep(text)\n';
         const after = before.replace('translate(text)', 'text');
-        check(before, after, true);
-        check(before, after.replace('{keep(text)}', '{keep(n)}'), false);
-        check(before, before.replace('translate(text)', 'missing'), false);
-        check(before, before.replace('translate(text)', 'text:5'), false);
+        const used = '\ndef label() -> str:\n    return translate("label")\n';
+        check(before + used, after + used, true);
+        check('# pyright: strict\n' + before, '# pyright: strict\n' + after, false);
+        const narrow = 'from typing import assert_type\n' + before.replace('str(n)', '"sample"')
+            .replace(' {keep(text)}', '').replace('    return keep(text)', '    assert_type(text, str)\n    return keep(text)') + used;
+        check(narrow, narrow.replace('translate(text)', 'text'), false);
+        const literal = narrow.replace('{translate(text)}', '{translate(text)} {text}');
+        check(literal, literal.replace('translate(text)', 'text'), false);
+        check(before + used, after.replace('{keep(text)}', '{keep(n)}') + used, false);
+        check(before + used, before.replace('translate(text)', 'missing') + used, false);
+        check(before + used, before.replace('translate(text)', 'text:5') + used, false);
     });
 });
