@@ -7,7 +7,7 @@
 
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
-const { execFileSync, spawnSync } = require('child_process');
+const { execFileSync, spawn, spawnSync } = require('child_process');
 const path = require('path');
 const fs = require('fs');
 
@@ -323,6 +323,63 @@ describe('fix #548: interactive session options and targets', () => {
             assert.doesNotMatch(out, /Unknown command|Found 1 match/);
             assert.match(out, /a\.js:1:sample\(\)/);
         } finally { rm(dir); }
+    });
+});
+
+describe('fix #770: re-resolve project roots in an open file session', () => {
+    it('keeps the selected file across nested project creation, edits and removal', async () => {
+        const dir = tmp({
+            'package.json': '{}',
+            'lib.js': 'function work() { return "outer"; }',
+            'src/lib.js': 'function work() { return "selected"; }',
+            'src/src/lib.js': 'function work() { return "inner"; }',
+        });
+        const target = path.join(dir, 'src/lib.js');
+        const marker = path.join(dir, 'src/Makefile');
+        const create = () => fs.writeFileSync(marker, '');
+        const remove = () => fs.unlinkSync(marker);
+        const steps = [
+            ['find work --lines'],
+            // A Makefile can change the root without changing any source.
+            ['find work --lines', create],
+            ['source 1 --raw', () => fs.writeFileSync(target, 'function work() { return "edited"; }')],
+            ['find work --lines', remove],
+            ['source 1 --raw'],
+            ['rebuild', create],
+            ['source 1 --raw'],
+            ['rebuild', remove],
+            ['source 1 --raw'],
+        ];
+        const child = spawn(process.execPath, [CLI_PATH, '--interactive', target], { timeout: 60000 });
+        const responses = [];
+        try {
+            // Wait for each prompt before editing the project. Piping the
+            // whole session at once would race its initial index build.
+            let pending = '';
+            child.stdout.setEncoding('utf8');
+            for await (const chunk of child.stdout) {
+                pending += chunk;
+                if (!pending.endsWith('ucn> ')) continue;
+                responses.push(pending);
+                pending = '';
+                const step = steps[responses.length - 1];
+                if (step) {
+                    step[1]?.();
+                    child.stdin.write(step[0] + '\n');
+                } else child.stdin.end('quit\n');
+            }
+            assert.strictEqual(responses.length, steps.length + 1, responses.join(''));
+            assert.match(responses[1], /^src\/lib\.js:1:work/m);
+            assert.match(responses[2], /^lib\.js:1:work/m);
+            assert.match(responses[4], /^src\/lib\.js:1:work/m);
+            assert.match(responses[6], /Index ready: 2 files/);
+            assert.match(responses[8], /Index ready: 3 files/);
+            for (const i of [3, 5, 7, 9]) assert.match(responses[i], /return "edited"/);
+            assert.doesNotMatch(responses.join(''), /return "(inner|outer)"/);
+        } finally {
+            if (child.exitCode == null) child.kill();
+            rm(dir);
+        }
     });
 });
 

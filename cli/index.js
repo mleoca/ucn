@@ -899,7 +899,9 @@ function runInteractive() {
     console.log('Building index...');
     let discovery = discoveryFlags();
     let index = openProjectIndex(rootDir, discovery, flags.clearCache);
-    const sessionFile = stat.isFile() ? path.relative(index.root, path.resolve(target)) : null;
+    // Keep the original file pin absolute. A nested manifest appearing or
+    // disappearing can make the old relative path select a different file.
+    const fileTarget = stat.isFile() ? path.resolve(target) : null;
     console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
     console.log('Type commands (e.g., "find parseFile", "show main", "repo")');
     console.log('Type "help" for commands, "quit" to exit\n');
@@ -993,8 +995,11 @@ A command can override those defaults for one query. Use <command> --help for al
             }
             if (input === 'rebuild') {
                 console.log('Rebuilding index...');
-                discovery = discoveryFlags();
-                index.build(null, { ...discovery, quiet: flags.quiet, forceRebuild: true, workers: flags.workers });
+                const requested = discoveryFlags();
+                const rebuilt = new ProjectIndex(rootDir);
+                rebuilt.build(null, { ...requested, quiet: flags.quiet, forceRebuild: true, workers: flags.workers });
+                index = rebuilt;
+                discovery = requested;
                 console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
                 rl.prompt();
                 return;
@@ -1016,13 +1021,18 @@ A command can override those defaults for one query. Use <command> --help for al
             // appeared in neighbouring answers (UCN5-044).
             const requested = discoveryFlags(iflags);
             const changed = Object.keys(requested).some(key => requested[key] !== discovery[key]);
-            if (changed || index.isCacheStale()) {
-                console.log(changed ? 'Updating index for new discovery options...' : 'Source changed; rebuilding index...');
+            // A marker such as Makefile is not necessarily a tracked
+            // source or resolution input in the current index.
+            const rootChanged = findProjectRoot(rootDir) !== index.root;
+            if (rootChanged || changed || index.isCacheStale()) {
+                if (rootChanged) console.log('Project root changed; rebuilding index...');
+                else console.log(changed ? 'Updating index for new discovery options...' : 'Source changed; rebuilding index...');
                 index = openProjectIndex(rootDir, requested);
                 discovery = requested;
                 console.log(`Index ready: ${index.files.size} files, ${index.symbols.size} unique symbol names`);
             }
             const iCanonical = resolveCommand(command, 'cli') || command;
+            const sessionFile = fileTarget && path.relative(index.root, fileTarget);
             executeInteractiveCommand(index, iCanonical, arg, iflags, rootDir, sessionFile);
         } catch (e) {
             if (e instanceof FlagValidationError) {
