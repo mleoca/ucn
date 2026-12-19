@@ -228,6 +228,36 @@ describe('fix #529: discovery changes between cached requests', () => {
     });
 });
 
+describe('fix #800: indirect invocation spans survive all index build paths', () => {
+    it('round-trips function and method records through IR, workers and calls shards', () => {
+        const files = {
+            'a.js': 'function price(x) { return x; }\nfunction use() { const n="🍇"; price.call(null, 1); price.apply(null, [2]); }',
+            'b.ts': 'class Store { tax(x: number) { return x; }\n use() { this.tax.bind(this); this.tax.call(this, 3); } }',
+        };
+        const dir = tmp(files);
+        try {
+            const read = index => Object.entries(files).map(([file, source]) =>
+                index.getCachedCalls(path.join(dir, file)).filter(call => call.boundCall)
+                    .map(call => source.slice(call.callStart, call.callEnd)));
+            const expected = [
+                ['price.call(null, 1)', 'price.apply(null, [2])'],
+                ['this.tax.bind(this)', 'this.tax.call(this, 3)'],
+            ];
+            const fresh = new ProjectIndex(dir), parallel = new ProjectIndex(dir);
+            fresh.build(null, { quiet: true, workers: 1 });
+            parallel.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(parallel.lastBuildWorkerCount, 2);
+            assert.deepStrictEqual(read(fresh), expected);
+            assert.deepStrictEqual(read(parallel), expected);
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(read(cached), expected);
+            assert.deepStrictEqual(cached.impact('price').byFile[0].sites.map(site => site.args), [['1'], ['2']]);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #706: persisted C-family recovery', () => {
     it('carries the same verified view through sequential, worker and cached builds', () => {
         const code = '// ' + 'x'.repeat(65536) + '\nLIB_INLINE int twice(int n) { return n + n; }\n';

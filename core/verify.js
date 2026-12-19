@@ -585,6 +585,56 @@ const RECEIVER_NAME_NODES = new Set(['identifier', 'type_identifier', 'scoped_id
     'member_expression', 'attribute', 'selector_expression', 'field_expression',
     'member_access_expression', 'field_access', 'template_type', 'predefined_type', 'primitive_type']);
 
+// The JavaScript-family parser emits both p.call(...) and p["call"](...)
+// when the computed member is a static key. Use the same key resolver here.
+const INDIRECT_KEYS = new WeakMap(); // tree -> map of computed member node ids
+function indirectCallKind(fn) {
+    let key;
+    if (fn?.type === 'member_expression') {
+        key = fn.childForFieldName('property')?.text;
+    } else if (fn?.type === 'subscript_expression' && fn.childForFieldName('object')) {
+        // The resolver and argument extraction visit this same node. A
+        // computed identifier can require a walk of every enclosing scope.
+        // Do not share across different occurrences or syntax revisions.
+        const tree = fn.tree;
+        let keys = INDIRECT_KEYS.get(tree);
+        if (!keys) INDIRECT_KEYS.set(tree, keys = new Map());
+        if (!keys.has(fn.id)) keys.set(fn.id, require('../languages/static-js').jsStaticKey(fn.childForFieldName('index')));
+        key = keys.get(fn.id);
+    }
+    return key === 'call' || key === 'apply' || key === 'bind' ? key : null;
+}
+
+function indirectArguments(kind, argsNode) {
+    if (kind === 'bind') {
+        return { uncertainReason: 'Function.bind creates a partial application; final invocation arguments are not known here' };
+    }
+    const written = argsNode.namedChildren.filter(child => !child.type.includes('comment'));
+    if (written[0]?.type === 'spread_element') {
+        return { uncertainReason: 'A spread may supply the receiver and arguments of Function.' + kind };
+    }
+    if (kind === 'call') return { nodes: written.slice(1) }; // strip thisArg
+    const array = written[1];
+    if (array?.type !== 'array') {
+        return { uncertainReason: 'Function.apply argument list is not a static array literal' };
+    }
+    // Elisions contribute to the array length but have no written argument
+    // node. Do not silently drop them or generate an edit for an empty slot.
+    const nodes = [];
+    let needValue = true;
+    for (const child of array.children) {
+        if (child.type.includes('comment')) continue;
+        if (child.type === ',') {
+            if (needValue) return { uncertainReason: 'Function.apply argument list contains an empty slot' };
+            needValue = true;
+        } else if (child.isNamed) {
+            nodes.push(child);
+            needValue = false;
+        }
+    }
+    return { nodes };
+}
+
 // Return the part that actually names the target. For a chained member the
 // whole callee also contains earlier calls, which can spell the same name.
 function matchingCallName(node, funcName) {
@@ -607,7 +657,7 @@ function matchingCallName(node, funcName) {
         token = fn.childForFieldName('name') || fn.namedChild(fn.namedChildCount - 1);
     }
     if (token?.text === funcName) return token;
-    if (fn.type === 'member_expression' && ['call', 'apply', 'bind'].includes(token?.text)) {
+    if (indirectCallKind(fn)) {
         const object = fn.childForFieldName('object');
         const target = object?.type === 'member_expression' ? object.childForFieldName('property') : object;
         if (target?.text === funcName) return target;
@@ -1941,7 +1991,8 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         // Check if this is a method call (obj.func()) vs a direct call (func())
         const funcNode = callNode.childForFieldName('function') ||
                          callNode.childForFieldName('name');
-        let isMethodCall = false;
+        const indirectKind = langTraits(language)?.nameReferenceFamily === 'js' ? indirectCallKind(funcNode) : null;
+        let isMethodCall = !!indirectKind;
         if (funcNode) {
             // member_expression (JS), attribute (Python), selector_expression (Go), field_expression (Rust)
             if (['member_expression', 'attribute', 'selector_expression', 'field_expression'].includes(funcNode.type)) {
@@ -1974,10 +2025,17 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
             callNode.childForFieldName('arguments');
         if (!argsNode) return { args: [], argCount: 0, isMethodCall, ...ctx };
 
-        let args = [];
+        // Map indirect calls before deriving facts, so the displayed
+        // expressions and static argument evidence refer to the same nodes.
+        const indirect = indirectKind && indirectArguments(indirectKind, argsNode);
+        if (indirect?.uncertainReason) {
+            return { args: null, argCount: 0, indirectKind, uncertainReason: indirect.uncertainReason, isMethodCall, ...ctx };
+        }
+        const args = [];
         const argumentFacts = [];
-        for (let i = 0; i < argsNode.namedChildCount; i++) {
-            const argNode = argsNode.namedChild(i);
+        const count = indirect ? indirect.nodes.length : argsNode.namedChildCount;
+        for (let i = 0; i < count; i++) {
+            const argNode = indirect ? indirect.nodes[i] : argsNode.namedChild(i);
             if (argNode.type.includes('comment')) continue;
             args.push(argNode.text.trim());
             let value = argNode.type === 'keyword_argument' ? argNode.childForFieldName('value') : argNode;
@@ -2009,51 +2067,6 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
                 } else {
                     pyPositional++;
                 }
-            }
-        }
-
-        // Function.prototype indirection has a precise, AST-visible argument
-        // mapping. `fn.call(thisArg, a, b)` invokes fn(a, b). `fn.apply`
-        // is countable only when its argument array is a literal. `bind`
-        // creates a partially applied function rather than invoking it, so it
-        // remains explicitly uncertain instead of looking like a parser bug.
-        let indirectKind = null;
-        if (language === 'javascript' || language === 'typescript' ||
-            language === 'tsx' || language === 'html') {
-            const property = funcNode?.type === 'member_expression'
-                ? funcNode.childForFieldName('property')?.text
-                : null;
-            if (['call', 'apply', 'bind'].includes(property)) indirectKind = property;
-        }
-        if (indirectKind === 'bind') {
-            return {
-                args: null,
-                argCount: 0,
-                indirectKind,
-                uncertainReason: 'Function.bind creates a partial application; final invocation arguments are not known here',
-                isMethodCall,
-                ...ctx,
-            };
-        }
-        if (indirectKind === 'call') {
-            args = args.slice(1);
-        } else if (indirectKind === 'apply') {
-            const arrayArg = argsNode.namedChild(1);
-            if (!arrayArg || arrayArg.type !== 'array') {
-                return {
-                    args: null,
-                    argCount: 0,
-                    indirectKind,
-                    uncertainReason: 'Function.apply argument list is not a static array literal',
-                    isMethodCall,
-                    ...ctx,
-                };
-            }
-            args = [];
-            for (let i = 0; i < arrayArg.namedChildCount; i++) {
-                const argNode = arrayArg.namedChild(i);
-                if (argNode.type.includes('comment')) continue;
-                args.push(argNode.text.trim());
             }
         }
 

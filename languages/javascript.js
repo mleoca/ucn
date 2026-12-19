@@ -4422,6 +4422,8 @@ function findCallsInCode(code, parser) {
                             calls.push({
                                 name: objNode.text,
                                 line: node.startPosition.row + 1,
+                                callStart: node.startIndex,
+                                callEnd: node.endIndex,
                                 isMethod: false,
                                 boundCall: true, ...reference,
                                 ...destructuredFields(objNode),
@@ -4446,6 +4448,8 @@ function findCallsInCode(code, parser) {
                                 calls.push({
                                     name: innerProp.text,
                                     line: node.startPosition.row + 1,
+                                    callStart: node.startIndex,
+                                    callEnd: node.endIndex,
                                     isMethod: true,
                                     boundCall: true, ...reference,
                                     receiver: boundReceiver,

@@ -18,6 +18,78 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #800: Function.prototype calls keep their own spans and argument mapping', () => {
+    const source = [
+        'function price(x) { return x; }',
+        'function run() {',
+        '  const note = "🍇"; const key = "apply";',
+        '  price.bind(null, 1); price.call(null, 2); price.apply(null, /* total */ [3]);',
+        '  price["call"](null, 4); price[key](null, [5,]);',
+        '  return price.call(null, price.apply(null, [6]));',
+        '}',
+        'function deferred() { return price.bind(null, 7); }',
+    ].join('\n');
+    const sites = impact => impact.byFile.flatMap(group => group.sites);
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) it(`${ext} separates nested, indirect and partial applications`, () => {
+        const dir = tmp({ ['service.' + ext]: ext === 'html' ? '<script>\n' + source + '\n</script>' : source });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('price');
+            assert.deepStrictEqual(sites(impact).map(site => [site.indirectKind, site.args]), [
+                ['call', ['2']], ['apply', ['3']], ['call', ['4']], ['apply', ['5']],
+                ['call', ['price.apply(null, [6])']], ['apply', ['6']],
+            ]);
+            assert.deepStrictEqual(impact.callableReferences.map(site => site.referenceUse),
+                ['partial-application', 'partial-application']);
+            assert.ok(impact.account.conserved);
+            assert.strictEqual(impact.account.confirmed, 3);
+            assert.strictEqual(impact.account.nonCall.references, 1);
+            assert.strictEqual(index.verify('price').valid, 6);
+            const result = execute(index, 'trace', { name: 'run', depth: 1 });
+            assert.ok(result.ok, result.error);
+            assert.strictEqual(result.result.treeAccount.callSites.references, 1);
+        } finally { rm(dir); }
+    });
+
+    it('does not count missing slots, spreads supplying the receiver, or a partial invocation as fixed arity', () => {
+        const dir = tmp({ 'service.js': [
+            'function price(x) { return x; }',
+            'function run(args) {',
+            '  price.call(...args); price.apply(...args, [2]);',
+            '  price.call(null, ...args); price.apply(null, [...args]);',
+            '  price.apply(null, [,2]); price.apply(null, [3,,]);',
+            '  price.apply(null, args); price.bind(null)(4);',
+            '  price.apply(/* receiver */ null, [5,]);',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const verify = index.verify('price');
+            assert.strictEqual(verify.valid, 1);
+            assert.strictEqual(verify.uncertain, 8);
+            assert.strictEqual(verify.mismatches, 0);
+            assert.deepStrictEqual(sites(index.impact('price')).map(site => site.args),
+                [null, null, ['...args'], ['...args'], null, null, null, null, ['5']]);
+        } finally { rm(dir); }
+    });
+
+    it('pins the receiver before matching indirect calls with the same spelling', () => {
+        const dir = tmp({ 'service.js': [
+            'class Other { price(x) { return x; } }',
+            'class Service { price(x) { return x; } }',
+            'function run() {',
+            '  const a = new Other(), b = new Service();',
+            '  return a.price.call(a, 2) + b.price.call(b, 3) + b.price.apply(b, [4]);',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(sites(index.impact('price', { className: 'Service' })).map(s => s.args), [['3'], ['4']]);
+            assert.deepStrictEqual(sites(index.impact('price', { className: 'Other' })).map(s => s.args), [['2']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #782: functions as test bodies and test titles', () => {
     function cases(runner, lines, extension = 'js') {
         const { createTestModel } = require('../core/test-units');

@@ -1013,7 +1013,8 @@ function clearAllCaches() {
 // packages, annotation types and method references.
 // v353 (fix #799): distinguish dynamic expressions from module specifiers
 // in cached import details, dependency edges and receiver bindings.
-const CACHE_FORMAT_VERSION = 353;
+// v354 (fix #800): include exact expression spans on indirect calls.
+const CACHE_FORMAT_VERSION = 354;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
