@@ -10,11 +10,63 @@
  */
 
 const path = require('path');
-const { McpClient, PROJECT_DIR, TIMEOUT_MS } = require('./helpers');
+const fs = require('fs');
+const { execFileSync } = require('child_process');
+const { McpClient, tmp, rm, TIMEOUT_MS } = require('./helpers');
 // This suite proves protocol and error-handling behavior. The dedicated
 // performance gate owns latency budgets; allow headroom when node --test runs
 // the repository's CPU-heavy suites concurrently.
 const EDGE_TIMEOUT_MS = TIMEOUT_MS * 2;
+
+// Keep the protocol cases independent of checkout size, shallow clones and
+// the developer's current diff. The two valid Git refs intentionally differ.
+const PROJECT_DIR = fs.realpathSync(tmp({
+    'package.json': '{"name":"edge-project","main":"index.js"}\n',
+    'index.js': `const { defaultPolicy } = require('./core/discovery');
+const { normalize } = require('./core/utils');
+class ProjectIndex {
+    constructor(policy) { this.policy = policy; }
+    include(file) { return !this.policy.excluded.includes(normalize(file)); }
+}
+function getIndex() { return new ProjectIndex(defaultPolicy()); }
+module.exports = { getIndex, ProjectIndex };
+`,
+    'core/utils.js': 'function normalize(name) { return name.trim(); }\nmodule.exports = { normalize };\n',
+    'cli/utils.js': 'function format(name) { return name.toUpperCase(); }\nmodule.exports = { format };\n',
+    'core/discovery.js': `// TODO: configure [test] paths separately
+function defaultPolicy() {
+    return { excluded: ['build'], depth: 1 };
+}
+function unusedPolicy() { return { excluded: [], depth: 0 }; }
+module.exports = { defaultPolicy };
+`,
+}));
+
+function createHistory() {
+    const git = (...args) => execFileSync('git', [
+        '-c', 'user.email=t@example.test', '-c', 'user.name=Test',
+        '-c', 'commit.gpgsign=false', '-c', 'core.hooksPath=/dev/null', ...args,
+    ], { cwd: PROJECT_DIR, stdio: 'pipe' });
+    git('init', '-q');
+    git('add', '-A');
+    git('commit', '-qm', 'base');
+    for (const [file, before, after] of [
+        ['cli/utils.js', 'toUpperCase()', 'toLowerCase()'],
+        ['core/discovery.js', 'depth: 1', 'depth: 2'],
+        ['core/discovery.js', "['build']", "['build', 'dist']"],
+    ]) {
+        const target = path.join(PROJECT_DIR, file);
+        fs.writeFileSync(target, fs.readFileSync(target, 'utf8').replace(before, after));
+        git('commit', '-qam', 'update ' + file);
+    }
+    git('update-ref', 'refs/remotes/origin/main', 'HEAD~2');
+}
+
+function assertImpact(base) {
+    return (res, text, isError) => (!isError && text.includes(`Diff Impact Analysis (vs ${base})`) &&
+        text.includes('defaultPolicy') && text.includes('core/discovery.js') &&
+        text.includes('cli/utils.js') === (base === 'HEAD~3')) || `Expected the changes since ${base}`;
+}
 
 // ============================================================================
 // Test definitions
@@ -205,7 +257,8 @@ const tests = [
         category: 'Normal Operations',
         tool: 'ucn',
         desc: 'find - find "getIndex"',
-        args: { command: 'find', project_dir: PROJECT_DIR, name: 'getIndex' }
+        args: { command: 'find', project_dir: PROJECT_DIR, name: 'getIndex' },
+        assert: (res, text) => (text.includes('getIndex') && text.includes('index.js')) || 'Expected the index factory'
     },
     {
         category: 'Normal Operations',
@@ -403,14 +456,14 @@ const tests = [
         tool: 'ucn',
         desc: 'diff_impact accepts valid ref HEAD~3',
         args: { command: 'impact', project_dir: PROJECT_DIR, base: 'HEAD~3' },
-        assert: (res, text, isError) => true  // Should not error on valid ref format
+        assert: assertImpact('HEAD~3')
     },
     {
         category: 'Security',
         tool: 'ucn',
         desc: 'diff_impact accepts valid ref origin/main',
         args: { command: 'impact', project_dir: PROJECT_DIR, base: 'origin/main' },
-        assert: (res, text, isError) => true  // Should not error on valid ref format
+        assert: assertImpact('origin/main')
     },
 ];
 
@@ -418,8 +471,8 @@ const tests = [
 // Test runner
 // ============================================================================
 
-async function run() {
-    const client = new McpClient({ timeoutMs: EDGE_TIMEOUT_MS });
+async function run(client) {
+    createHistory();
     const results = [];
 
     console.log('Starting MCP server...');
@@ -429,8 +482,7 @@ async function run() {
     const initRes = await client.initialize();
     if (initRes.error) {
         console.error('Initialize failed:', JSON.stringify(initRes.error));
-        client.stop();
-        process.exit(1);
+        return 1;
     }
     console.log('Server initialized successfully.\n');
     console.log('Running ' + tests.length + ' edge case tests...\n');
@@ -450,15 +502,14 @@ async function run() {
             const elapsed = Date.now() - startTime;
 
             if (res.error) {
-                // JSON-RPC level error - server responded, not a crash
-                status = 'PASS';
+                // A protocol failure must not bypass a tool-level assertion.
                 detail = `RPC error: ${res.error.message || JSON.stringify(res.error)} (${elapsed}ms)`;
             } else if (res.result) {
                 const content = res.result.content;
                 const isError = res.result.isError === true;
                 const text = content && content[0] && content[0].text || '';
                 const preview = text.substring(0, 120).replace(/\n/g, '\\n');
-                status = 'PASS';
+                status = t.category === 'Normal Operations' && (isError || !text) ? 'FAIL' : 'PASS';
                 detail = `${isError ? 'ERROR response' : 'OK'}: "${preview}" (${elapsed}ms)`;
 
                 // Run assertion if provided
@@ -470,7 +521,6 @@ async function run() {
                     }
                 }
             } else {
-                status = 'PASS';
                 detail = `Empty result (${elapsed}ms)`;
             }
         } catch (e) {
@@ -495,8 +545,6 @@ async function run() {
             detail
         });
     }
-
-    client.stop();
 
     // ========================================================================
     // Summary table
@@ -545,10 +593,16 @@ async function run() {
         }
     }
 
-    process.exit(failed > 0 ? 1 : 0);
+    return failed > 0 ? 1 : 0;
 }
 
-run().catch(e => {
+const client = new McpClient({ timeoutMs: EDGE_TIMEOUT_MS });
+run(client).then(code => {
+    process.exitCode = code;
+}).catch(e => {
     console.error('Test runner crashed:', e);
-    process.exit(2);
+    process.exitCode = 2;
+}).finally(() => {
+    client.stop();
+    rm(PROJECT_DIR);
 });
