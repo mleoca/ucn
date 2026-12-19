@@ -1313,154 +1313,37 @@ function impact(index, name, options = {}) {
         return null;
     }
     const defIsMethod = def.isMethod || def.type === 'method' || def.className || def.receiver;
-    // RUST-3: type definitions (class/struct/interface/etc.) are callable through
-    // constructor invocations (`new ClassName()`) — about() handles them via its
-    // CALLABLE_TYPES set since the M3 fix. Route them through the same findCallers
-    // path here so `impact ClassName` agrees with `about ClassName` rather than
-    // returning 0 because the legacy "function" branch doesn't recognize types.
+    // Keep the legacy enclosing-function fallback for standalone functions.
+    // A type can also be called, through its constructors.
     const TYPE_DEF_KINDS = new Set(['class', 'struct', 'interface', 'type',
         'enum', 'trait', 'impl', 'record', 'namespace']);
     const defIsTypeDef = TYPE_DEF_KINDS.has(def.type);
 
-    // BUG-H3 + tiered contract: impact always analyzes every callable site —
-    // method calls included unconditionally, tiered by receiver evidence.
-    // --no-include-methods is a deprecated no-op (evidence-less method sites
-    // land in the unverified tier instead of disappearing).
-    const impactIncludeMethods = true;
-    const impactIncludeUncertain = options.includeUncertain ?? false;
-
-    // Use findCallers for className-scoped or method queries (sophisticated binding resolution)
-    // Fall back to usages-based approach for simple function queries (backward compatible)
-    let callSites;
-    // Conservation accounting: engine-recorded drops + post-engine drops in
-    // this function (className filter, binding cross-check, method skips).
-    // Claims use ABSOLUTE paths (ground set is keyed by absolute file path).
-    let impactAccountRaw = null;
-    let impactRoutedUnverified = []; // engine-routed retained drops (unverifiedEntries)
-    const impactClaims = [];
-    const impactPostHocUnverified = [];
-    if (options.className || defIsMethod || defIsTypeDef) {
-        // findCallers has proper method call resolution (self/this, binding IDs, receiver checks)
-        let callerResults = index.findCallers(name, {
-            includeMethods: impactIncludeMethods,
-            includeUncertain: impactIncludeUncertain,
-            targetDefinitions: [def],
-            collectAccount: true, separateReferences: true,
-            unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
-        });
-        impactAccountRaw = callerResults.accountRaw;
-        impactRoutedUnverified = callerResults.unverifiedEntries || [];
-
-        // No post-hoc receiver filter here (fix #228, the #225 precedent):
-        // the engine's receiver physics (#198/#202/#204/#206/#219/#220) decide
-        // tier and exclusion inside findCallers with the pinned definition.
-        // The old hand-rolled filter re-derived receiver types with regexes
-        // and DROPPED confirmed field-hop/embedding callers that context and
-        // about kept — impact answered differently from its siblings on the
-        // same pin.
-
-        callSites = [];
-        for (const c of callerResults) {
-            const analysis = index.analyzeCallSite(
-                { file: c.file, relativePath: c.relativePath, line: c.line, content: c.content },
-                name
-            );
-            impactClaims.push({ file: c.file, line: c.line, tier: c.tier });
-            callSites.push({
-                file: c.relativePath,
-                line: c.line,
-                expression: c.content.trim(),
-                callerName: c.callerName,
-                callerFile: c.callerFile,
-                callerStartLine: c.callerStartLine,
-                confidence: c.confidence,
-                evidenceScore: c.evidenceScore,
-                scoreKind: c.scoreKind,
-                resolution: c.resolution,
-                ...(c.provenance && { provenance: c.provenance }),
-                ...(c.siteProvenance && { siteProvenance: c.siteProvenance }),
-                ...(c.tier && { tier: c.tier }),
-                ...analysis
-            });
-        }
-        index._clearTreeCache();
-    } else {
-        // Use findCallers (benefits from callee index) instead of usages() for speed
-        // BUG-H3: respect user-supplied includeMethods (defaults true above).
-        // For standalone functions, method-style calls (e.g. `obj.findCallers()`)
-        // resolve to the function when the receiver is a project object.
-        const callerResults = index.findCallers(name, {
-            includeMethods: impactIncludeMethods,
-            includeUncertain: impactIncludeUncertain,
-            targetDefinitions: [def],
-            collectAccount: true, separateReferences: true,
-            unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
-        });
-        impactAccountRaw = callerResults.accountRaw;
-        impactRoutedUnverified = callerResults.unverifiedEntries || [];
-        // Convert findCallers results to the format expected by analyzeCallSite
-        const calls = callerResults.map(c => ({
-            file: c.file,
-            calledAs: c.calledAs,
-            relativePath: c.relativePath,
-            line: c.line,
-            content: c.content,
-            usageType: 'call',
-            callerName: c.callerName,
-            callerFile: c.callerFile,
-            callerStartLine: c.callerStartLine,
-            confidence: c.confidence,
-            evidenceScore: c.evidenceScore,
-            scoreKind: c.scoreKind,
-            resolution: c.resolution,
-            ...(c.provenance && { provenance: c.provenance }),
-            ...(c.siteProvenance && { siteProvenance: c.siteProvenance }),
-            tier: c.tier,
-            ...unverifiedDetail(c),
-        }));
-        // findCallers already applied binding, receiver, module ownership, and
-        // target-definition pinning. Do not second-guess it with a file-level
-        // same-name binding scan: a wrapper method named `usages` can legally
-        // call `searchModule.usages()`, and the receiver proves that this is the
-        // imported standalone function rather than the local method. The old
-        // post-hoc filter dropped that confirmed edge from impact while show
-        // kept it, violating command parity.
-
-        // Analyze each call site, filtering out method calls for non-method definitions
-        callSites = [];
-        const defFileEntry = index.files.get(def.file);
-        const defLang = defFileEntry?.language;
-        const targetDir = defLang === 'go' ? path.basename(path.dirname(def.file)) : null;
-        for (const call of calls) {
-            const analysis = index.analyzeCallSite(call, name);
-            // BUG-H3: when includeMethods is true, keep method-style calls
-            // (e.g. obj.findCallers() resolves to standalone findCallers via the
-            // bindingId path — findCallers already filters by targetDefinitions).
-            // Skip method calls (obj.parse()) when target is a standalone function (parse())
-            // For Go, allow calls where receiver matches the package directory name
-            // (e.g., controller.FilterActive() where file is in pkg/controller/)
-            if (analysis.isMethodCall && !defIsMethod && !impactIncludeMethods) {
-                if (targetDir) {
-                    // Get receiver from parsed calls cache
-                    const parsedCalls = index.getCachedCalls(call.file);
-                    const matchedCall = parsedCalls?.find(c => c.name === name && c.line === call.line);
-                    if (matchedCall?.receiver === targetDir) {
-                        // Receiver matches package directory — keep it
-                    } else {
-                        impactPostHocUnverified.push({ file: call.file, line: call.line, reason: 'method-no-evidence' });
-                        continue;
-                    }
-                } else {
-                    impactPostHocUnverified.push({ file: call.file, line: call.line, reason: 'method-no-evidence' });
-                    continue;
-                }
-            }
-            impactClaims.push({ file: call.file, line: call.line, tier: call.tier });
+    // Method, constructor and free-function callers have already gone through
+    // the same binding, receiver and ownership checks. Keep the resolved site
+    // (whole call or callee span) through argument extraction. A line alone
+    // cannot distinguish two receivers, nested calls or import aliases.
+    const callerResults = index.findCallers(name, {
+        includeMethods: true,
+        includeUncertain: options.includeUncertain ?? false,
+        targetDefinitions: [def],
+        collectAccount: true, separateReferences: true,
+        unverifiedEnrichLimit: unverifiedEnrichLimit(options.all, options.top),
+    });
+    const impactAccountRaw = callerResults.accountRaw;
+    const impactRoutedUnverified = callerResults.unverifiedEntries || [];
+    const standalone = !options.className && !defIsMethod && !defIsTypeDef;
+    let callSites = [];
+    try {
+        for (const call of callerResults) {
+            // A destructured member can be called under a different local name.
+            const analysis = index.analyzeCallSite(call, call.destructured?.local || name);
             callSites.push({
                 file: call.relativePath,
                 line: call.line,
                 expression: call.content.trim(),
-                callerName: call.callerName || index.findEnclosingFunction(call.file, call.line),
+                callerName: standalone && !call.callerName
+                    ? index.findEnclosingFunction(call.file, call.line) : call.callerName,
                 callerFile: call.callerFile,
                 callerStartLine: call.callerStartLine,
                 confidence: call.confidence,
@@ -1474,6 +1357,7 @@ function impact(index, name, options = {}) {
                 ...analysis
             });
         }
+    } finally {
         index._clearTreeCache();
     }
 
@@ -1531,17 +1415,18 @@ function impact(index, name, options = {}) {
     const callerHistogram = buildHistogram(filteredSites);
 
     // Conservation account: claims from ALL call sites (pre-display filters,
-    // pre-top truncation) plus engine-recorded and post-hoc drops.
+    // pre-top truncation) plus engine-recorded drops.
     const callableReferences = callableReferenceSites(index, impactAccountRaw, options, impactFilteredByFlag);
     const impactAccount = (() => {
         const { computeGroundSet, buildAccount } = require('./account');
         const groundSet = computeGroundSet(index, name);
         const confirmedEntries = [];
-        const unverifiedEntries = [...(impactAccountRaw?.unverifiedLines || []), ...impactPostHocUnverified];
+        const unverifiedEntries = [...(impactAccountRaw?.unverifiedLines || [])];
         for (const u of impactRoutedUnverified) unverifiedEntries.push({ file: u.file, line: u.line });
-        for (const cl of impactClaims) {
-            if (cl.tier === 'unverified') unverifiedEntries.push(cl);
-            else confirmedEntries.push(cl);
+        for (const { file, line, tier } of callerResults) {
+            const claim = { file, line, tier };
+            if (tier === 'unverified') unverifiedEntries.push(claim);
+            else confirmedEntries.push(claim);
         }
         const excludedEntries = impactAccountRaw?.excludedEntries || [];
         return buildAccount(index, name, {

@@ -105,6 +105,163 @@ describe('fix #791: detailed imports agree with graph resolution', () => {
     });
 });
 
+describe('fix #794: impact preserves the resolved call site when extracting arguments', () => {
+    function impact(index, params) {
+        const answer = execute(index, 'impact', params);
+        assert.ok(answer.ok, answer.error);
+        const data = JSON.parse(output.formatPublicJson('impact', answer.result, params, answer)).data;
+        assert.ok(data.account.conserved);
+        return data;
+    }
+    const args = data => data.byFile.flatMap(group => group.sites.map(site => site.args));
+
+    for (const [file, nested, lines] of [
+        ['api.js', 'this.price(4)', [
+            'export class Service {',
+            ' price(x) { return x; }',
+            ' pair() { return this.price(2)+this.price(3); }',
+            ' nested() { return this.price(this.price(4)); }',
+            ' unicode() { const note="💚🦕é"; return this.price(5)+this.price(6); }',
+            '}',
+        ]],
+        ['api.ts', 'this.price(4)', [
+            'export class Service {',
+            ' price(x:number):number { return x; }',
+            ' pair() { return this.price(2)+this.price(3); }',
+            ' nested() { return this.price(this.price(4)); }',
+            ' unicode() { const note="💚🦕é"; return this.price(5)+this.price(6); }',
+            '}',
+        ]],
+        ['api.html', 'this.price(4)', [
+            '<script>',
+            'class Service {',
+            ' price(x) { return x; }',
+            ' pair() { return this.price(2)+this.price(3); }',
+            ' nested() { return this.price(this.price(4)); }',
+            ' unicode() { const note="💚🦕é"; return this.price(5)+this.price(6); }',
+            '}',
+            '</script>',
+        ]],
+        ['api.py', 'self.price(4)', [
+            'class Service:',
+            ' def price(self,x): return x',
+            ' def pair(self): return self.price(2)+self.price(3)',
+            ' def nested(self): return self.price(self.price(4))',
+            ' def unicode(self): note="💚🦕é"; return self.price(5)+self.price(6)',
+        ]],
+        ['api.go', 'a.price(4)', [
+            'package api',
+            'type Service struct{}',
+            'func (a Service) price(x int) int {return x}',
+            'func (a Service) pair() int {return a.price(2) + a.price(3)}',
+            'func (a Service) nested() int {return a.price(a.price(4))}',
+            'func (a Service) unicode() int { _ = "💚🦕é";return a.price(5)+a.price(6)}',
+        ]],
+        ['Service.java', 'this.price(4)', [
+            'class Service {',
+            ' int price(int value) {return value;}',
+            ' int pair() {return this.price(2)+this.price(3);}',
+            ' int nested(){return this.price(this.price(4));}',
+            ' int unicode() {String note="💚🦕é"; return this.price(5)+this.price(6);}',
+            '}',
+        ]],
+        ['Service.cs', 'this.price(4)', [
+            'class Service {',
+            ' public int price(int value) {return value;}',
+            ' int pair() {return this.price(2)+this.price(3);}',
+            ' int nested() {return this.price(this.price(4));}',
+            ' int unicode(){string note="💚🦕é"; return this.price(5)+this.price(6);}',
+            '}',
+        ]],
+        ['api.cpp', 'this->price(4)', [
+            'class Service {',
+            ' public: int price(int x) { return x; }',
+            ' int pair() {return this->price(2)+this->price(3);}',
+            ' int nested() {return this->price(this->price(4));}',
+            ' int unicode(){const char *note="💚🦕é"; return this->price(5)+this->price(6);}',
+            '};',
+        ]],
+        ['api.rs', 'self.price(4)', [
+            'struct Service;',
+            'impl Service {',
+            ' fn price(&self, x:i32) -> i32 {x}',
+            ' fn pair(&self)->i32 {self.price(2)+self.price(3)}',
+            ' fn nested(&self)->i32 {self.price(self.price(4))}',
+            ' fn unicode(&self)->i32 {let _ = "💚🦕é"; self.price(5)+self.price(6)}',
+            '}',
+        ]],
+        ['api.c', 'price(4)', [
+            'int price(int x) {return x;}',
+            'int pair(void) {return price(2)+price(3);}',
+            'int nested(void) {return price(price(4));}',
+            'int unicode(void) {const char *note="💚🦕é"; return price(5)+price(6);}',
+        ]],
+    ]) it(`${file} keeps repeated and nested calls distinct, including after non-BMP text`, () => {
+        const dir = tmp({ [file]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const full = impact(index, { name: 'price', all: true });
+            assert.deepStrictEqual(args(full), [['2'], ['3'], [nested], ['4'], ['5'], ['6']]);
+            assert.strictEqual(full.totalCallSites, 6);
+            assert.strictEqual(full.account.confirmed, 3); // the account counts lines
+            assert.strictEqual(full.patterns.constantArgs, 5);
+            const limited = impact(index, { name: 'price', top: 1 });
+            assert.deepStrictEqual(args(limited), [['2']]);
+            assert.deepStrictEqual(limited.patterns, full.patterns);
+            assert.deepStrictEqual(limited.account, full.account);
+        } finally { rm(dir); }
+    });
+
+    it('matches the selected receiver even when an unrelated call comes first or encloses it', () => {
+        const dir = tmp({ 'service.js': [
+            'class Other { price(x) { return x; } }',
+            'class Service { price(x) { return x; } }',
+            'function pair() {',
+            '  const a = new Other(), b = new Service();',
+            '  return a.price(1) + b.price(2) + a.price(b.price(3));',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(args(impact(index, { name: 'price', className: 'Service' })), [['2'], ['3']]);
+            assert.deepStrictEqual(args(impact(index, { name: 'price', className: 'Other' })), [['1'], ['b.price(3)']]);
+        } finally { rm(dir); }
+    });
+
+    it('matches both ends of a chain with a shared start and a destructured method alias', () => {
+        const dir = tmp({ 'service.js': [
+            'class Service {',
+            '  price(x) { return this; }',
+            '  chain() { return this.price(2).price(3); }',
+            '}',
+            'function pair() {',
+            '  const service = new Service();',
+            '  const { price: quote } = service;',
+            '  return [quote(4), quote(5)];',
+            '}',
+        ].join('\n') });
+        try {
+            const data = impact(idx(dir), { name: 'price' });
+            assert.deepStrictEqual(args(data), [['3'], ['2'], ['4'], ['5']]); // outer before inner
+        } finally { rm(dir); }
+    });
+
+    for (const [name, file, declaration, caller, source] of [
+        ['Service', 'api.js', 'export class Service { constructor(x) {} }', 'use.js',
+            'import { Service as S } from "./api.js";\nexport function pair() { return [new S(2), new S(3)]; }'],
+        ['Service', 'api.py', 'class Service:\n def __init__(self,x): pass', 'use.py',
+            'from api import Service as S\ndef pair(): return S(2), S(3)'],
+        ['price', 'api.js', 'export function price(x) { return x; }', 'use.js',
+            'import { price as quote } from "./api.js";\nexport function pair() { return quote(2) + quote(3); }'],
+    ]) it(`${file} follows the import spelling for ${name}`, () => {
+        const dir = tmp({ [file]: declaration, [caller]: source });
+        try {
+            const result = impact(idx(dir), { name });
+            assert.deepStrictEqual(args(result), [['2'], ['3']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #569: receiver hints through module declaration wrappers', () => {
     for (const [file, lines] of [
         ['use.py', ['def target(): pass', 'def wrap(f): return f', '@wrap', 'def lazy(): return obj',
