@@ -409,31 +409,57 @@ function checkFilePatternMatch(index, filePattern) {
     return `No files matched pattern '${filePattern}'.`;
 }
 
+/** Match an indexed path without accepting a suffix or a file-pattern match. */
+function exactIndexedFile(index, file) {
+    const absolute = path.resolve(index.root, file);
+    const entry = index.files.get(absolute);
+    if (entry || !path.isAbsolute(file) || absolute.startsWith(index.root + path.sep)) return entry;
+    // A shell's physical cwd and the path used to open the project can
+    // spell the root differently (e.g. /var and /private/var). Allow only
+    // an alias of the root itself, keeping every in-project component.
+    try {
+        const root = fs.realpathSync(index.root);
+        const relative = path.relative(root, fs.realpathSync(absolute));
+        if (relative && absolute.endsWith(path.sep + relative) &&
+            fs.realpathSync(absolute.slice(0, -relative.length)) === root) {
+            return index.files.get(path.join(index.root, relative));
+        }
+    } catch { /* Missing or inaccessible. */ }
+    return null;
+}
+
+/** Offer replacement handles without silently changing the selected definition. */
+function refusedPin(message, candidates) {
+    if (!candidates.length) return { ok: false, error: message };
+    const shown = candidates.slice(0, 10);
+    const suggestedHandles = shown.map(formatSymbolHandle);
+    const locations = shown.map((d, i) => `  ${suggestedHandles[i]}${d.className ? ` (${d.className})` : ''}`);
+    if (candidates.length > shown.length) locations.push(`  ... and ${candidates.length - shown.length} more`);
+    return { ok: false, error: [message, ...locations].join('\n'), suggestedHandles };
+}
+
 /**
  * Definition-pin validation for commands that analyze ONE symbol: when
  * `file`/`line` are given, some definition of the symbol must actually match
  * them. Without this, resolution silently falls back to the full definition
  * set and the command answers about a DIFFERENT definition than the one the
  * user pinned. Returns a refusal with replacement handles, or null when the pin is satisfiable
- * (or when the symbol has no definitions at all — the not-found path
- * downstream owns that case).
+ * (or for a plain name when the downstream not-found path owns that case).
  */
 function checkDefinitionPin(index, p) {
     if (!p.name || (!p.file && !p.line)) return null;
     const defs = index.symbols.get(p.name) || [];
-    if (defs.length === 0) return null;
+    if (defs.length === 0) {
+        // A disappearing declaration cannot turn an inventory handle into
+        // a fuzzy name lookup or a search for leftover text references.
+        return p._handleFile ? { ok: false, error: symbolNotFound(index, p.name) } : null;
+    }
     let candidates = defs;
     if (p.className) {
         const byClass = candidates.filter(d => d.className === p.className);
         if (byClass.length > 0) candidates = byClass;
     }
-    const refusal = message => {
-        const shown = candidates.slice(0, 10);
-        const suggestedHandles = shown.map(formatSymbolHandle);
-        const locations = shown.map((d, i) => `  ${suggestedHandles[i]}${d.className ? ` (${d.className})` : ''}`);
-        if (candidates.length > shown.length) locations.push(`  ... and ${candidates.length - shown.length} more`);
-        return { ok: false, error: [message, ...locations].join('\n'), suggestedHandles };
-    };
+    const refusal = message => refusedPin(message, candidates);
     if (p.file) {
         const resolvedFile = index.resolveFilePathForQuery(p.file);
         const byFile = typeof resolvedFile === 'string'
@@ -1276,7 +1302,7 @@ const HANDLERS = {
         let result = index.find(p.name, {
             file: p.file,
             className: p.className,
-            exact: p.exact || false,
+            exact: !!p._handleFile || p.exact || false,
             // Filter and bound the inventory before resolving any callers.
             // Shell listings do not need the activity pass at all.
             skipCounts: true,
@@ -1374,6 +1400,10 @@ const HANDLERS = {
         if (p._handleFile && !resolveUsagePath(index, p._handleFile)?.uniqueIndexed) {
             return { ok: false, error: checkFilePatternMatch(index, p._handleFile) ||
                 `No unique indexed file matched handle path '${p._handleFile}'.` };
+        }
+        if (p._handleFile) {
+            const pinErr = checkDefinitionPin(index, { ...p, file: p._handleFile, line: p._handleLine });
+            if (pinErr) return pinErr;
         }
         const inErr = validateInFilter(index, p.in);
         if (inErr && !hasUnclassifiedUsagePath(index, usagePathFilter(index, { in: p.in }))) {
@@ -2661,20 +2691,30 @@ function execute(index, command, params = {}) {
         }
         // Public JSON paths and pasted stack frames may be absolute. Resolve
         // only indexed files, then use the same relative scope as our handles.
-        const relativeIndexedFile = file => {
-            if (!file || !path.isAbsolute(file)) return file;
-            const resolved = index.resolveFilePathForQuery(file);
-            return typeof resolved === 'string' ? index.files.get(resolved).relativePath : file;
-        };
-        if (params.file) params.file = relativeIndexedFile(params.file);
-        const absoluteHandle = params.name && parseSymbolHandle(params.name);
-        if (absoluteHandle && path.isAbsolute(absoluteHandle.file)) {
-            params.name = relativeIndexedFile(absoluteHandle.file) + params.name.slice(absoluteHandle.file.length);
+        if (params.file && path.isAbsolute(params.file)) {
+            params.file = exactIndexedFile(index, params.file)?.relativePath || params.file;
+        }
+        const pin = parseSymbolHandle(params.name);
+        if (pin) {
+            // After a deletion even a unique suffix can point at an unrelated
+            // definition. Only file queries and bare locations allow shortcuts.
+            const named = pin.name && PUBLIC_COMMAND_SET.has(command) && FLAG_APPLICABILITY[command].includes('name');
+            const entry = named || path.isAbsolute(pin.file) ? exactIndexedFile(index, pin.file) : null;
+            if (named && !entry) {
+                const member = splitClassMethod(pin.name);
+                const definitions = member
+                    ? (index.symbols.get(member.methodName) || []).filter(d => d.className === member.className)
+                    : index.symbols.get(pin.name) || [];
+                return refusedPin(`No files matched the exact handle path "${pin.file}". Use find to refresh the handle.`, definitions);
+            }
+            if (entry && entry.relativePath !== pin.file) {
+                params.name = entry.relativePath + params.name.slice(pin.file.length);
+                pin.file = entry.relativePath;
+            }
         }
         // A matching file filter may narrow a search, but cannot broaden
         // a handle to other files with a definition on the same line.
         // For usages the explicit file scopes the listed sites independently.
-        const pin = parseSymbolHandle(params.name);
         if (pin && command !== 'usages' && command !== 'search') {
             if (params.file) {
                 const resolved = index.resolveFilePathForQuery(pin.file);
@@ -2736,4 +2776,4 @@ function lookupByLocation(index, file, line) {
     return null;
 }
 
-module.exports = { execute, validatePublicParams };
+module.exports = { execute, validatePublicParams, exactIndexedFile };

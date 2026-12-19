@@ -135,7 +135,7 @@ In the CLI, records go to stdout. Read stderr for the `#` lines carrying disambi
 
 Symbol-listing commands emit handles such as `src/api.ts:42:handler`. Pass the full handle to symbol commands. `show src/api.ts:42` also selects the declaration at that line. `source src/api.ts:42` extracts only line 42, while `source src/api.ts:42:handler` extracts the declaration. Handles prevent same-named definitions from being silently combined. When a plain name selects more than one definition, `show`, `source`, `trace`, `impact`, `tests`, `check` and `plan` carry the same ambiguity warning; `show` lists the competing handles once above the sites.
 
-A stale line pin returns up to ten copyable replacement handles. CLI JSON lists the same candidates in `meta.suggestedHandles`.
+Keep the full path in a named handle. UCN requires that exact indexed path even if a shorter suffix matches only one file. After a move or deletion, run `find` again. A stale path or line pin can return up to ten replacement handles. CLI JSON lists the same candidates in `meta.suggestedHandles`.
 
 Definition handles and source spans start at the first decorator or annotation when present; literal usages point at the actual token line. Use a symbol's `nameLine` (when present, otherwise `startLine`) to compare declaration tokens with usages.
 

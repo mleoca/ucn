@@ -40,7 +40,7 @@ const {
     v4MigrationHint,
     formatSurfaceMessage,
 } = require('../core/registry');
-const { execute } = require('../core/execute');
+const { execute, exactIndexedFile } = require('../core/execute');
 const { parseSymbolHandle } = require('../core/shared');
 const { scopeProjectPaths, sourceRangeTarget, noOpNotes } = require('../core/public-command');
 const { describeError, UcnError } = require('../core/errors');
@@ -198,7 +198,11 @@ function collectUnknownParamNotes(rawParams) {
  * Raise a refusal so path errors use the same notes and budget as execution errors.
  */
 function resolveAndValidatePath(index, file) {
-    const resolved = index.resolveFilePathForQuery(file);
+    // Normalize absolute project aliases just as execute() does, then
+    // validate the actual indexed file against the physical root below.
+    const resolved = path.isAbsolute(file)
+        ? exactIndexedFile(index, file)?.path || { error: 'file-not-found' }
+        : index.resolveFilePathForQuery(file);
     if (typeof resolved !== 'string') {
         if (resolved.error === 'file-ambiguous') {
             throw new UcnError(`Ambiguous file "${file}". Candidates:\n${resolved.candidates.map(c => '  ' + c).join('\n')}`);

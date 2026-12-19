@@ -293,6 +293,136 @@ describe('fix #545: explicit ./ paths use the selected subdirectory', () => {
     });
 });
 
+describe('fix #788: a named handle keeps its complete indexed path', () => {
+    const body = value => `export function work() { return "${value}"; }\n`;
+
+    it('never promotes a suffix or a substring to a named definition, even under a broad filter', () => {
+        const files = ['a/src/lib.js', 'b/src/lib.js', 'child/deep.js', 'src/part.jsx'];
+        const dir = tmp(Object.fromEntries(files.map(file => [file, body(file)])));
+        try {
+            const index = idx(dir);
+            const expected = files.map(file => file + ':1:work');
+            for (const command of ['show', 'find', 'source', 'trace', 'impact', 'tests', 'check', 'plan', 'usages']) {
+                const operation = command === 'plan' ? { renameTo: 'next' } : {};
+                assert.ok(execute(index, command, { name: expected[0], ...operation }).ok, command);
+                for (const file of ['src/lib.js', 'deep.js', 'src/part.js', 'lib.js', 'deleted.js']) {
+                    const target = { name: file + ':1:work', ...operation };
+                    const result = execute(index, command, target);
+                    assert.strictEqual(result.ok, false, command + ' ' + file);
+                    assert.match(result.error, /exact handle path/);
+                    assert.deepStrictEqual(result.suggestedHandles, expected);
+                    assert.strictEqual(execute(index, command, { ...target, file: 'src' }).ok, false);
+                }
+            }
+            // Partial paths are still accepted for ordinary file requests.
+            for (const [command, options] of [
+                ['source', { name: 'deep.js:1' }],
+                ['show', { name: 'deep.js:1' }],
+                ['find', { name: 'work', file: 'deep.js' }],
+                ['search', { term: 'src/lib.js:1:work' }],
+            ]) assert.ok(execute(index, command, options).ok, command);
+        } finally { rm(dir); }
+    });
+
+    it('checks a usages handle separately from the file containing the requested sites', () => {
+        const dir = tmp({
+            'lib.js': '// moved down one line\n' + body('target'),
+            'src/lib.js': body('other'),
+            'caller.js': "import { work } from './lib';\nwork();",
+        });
+        try {
+            const index = idx(dir);
+            const ask = line => execute(index, 'usages', { name: `lib.js:${line}:work`, file: 'caller.js' });
+            assert.deepStrictEqual(ask(1).suggestedHandles, ['lib.js:2:work']);
+            assert.deepStrictEqual(ask(2).result.map(row => row.relativePath), ['caller.js', 'caller.js']);
+        } finally { rm(dir); }
+    });
+
+    it('never downgrades a vanished declaration to a fuzzy result or a leftover text match', () => {
+        const dir = tmp({ 'lib.js': 'export function workV2() {}\nwork();\n' });
+        try {
+            const index = idx(dir);
+            for (const command of ['find', 'usages']) {
+                const stale = execute(index, command, { name: 'lib.js:1:work' });
+                assert.strictEqual(stale.ok, false, command);
+                assert.match(stale.error, /"work" not found/);
+                const plain = execute(index, command, { name: 'work' });
+                assert.ok(plain.ok && plain.result.length, command);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('accepts a project root alias without admitting individual file aliases or outside reads',
+        { skip: process.platform === 'win32' }, async () => {
+            const dir = tmp({ 'package.json': '{}', 'src/lib.js': body('selected') });
+            const outside = tmp({ 'src/remote.js': body('outside') });
+            const mcp = new McpClient();
+            try {
+                const linked = path.join(outside, 'project link');
+                const remote = path.join(outside, 'src/remote.js');
+                const fileAlias = path.join(outside, 'src/lib.js');
+                fs.symlinkSync(dir, linked, 'dir');
+                fs.symlinkSync(path.join(dir, 'src/lib.js'), fileAlias);
+                fs.symlinkSync(remote, path.join(dir, 'src/escape.js'));
+                const index = idx(dir);
+                await mcp.start();
+                await mcp.initialize();
+                const source = (file, filter) => mcp.callTool({
+                    command: 'source', project_dir: dir, name: file + ':1:work', raw: true,
+                    follow_symlinks: true, ...(filter && { file: 'src' }),
+                });
+                const selected = path.join(linked, 'src/lib.js');
+                assert.ok(execute(index, 'source', { name: selected + ':1:work' }).ok);
+                assert.strictEqual(execute(index, 'source', { name: fileAlias + ':1:work' }).ok, false);
+                for (const filter of [false, true]) {
+                    const ok = await source(selected, filter);
+                    assert.strictEqual(ok.isError, false, ok.text);
+                    assert.match(ok.text, /return "selected"/);
+                    for (const file of [remote, fileAlias, 'src/escape.js']) {
+                        const denied = await source(file, filter);
+                        assert.strictEqual(denied.isError, true, denied.text);
+                        assert.doesNotMatch(denied.text, /return "(selected|outside)"/);
+                    }
+                }
+            } finally { mcp.stop(); clearProjectCache(dir); rm(outside); rm(dir); }
+        });
+
+    it('preserves copied handles across directories, then refuses a removed target across surfaces', async () => {
+        const base = process.platform === 'win32' ? 'lib part.js' : 'lib:one part.js';
+        const file = 'src/' + base;
+        const handle = file + ':1:work';
+        const dir = tmp({ 'package.json': '{}', [file]: body('selected'), ['child/' + file]: body('other') });
+        const subdir = path.join(dir, 'src');
+        const mcp = new McpClient();
+        try {
+            await mcp.start();
+            await mcp.initialize();
+            const source = name => mcp.callTool({ project_dir: subdir, command: 'source', name, raw: true });
+            for (const name of [handle, './' + base + ':1:work', path.join(dir, handle)]) {
+                const cli = execFileSync(process.execPath, [CLI_PATH, 'source', name, '--raw'], { cwd: subdir, encoding: 'utf8' });
+                assert.match(cli, /return "selected"/);
+                assert.match((await source(name)).text, /return "selected"/);
+            }
+            assert.match(runCli(dir, 'source', ['./' + handle], ['--raw']), /return "selected"/);
+            fs.unlinkSync(path.join(dir, file));
+            const stale = spawnSync(process.execPath, [CLI_PATH, dir, 'show', handle, '--json'], { encoding: 'utf8' });
+            assert.strictEqual(stale.status, 1, stale.stdout);
+            assert.deepStrictEqual(JSON.parse(stale.stdout).meta.suggestedHandles, ['child/' + handle]);
+            for (const response of [
+                await source(handle),
+                await mcp.callTool({ project_dir: dir, command: 'plan', name: handle, rename_to: 'next' }),
+            ]) {
+                assert.strictEqual(response.isError, true, response.text);
+                assert.ok(response.text.includes('child/' + handle), response.text);
+                assert.doesNotMatch(response.text, /return "other"|CHANGES NEEDED/);
+            }
+            const session = runInteractive(subdir, [`source "${handle}" --raw`, `source "child/${handle}" --raw`]);
+            assert.match(session, /exact handle path[\s\S]*return "other"/);
+            assert.strictEqual(session.split('return "other"').length, 2);
+        } finally { mcp.stop(); clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #546: file filters preserve a handle across same-line namesakes', () => {
     it('keeps the pin in source, show and check, and refuses a conflicting file', async () => {
         const dir = tmp({
