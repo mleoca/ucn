@@ -148,8 +148,8 @@ module.exports = [
             "lib.ts": "export function g(x: number): number { return x; }\nexport function h(x: number): string { return String(x); }\nexport function f(a: string): number {\n  g(a.at(0));\n  return 1;\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "written-py-bound-read-on-written-lines",

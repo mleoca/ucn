@@ -1202,6 +1202,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').typescript,
         traits: {
             ...STRUCTURAL_TRAITS,
+            writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
                 openDefaults: [], resultFollowsArguments: false },
@@ -1247,6 +1248,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').tsx,
         traits: {
             ...STRUCTURAL_TRAITS,
+            writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
                 openDefaults: [], resultFollowsArguments: false },

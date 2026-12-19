@@ -2060,4 +2060,20 @@ for (const stub of [false, true]) {
     });
 }
 
+// Clean counterparts to the locally written calls that require review.
+// Change only the relevant expression and judge the same project again.
+function validWrittenCall(id, from, to) {
+    const { lang, base, after, detail } = CASES.find(row => row.id === id);
+    const [[file, source]] = Object.entries(after);
+    if (Object.keys(after).length !== 1 || source.split(from).length !== 2) throw new Error('Expected one call in ' + id);
+    CASES.push({
+        id: id + '-valid', lang, base, after: { [file]: source.replace(from, to) },
+        expect: 'clean', answer: 'READY_FOR_TOOLCHAIN', detail: detail.split('=')[0] + '=ready',
+    });
+}
+validWrittenCall('settled-ts-own-parameter-shadowed-in-block', 'const k = 1', 'const k = "x"');
+validWrittenCall('settled-ts-own-parameter-that-may-be-absent', 'audit(k);', 'if (k !== undefined) audit(k);');
+validWrittenCall('settled-ts-own-method-through-another-this', 'function () {', '() => {');
+validWrittenCall('written-ts-discarded-call-wrong-argument', 'a.at(0)', 'a.charCodeAt(0)');
+
 module.exports = { CASES };

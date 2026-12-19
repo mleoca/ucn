@@ -60,10 +60,6 @@ const READY_LOCAL_BREAKS = Object.freeze([
     'settled-py-new-discarded-coroutine',
     'settled-py-own-parameter-of-another-type',
     'settled-py-result-follows-argument-through-operator',
-    'settled-ts-own-method-through-another-this',
-    'settled-ts-own-parameter-shadowed-in-block',
-    'settled-ts-own-parameter-that-may-be-absent',
-    'written-ts-discarded-call-wrong-argument',
 ]);
 
 // ── Written lines ───────────────────────────────────────────────────────────

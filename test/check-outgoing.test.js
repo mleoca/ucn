@@ -675,3 +675,58 @@ describe('fix #506d: a changed member-assigned function is not checked against c
         for (const item of items) assert.deepStrictEqual(item.mismatches || [], []);
     });
 });
+
+describe('fix #609: local TypeScript calls with a concrete risk', () => {
+    const edits = [
+        ['shadow', 'k: string', '{ const k = (1); audit((k)); }', 'argument-type-conflict'],
+        ['matchingShadow', 'k: string', '{ const k = "ok"; audit(k); }'],
+        ['optional', 'k?: string', 'console.log(k); audit((k));', 'possibly-undefined-argument'],
+        ['guarded', 'k?: string', 'if (k !== undefined) audit(k);'],
+        ['earlyExit', 'k?: string', 'if (k === undefined) return 1; audit(k);'],
+        ['initialized', 'k?: string', 'k ??= "default"; audit(k);'],
+        ['reset', 'k?: string', 'if (!k) return 1; k = undefined; audit(k);', 'possibly-undefined-argument'],
+        ['reassigned', 'k?: string, other?: string', 'if (k) { k = other; audit(k); }', 'possibly-undefined-argument'],
+        ['restored', 'k?: string', 'k = undefined; k = "default"; audit(k);'],
+        ['defaulted', 'k: string = "default"', 'audit(k);'],
+        ['conditional', 'k?: string', 'k && audit(k);'],
+        ['nested', 'a: string', 'count((/* result */ (a).charAt(0)));', 'argument-type-conflict'],
+        ['numeric', 'a: string', 'count(a.charCodeAt(0));'],
+        ['otherReceiver', 'a: { charAt(i: number): number }', 'count(a.charAt(0));'],
+        ['literal', '', 'count((false));', 'argument-type-conflict'],
+    ];
+    const methods = [
+        ['rebound', '[1].forEach(function () { this.log(); });', 'this-rebound'],
+        ['arrow', '[1].forEach(() => { this.log(); });'],
+        ['explicit', '[1].forEach(function (this: Picker) { this.log(); }, this);'],
+    ];
+    const source = changed => {
+        const insert = code => changed ? '  ' + code + '\n' : '';
+        return 'function audit(k: string): void {}\nfunction count(k: number): void {}\n' +
+            edits.map(([name, params, code]) =>
+                `export function ${name}(${params}): number {\n${insert(code)}  return 1;\n}\n`).join('') +
+            'export class Picker {\n  log(): void {}\n' +
+            methods.map(([name, code]) => `  ${name}(): number {\n${insert(code)}  return 1;\n  }\n`).join('') + '}\n';
+    };
+
+    for (const ext of ['ts', 'tsx']) it(ext + ': distinguish conflicts, narrowing and the receiver of a callback', () => {
+        const file = 'lib.' + ext;
+        const base = { [file]: source(false) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { [file]: source(true) });
+            const result = check(dir);
+            for (const [name, risk] of [...edits.map(([name, , , risk]) => [name, risk]),
+                ...methods.map(([name, , risk]) => [name, risk])]) {
+                const item = result.changed.find(row => row.name === name);
+                assert.strictEqual(item?.verdict, risk ? 'review' : 'ready', name + ': ' + JSON.stringify(item));
+                const held = (item.outgoingReview || []).filter(row => row.role === 'verdict');
+                assert.deepStrictEqual(held.map(row => row.reach), risk ? [risk] : [], name);
+                assert.strictEqual(item.signatureMismatches, 0, name);
+            }
+            git(dir, 'add', '-A');
+            write(dir, base);
+            assert.deepStrictEqual(check(dir, { staged: true }).changed, result.changed);
+        } finally { rm(dir); }
+    });
+});

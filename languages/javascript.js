@@ -7378,6 +7378,173 @@ function checkedImportAt(root, line, typed, module) {
     return false;
 }
 
+// Only direct primitive evidence at a TypeScript call site. A cast, a
+// destructuring pattern or a user-defined receiver needs the type checker.
+const TS_PRIMITIVES = new Set(['string', 'number', 'boolean', 'bigint']);
+const STRING_RESULTS = new Map([
+    ['at', { type: 'string', optional: true }],
+    ...['charAt', 'slice', 'substring', 'toLowerCase', 'toUpperCase', 'trim'].map(name => [name, { type: 'string' }]),
+    ...['indexOf', 'lastIndexOf', 'charCodeAt'].map(name => [name, { type: 'number' }]),
+    ...['includes', 'startsWith', 'endsWith'].map(name => [name, { type: 'boolean' }]),
+]);
+
+function withoutParens(node) {
+    while (node?.type === 'parenthesized_expression') node = node.namedChildren.find(n => n.type !== 'comment');
+    return node;
+}
+
+// Recognize a simple presence test on the branch that executes the call.
+// Reading the parameter elsewhere (e.g. logging it) does not narrow it.
+function presentOnBranch(test, truthy) {
+    test = withoutParens(test);
+    if (truthy && test?.type === 'identifier') return test.text;
+    const op = test?.childForFieldName('operator')?.text;
+    if (op === '!') return presentOnBranch(test.childForFieldName('argument'), !truthy);
+    if (!['===', '!==', '==', '!='].includes(op)) return null;
+    const equal = truthy === (op === '===' || op === '==');
+    const left = withoutParens(test.childForFieldName('left'));
+    const right = withoutParens(test.childForFieldName('right'));
+    for (const [subject, value] of [[left, right], [right, left]]) {
+        if (subject?.type === 'identifier' && !equal &&
+            (value?.type === 'undefined' || (value?.type === 'null' && op.length === 2))) return subject.text;
+        if (subject?.childForFieldName('operator')?.text === 'typeof' && value?.type === 'string') {
+            const name = withoutParens(subject.childForFieldName('argument'));
+            if (name?.type === 'identifier' && (value.text.slice(1, -1) === 'undefined') !== equal) return name.text;
+        }
+    }
+    return null;
+}
+
+// Index direct assignments and early exits once per block per operation.
+// A later write supersedes an earlier guard, even when its value is unknown.
+function presenceEvents(index, file, block) {
+    const memo = index._opMemo?.('tsParameterGuards', () => new Map());
+    const key = file + '\0' + block.startIndex;
+    if (memo?.has(key)) return memo.get(key);
+    const events = new Map();
+    for (const stmt of block.namedChildren) {
+        let name;
+        let present = true;
+        if (stmt.type === 'if_statement') {
+            let body = stmt.childForFieldName('consequence');
+            if (body?.type === 'statement_block') body = body.namedChildren.find(n => n.type !== 'comment');
+            if (body?.type === 'return_statement' || body?.type === 'throw_statement') {
+                name = presentOnBranch(stmt.childForFieldName('condition'), false);
+            }
+        } else if (stmt.type === 'expression_statement') {
+            const write = withoutParens(stmt.namedChild(0));
+            const left = write?.childForFieldName('left');
+            if (left?.type === 'identifier' && (write.type === 'assignment_expression' ||
+                write.type === 'augmented_assignment_expression')) {
+                name = left.text;
+                present = ['=', '??=', '||='].includes(write.childForFieldName('operator')?.text ?? '=') &&
+                    !!primitiveLiteral(write.childForFieldName('right'));
+            }
+        }
+        if (!name) continue;
+        if (!events.has(name)) events.set(name, []);
+        events.get(name).push({ end: stmt.endIndex, present });
+    }
+    memo?.set(key, events);
+    return events;
+}
+
+function priorPresence(events, at) {
+    let lo = 0, hi = events?.length ?? 0;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (events[mid].end <= at) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? events[lo - 1].present : undefined;
+}
+
+function primitiveLiteral(node) {
+    node = withoutParens(node);
+    switch (node?.type) {
+        case 'number': return { type: node.text.endsWith('n') ? 'bigint' : 'number' };
+        case 'true': case 'false': return { type: 'boolean' };
+        case 'string': case 'template_string': return { type: 'string' };
+        default: return null;
+    }
+}
+
+function primitiveAt(node, { index, callable, definition }) {
+    node = withoutParens(node);
+    if (node?.type !== 'identifier') return primitiveLiteral(node);
+    const binding = declarationVisibleAt(node, node.text);
+    if (binding?.kind === 'declarator') {
+        // A block-local constant wins even if a parameter has the same name.
+        if (binding.start >= node.startIndex || binding.declarator.childForFieldName('type') ||
+            binding.declarator.parent?.childForFieldName('kind')?.text !== 'const') return null;
+        return primitiveLiteral(binding.value);
+    }
+    if (binding?.kind !== 'param') return null;
+    const parameter = definition.paramsStructured?.find(p => p.name === node.text);
+    if (!parameter || parameter.rest || !TS_PRIMITIVES.has(parameter.type)) return null;
+    const optional = parameter.optional && parameter.default === undefined;
+    let present;
+    for (let child = node, up = child.parent; up && !sameNode(up, callable); child = up, up = up.parent) {
+        if (FUNCTION_NODE_TYPES.has(up.type) || up.type === 'catch_clause') return null;
+        if (!optional || present !== undefined) continue;
+        if (up.type === 'statement_block') {
+            present = priorPresence(presenceEvents(index, definition.file, up).get(node.text), node.startIndex);
+        } else if (up.type === 'if_statement' || up.type === 'ternary_expression') {
+            const yes = sameNode(child, up.childForFieldName('consequence'));
+            if ((yes || sameNode(child, up.childForFieldName('alternative'))) &&
+                presentOnBranch(up.childForFieldName('condition'), yes) === node.text) present = true;
+        } else if (up.type === 'binary_expression' && sameNode(child, up.childForFieldName('right'))) {
+            const op = up.childForFieldName('operator')?.text;
+            if ((op === '&&' || op === '||') && presentOnBranch(up.childForFieldName('left'), op === '&&') === node.text) present = true;
+        }
+    }
+    return { type: parameter.type, optional: optional && !present };
+}
+
+function argumentPrimitive(argument, context) {
+    argument = withoutParens(argument);
+    if (argument?.type !== 'call_expression') return primitiveAt(argument, context);
+    const member = withoutParens(argument.childForFieldName('function'));
+    if (member?.type !== 'member_expression') return null;
+    const result = STRING_RESULTS.get(member.childForFieldName('property')?.text);
+    if (!result) return null;
+    const receiver = primitiveAt(member.childForFieldName('object'), context);
+    return receiver?.type === 'string' && !receiver.optional ? result : null;
+}
+
+// A discarded result can still leave a type error in the inserted call.
+// Only unsettled calls are eligible, and the answer is always review.
+function writtenCallRisk(context) {
+    const { definition, call, callable, candidates, reason } = context;
+    if (!callable || call.type !== 'call_expression' || candidates.length !== 1) return null;
+    const target = candidates[0];
+    if (reason === 'call-interface-unverified' && definition.className === target.className &&
+        target.className && target.file === definition.file &&
+        withoutParens(withoutParens(call.childForFieldName('function'))?.childForFieldName('object'))?.type === 'this') {
+        // Arrows inherit the surrounding receiver. An ordinary nested
+        // function has its own receiver, possibly an explicit TS parameter.
+        for (let up = call.parent; up && !sameNode(up, callable); up = up.parent) {
+            if (!FUNCTION_NODE_TYPES.has(up.type) || up.type === 'arrow_function') continue;
+            if (up.type === 'method_definition') return null;
+            const params = up.childForFieldName('parameters');
+            return params?.namedChildren.some(p => p.childForFieldName('pattern')?.text === 'this') ? null : 'this-rebound';
+        }
+    }
+    if (reason !== 'argument-compatibility-unverified') return null;
+    const parameters = target.paramsStructured;
+    const args = call.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
+    if (!parameters || !args || parameters[0]?.name === 'this' || args.some(a => a.type === 'spread_element')) return null;
+    for (let i = 0; i < args.length; i++) {
+        const param = parameters[i];
+        if (!param || param.rest || !TS_PRIMITIVES.has(param.type)) continue;
+        const value = argumentPrimitive(args[i], context);
+        if (!value) continue;
+        if (value.type !== param.type) return 'argument-type-conflict';
+        if (value.optional && !param.optional && param.default === undefined) return 'possibly-undefined-argument';
+    }
+    return null;
+}
+
 const CALL_SHAPES = new Set(['call_expression', 'new_expression']);
 
 /** The node of one of `types` that covers exactly `span`, or null. */
@@ -7538,6 +7705,7 @@ function moduleObjectBindings(tree) {
 }
 
 module.exports = {
+    writtenCallRisk,
     moduleObjectNames,
     classHasNominalMember,
     classMemberRole,

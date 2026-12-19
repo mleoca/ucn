@@ -507,8 +507,8 @@ module.exports = [
         },
         "name": "pick",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "pick:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "pick:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-ts-own-parameter-passed-on",
@@ -667,8 +667,8 @@ module.exports = [
         },
         "name": "pick",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "pick:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "pick:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-ts-function-value-typed-by-its-variable",
@@ -709,8 +709,8 @@ module.exports = [
         },
         "name": "pick",
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "pick:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "pick:modified=review(outgoing-call-unverified)"
     },
     {
         "id": "settled-ts-own-method-new-call",
