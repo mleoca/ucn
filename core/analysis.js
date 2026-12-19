@@ -12,6 +12,7 @@ const path = require('path');
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
 const { readBaseBlobs } = require('./base-blobs');
+const { sharesExportedName } = require('./deletion');
 const { assertGitBaseRef, SOURCE_DIFF_FLAGS } = require('./snapshot');
 const { paramFact } = require('./registry');
 const { parse } = require('./parser');
@@ -2560,8 +2561,8 @@ function diffImpact(index, options = {}) {
             if (change.isDeleted && change.deletedLines.length > 0) {
                 const oldContent = getBase(change);
                 const oldParsed = parse(oldContent, lang);
-                collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options);
                 const baseEntry = index.fileEntryForContent(change.filePath, oldContent);
+                collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options, baseEntry);
                 const removed = extractCallableSymbols(oldParsed);
                 const shared = sharedCallableOwners(removed);
                 for (const oldFn of removed) {
@@ -2614,16 +2615,10 @@ function diffImpact(index, options = {}) {
             oldSymbolIdentities = new Set(oldCallables.map(fn => `${fn.name}\0${fn.className || ''}`));
         }
 
-        collectNonCallableChanges(index, change, oldParsed, fileEntry.symbols, symbolChanges, oldLines, options);
-
-        // The base revision read with the index's own eyes, and both
-        // revisions' syntax trees: what a changed callable's contract was
-        // and is (core/change-kinds.js). Built on first use.
-        let baseEntry;
-        const baseEntryOf = () => {
-            if (baseEntry === undefined) baseEntry = oldText != null ? index.fileEntryForContent(change.filePath, oldText) : null;
-            return baseEntry;
-        };
+        // Read the base file facts once for deletion, callable contracts
+        // and the module's exports. Build syntax trees on first use.
+        const baseEntry = oldText != null ? index.fileEntryForContent(change.filePath, oldText) : null;
+        collectNonCallableChanges(index, change, oldParsed, fileEntry.symbols, symbolChanges, oldLines, options, baseEntry);
         let baseRoot;
         let currentRoot;
         const contractChange = symbol => {
@@ -2636,17 +2631,16 @@ function diffImpact(index, options = {}) {
                 currentRoot = content == null ? null
                     : (index._getParsedTree(change.filePath, content, fileLang)?.rootNode || parseRevision(content, fileLang));
             }
-            const previous = baseEntryOf();
-            const base = baseCounterpart(previous?.symbols, symbol, isDiffCallable);
+            const base = baseCounterpart(baseEntry?.symbols, symbol, isDiffCallable);
             const contract = classifyChange(
-                base ? callableContract(baseRoot, fileLang, base, calleeFacts(index, baseEntryOf(), change.filePath, calleeFactsByEntry)) : null,
+                base ? callableContract(baseRoot, fileLang, base, calleeFacts(index, baseEntry, change.filePath, calleeFactsByEntry)) : null,
                 callableContract(currentRoot, fileLang, symbol, calleeFacts(index, fileEntry, change.filePath, calleeFactsByEntry)), fileLang);
             // The classifier can choose a nearest overload for analysis.
             // Never present that heuristic as an exact before/after pair.
             if (base && contract.reasons.includes('header')) {
                 const unique = entry => entry.symbols.filter(other => other.name === symbol.name &&
                     (other.className || '') === (symbol.className || '') && isDiffCallable(other)).length === 1;
-                if (unique(previous) && unique(fileEntry)) {
+                if (unique(baseEntry) && unique(fileEntry)) {
                     const before = index.formatSignature(base);
                     const after = index.formatSignature(symbol);
                     if (before !== after) contract.signatureChange = { before, after };
@@ -2897,7 +2891,7 @@ function diffImpact(index, options = {}) {
                             filePath: change.filePath,
                             relativePath: change.relativePath,
                             startLine: oldFn.startLine
-                        }, baseEntryOf(), oldFn));
+                        }, baseEntry, oldFn));
                     }
                 }
             }
@@ -2907,7 +2901,7 @@ function diffImpact(index, options = {}) {
         // runs. Both revisions are needed; a new file has no "before".
         if (oldText != null && !change.untracked) {
             const fileLang = fileEntry.language;
-            const before = { fileEntry: baseEntryOf(), root: parseRevision(oldText, fileLang) };
+            const before = { fileEntry: baseEntry, root: parseRevision(oldText, fileLang) };
             let currentContent;
             try { currentContent = index._readFile(change.filePath); } catch { currentContent = null; }
             // Like with like: both revisions as the parser alone records
@@ -2921,11 +2915,17 @@ function diffImpact(index, options = {}) {
             };
             if (before.fileEntry && before.root && after.fileEntry && after.root) {
                 const moved = moduleChange(before, after, langTraits(fileLang) || {});
-                const gone = new Set(deletedFunctions.filter(item => item.filePath === change.filePath).map(item => item.name));
-                for (const item of symbolChanges.deletedSymbols) {
-                    if (item.filePath === change.filePath) gone.add(item.name);
+                // Only suppress an export already assessed by its deletion.
+                // A deleted member beside a removed namespace or alias does
+                // not own the module name, so the module must answer for it.
+                const gone = new Set();
+                for (const group of [deletedFunctions, symbolChanges.deletedSymbols]) {
+                    for (const item of group) {
+                        if (item.filePath === change.filePath && !sharesExportedName(item.declaration || item, before.fileEntry)) {
+                            gone.add(item.name);
+                        }
+                    }
                 }
-                // A deleted declaration's name is assessed as a deletion.
                 const removedNames = moved.removedNames.filter(name => !gone.has(name));
                 if (removedNames.length > 0 || moved.importsRemoved > 0 || moved.importsAdded > 0 ||
                     moved.codeChanged || moved.checkingChanged || moved.starExportRemoved || moved.reboundBindings.length > 0) {
@@ -3181,7 +3181,7 @@ function withBaseDeclaration(item, baseEntry, oldSymbol) {
 
 // Non-callable declarations have change dependencies too. Keep them separate
 // from functions so type references never inflate call-site accounting.
-function collectNonCallableChanges(index, change, oldParsed, currentSymbols, output, oldLines = null, options = {}) {
+function collectNonCallableChanges(index, change, oldParsed, currentSymbols, output, oldLines, options, baseEntry) {
     const nonCallable = s => NON_CALLABLE_TYPES.has(s.type) || s.type === 'record';
     const oldSymbols = [];
     for (const cls of oldParsed?.classes || []) {
@@ -3223,6 +3223,7 @@ function collectNonCallableChanges(index, change, oldParsed, currentSymbols, out
             deletedLines: kind === 'deletedSymbols' ? change.deletedLines.filter(line => touches(old, [line])) : lines.deleted,
         };
         if (kind === 'deletedSymbols') {
+            if (symbol.className) Object.defineProperty(item, 'baseFileEntry', { value: baseEntry, enumerable: false });
             // The old identity no longer exists. Name occurrences are review
             // candidates, not proven references to the removed declaration.
             item.remainingReferences = index.usages(symbol.name, { includeTests: true, codeOnly: true })

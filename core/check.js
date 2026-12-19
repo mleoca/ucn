@@ -893,7 +893,7 @@ function checkTarget(index, options, repoRoot) {
     const declarations = [
         ...(dr?.symbols || []).map(s => ({ ...s, _kind: 'modified', _nonCallable: true })),
         ...(dr?.newSymbols || []).map(s => ({ ...s, _kind: 'added', _nonCallable: true })),
-        ...(dr?.deletedSymbols || []).map(s => ({ ...s, _kind: 'deleted', _nonCallable: true })),
+        ...(dr?.deletedSymbols || []).map(s => ({ ...s, _kind: 'deleted', _nonCallable: true, _baseFileEntry: s.baseFileEntry })),
     ];
     const addedLinesByFile = dr?.addedLinesByFile || new Map();
     const pathCounts = {
@@ -1076,7 +1076,7 @@ function checkTarget(index, options, repoRoot) {
                 // other occurrences, each a candidate.
                 const definite = byJudge(judge, definiteDependentsOf(index, {
                     name: fn.name, file: fn.filePath, relativePath: filePath, className: fn.className,
-                }), goneName(fn.name));
+                }, fn._baseFileEntry), goneName(fn.name));
                 item.verdict = definite.checked.length > 0 ? 'blocked' : 'review';
                 item.reasons = definite.checked.length > 0 ? ['still-referenced']
                     : definite.unchecked.length > 0 ? ['site-not-checked']

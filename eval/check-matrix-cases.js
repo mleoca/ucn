@@ -1970,4 +1970,30 @@ for (const [lang, definition, consumer] of [
     });
 }
 
+// If no deleted declaration represents the module binding, a same-named
+// member must leave the missing import for the module to report.
+{
+    const method = 'export class A { static run(x: number) { return x; } }';
+    const lost = 'run:deleted=review(unresolved-use) (module):module=blocked(no-longer-provided)';
+    for (const [kind, member, binding, detail] of [
+        ['namespace', method, 'export namespace run { export const a = 1; }',
+            'a:deleted=review(declaration-removed) ' + lost],
+        ['alias', method, 'function inner(x: number) { return x; } export { inner as run };',
+            'inner:deleted=review(downstream-exposure) ' + lost],
+        ['reexport', method, 'export { inner as run } from "./other";', lost],
+        ['field', 'export class A { static run = 3; }', 'export function run(x: number) { return x; }',
+            'A:modified=review(declaration-change) run:deleted=review(name-still-used) run:deleted=blocked(still-referenced)'],
+    ]) {
+        CASES.push({
+            id: 'ts-deleted-member-and-' + kind, lang: 'ts',
+            base: {
+                'lib.ts': L(member + ' ' + binding),
+                'main.ts': L('import { run } from "./lib";', 'export const value = run;'),
+                ...(kind === 'reexport' && { 'other.ts': L('export const inner = 3;') }),
+            },
+            after: { 'lib.ts': L('export class A {}') }, expect: 'break', answer: 'BLOCKED', detail,
+        });
+    }
+}
+
 module.exports = { CASES };

@@ -205,8 +205,13 @@ function moduleBinding(symbol) {
 // the imported name belonged to a different, module-level declaration.
 // Check the base revision. A member can itself be exported in some languages.
 function sharesExportedName(declaration, baseEntry) {
-    if (!declaration.className || !baseEntry?.symbols?.some(symbol =>
-        symbol.name === declaration.name && moduleBinding(symbol))) return false;
+    if (!declaration?.className || !baseEntry) return false;
+    // A named alias or re-export can have no corresponding local symbol
+    // under the public name. Its importer still belongs to the module.
+    if (baseEntry.exportDetails?.some(detail => detail &&
+        (detail.type === 'named' || detail.type === 're-export') &&
+        (detail.alias || detail.name) === declaration.name)) return true;
+    if (!baseEntry.symbols?.some(symbol => symbol.name === declaration.name && moduleBinding(symbol))) return false;
     const { providedNames } = require('./change-kinds');
     const { langTraits } = require('../languages');
     return providedNames(baseEntry, langTraits(baseEntry.language)).names.has(declaration.name);
@@ -474,6 +479,7 @@ function definiteDependentsOf(index, declaration, baseEntry = null) {
 
 module.exports = {
     definiteDependentsOf,
+    sharesExportedName,
     submoduleOf,
     projectKind,
     downstreamExposureBlocks,
