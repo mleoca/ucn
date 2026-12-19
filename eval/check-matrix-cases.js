@@ -1848,14 +1848,14 @@ const CASES = [
         detail: 'f:modified=blocked(signature-mismatch,header)',
         base: { 'a.cpp': L('int f(int x) {', '    return x;', '}', 'int main() { return f(1); }') },
         after: { 'a.cpp': L('int f(int x, int y) {', '    return x + y;', '}', 'int main() { return f(1); }') } },
-    { id: 'cpp-qualified-static-optional', lang: 'cpp', expect: 'clean', answer: 'REVIEW_REQUIRED',
-        detail: 'fee:modified=review(header)',
+    { id: 'cpp-qualified-static-optional', lang: 'cpp', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'fee:modified=ready',
         base: { 'a.cpp': qualifiedStatic('int amount') }, after: { 'a.cpp': qualifiedStatic('int amount, int tax = 0') } },
     { id: 'cpp-qualified-static-removed', lang: 'cpp', expect: 'break', answer: 'BLOCKED',
         detail: 'fee:modified=blocked(signature-mismatch,header)',
         base: { 'a.cpp': qualifiedStatic('int amount') }, after: { 'a.cpp': qualifiedStatic('') } },
-    { id: 'cpp-qualified-base-optional', lang: 'cpp', expect: 'clean', answer: 'REVIEW_REQUIRED',
-        detail: 'fee:modified=review(header)',
+    { id: 'cpp-qualified-base-optional', lang: 'cpp', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'fee:modified=ready',
         base: { 'a.cpp': qualifiedBase('int amount') }, after: { 'a.cpp': qualifiedBase('int amount, int tax = 0') } },
     { id: 'cpp-qualified-base-required', lang: 'cpp', expect: 'break', answer: 'BLOCKED',
         detail: 'fee:modified=blocked(signature-mismatch,header)',
@@ -2157,6 +2157,14 @@ writtenPair('written-ts-union-constant', 'ts', auditString,
     const shadow = files => ({ 'Lib.java': files['Lib.java'] + 'class RuntimeException extends Exception {}\n' });
     CASES.push({ ...edit, id: 'java-shadowed-unchecked-exception', base: shadow(edit.base), after: shadow(edit.after),
         expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'run:modified=review(outgoing-call-unverified)' });
+}
+
+// A default cannot preserve function pointer compatibility (fix #657).
+{
+    const original = CASES.find(row => row.id === 'cpp-qualified-static-optional');
+    const address = files => ({ 'a.cpp': files['a.cpp'] + 'int (*levy)(int) = &Rate::fee;\n' });
+    CASES.push({ ...original, id: 'cpp-defaulted-member-address', base: address(original.base), after: address(original.after),
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'fee:modified=review(header)' });
 }
 
 module.exports = { CASES };

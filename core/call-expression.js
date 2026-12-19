@@ -460,6 +460,7 @@ function settledCallEdit(index, definition, change, language, issues) {
         next.descendantsOfType(['comment', 'line_comment', 'block_comment']).length) return false;
     const ordinary = issues.every(issue => expressionQuestions.has(issue.reason));
     if (!ordinary) return false;
+    if (syntax === 'cpp' && require('../languages/cpp-call').scalarConversion(caller, prior, next)) return true;
     if (require('./preserved-method-call').preservedMethodCall(index, change, syntax)) return true;
     const form = signature(caller, syntax);
     if (!form || form.name !== definition.name) return false;

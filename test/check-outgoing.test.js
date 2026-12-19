@@ -581,7 +581,10 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
     it('a declaration with no parameter list is never counted against an empty one', () => {
         for (const id of ['cpp-functional-cast-to-alias', 'cs-delegate-construction', 'java-anonymous-interface',
             'go-function-typed-field', 'ts-function-typed-field', 'py-newtype', 'py-alias-of-class']) clean(id);
-        assert.deepStrictEqual(answerOf('cpp-functional-cast-to-alias').rows, ['Meters: call-interface-unverified']);
+        assert.deepStrictEqual(answerOf('cpp-functional-cast-to-alias').rows, []);
+        const unknown = answerOf('cpp-functional-cast-to-alias', code =>
+            code.replace('typedef double Meters;', 'typedef double* Meters;'));
+        assert.deepStrictEqual(unknown.rows, ['Meters: call-interface-unverified']);
     });
 
     it('a callee the enclosing function binds is not the project function of that name', () => {

@@ -635,8 +635,8 @@ module.exports = [
         },
         "name": "far",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "far:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "far:modified=ready"
     },
     {
         "id": "callshape-cpp-functional-cast-to-enum",
@@ -649,8 +649,8 @@ module.exports = [
         },
         "name": "shade",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "shade:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "shade:modified=ready"
     },
     {
         "id": "callshape-cpp-functional-cast-to-enum-two-values",

@@ -1212,6 +1212,9 @@ function checkTarget(index, options, repoRoot, inventory) {
                     item.verdict = 'ready';
                     item.reasons = [];
                     item.noDependents = true;
+                } else if (change.signatureChange && change.compatibleHeader?.(index)) {
+                    item.verdict = 'ready';
+                    item.reasons = [];
                 } else {
                     item.verdict = 'review';
                     item.reasons = [...change.reasons];

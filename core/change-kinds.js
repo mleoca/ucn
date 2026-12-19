@@ -1622,6 +1622,12 @@ function classifyChange(before, after, language) {
     // its checks intact, even across statements sharing the same names.
     if (!reasons.length && changedCalls.length &&
         traits.equivalentCallContext?.(before.callContextNode, after.callContextNode)) changedCalls.length = 0;
+    if (reasons.length === 1 && reasons[0] === 'header' && traits.compatibleHeader &&
+        before.callContextNode && after.callContextNode) {
+        Object.defineProperty(change, 'compatibleHeader', {
+            value: index => traits.compatibleHeader(index, before.callContextNode, after.callContextNode),
+        });
+    }
     if (!reasons.length && changedCalls.length && traits.callExpressionSyntax) {
         Object.defineProperty(change, 'callExpressionNodes', {
             value: [before.callContextNode, after.callContextNode],

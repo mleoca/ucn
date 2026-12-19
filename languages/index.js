@@ -586,6 +586,7 @@ const STRUCTURAL_TRAITS = {
     classMemberRole: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
+    compatibleHeader: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
     typedLiteralMembers: null,
@@ -960,6 +961,7 @@ const NOMINAL_TRAITS = {
     classMemberRole: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
+    compatibleHeader: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
     typedLiteralMembers: null,
@@ -1787,6 +1789,7 @@ const LANGUAGES = {
         traits: {
             ...NOMINAL_TRAITS,
             callExpressionSyntax: 'cpp',
+            compatibleHeader: (index, before, after) => require('./cpp-call').defaultedMember(index, before, after),
             // `auto` / `decltype(auto)` return types are deduced from the body.
             // 'instantiated': a template's body is checked against each
             // caller's arguments.
