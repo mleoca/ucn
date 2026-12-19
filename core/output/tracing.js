@@ -294,6 +294,18 @@ function formatBlast(blast, options = {}) {
 
     // Render tree (same structure as trace but showing callers)
     let hasTruncation = false;
+    let hiddenLines = false;
+    const siteLabel = (label, sites) => {
+        if (!sites?.length) return '';
+        const shown = options.all ? sites : sites.slice(0, 4);
+        const extra = sites.length - shown.length;
+        if (extra) hiddenLines = true;
+        return ` [${label} L${shown.join(',')}${extra ? ` +${extra} more` : ''}]`;
+    };
+    const siteLabels = node => !node ? '' :
+        siteLabel(node.viaUnverified ? 'possible calls' : 'calls', node.callLines) +
+        siteLabel(node.viaUnverified ? 'possible refs' : 'refs', node.referenceLines) +
+        siteLabel('self', node.selfCallLines) + siteLabel('self refs', node.selfReferenceLines);
     const renderNode = (node, prefix = '', isLast = true) => {
         const connector = isLast ? '└── ' : '├── ';
         const extension = isLast ? '    ' : '│   ';
@@ -315,7 +327,7 @@ function formatBlast(blast, options = {}) {
             label += ' (see above)';
         }
 
-        lines.push(prefix + connector + label);
+        lines.push(prefix + connector + label + siteLabels(node));
 
         if (node.children && !node.alreadyShown) {
             const hasMore = node.truncatedChildren > 0;
@@ -331,7 +343,7 @@ function formatBlast(blast, options = {}) {
     };
 
     // Root node
-    lines.push(blast.root);
+    lines.push(blast.root + siteLabels(blast.tree));
     if (blast.tree && blast.tree.children) {
         const rootHasMore = blast.tree.truncatedChildren > 0;
         for (let i = 0; i < blast.tree.children.length; i++) {
@@ -374,6 +386,8 @@ function formatBlast(blast, options = {}) {
                 : `Summary: no confirmed callers · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} (${options.expandUnverifiedHint || '--expand-unverified'} to follow them)`);
         } else if (blast.summary.selfRecursive) {
             lines.push('Summary: No external callers found — this function is self-recursive; entry-point status is not established by the self-edge.');
+        } else if (blast.tree?.selfReferenceLines) {
+            lines.push('Summary: No external callers found — this function references itself as a value.');
         } else {
             lines.push('Summary: No callers found — this function is a root/entry point.');
         }
@@ -392,6 +406,7 @@ function formatBlast(blast, options = {}) {
         const allHint = options.allHint || 'Use --all to show all.';
         lines.push(`\nSome results truncated. ${allHint}`);
     }
+    if (hiddenLines) lines.push(`\nSome site lines hidden — ${options.siteHint || 'use --all'} to show them.`);
 
     const blastFiltered = hiddenMethods(blast.treeAccount);
     if (blast.includeMethods === false && blastFiltered > 0) {

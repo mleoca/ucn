@@ -236,6 +236,7 @@ function formatTrace(result, params = {}, hints = presentationHints()) {
     });
     if (mode === 'callers') return legacy.formatBlast(result, {
         ...traceHints,
+        all: params.all, siteHint: hints.all,
         allHint: hints.surface === 'mcp'
             ? 'Use all=true to lift the per-node child cap; depth controls hops only.'
             : 'Use --all to lift the per-node child cap; --depth controls hops only.',

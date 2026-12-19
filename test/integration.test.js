@@ -1878,6 +1878,82 @@ describe('K8s Bug Hunt: output limiting', () => {
     });
 });
 
+describe('fix #692: caller trace points to the use lines of each edge', () => {
+    const { execute } = require('../core/execute');
+    const { formatPublicText } = require('../core/output/public');
+    function trace(index, options = {}) {
+        const params = { name: 'target', direction: 'callers', depth: 2, ...options };
+        const { ok, result, error } = execute(index, 'trace', params);
+        assert.ok(ok, error);
+        return { result, text: formatPublicText('trace', result, params) };
+    }
+
+    it('separates calls, callable references and recursion, including on shared lines', () => {
+        const dir = tmp({ 'work.mjs': [
+            'export function target(n) {',
+            '  setTimeout(target, 1);',
+            '  if (n) target(n-1);',
+            '}',
+            'function run() {',
+            '  target(3); target(1);',
+            '  setTimeout(target, 2); target(0);',
+            '  if (false) run();',
+            '}',
+            'function outer(obj) { obj.target(0); }',
+            'function both(obj) {',
+            '  run();',
+            '  outer(obj);',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const { result, text } = trace(index, { expandUnverified: true });
+            const [run, outer] = result.tree.children;
+            assert.deepStrictEqual(result.tree.selfCallLines, [3]);
+            assert.deepStrictEqual(result.tree.selfReferenceLines, [2]);
+            assert.strictEqual(result.treeAccount.recursiveEdges, 2);
+            assert.strictEqual(run.callSites, 4);
+            assert.deepStrictEqual(run.callLines, [6, 7]);
+            assert.deepStrictEqual(run.referenceLines, [7]);
+            assert.match(text, /target \[self L3\] \[self refs L2\]/);
+            assert.match(text, /run \(work\.mjs:5\) 4x \(1 of 4 as a callable reference\) \[calls L6,7\] \[refs L7\] \[self L8\]/);
+            assert.deepStrictEqual(run.children[0].callLines, [12]);
+            assert.deepStrictEqual(outer.children[0].callLines, [13]);
+            assert.match(text, /outer .*via method-ambiguous\] \[possible calls L10\]/);
+            assert.match(text, /both .*unverified chain\] \(see above\) \[calls L13\]/);
+            assert.strictEqual(trace(index, { expandUnverified: true }).text, text);
+        } finally { rm(dir); }
+    });
+
+    it('does not present a self reference as an invocation or an entry point', () => {
+        const dir = tmp({ 'work.mjs': 'export function target() { setTimeout(target, 50); }' });
+        try {
+            const { result, text } = trace(idx(dir));
+            assert.strictEqual(result.treeAccount.recursiveEdges, 0);
+            assert.strictEqual(result.treeAccount.referenceEdges, 1);
+            assert.strictEqual(result.summary.totalAffected, 0);
+            assert.match(text, /target \[self refs L1\]/);
+            assert.doesNotMatch(text, /self-recursive|root\/entry point/);
+        } finally { rm(dir); }
+    });
+
+    it('caps only the text listing of distinct lines and honors all on both surfaces', () => {
+        const dir = tmp({ 'work.mjs': ['function target() {}', 'export function run() {',
+            ...Array(9).fill('  target();'), '}'].join('\n') });
+        try {
+            const index = idx(dir);
+            const { result, text } = trace(index);
+            assert.deepStrictEqual(result.tree.children[0].callLines, [3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert.match(text, /9x \[calls L3,4,5,6 \+5 more\]/);
+            assert.match(text, /use --all/);
+            const render = all => formatPublicText('trace', result, { direction: 'callers', all }, { surface: 'mcp' });
+            assert.match(render(false), /use all=true/);
+            assert.match(render(true), /9x \[calls L3,4,5,6,7,8,9,10,11\]/);
+            assert.strictEqual(render(true), trace(index, { all: true }).text);
+        } finally { rm(dir); }
+    });
+});
+
 // ============================================================================
 // orient command — one-call cold-repo orientation
 // ============================================================================

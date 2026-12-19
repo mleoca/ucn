@@ -145,13 +145,29 @@ function _resolveCallerEntries(index, callers, exclude) {
     // A caller node that only hands the target over is a reference edge.
     for (const entry of uniqueCallers.values()) {
         const uses = callerReferenceUses(entry.sites);
-        delete entry.sites;
         if (uses.length) Object.assign(entry, { referenceSites: uses.length, referenceUses: uses });
     }
     return [...uniqueCallers.values()].sort((a, b) =>
         codeUnitCompare(a.def.file, b.def.file) || a.def.startLine - b.def.startLine ||
         (a.def.sourceSpan?.start || 0) - (b.def.sourceSpan?.start || 0) ||
         codeUnitCompare(declarationKey(a.def), declarationKey(b.def)));
+}
+
+// Project only displayed blast edges. Lines belong to a particular parent →
+// caller pair, even when the caller's subtree was shown under another parent.
+// Count sites as before, but print a shared physical line once per kind.
+function attachCallerLines(node, sites, self = false) {
+    const calls = new Set(), references = new Set();
+    let referenceCount = 0;
+    for (const site of sites) {
+        const reference = site.referenceUse || site.isTypeReference || site.referenceKind;
+        if (reference) referenceCount++;
+        if (!Number.isInteger(site.line) || site.line <= 0) continue;
+        (reference ? references : calls).add(site.line);
+    }
+    if (calls.size) node[self ? 'selfCallLines' : 'callLines'] = [...calls].sort((a, b) => a - b);
+    if (references.size) node[self ? 'selfReferenceLines' : 'referenceLines'] = [...references].sort((a, b) => a - b);
+    return referenceCount;
 }
 
 // One construction may have both a class and an initializer edge, and one
@@ -470,6 +486,7 @@ function blast(index, name, options = {}) {
                     file: funcDef.relativePath,
                     line: funcDef.startLine,
                     type: funcDef.type || 'function',
+                    ...(chainUnverified && { chainUnverified: true }),
                     children: [],
                     alreadyShown: true
                 };
@@ -526,9 +543,15 @@ function blast(index, name, options = {}) {
                     declarationKey(callerDefinition(index, c) || {}) === declarationKey(funcDef));
                 if (recursiveCallers.length > 0) {
                     callers = callers.filter(c => !recursiveCallers.includes(c));
-                    node.selfRecursive = true;
-                    treeAccount.recursiveEdges += recursiveCallers.length;
-                    if (currentDepth === 0) rootSelfRecursive = true;
+                    // A callback passed inside its own body need not recurse.
+                    // Keep the internal test-selection projection unchanged.
+                    const selfReferences = collect ? 0 : attachCallerLines(node, recursiveCallers, true);
+                    if (selfReferences) treeAccount.referenceEdges = (treeAccount.referenceEdges || 0) + selfReferences;
+                    if (recursiveCallers.length > selfReferences) {
+                        node.selfRecursive = true;
+                        treeAccount.recursiveEdges += recursiveCallers.length - selfReferences;
+                        if (currentDepth === 0) rootSelfRecursive = true;
+                    }
                 }
                 const referenceEdges = callers.filter(c => c.referenceUse).length;
                 treeAccount.confirmedEdges += callers.length - referenceEdges;
@@ -564,12 +587,13 @@ function blast(index, name, options = {}) {
                     for (const entry of callerEntries) noteInvocationEdge(key, entry);
                 }
 
-                for (const { def: cDef, callSites, referenceSites, referenceUses } of callerEntries.slice(0, maxChildren)) {
+                for (const { def: cDef, callSites, referenceSites, referenceUses, sites } of callerEntries.slice(0, maxChildren)) {
                     collect?.onEdge?.(funcDef, cDef);
                     const childTree = buildCallerTree(cDef, currentDepth + 1, chainUnverified);
                     if (childTree) {
                         childTree.callSites = callSites;
                         if (referenceSites) Object.assign(childTree, { referenceSites, referenceUses });
+                        if (!collect) attachCallerLines(childTree, sites);
                         node.children.push(childTree);
                     }
                 }
@@ -596,11 +620,12 @@ function blast(index, name, options = {}) {
                 // is possible impact, never confirmed impact.
                 if (expandUnverified && nodeUnverified.length > 0) {
                     const unvEntries = _resolveCallerEntries(index, nodeUnverified, []);
-                    for (const { def: cDef, callSites, reason } of unvEntries.slice(0, maxChildren)) {
+                    for (const { def: cDef, callSites, reason, sites } of unvEntries.slice(0, maxChildren)) {
                         const childTree = buildCallerTree(cDef, currentDepth + 1, true);
                         if (childTree) {
                             childTree.callSites = callSites;
                             childTree.viaUnverified = reason || 'unverified';
+                            if (!collect) attachCallerLines(childTree, sites);
                             node.children.push(childTree);
                         }
                     }
@@ -653,7 +678,7 @@ function blast(index, name, options = {}) {
             if (maxDepth === 0) {
                 warnings.push({ message: 'depth=0: showing root function only. Increase depth to see callers.' });
             } else if (definitions.length > 1 && !options.file && !treeAccount.filteredEdges &&
-                !treeAccount.unverifiedEdges && !tree.selfRecursive) {
+                !treeAccount.unverifiedEdges && !tree.selfRecursive && !tree.selfReferenceLines) {
                 warnings.push({
                     message: `Resolved to ${def.relativePath}:${def.startLine} which has no callers. ${definitions.length - 1} other definition(s) exist — specify a file to pick a different one.`
                 });
