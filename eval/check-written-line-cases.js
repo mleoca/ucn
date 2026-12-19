@@ -11,11 +11,13 @@
  * value a typed binding holds; what a call does to what it is handed (a
  * Rust value moved or typed by its use, a TypeScript empty array, a C#
  * `out var`, a C++ template body) and what a replaced line supplied (an
- * assignment, a narrowing, a use, a thrown exception); and the breaks a change makes on unwritten lines
+ * assignment, a narrowing, a use, a thrown exception). A changed local
+ * binding can change a surviving call, including a Rust closure made
+ * mutable by a new call in its body (fix #580). The breaks on unwritten lines
  * that the check does not see (a binding changed before an unchanged
  * `return`, a changed guard or assertion condition, a guard added above a
- * comparison, a closure a written call makes mutable, a property its
- * constructor assigns through a method), each pinned by id in
+ * comparison, a property its constructor assigns through a method) are
+ * each pinned by id in
  * eval/check-scoring.js.
  * `expect` is the toolchain's verdict (eval/run-check-matrix.js);
  * `answer` and `detail` are the check's.
@@ -991,8 +993,8 @@ module.exports = [
             "lib.rs": "pub struct Counter {\n    pub n: u32,\n}\n\nimpl Counter {\n    pub fn bump(&mut self) -> u32 {\n        self.n += 1;\n        self.n\n    }\n}\n\npub fn run(mut counter: Counter, seed: u32) -> u32 {\n    let report = || {\n        let base = seed + 1;\n        counter.bump();\n        base\n    };\n    report() + report()\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "run:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(local-callee-rebound)"
     },
     {
         "id": "written-ts-property-assignment-replaced-by-a-method-call",
@@ -1006,5 +1008,128 @@ module.exports = [
         "expect": "break",
         "answer": "READY_FOR_TOOLCHAIN",
         "detail": "constructor:modified=ready"
+    },
+    {
+        "id": "written-go-new-local-sink",
+        "lang": "go",
+        "base": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink(\"a\")\n}\n",
+            "go.mod": "module example.invalid/probe\n\ngo 1.20\n"
+        },
+        "after": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink := func(n int) {}\n    sink(\"a\")\n}\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(local-callee-rebound)"
+    },
+    {
+        "id": "written-go-written-local-sink",
+        "lang": "go",
+        "base": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink(\"a\")\n}\n",
+            "go.mod": "module example.invalid/probe\n\ngo 1.20\n"
+        },
+        "after": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink := func(n int) {}\n    sink(1)\n}\n"
+        },
+        "expect": "clean",
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
+    },
+    {
+        "id": "written-go-local-sink-in-sibling-block",
+        "lang": "go",
+        "base": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink(\"a\")\n}\n",
+            "go.mod": "module example.invalid/probe\n\ngo 1.20\n"
+        },
+        "after": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    {\n        sink := func(n int) {}\n        sink(1)\n    }\n    sink(\"a\")\n}\n"
+        },
+        "expect": "clean",
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
+    },
+    {
+        "id": "written-go-local-sink-unchanged",
+        "lang": "go",
+        "base": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink := func(n string) {}\n    sink(\"a\")\n}\n",
+            "go.mod": "module example.invalid/probe\n\ngo 1.20\n"
+        },
+        "after": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    sink := func(n string) {}\n    _ = 42\n    sink(\"a\")\n}\n"
+        },
+        "expect": "clean",
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
+    },
+    {
+        "id": "written-ts-local-callee-reassigned",
+        "lang": "ts",
+        "base": {
+            "lib.ts": "export function run(): void {\n  let sink: ((x: string) => void) | ((x: number) => void);\n  sink = (n: string) => {};\n  sink(\"a\");\n}\n"
+        },
+        "after": {
+            "lib.ts": "export function run(): void {\n  let sink: ((x: string) => void) | ((x: number) => void);\n  sink = (n: number) => {};\n  sink(\"a\");\n}\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(local-callee-rebound)"
+    },
+    {
+        "id": "written-py-local-callee-reassigned",
+        "lang": "py",
+        "base": {
+            "lib.py": "def sink(n: str) -> None:\n    pass\n\ndef other(n: int) -> None:\n    pass\n\ndef run() -> None:\n    sink(\"a\")\n"
+        },
+        "after": {
+            "lib.py": "def sink(n: str) -> None:\n    pass\n\ndef other(n: int) -> None:\n    pass\n\ndef run() -> None:\n    sink = other\n    sink(\"a\")\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(local-callee-rebound,outgoing-call-unverified)"
+    },
+    {
+        "id": "written-cpp-local-lambda-shadows-function",
+        "lang": "cpp",
+        "base": {
+            "main.cpp": "void sink(const char* x) {}\nint main() {\n    sink(\"a\");\n}\n"
+        },
+        "after": {
+            "main.cpp": "void sink(const char* x) {}\nint main() {\n    auto sink = [](int n) {};\n    sink(\"a\");\n}\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "main:modified=review(local-callee-rebound)"
+    },
+    {
+        "id": "written-go-local-sink-repeated-in-sibling-blocks",
+        "lang": "go",
+        "base": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    {\n        x := \"a\"\n        sink(x)\n    }\n    {\n        x := 1\n        sink := func(n int) {}\n        sink(x)\n    }\n}\n",
+            "go.mod": "module example.invalid/probe\n\ngo 1.20\n"
+        },
+        "after": {
+            "main.go": "package probe\n\nfunc sink(x string) {}\n\nfunc run() {\n    {\n        x := \"a\"\n        sink := func(n int) {}\n        sink(x)\n    }\n    {\n        x := 1\n        sink := func(n int) {}\n        sink(x)\n    }\n}\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(local-callee-rebound)"
+    },
+    {
+        "id": "written-cs-local-delegate-type-changed",
+        "lang": "cs",
+        "base": {
+            "A.cs": "class A {\n    public static void Run() {\n        System.Action<string> sink = n => {};\n        sink(\"a\");\n    }\n}\n",
+            "m.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><OutputType>Library</OutputType><TargetFramework>net8.0</TargetFramework><Nullable>disable</Nullable><NoWarn>CS0169;CS0414;CS8618;IDE0051</NoWarn></PropertyGroup></Project>\n"
+        },
+        "after": {
+            "A.cs": "class A {\n    public static void Run() {\n        System.Action<int> sink = n => {};\n        sink(\"a\");\n    }\n}\n"
+        },
+        "expect": "break",
+        "answer": "REVIEW_REQUIRED",
+        "detail": "Run:modified=review(local-callee-rebound)"
     }
 ];

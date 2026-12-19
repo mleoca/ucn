@@ -552,7 +552,7 @@ module.exports = [
         "expect": "break",
         "name": "changed",
         "answer": "BLOCKED",
-        "detail": "changed:modified=blocked(outgoing-signature-mismatch)"
+        "detail": "changed:modified=blocked(outgoing-signature-mismatch,local-callee-rebound)"
     },
     {
         "id": "outgoing-review-ts-argument-binding-type",

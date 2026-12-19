@@ -1835,6 +1835,55 @@ describe('fix #506: what a decorator registers, and which reflection reaches an 
     });
 });
 
+describe('fix #580: a changed local binding of a surviving bare call', () => {
+    function moved(language, before, after) {
+        const read = text => callableContract(parseRevision(text, language), language,
+            { startLine: 1, endLine: text.split('\n').length });
+        return classifyChange(read(before), read(after), language).shadowedCalls;
+    }
+
+    it('orders all affected sites by line and column, including repeated invocations', () => {
+        const body = type => [
+            'package probe', 'func run() {',
+            `    a := func(n ${type}) {}`, `    b := func(n ${type}) {}`,
+            '    b(1); a(1); b(1)', '    a(1)', '}',
+        ].join('\n');
+        assert.deepStrictEqual(moved('go', body('int'), body('string')), [
+            { name: 'b', line: 5, column: 4 }, { name: 'a', line: 5, column: 10 },
+            { name: 'b', line: 5, column: 16 }, { name: 'a', line: 6, column: 4 },
+        ]);
+    });
+
+    it('does not reach backward through ordered declarations, or through member names', () => {
+        const base = 'package probe\nfunc run() {\n    sink(1)\n    x.sink(1)\n}';
+        const after = base.replace('    x.', '    sink := func(n string) {}\n    x.');
+        assert.deepStrictEqual(moved('go', base, after), []);
+        const js = 'function run() {\n  sink(1)\n}';
+        assert.deepStrictEqual(moved('javascript', js, js.replace('  sink', '  x.sink = 1\n  sink')), []);
+    });
+
+    it('retains the declared type beside a later assignment', () => {
+        const body = type => [
+            'function run() {', `  let sink: (x: ${type}) => void;`,
+            '  sink = () => {};', '  sink("s");', '}',
+        ].join('\n');
+        assert.deepStrictEqual(moved('typescript', body('string'), body('number')),
+            [{ name: 'sink', line: 4, column: 2 }]);
+    });
+
+    it('recognizes plain function values and distinguishes a Java method from a local variable', () => {
+        for (const [language, body, binding] of [
+            ['javascript', 'function run() {\n  sink(1)\n}', 'const sink = x => x'],
+            ['c', 'void run(void) {\n  sink(1);\n}', 'void (*sink)(int) = other;'],
+            ['java', 'class A { void run() {\n  sink(1);\n} }', 'int sink = 2;'],
+        ]) {
+            const after = body.replace('  sink', `  ${binding}\n  sink`);
+            assert.deepStrictEqual(moved(language, body, after), language === 'java' ? [] :
+                [{ name: 'sink', line: 3, column: 2 }], language);
+        }
+    });
+});
+
 describe('fix #577: checked callable expressions in TSX', () => {
     for (const operator of ['satisfies', 'as']) {
         it(`keeps an uncalled arrow under ${operator} for review through parentheses`, () => {

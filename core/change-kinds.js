@@ -1001,6 +1001,95 @@ function returnFormOf(node, declaration, symbol, traits) {
     return 'declared';
 }
 
+// A direct call through a local value need not have a project call
+// record at all (for example a local closure). Keep the binding with the
+// syntax of the call so a surviving call can be checked for a new target.
+const LOCAL_CALLEE_FIELDS = new Map([
+    ['short_var_declaration', 'left'], ['var_spec', 'name'], ['let_declaration', 'pattern'],
+    ['variable_declarator', 'name'], ['init_declarator', 'declarator'], ['assignment', 'left'],
+    ['assignment_expression', 'left'], ['assignment_statement', 'left'],
+    ['function_definition', 'name'], ['function_declaration', 'name'], ['function_item', 'name'],
+    ['local_function_statement', 'name'],
+]);
+const AFTER_DECLARATION = new Set(['short_var_declaration', 'var_spec', 'let_declaration', 'init_declarator']);
+const REASSIGNMENT = new Set(['assignment_expression', 'assignment_statement']);
+
+function localCallees(calls, declarations, language) {
+    const sites = new Map();
+    for (const call of calls) {
+        const callee = call.node.childForFieldName('function');
+        if (callee?.type !== 'identifier') continue;
+        const name = callee.text;
+        call.bare = { name, line: callee.startPosition.row + 1, column: callee.startPosition.column };
+        if (!sites.has(name)) sites.set(name, []);
+        sites.get(name).push(call);
+    }
+    if (!sites.size || !declarations.length) return;
+    const { referenceBindingScope } = require('./type-references');
+    for (const declaration of declarations) {
+        const field = LOCAL_CALLEE_FIELDS.get(declaration.type);
+        for (let target of declaration.childrenForFieldName(field)) {
+            // C function-pointer declarators wrap the declared identifier.
+            while (target?.type.endsWith('_declarator')) target = target.childForFieldName('declarator') ||
+                (target.type === 'parenthesized_declarator' ? target.firstNamedChild : null);
+            if (!target) continue;
+            const names = target.type === 'expression_list' ? target.namedChildren : [target];
+            for (const token of names) {
+                if (token.type !== 'identifier' || !sites.has(token.text)) continue;
+                const why = CALLABLE_NODES.has(declaration.type) ? 'function' : 'variable';
+                const scope = referenceBindingScope(declaration, language, { why });
+                if (!scope) continue;
+                // A C# delegate's type is shared by the declarators.
+                const type = declaration.type.endsWith('_declarator') && declaration.parent.childForFieldName('type');
+                const write = REASSIGNMENT.has(declaration.type);
+                let signature;
+                for (const call of sites.get(token.text)) {
+                    if (call.start < scope.startIndex || call.end > scope.endIndex) continue;
+                    // A plain write can change the value of an existing
+                    // local. It does not declare one. A Python assignment
+                    // binds the whole function, even before its first use.
+                    if (write && !call.localBinding) continue;
+                    if (call.start < declaration.endIndex && (write || AFTER_DECLARATION.has(declaration.type) ||
+                        (declaration.type === 'assignment' && call.localBinding))) continue;
+                    signature ??= JSON.stringify([type && tokensOf(type), tokensOf(declaration)]);
+                    // A later initializer does not erase the type imposed
+                    // by the declaration that holds it.
+                    if (write) call.localWrite = signature;
+                    else {
+                        call.localBinding = signature;
+                        call.localWrite = null;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Compare repeated invocations in source order. The same spelling can
+// already have the new binding in a sibling block. Where even the counts
+// differ, only a binding common to all old occurrences settles the site.
+function reboundCallees(before, after) {
+    const sameBinding = (a, b) => a.localBinding === b.localBinding && a.localWrite === b.localWrite;
+    const groups = new Map();
+    for (const call of before.outgoingCalls || []) {
+        if (!call.bare) continue;
+        if (!groups.has(call.invocationKey)) groups.set(call.invocationKey, { old: [], current: [] });
+        groups.get(call.invocationKey).old.push(call);
+    }
+    for (const call of after.outgoingCalls || []) {
+        if (call.bare) groups.get(call.invocationKey)?.current.push(call);
+    }
+    const sites = [];
+    for (const { old, current } of groups.values()) {
+        const sameCount = old.length === current.length;
+        const ambiguous = !sameCount && old.some(call => !sameBinding(call, old[0]));
+        current.forEach((call, at) => {
+            if (ambiguous || !sameBinding(old[sameCount ? at : 0], call)) sites.push(call.bare);
+        });
+    }
+    return sites.sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
 /**
  * The contract of one callable in one revision of its file.
  *
@@ -1161,6 +1250,7 @@ function callableContract(root, language, symbol, context = null) {
         memberBindings = JSON.stringify(parts.sort());
     }
     const outgoingCalls = [];
+    const declarations = [];
     const contextStatements = [];
     // Native comment queries preserve extra-node identity. The binding's
     // ordinary children wrappers can expose a Python inline-suite comment
@@ -1169,6 +1259,7 @@ function callableContract(root, language, symbol, context = null) {
     const commentSpans = new Set(bodyComments.map(comment => `${comment.startIndex}:${comment.endIndex}`));
     const comments = bodyComments.filter(comment => traits.checkDirectiveComment?.(comment.text));
     const visit = candidate => {
+        if (LOCAL_CALLEE_FIELDS.has(candidate.type)) declarations.push(candidate);
         if (OUTGOING_CALL_NODES.has(candidate.type)) outgoingCalls.push({ node: candidate,
             start: candidate.startIndex, end: candidate.endIndex });
         if (!sameNode(candidate, body) && (bindingTargets(candidate).length || STATEMENT_SHAPE.test(candidate.type))) {
@@ -1177,6 +1268,7 @@ function callableContract(root, language, symbol, context = null) {
         return true;
     };
     if (body) { visit(body); walkOwn(body, visit); }
+    localCallees(outgoingCalls, declarations, language);
     const parameters = node.childForFieldName('parameters') || node.childForFieldName('parameter');
     // A discard occupies syntax but introduces no binding. Its spelling
     // must not connect otherwise independent statements (Go `_ = 0`).
@@ -1365,6 +1457,7 @@ function classifyChange(before, after, language) {
         return true;
     });
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
+    Object.defineProperty(change, 'shadowedCalls', { value: reboundCallees(before, after) });
     // Not a change of what callers rely on: the callable's own body is
     // what a toolchain holds to where its paths end.
     Object.defineProperty(change, 'pathEndsMoved', { value: pathEndsMoved(before, after, traits) });
