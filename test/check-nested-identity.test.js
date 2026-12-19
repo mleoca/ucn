@@ -83,6 +83,18 @@ describe('fix #750: diff nested functions within their lexical owners', () => {
         assert.notStrictEqual(compare('ts', base, now)[0].verdict, 'ready');
     });
 
+    it('fix #753: a distinct owner does not prove a new local has no conflicting uses', () => {
+        const base = 'function first() {\n    function inner() { return 1; }\n    return inner();\n}\n';
+        for (const statement of ['const inner = 1;', 'let inner: number;', 'var inner = 0;',
+            'class inner {}', 'const in\\u006eer = 1;', 'return in\\u006eer();', 'return inner("bad");']) {
+            const text = base + 'function second() {\n    ' + statement +
+                '\n    function inner(x: number) { return x; }\n    return 3;\n}\n';
+            const row = compare('ts', base, text).find(item => item.kind === 'added' && item.reasons.includes('local-name-reused'));
+            assert.strictEqual(row?.verdict, 'review', statement);
+            assert.strictEqual(row.reviewGuide.reason, 'local-name-reused');
+        }
+    });
+
     it('does not claim distinct owners across duplicate, conditional or global bindings', () => {
         const sibling = 'def first():\n    def inner():\n        return 1\n    return inner()\n';
         for (const other of [

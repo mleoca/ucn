@@ -42,6 +42,9 @@ function guideFor(item, call, advice, bodyText) {
     if (repeated) return at(repeated[1], 'duplicate-implementation',
         'a single implementation for this member', 'the compiler may reject duplicate bodies',
         `compare ${repeated[0].name} with line ${repeated[0].line} and keep one implementation`);
+    if (reasons.includes('local-name-reused')) return at(item, 'local-name-reused',
+        'the bindings and calls in the new scope', 'a local declaration may conflict with a binding or change which function a call reaches',
+        `check declarations and calls of ${item.name} in its enclosing function`);
     const body = item.bodyReview?.[0];
     const reason = body?.reason || reasons.find(code => local[code]);
     if (reason) {

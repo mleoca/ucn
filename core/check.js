@@ -311,6 +311,7 @@ function assessAddition(index, entry, definition, addedLinesByFile, account, jud
     // spelling is about other things; what it says of the owner's is not.
     const unanalyzedLines = unreached ? unanalyzedLinesOf(index, definition.className) : summary.unanalyzedLines;
     if (occurrences.outside.length > 0) reasons.push('name-in-use');
+    else if (entry._reusedLocalName) reasons.push('local-name-reused');
     else if (summary.available && (unanalyzedLines > 0 || summary.unsearchablePaths > 0 ||
         summary.unparsedFiles > 0 || summary.unreadableFiles > 0)) reasons.push('novelty-unknown');
     let shield;
@@ -958,7 +959,7 @@ function checkTarget(index, options, repoRoot, inventory) {
 
     const allChanged = [
         ...modified.map(f => ({ ...f, _kind: 'modified' })),
-        ...added.map(f => ({ ...f, _kind: 'added', _pinOwner: f.pinOwner })),
+        ...added.map(f => ({ ...f, _kind: 'added', _pinOwner: f.pinOwner, _reusedLocalName: f.reusedLocalName })),
         ...declarations,
     ];
 

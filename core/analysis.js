@@ -2949,6 +2949,11 @@ function diffImpact(index, options = {}) {
                 // Added methods always carry their class for resolution.
                 // Only a collision needs a qualified heading.
                 if (pinOwner) Object.defineProperty(item, 'pinOwner', { value: true });
+                // Pairing distinguishes siblings. It does not establish
+                // novelty in the new scope, even on entirely new lines.
+                if (!symbol.className && identity.scoped?.(symbol.name)) {
+                    Object.defineProperty(item, 'reusedLocalName', { value: true });
+                }
                 newFunctions.push(item);
                 affectedSymbols.delete(key);
             }

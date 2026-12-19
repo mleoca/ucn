@@ -26,6 +26,7 @@ const { NON_CALLABLE_TYPES, isValueDefinition } = require('./shared');
 const { langTraits } = require('../languages');
 
 const HAZARD_TEXT = Object.freeze({
+    'local-name-reused': 'another function has a local with this name. Check for conflicting bindings and calls in the new scope',
     'name-in-use': 'the name already occurs outside this change: existing code may now bind to the new declaration',
     'novelty-unknown': 'part of the project could not be searched for the name, so it cannot be shown to be new',
     'new-requirement': 'a new requirement of an existing contract: every implementer must now supply it',
