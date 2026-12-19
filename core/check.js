@@ -441,7 +441,8 @@ function assessRemoval(index, deleted, judge) {
         return { verdict: 'review', reasons: ['base-declaration-unreadable'] };
     }
     if (assessment.verdict === 'no-static-dependents') return { verdict: 'ready', reasons: [] };
-    const definite = byJudge(judge, definiteDependentsOf(index, declaration), goneName(declaration.name));
+    const sites = definiteDependentsOf(index, declaration, deleted.baseFileEntry);
+    const definite = byJudge(judge, sites, goneName(declaration.name));
     if (definite.checked.length > 0) {
         return {
             verdict: 'blocked', reasons: ['still-referenced'],

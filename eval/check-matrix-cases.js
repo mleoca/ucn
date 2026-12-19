@@ -1950,4 +1950,24 @@ for (const [lang, definition, consumer] of [
     });
 }
 
+// An importer reaches the module binding, even when two methods on the
+// same line disappear with it. Keep a clean control with the export intact.
+{
+    const fn = 'export function run(x: number) { return x; }';
+    const base = {
+        'lib.ts': L('export class A { static run(x: number) { return x; } } ' +
+            'export class B { static run(x: number) { return x; } } ' + fn),
+        'main.ts': L('import { run } from "./lib";', 'run(3);'),
+    };
+    const empty = 'export class A {} export class B {}';
+    const methods = 'run:deleted=review(unresolved-use) run:deleted=review(unresolved-use)';
+    CASES.push({
+        id: 'ts-remove-methods-and-export', lang: 'ts', base, after: { 'lib.ts': L(empty) },
+        expect: 'break', answer: 'BLOCKED', detail: 'run:deleted=blocked(still-referenced) ' + methods,
+    }, {
+        id: 'ts-remove-methods-keep-export', lang: 'ts', base, after: { 'lib.ts': L(empty, fn) },
+        expect: 'clean', answer: 'REVIEW_REQUIRED', detail: methods,
+    });
+}
+
 module.exports = { CASES };

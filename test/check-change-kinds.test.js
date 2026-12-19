@@ -2438,3 +2438,51 @@ describe('fix #600: added and deleted callables sharing a name and line', () => 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #602: imports of deleted module bindings stay with their owner', () => {
+    const ts = require('../eval/check-matrix-cases').CASES.find(row => row.id === 'ts-remove-methods-and-export');
+    it('does not mistake the surviving method on the same line for the removed one', () => {
+        const dir = repo(ts.base);
+        try {
+            write(dir, 'lib.ts', 'export class A {} export class B { static run(x: number) { return x; } }\n');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed.map(item => [item.className, item.verdict, item.sites?.[0]?.file]),
+                [['', 'blocked', 'main.ts'], ['A', 'review', undefined]]);
+        } finally { rm(dir); }
+    });
+
+    const py = {
+        base: {
+            'lib.py': 'class A:\n    def run(self, x):\n        return x\ndef run(x):\n    return x\n',
+            'main.py': 'from lib import run\nrun(3)\n',
+        },
+        after: { 'lib.py': 'class A:\n    pass\n' },
+    };
+    for (const [ext, fixture, owners] of [['ts', ts, ['', 'A', 'B']], ['py', py, [4, 2]]]) {
+        it(ext + ': only the removed free function gets the import as a definite dependent', () => {
+            const dir = repo(fixture.base);
+            const file = 'lib.' + ext;
+            try {
+                write(dir, file, fixture.after[file]);
+                for (const staged of [false, true]) {
+                    if (staged) {
+                        git(dir, 'add', file);
+                        write(dir, file, fixture.base[file]);
+                    }
+                    const removed = checked(dir, { staged }).changed.filter(row => row.kind === 'deleted');
+                    assert.deepStrictEqual(removed.map(row => row.className ?? row.line), owners);
+                    const [free, ...members] = removed;
+                    assert.strictEqual(free.verdict, 'blocked');
+                    assert.deepStrictEqual(free.sites, [{ file: 'main.' + ext, line: 1, kind: 'import' }]);
+                    for (const member of members) {
+                        assert.strictEqual(member.verdict, 'review');
+                        assert.deepStrictEqual(member.reasons, ['unresolved-use']);
+                        assert.strictEqual(member.sites, undefined);
+                        assert.strictEqual(member.callerCount, 0);
+                        assert.strictEqual(member.unverifiedCallerCount, 1);
+                    }
+                }
+            } finally { rm(dir); }
+        });
+    }
+});

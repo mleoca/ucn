@@ -113,6 +113,7 @@ function verdictOf(reason) {
 function sameDeclaration(symbol, declaration) {
     return symbol.name === declaration.name &&
         symbol.file === declaration.file &&
+        (symbol.className || '') === (declaration.className || '') &&
         symbol.startLine === declaration.startLine;
 }
 
@@ -196,6 +197,21 @@ function memberCallOutside(index, declaration, indexed, names) {
     return sites.sort(compareSites)[0] || null;
 }
 
+function moduleBinding(symbol) {
+    return !symbol.className && symbol.lexicalScopeStartLine == null && !symbol.isNested;
+}
+
+// When both declarations disappear the current index no longer knows that
+// the imported name belonged to a different, module-level declaration.
+// Check the base revision. A member can itself be exported in some languages.
+function sharesExportedName(declaration, baseEntry) {
+    if (!declaration.className || !baseEntry?.symbols?.some(symbol =>
+        symbol.name === declaration.name && moduleBinding(symbol))) return false;
+    const { providedNames } = require('./change-kinds');
+    const { langTraits } = require('../languages');
+    return providedNames(baseEntry, langTraits(baseEntry.language)).names.has(declaration.name);
+}
+
 /**
  * The first use of the name outside the declaration, with the pipeline's
  * reason for it, or null.
@@ -216,7 +232,7 @@ function memberCallOutside(index, declaration, indexed, names) {
 function useOutsideDeclaration(index, declaration, indexed, deadcode, options) {
     const name = declaration.name;
     const call = callSiteOutside(index, declaration, indexed, [name]);
-    if (!indexed) {
+    if (!indexed && !declaration.className) {
         const definite = definiteDependentsOf(index, declaration).find(site => site.kind === 'call');
         if (definite) return { reason: 'has-callers', site: { file: definite.file, line: definite.line } };
     }
@@ -257,7 +273,8 @@ function useOutsideDeclaration(index, declaration, indexed, deadcode, options) {
                         (candidate.name === name || candidate.resolvedName === name)))
                     .map(usage => ({ file: relativeOf(index, usage.file), line: usage.line }))
                     .sort(compareSites);
-                if (sites.length > 0) found = duplicateName ? { reason: 'unresolved-use' } : { reason, site: sites[0] };
+                if (sites.length > 0) found = duplicateName || (!indexed && sharesExportedName(declaration, options.fileEntry))
+                    ? { reason: 'unresolved-use' } : { reason, site: sites[0] };
             }
         },
     });
@@ -375,14 +392,13 @@ function submoduleOf(resolved, module, name) {
     return !!resolved[spelled.endsWith('.') ? spelled + name : `${spelled}.${name}`];
 }
 
-function definiteDependentsOf(index, declaration) {
+function definiteDependentsOf(index, declaration, baseEntry = null) {
     const name = declaration.name;
     const declaredIn = declaration.relativePath || relativeOf(index, declaration.file);
     // Declarations of the name that a module-scope reference can mean: a
     // member, or a function local to another function, supplies nothing
     // there.
-    const stillDeclared = (index.symbols.get(name) || []).filter(symbol =>
-        !symbol.className && symbol.lexicalScopeStartLine == null && !symbol.isNested);
+    const stillDeclared = (index.symbols.get(name) || []).filter(moduleBinding);
     const sites = [];
     // Imports of the name from its former module. A module that still has
     // a declaration of the name, still lists it among its exports, or
@@ -392,7 +408,7 @@ function definiteDependentsOf(index, declaration) {
         stillDeclared.some(symbol => symbol.file === declaration.file) ||
         (formerModule.exports || []).includes(name) ||
         (formerModule.exportDetails || []).some(detail => detail && (detail.name === '*' || detail.type === 'star')));
-    if (!moduleStillProvides) {
+    if (!moduleStillProvides && !sharesExportedName(declaration, baseEntry)) {
         for (const entry of index.files.values()) {
             const resolved = entry.moduleResolved || {};
             for (const binding of entry.importBindings || []) {
