@@ -263,6 +263,12 @@ describe('fix #748: Python export additions and local annotations', () => {
         check(old + defs, current + defs, false, { 'consumer.pyi': 'from lib import *\n' });
     });
 
+    it('fix #752: an eager export lookup cannot precede its definition', () => {
+        const source = list => 'class Alpha: pass\n' + list +
+            'for item in __all__:\n    obj = locals()[item]\nclass Beta: pass\n';
+        check(source(old), source(current), false);
+    });
+
     function pair(ready, prefix = '', extra = {}, sourcePrefix = '') {
         const files = text => ({
             'pkg/__init__.py': prefix + 'from .worker import *\n' + text,

@@ -21,9 +21,10 @@ function exportsOf(root) {
     // even if the change never touched the line with the directive.
     const tail = assignment.parent.nextNamedSibling;
     if (tail?.type === 'comment' && tail.startPosition.row === assignment.endPosition.row) return;
-    // Iteration keeps the type str. Any other read could mutate the
-    // export list or invalidate the static namespace.
-    if (ids.slice(1).some(n => n.parent.type !== 'for_statement' ||
+    // A module-level loop can resolve an export immediately. Its
+    // provider must already have executed, even when the list is valid.
+    const readers = ids.slice(1);
+    if (readers.some(n => n.parent.type !== 'for_statement' || n.parent.parent.type !== 'module' ||
         !sameNode(field(n.parent, 'right'), n))) return;
     const value = field(assignment, 'right');
     if (value?.type !== 'list' || !value.namedChildCount) return;
@@ -33,7 +34,7 @@ function exportsOf(root) {
         if (n.type !== 'string' || !["'", '"'].includes(n.text[0]) || !identifier(name) || names.has(name)) return;
         names.add(name);
     }
-    return { names, value };
+    return { names, value, firstRead: readers[0]?.startIndex ?? Infinity };
 }
 
 function addedName(before, after, sameAround) {
@@ -128,7 +129,7 @@ function closedExports(index, file, after, name, sameAround, baseSources, hidden
             const old = parseRevision(baseSources.get(source), entry.language);
             if (!old || old.hasError || addedName(old, root, sameAround) !== name) return false;
         }
-        const exported = exportsOf(root).value;
+        const { value: exported, firstRead } = exportsOf(root);
         for (const n of root.descendantsOfType(['string_content', 'comment'])) {
             if (normalize(n.text).includes(name) &&
                 (n.startIndex < exported.startIndex || n.endIndex > exported.endIndex)) return false;
@@ -137,7 +138,8 @@ function closedExports(index, file, after, name, sameAround, baseSources, hidden
             if (normalize(n.text) === '__getattr__') return false;
             if (normalize(n.text) !== name) continue;
             const def = n.parent;
-            if (owner || def.parent.type !== 'module' || !['class_definition', 'function_definition'].includes(def.type) ||
+            if (owner || def.endIndex > firstRead || def.parent.type !== 'module' ||
+                !['class_definition', 'function_definition'].includes(def.type) ||
                 !sameNode(field(def, 'name'), n) || n.text !== name) return false;
             owner = source;
         }
@@ -159,7 +161,8 @@ function closedExports(index, file, after, name, sameAround, baseSources, hidden
             const list = exportsOf(files.get(candidates[0]));
             if (!list) return false;
             if (!list.names.has(name)) continue;
-            if (candidates[0] !== owner || paired || source !== pkg || !changed.has(pkg)) return false;
+            if (candidates[0] !== owner || paired || source !== pkg || !changed.has(pkg) ||
+                stmt.endIndex > exportsOf(root).firstRead) return false;
             paired = true;
         }
         // Explicit sibling imports already bound the original definition.
