@@ -174,3 +174,53 @@ describe('fix #673: retained Go calls after library substitutions and scoped che
         ]);
     });
 });
+
+describe('fix #700: Go header compatibility under retained consumers', () => {
+    const { materialize, answersFor, answerOf } = require('../eval/run-check-matrix');
+    function pair(before, after, consumer, ready) {
+        const source = code => 'package helpers\n' + code + '\n';
+        const input = { lang: 'go', base: {
+            'go.mod': 'module example.invalid/helpers\n\ngo 1.22\n',
+            'logic.go': source(before), 'client.go': source(consumer),
+        }, after: { 'logic.go': source(after) } };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            for (const result of [worktree, staged]) {
+                assert.strictEqual(answerOf(result) === 'READY_FOR_TOOLCHAIN', ready, JSON.stringify(result.changed));
+            }
+        } finally { rm(dir); }
+    }
+
+    it('distinguishes an alias from a distinct named type even through a function value', () => {
+        const before = 'func Step(v int) int { return v }';
+        const after = 'type Index = int\nfunc Step(v Index) Index { return v }';
+        const caller = 'var Next func(int) int = Step';
+        pair(before, after, caller, true);
+        pair(before, after.replace('= ', ''), caller, false);
+        pair(before, after.replace('= int', '= string'), caller, false);
+        pair(before, after.replace('return v', 'return nil'), caller, false);
+    });
+
+    it('requires an immediate receive at every channel use and no interface signature', () => {
+        const before = 'type Pipe struct { c chan int }\nfunc (p Pipe) Read() chan int { return p.c }';
+        const after = before.replace('() chan', '() <-chan');
+        const caller = 'func Take(p Pipe) int { return <-p.Read() }';
+        pair(before, after, caller, true);
+        pair(before, before.replace('() chan', '() chan<-'), caller, false);
+        pair(before, after, caller + '\nfunc Write(p Pipe) { p.Read() <- 1 }', false);
+        pair(before, after, caller + '\ntype Ports interface { Read() chan int }\nvar _ Ports = Pipe{}', false);
+    });
+
+    it('keeps callbacks, shadowing and unguarded indexes under review after a variadic addition', () => {
+        const before = 'func Wrap(f func() int) int { return f() }';
+        const after = before.replace('int) int', 'int, opts ...int) int')
+            .replace('{ return', '{ if len(opts) > 0 && opts[0] == 1 { return f() }; return');
+        const caller = 'func Start(f func() int) int { return Wrap(f) }';
+        pair(before, after, caller, true);
+        pair(before, after, caller + '\nvar wrap func(func() int) int = Wrap', false);
+        pair(before, after.replace('len(opts) > 0 && ', ''), caller, false);
+        pair(before, after.replace('opts[0]', 'opts[1]'), caller, false);
+        pair(before, after.replace('opts ...int', 'f ...int'), caller, false);
+    });
+});

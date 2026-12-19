@@ -1296,7 +1296,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                     item.verdict = 'ready';
                     item.reasons = [];
                     item.noDependents = true;
-                } else if (change.signatureChange && change.compatibleHeader?.(index)) {
+                } else if (change.compatibleHeader?.(index, fn.filePath)) {
                     item.verdict = 'ready';
                     item.reasons = [];
                 } else {

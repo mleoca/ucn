@@ -3016,6 +3016,10 @@ const RESERVED_WORDS_BY_LANGUAGE = {
         'while').split(' ')),
 };
 
+function isReservedWord(language, name) {
+    return RESERVED_WORDS_BY_LANGUAGE[language]?.has(name) === true;
+}
+
 const {
     goContractClosure,
     externalContractOf,
@@ -3874,8 +3878,7 @@ function plan(index, name, options = {}) {
                 error: `renameTo "${options.renameTo}" matches the current name — nothing to rename.`,
             };
         }
-        const reserved = RESERVED_WORDS_BY_LANGUAGE[planLang === 'html' ? 'javascript' : planLang];
-        if (reserved && reserved.has(options.renameTo)) {
+        if (isReservedWord(planLang === 'html' ? 'javascript' : planLang, options.renameTo)) {
             return {
                 found: true,
                 function: name,
@@ -7393,4 +7396,4 @@ function verifyCallSites(index, definition, sites) {
     return result;
 }
 
-module.exports = { verify, verifyCallSites, plan, baseCounterpartOf, sitesReboundByChange, computePlanCallSites, analyzeCallSite, analyzeCallSiteAST, analyzeCallShape, classifyArgNode, findCallNode, clearTreeCache, identifyCallPatterns, boundReturnType, writtenTypeReader };
+module.exports = { verify, verifyCallSites, isReservedWord, plan, baseCounterpartOf, sitesReboundByChange, computePlanCallSites, analyzeCallSite, analyzeCallSiteAST, analyzeCallShape, classifyArgNode, findCallNode, clearTreeCache, identifyCallPatterns, boundReturnType, writtenTypeReader };

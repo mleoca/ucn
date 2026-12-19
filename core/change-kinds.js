@@ -1739,10 +1739,15 @@ function classifyChange(before, after, language) {
     // its checks intact, even across statements sharing the same names.
     if (!reasons.length && changedCalls.length &&
         (provedBody || traits.equivalentCallContext?.(before.callContextNode, after.callContextNode))) changedCalls.length = 0;
-    if (reasons.length === 1 && reasons[0] === 'header' && traits.compatibleHeader &&
+    if (reasons.length === 1 && reasons[0] === 'header' && traits.callExpressionSyntax &&
         before.callContextNode && after.callContextNode) {
         Object.defineProperty(change, 'compatibleHeader', {
-            value: index => traits.compatibleHeader(index, before.callContextNode, after.callContextNode),
+            value(index, file) {
+                const prior = before.callContextNode, next = after.callContextNode;
+                // The original C++ proof needs the exact signature pair.
+                if (change.signatureChange && traits.compatibleHeader?.(index, prior, next)) return true;
+                return require('./compatible-header').compatibleHeader(index, prior, next, file, traits.callExpressionSyntax);
+            },
         });
     }
     if (!reasons.length && changedCalls.length && traits.callExpressionSyntax) {
