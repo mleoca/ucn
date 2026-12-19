@@ -12015,4 +12015,12 @@ describe('fix #610: Python call risks on inserted lines', () => {
             edit(['if False: send()', 'if False: save(n)', 'else: save(n)'], [8]);
         });
     });
+
+    it('fix #631: preserves numeric widening in sums and products of direct literals', () => {
+        const prefix = 'def count(n: int): pass\ndef measure(n: complex): pass\ndef run():\n';
+        const source = body => ({ 'lib.py': prefix + body + '    return 1\n' });
+        assertRisks(source(''), source('    count(1 + 2j)\n    count(-2 * 1.5)\n'),
+            [[4, 'argument-type-conflict'], [5, 'argument-type-conflict']]);
+        assertRisks(source(''), source('    count(1 - 2)\n    measure(1 + 2j)\n'), []);
+    });
 });

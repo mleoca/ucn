@@ -2136,5 +2136,13 @@ writtenPair('written-ts-absent-constant', 'ts', auditString,
 writtenPair('written-ts-shadowed-undefined', 'ts',
     auditString.replace('k?: string', 'k?: string, undefined: string = "v"'),
     '  if (k !== undefined) audit(k);', '  if (k) audit(k);');
+writtenPair('written-py-complex-sum', 'py', L('def count(value: int): pass', 'def pick():'),
+    '    count(1 + 2j)', '    count(1 + 2)');
+writtenPair('written-ts-default-reset', 'ts', auditString.replace('k?: string', 'k: string | undefined = "ok"'),
+    '  if (flag) k = undefined; audit(k);', '  if (flag) k = "v"; audit(k);');
+writtenPair('written-ts-empty-default', 'ts', auditString.replace('k?: string', 'k: string | undefined = undefined'),
+    '  audit(k);', '  if (k) audit(k);');
+writtenPair('written-ts-union-constant', 'ts', auditString,
+    '  const v: string | undefined = undefined; audit(v);', '  const v: string | undefined = "ok"; audit(v);');
 
 module.exports = { CASES };

@@ -74,6 +74,18 @@ function literal(node) {
     return null;
 }
 
+// Python writes a complex value such as 1 + 2j as a binary expression.
+// Limit this to one operation on direct literals, where neither operand
+// can overload the operator. Arithmetic on two bools yields an int.
+function argumentLiteral(node) {
+    if (node.type !== 'binary_operator') return literal(node);
+    if (!['+', '-', '*'].includes(node.childForFieldName('operator')?.type)) return null;
+    const left = NUMERIC.indexOf(literal(unwrapped(node.childForFieldName('left'))));
+    const right = NUMERIC.indexOf(literal(unwrapped(node.childForFieldName('right'))));
+    if (left < 0 || right < 0) return null;
+    return NUMERIC[Math.max(NUMERIC.indexOf('int'), left, right)];
+}
+
 // A site can name an overload family, a decorated value or several owners.
 // Only inspect a unique, ordinary declaration at a confirmed site.
 function target(index, callee) {
@@ -192,7 +204,7 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
         const inherited = !param.type && base?.paramsStructured[i]?.name === param.name;
         const expected = inherited ? builtin(index, base, base.paramsStructured[i].type) : builtin(index, def, param.type);
         if (!expected) continue;
-        let actual = literal(arg);
+        let actual = argumentLiteral(arg);
         if (arg.type === 'call') {
             const fn = arg.childForFieldName('function');
             if (fn?.type === 'identifier') actual = builtinAt(index, definition.file, fn, fn.text);
