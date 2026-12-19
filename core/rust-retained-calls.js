@@ -1,6 +1,8 @@
 'use strict';
 
 const { sameNode } = require('../languages/utils');
+const { langTraits } = require('../languages');
+const { universe } = require('./source-universe');
 const field = (node, key) => node?.childForFieldName(key);
 const nameOf = node => field(node, 'name')?.text;
 // Rust resolves identifiers after removing raw prefixes and NFC normalization.
@@ -13,6 +15,35 @@ const ordinary = new Set(['method-ambiguous', 'provenance-incomplete', 'possible
     'result-use-unverified']);
 const integers = new Set(['u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize']);
 const booleanOps = new Set(['&&', '||', '==', '!=', '<', '>', '<=', '>=']);
+
+// A crate or parent module can disable both matches! and From in child
+// files. Bound this negative check and share it only during one operation.
+// The substring prefilter skips parsing files without the attribute name.
+function implicitPrelude(index) {
+    const { opaque, textOnly } = universe(index);
+    if (opaque.length || textOnly.some(item => item.relativePath.toLowerCase().endsWith('.rs'))) return false;
+    let remaining = 4 * 1024 * 1024, files = 512;
+    for (const [file, entry] of index.files) {
+        if (langTraits(entry.language)?.callExpressionSyntax !== 'rust') continue;
+        if (--files < 0 || entry.size > remaining) return false;
+        try {
+            const text = index._readFile(file);
+            if (text == null || (remaining -= text.length) < 0) return false;
+            if (!text.includes('no_implicit_prelude')) continue;
+            const root = index._getParsedTree(file, text, entry.language)?.rootNode;
+            if (!root || root.hasError || root.descendantsOfType('identifier').some(n =>
+                canonical(n.text) === 'no_implicit_prelude')) return false;
+        } catch { return false; }
+    }
+    return true;
+}
+
+function hasPrelude(index) {
+    const cache = index._opMemo?.('rustImplicitPrelude');
+    if (!cache) return implicitPrelude(index);
+    if (!cache.has('project')) cache.set('project', implicitPrelude(index));
+    return cache.get('project');
+}
 
 // Neither a use alias nor a wildcard supplies evidence about prelude names.
 // For conversions also rule out imports of competing traits with a method
@@ -58,7 +89,7 @@ function predicate(caller, fn) {
     const callable = only(field(bound, 'bounds')?.namedChildren);
     if (callable?.type !== 'function_type' || !['Fn', 'FnMut', 'FnOnce'].includes(field(callable, 'trait')?.text) ||
         field(callable, 'return_type')?.text !== 'bool') return false;
-    return field(caller, 'body').descendantsOfType('identifier').every(n =>
+    return field(caller, 'body').descendantsOfType(['identifier', 'shorthand_field_identifier']).every(n =>
         canonical(n.text) !== canonical(fn.text) || sameNode(n, field(n.parent, 'function')));
 }
 
@@ -121,7 +152,7 @@ function settledRustEdit(index, definition, before, after, issues) {
         const old = a.children;
         return b.children.every((node, i) => compare(old[i], node, caller, depth + 1));
     }
-    return compare(prior, root) && proved && plainScope(index, root, targets);
+    return compare(prior, root) && proved && plainScope(index, root, targets) && hasPrelude(index);
 }
 
 // The parser also reports the tuple variant inside matches! as an
@@ -171,7 +202,7 @@ function settledRustAddition(index, definition, issues) {
     const variants = field(type, 'body').namedChildren;
     if (!variants.every(n => n.type === 'enum_variant')) return false;
     const selected = only(variants.filter(n => nameOf(n) === variant.text));
-    return field(selected, 'body')?.type === 'ordered_field_declaration_list';
+    return field(selected, 'body')?.type === 'ordered_field_declaration_list' && hasPrelude(index);
 }
 
 module.exports = { settledRustEdit, settledRustAddition };

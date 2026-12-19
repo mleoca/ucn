@@ -322,7 +322,7 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
     const { settledRustEdit, settledRustAddition } = require('../core/rust-retained-calls');
     const span = node => ({ start: node.startIndex, end: node.endIndex });
 
-    function conversion(source, expr, next = expr, symbols = new Map(), extra = []) {
+    function conversion(source, expr, next = expr, symbols = new Map(), extra = [], parent = 'mod inner;') {
         const owner = replacement => {
             const root = parseRevision(source.replace('EXPR', replacement), 'rust');
             assert.ok(!root.hasError);
@@ -331,7 +331,12 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
         const before = owner('(' + expr + ') as usize'), after = owner('usize::from(' + next + ')');
         const site = after.descendantsOfType('call_expression').find(n => n.text.startsWith('usize::from('));
         const issue = { name: 'from', reason: 'method-ambiguous', reach: 'lines-replaced', span: span(site) };
-        return settledRustEdit({ symbols }, { name: 'edit' }, before, after, [issue, ...extra]);
+        const index = {
+            symbols, files: new Map([['lib.rs', { language: 'rust' }], ['inner.rs', { language: 'rust' }]]),
+            _readFile: file => file === 'lib.rs' ? parent : after.tree.rootNode.text,
+            _getParsedTree: (_, text) => parseRevision(text, 'rust').tree,
+        };
+        return settledRustEdit(index, { name: 'edit' }, before, after, [issue, ...extra]);
     }
 
     it('requires an identical boolean operand in a runtime expression and no competing trait', () => {
@@ -364,6 +369,22 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
                 'let ' + name + ' = |_:u64| 42u64; EXPR }';
             assert.ok(!conversion(code, 'á(1)'));
         }
+    });
+
+    it('fix #722: a shorthand field pattern can rebind a predicate parameter', () => {
+        for (const binding of ['f', 'mut f', 'r#f']) {
+            const code = 'struct P { f: fn(u64) -> u64 }\n' +
+                'fn edit<F>(mut f: F) -> usize where F: FnMut(u64) -> bool { ' +
+                'let P { ' + binding + ' } = P { f: |x| x }; EXPR }';
+            assert.ok(!conversion(code, 'f(1)'));
+        }
+    });
+
+    it('fix #722: the parent can suppress the prelude for a child module', () => {
+        const check = parent => conversion('fn edit() -> usize { EXPR }', 'true', 'true', new Map(), [], parent);
+        assert.ok(check('// no_implicit_prelude\nmod inner;'));
+        for (const attr of ['#![no_implicit_prelude]', '#[no_implicit_prelude]',
+            '#[cfg_attr(all(), no_implicit_prelude)]']) assert.ok(!check(attr + '\nmod inner;'));
     });
 
     function addition(code, macro = { type: 'macro', file: 'else.rs', macroScope: { kind: 'mod' } }, offset = 0) {
