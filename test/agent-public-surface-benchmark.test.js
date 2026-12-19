@@ -243,6 +243,21 @@ describe('public-surface agent benchmark contract', () => {
             normalizeSurfaceGuidance(mcp));
     });
 
+    it('fix #575: keeps hidden-file counts, ranking limits and source distinct from invocation hints', () => {
+        const cli = 'Note: 3 test files hidden by default (use --include-tests to include).\n' +
+            'HOT ranking deferred · ucn repo --top=8 for production call counts';
+        const mcp = 'Note: 3 test files hidden by default (use include_tests=true to include).\n' +
+            'HOT ranking deferred · command=repo top=8 for production call counts';
+        const expected = normalizeSurfaceGuidance(cli);
+        assert.equal(normalizeSurfaceGuidance(mcp), expected);
+        for (const changed of [mcp.replace('3 test', '4 test'), mcp.replace('8 for', '5 for'),
+            mcp.replace('include_tests=true', 'include_tests=false')]) {
+            assert.notEqual(normalizeSurfaceGuidance(changed), expected);
+        }
+        const source = '  12: Note: 3 test files hidden by default (use --include-tests to include).';
+        assert.equal(normalizeSurfaceGuidance(source), source);
+    });
+
     it('normalizes only CLI/MCP-native guidance for semantic parity', () => {
         const cli = 'ACCOUNT: 3 = 2 confirmed + 1 unverified\n' +
             'Next: ucn show run · ucn repo --sections=health --deep\n' +

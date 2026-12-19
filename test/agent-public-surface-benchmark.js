@@ -593,6 +593,10 @@ function normalizeSurfaceGuidance(text) {
             '$1 <surface-guidance>')
         .replace(/(# truncated: \d+ of \d+ rows omitted); raise (?:--max-chars or omit it|max_chars or narrow the query)$/gm,
             '$1; <surface-guidance>')
+        .replace(/^(Note: \d+ test files? hidden by default \(use )(?:--include-tests|include_tests=true)( to include\)\.)$/gm,
+            '$1<include-tests>$2')
+        .replace(/^(HOT ranking deferred · )(?:ucn repo --top=|command=repo top=)(\d+ for production call counts)$/gm,
+            '$1<repo-top>$2')
         .replace(/^Next: .*$/gm, 'Next: <surface-guidance>')
         .replace(/(?:ucn repo --sections=health --deep for detail|run command=repo with sections=health and deep=true for detail)/g,
             '<health-guidance>')
