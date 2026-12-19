@@ -4,7 +4,8 @@
  * fix #510: the history replay of the pre-commit check. Unit tests for the
  * pure policy (eval/check-replay-policy.js), the pinned list
  * (eval/check-replay-commits.js) and the runner's option parser, fed with
- * small hand-written answers. No network, no git, no CLI.
+ * small hand-written answers. One local Git fixture tests concurrent
+ * worktree isolation. No network or upstream checkouts.
  */
 
 require('./helpers/cache-root'); // isolated cache root (fix #433)
@@ -14,10 +15,54 @@ const assert = require('node:assert');
 const policy = require('../eval/check-replay-policy');
 const { REPLAY_REPOS } = require('../eval/check-replay-commits');
 const { REPOS } = require('../eval/lib/repos');
-const { parseArgs, UsageError } = require('../eval/run-check-replay');
+const { parseArgs, UsageError, withReplayTree } = require('../eval/run-check-replay');
 
 const { STATUS } = policy;
 const sha = n => n.toString(16).padStart(40, '0');
+
+describe('fix #766: concurrent history replays', () => {
+    it('isolates checkouts and caches and unregisters a failed run', () => {
+        const { tmp, rm } = require('./helpers');
+        const { execFileSync } = require('node:child_process');
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const dir = tmp({ 'repo/file': 'first' });
+        const repo = path.join(dir, 'repo'), runs = path.join(dir, 'runs');
+        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+        env.GIT_CONFIG_NOSYSTEM = '1';
+        env.GIT_CONFIG_GLOBAL = '/dev/null';
+        const git = (cwd, ...args) => execFileSync('git', [
+            '-c', 'user.name=Fixture', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false',
+            '-c', 'core.hooksPath=/dev/null', ...args,
+        ], { cwd, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+        try {
+            fs.mkdirSync(runs);
+            git(repo, 'init', '-q');
+            git(repo, 'add', 'file');
+            git(repo, 'commit', '-qm', 'one');
+            const first = git(repo, 'rev-parse', 'HEAD');
+            fs.writeFileSync(path.join(repo, 'file'), 'second');
+            git(repo, 'commit', '-qam', 'two');
+            const second = git(repo, 'rev-parse', 'HEAD');
+            const original = git(repo, 'worktree', 'list', '--porcelain');
+            const value = withReplayTree(repo, runs, first, (a, cacheA) => {
+                git(a, 'checkout', '-q', '--force', '--detach', first);
+                fs.writeFileSync(path.join(cacheA, 'cached'), 'outer');
+                assert.throws(() => withReplayTree(repo, runs, second, (b, cacheB) => {
+                    git(b, 'checkout', '-q', '--force', '--detach', second);
+                    assert.strictEqual(fs.readFileSync(path.join(b, 'file'), 'utf8'), 'second');
+                    assert.deepStrictEqual(fs.readdirSync(cacheB), []);
+                    throw new Error('test interruption');
+                }), /test interruption/);
+                assert.strictEqual(fs.readFileSync(path.join(a, 'file'), 'utf8'), 'first');
+                return fs.readFileSync(path.join(cacheA, 'cached'), 'utf8');
+            });
+            assert.strictEqual(value, 'outer');
+            assert.deepStrictEqual(fs.readdirSync(runs), []);
+            assert.strictEqual(git(repo, 'worktree', 'list', '--porcelain'), original);
+        } finally { rm(dir); }
+    });
+});
 
 function repo(name, count, knownBreaks = []) {
     const commits = [];

@@ -14,8 +14,8 @@
  * The instrument fetches what it needs itself, without a full clone: each
  * pinned commit and its first parent by SHA, at depth one, into its own
  * clone under --cache-dir. Objects already there are not fetched again.
- * Every check runs with its own UCN_CACHE_DIR, emptied when a repository
- * starts and kept apart per CLI. A CLI crash or an answer that is not a
+ * Every run has its own detached worktree and UCN_CACHE_DIR per repository.
+ * The clone only supplies Git objects. A CLI crash or an answer that is not a
  * well-formed check result is an ERROR row, counted, never dropped.
  *
  * Without --gate the run is a measurement. With --gate a BLOCKED accepted
@@ -145,8 +145,20 @@ function git(clone, args, { input, allowFailure = false } = {}) {
 /** The instrument's own clone of a repository: a repository of its own, never one that encloses it. */
 function ensureClone(reposDir, repo) {
     const clone = path.join(reposDir, repo.name);
-    fs.mkdirSync(clone, { recursive: true });
-    if (!fs.existsSync(path.join(clone, '.git'))) git(clone, ['init', '-q']);
+    if (!fs.existsSync(path.join(clone, '.git'))) {
+        const fresh = fs.mkdtempSync(clone + '-');
+        try {
+            git(fresh, ['init', '-q']);
+            try {
+                fs.renameSync(fresh, clone);
+            } catch (error) {
+                // A concurrent first run can publish its initialized clone first.
+                if (!fs.existsSync(path.join(clone, '.git'))) throw error;
+            }
+        } finally {
+            fs.rmSync(fresh, { recursive: true, force: true });
+        }
+    }
     if (!fs.statSync(path.join(clone, '.git')).isDirectory()) {
         throw new InfrastructureError(`${clone}/.git is not a directory`);
     }
@@ -166,12 +178,29 @@ function missingCommits(clone, shas) {
 function fetchPinned(clone, repo, commits) {
     const wanted = [...new Set(commits.flatMap(row => [row.commit, row.parent]))];
     let missing = missingCommits(clone, wanted);
-    if (missing.length > 0) {
+    // Let Git serialize updates to shallow history. Wait locally instead
+    // of repeating a network fetch while another writer owns its lock.
+    const lock = path.join(clone, '.git', 'shallow.lock');
+    const deadline = Date.now() + GIT_TIMEOUT_MS;
+    for (let attempt = 0; missing.length > 0; attempt++) {
+        if (fs.existsSync(lock)) {
+            const pause = new Int32Array(new SharedArrayBuffer(4));
+            do {
+                if (Date.now() >= deadline) throw new InfrastructureError(`timed out waiting for ${lock}`);
+                Atomics.wait(pause, 0, 0, 100);
+            } while (fs.existsSync(lock));
+            missing = missingCommits(clone, wanted);
+            if (!missing.length) break;
+        }
         const run = spawnSync('git', ['-C', clone, '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags',
             '--depth', '1', repo.url, ...missing], {
             env: cloneEnv(clone), encoding: 'utf8', timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_BUFFER,
             stdio: ['ignore', 'pipe', 'pipe'],
         });
+        if (!run.error && run.status !== 0 && attempt < 4 && run.stderr?.includes('shallow.lock')) {
+            missing = missingCommits(clone, wanted);
+            continue;
+        }
         if (run.error || run.status !== 0) {
             const why = run.error ? run.error.message : (firstLine(run.stderr) || `exit ${run.status}`);
             throw new InfrastructureError(`fetching ${missing.length} commit(s) from ${repo.url} failed: ${why}`);
@@ -216,21 +245,42 @@ function statusWord(status) {
     return { READY_FOR_TOOLCHAIN: 'READY', REVIEW_REQUIRED: 'REVIEW' }[status] || status;
 }
 
+// Different runs (including comparisons between CLIs) may use the same
+// object cache at the same time. Neither checkout nor index may be shared.
+function withReplayTree(clone, indexDir, commit, run) {
+    const root = fs.mkdtempSync(path.join(indexDir, 'replay-'));
+    // Git uses the basename to register linked worktrees in the clone.
+    const worktree = path.join(root, path.basename(root));
+    const indexCache = path.join(root, 'cache');
+    try {
+        fs.mkdirSync(indexCache);
+        git(clone, ['worktree', 'add', '-q', '--detach', '--no-checkout', worktree, commit]);
+        try {
+            return run(worktree, indexCache);
+        } finally {
+            git(clone, ['worktree', 'remove', '--force', worktree]);
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+}
+
 function replayRepository(repo, options, context) {
     const commits = options.limit ? repo.commits.slice(0, options.limit) : repo.commits;
     const started = process.hrtime.bigint();
     const clone = ensureClone(context.reposDir, repo);
     fetchPinned(clone, repo, commits);
-    const fetchMs = elapsedMs(started);
-    const indexCache = path.join(context.indexDir, `${repo.name}-${context.cliKey}`);
-    fs.rmSync(indexCache, { recursive: true, force: true });
-    fs.mkdirSync(indexCache, { recursive: true });
+    return withReplayTree(clone, context.indexDir, commits[0].commit, (tree, indexCache) =>
+        scoreRepository(repo, options, context, commits, tree, indexCache, started));
+}
 
+function scoreRepository(repo, options, context, commits, tree, indexCache, started) {
+    const fetchMs = elapsedMs(started);
     const rows = [];
     const perCommit = [];
     const diagnostics = [];
     for (const [index, pinned] of commits.entries()) {
-        const { row, wallMs, stderr } = replayCommit(clone, pinned, context.cli, indexCache);
+        const { row, wallMs, stderr } = replayCommit(tree, pinned, context.cli, indexCache);
         rows.push(row);
         perCommit.push({ commit: row.commit, wallMs });
         if (row.status === policy.STATUS.error && stderr.trim()) {
@@ -242,9 +292,6 @@ function replayRepository(repo, options, context) {
         process.stdout.write(`[${repo.name}] ${String(index + 1).padStart(2)}/${commits.length} ` +
             `${row.commit.slice(0, 12)} ${statusWord(row.status)}${detail} (${(wallMs / 1000).toFixed(1)}s)\n`);
     }
-    // Leave the clone at the newest replayed commit, clean.
-    git(clone, ['clean', '-q', '-ffdx']);
-
     const rowsWithRepo = rows.map(row => ({ repo: repo.name, ...row }));
     const scored = {
         repo: repo.name,
@@ -270,6 +317,17 @@ function replayRepository(repo, options, context) {
         timing: { fetchMs, checkMs: perCommit.reduce((sum, entry) => sum + entry.wallMs, 0), totalMs: elapsedMs(started), perCommit },
         diagnostics,
     };
+}
+
+// A simultaneous rollup must never read a partially written report.
+function writeReport(file, contents) {
+    const pending = file + '.' + crypto.randomUUID() + '.tmp';
+    try {
+        fs.writeFileSync(pending, contents);
+        fs.renameSync(pending, file);
+    } finally {
+        fs.rmSync(pending, { force: true });
+    }
 }
 
 /** Same-dated reports of the same kind, this run's last, one per repository. */
@@ -374,7 +432,6 @@ function main() {
     fs.mkdirSync(cacheRoot, { recursive: true });
     const context = {
         cli,
-        cliKey,
         cliLabel: external ? cli : 'tree',
         reposDir: path.join(fs.realpathSync(cacheRoot), 'repos'),
         indexDir: path.join(fs.realpathSync(cacheRoot), 'index'),
@@ -394,7 +451,7 @@ function main() {
             const report = replayRepository(repo, options, context);
             const date = report.generatedAt.slice(0, 10);
             const file = path.join(reportsDir, `check-replay-${repo.name}-${date}${suffix}.json`);
-            fs.writeFileSync(file, JSON.stringify(report, null, 2) + '\n');
+            writeReport(file, JSON.stringify(report, null, 2) + '\n');
             process.stdout.write(`[${repo.name}] ${report.scored.replayed} commit(s) in ` +
                 `${(report.timing.totalMs / 1000).toFixed(1)}s, scored sha256 ${report.scoredSha256}\n[${repo.name}] JSON: ${file}\n`);
             reports.push(report);
@@ -409,9 +466,16 @@ function main() {
     const evaluation = policy.evaluateReplay(rows, repos);
     if (reports.length > 0) {
         const date = reports[0].generatedAt.slice(0, 10);
-        const board = mergedReports(reportsDir, date, suffix, reports);
         const file = path.join(reportsDir, `check-replay-${date}${suffix}.md`);
-        fs.writeFileSync(file, policy.formatRollup(board, { date, cli: context.cliLabel, limit: options.limit }));
+        // A slower writer can publish an earlier snapshot after another
+        // repository has finished. Include any arrivals before leaving.
+        let board = mergedReports(reportsDir, date, suffix, reports);
+        for (;;) {
+            writeReport(file, policy.formatRollup(board, { date, cli: context.cliLabel, limit: options.limit }));
+            const latest = mergedReports(reportsDir, date, suffix, reports);
+            if (latest.length <= board.length) break;
+            board = latest;
+        }
         process.stdout.write(`Rollup MD: ${file}\n`);
     }
     printSummary(reports, { evaluation });
@@ -449,4 +513,4 @@ if (require.main === module) {
     }
 }
 
-module.exports = { parseArgs, UsageError, EXIT };
+module.exports = { parseArgs, UsageError, EXIT, withReplayTree };
