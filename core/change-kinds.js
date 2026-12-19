@@ -1246,11 +1246,10 @@ function parameterRebound(owner, call, guard) {
 // A bare call through a parameter can have no project edge at all.
 // Preserve that evidence before the temporary syntax nodes are released.
 // An intervening declaration can bind a different, callable value.
-function parameterCallRisks(node, calls, rule) {
-    if (!rule || !calls.some(call => call.bare && !call.localBinding && !call.localRisk)) return;
+function scalarTypes(node, rule) {
     const list = node.childForFieldName('parameters') ||
         node.childForFieldName('declarator')?.childForFieldName('parameters');
-    if (!list) return;
+    if (!list) return null;
     const scalars = new Map();
     for (const param of list.namedChildren) {
         if (!rule.kinds.includes(param.type)) continue;
@@ -1260,6 +1259,13 @@ function parameterCallRisks(node, calls, rule) {
         const names = rule.name ? param.childrenForFieldName(rule.name) : [param.firstNamedChild];
         for (const id of names) if (id?.type === 'identifier') scalars.set(id.text, type.text);
     }
+    return scalars.size ? scalars : null;
+}
+
+function parameterCallRisks(node, calls, rule, scalars = null) {
+    if (!rule || !calls.some(call => call.bare && !call.localBinding && !call.localRisk)) return;
+    scalars ||= scalarTypes(node, rule);
+    if (!scalars) return;
     for (const call of calls) {
         const type = scalars.get(call.bare?.name);
         if (!type || call.localBinding || call.localRisk || parameterRebound(node, call, rule.callableGuard)) continue;
@@ -1267,6 +1273,34 @@ function parameterCallRisks(node, calls, rule) {
         Object.defineProperty(risk, 'typeNames', { value: rule.shadowable ? [type] : [] });
         call.localRisk = risk;
     }
+}
+
+// A new callable has no base contract. Reuse the same local binding
+// analysis, walking its own body only if the header names a scalar.
+function addedParameterRisks(index, definition) {
+    if (!definition || definition.paramsStructured?.length === 0) return [];
+    const file = definition.file;
+    const language = index.files.get(file)?.language;
+    const rule = langTraits(language)?.scalarParameters;
+    if (!rule) return [];
+    const content = index._readFile(file);
+    const root = index._getParsedTree(file, content, language)?.rootNode || parseRevision(content, language);
+    const node = root && callableNodeOf(root, rangeOf(definition));
+    const body = node?.childForFieldName('body');
+    const scalars = body && scalarTypes(node, rule);
+    if (!scalars) return [];
+    const calls = [];
+    const declarations = [];
+    const visit = candidate => {
+        if (LOCAL_CALLEE_FIELDS.has(candidate.type)) declarations.push(candidate);
+        if (OUTGOING_CALL_NODES.has(candidate.type)) calls.push({ node: candidate,
+            start: candidate.startIndex, end: candidate.endIndex });
+    };
+    visit(body);
+    walkOwn(body, visit);
+    localCallees(calls, declarations, language);
+    parameterCallRisks(node, calls, rule, scalars);
+    return calls.map(call => call.localRisk).filter(Boolean);
 }
 
 // Compare repeated invocations in source order. The same spelling can
@@ -2008,5 +2042,5 @@ function parseRevision(content, language) {
 module.exports = {
     callableContract, classifyChange, baseCounterpart, parseRevision,
     declaresPlainReturn, declaresNever, moduleStatements, providedNames, moduleChange,
-    bindingTargets, identifiersOf, callableNodeOf, rangeOf,
+    bindingTargets, identifiersOf, callableNodeOf, rangeOf, addedParameterRisks,
 };

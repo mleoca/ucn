@@ -42,7 +42,7 @@
 'use strict';
 
 const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analysis');
-const { providedNames } = require('./change-kinds');
+const { providedNames, addedParameterRisks } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { holderTypeSite, carriesUnwrittenNames } = require('./call-fit');
 const { outgoingSummary, outgoingAction, siteLocation, checkItemName } = require('./output/check');
@@ -1105,6 +1105,10 @@ function checkTarget(index, options, repoRoot, inventory) {
             continue;
         }
 
+        // A package declaration can shadow a predeclared type in
+        // a sibling file. A declaration local to another function cannot.
+        const packageBinding = name => (index.symbols.get(name) || []).some(symbol =>
+            !symbol.lexicalScopeStartLine && path.dirname(symbol.relativePath) === path.dirname(filePath));
         if (fn._kind === 'modified') {
             const change = fn.change || { kind: 'unknown', reasons: ['contract-unreadable'] };
             const callers = Array.isArray(fn.callers) ? fn.callers : [];
@@ -1127,10 +1131,6 @@ function checkTarget(index, options, repoRoot, inventory) {
             // These checks hold inside the body, even with no callers.
             const withBodyChecks = settled => {
                 const written = addedLinesByFile.get(filePath);
-                // A package declaration can shadow a predeclared type in
-                // a sibling file. A declaration local to another function cannot.
-                const packageBinding = name => (index.symbols.get(name) || []).some(symbol =>
-                    !symbol.lexicalScopeStartLine && path.dirname(symbol.relativePath) === path.dirname(filePath));
                 const effects = [
                     ...(change.bodyEffects || []),
                     ...(change.shadowedCalls || []).map(site => ({ ...site, reason: 'local-callee-rebound' })),
@@ -1251,6 +1251,12 @@ function checkTarget(index, options, repoRoot, inventory) {
             reasons: outcome.reasons,
             ...(outcome.outside && { sites: outcome.outside }),
         };
+        const localCalls = addedParameterRisks(index, definition).filter(site => !site.typeNames.some(packageBinding));
+        if (localCalls.length) {
+            if (item.verdict === 'ready') item.verdict = 'review';
+            item.reasons = [...new Set([...item.reasons, ...localCalls.map(site => site.reason)])];
+            item.bodyReview = localCalls;
+        }
         // Orphan = newly added with zero caller CANDIDATES IN EITHER TIER and
         // not an entry point. Zero confirmed + N unverified is NOT orphan
         // (the #223 reverseTrace entry-point soundness rule). Information

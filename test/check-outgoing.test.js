@@ -1229,3 +1229,32 @@ describe('fix #661: direct calls to scalar parameters', () => {
         });
     }
 });
+
+describe('fix #666: scalar parameter calls in entirely new declarations', () => {
+    for (const [file, added] of [
+        ['lib.ts', 'export function read(f: boolean): number { return f(); }'],
+        ['lib.tsx', 'export function read(f: number): number { return f(); }'],
+        ['lib.rs', 'pub fn read(f: bool) -> i32 { f() }'],
+        ['lib.go', 'func read(f bool) int { return f() }'],
+        ['lib.cpp', 'int read(int f) { return f(); }'],
+        ['lib.c', 'int read(int f) { return f(); }'],
+        ['lib.cs', 'public class Reader { public static int read(int f) { return f(); } }'],
+        ['lib.py', 'def read(f: bool) -> int:\n    return f()'],
+    ]) it(file, () => {
+        const base = file.endsWith('.go') ? 'package sample\n' : '\n';
+        const dir = tmp({ [file]: base });
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { [file]: base + added + '\n' });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, { [file]: base });
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                const item = result.changed.find(c => c.name === 'read');
+                assert.strictEqual(item.kind, 'added');
+                assert.strictEqual(item.verdict, 'review');
+                assert.ok(item.reasons.includes('non-callable-parameter'));
+            }
+        } finally { rm(dir); }
+    });
+});
