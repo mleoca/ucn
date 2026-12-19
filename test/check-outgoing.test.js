@@ -30,6 +30,73 @@ function check(dir, options = {}) {
     return result.result;
 }
 
+describe('fix #654: preserving a Python receiver or an integer through a call', () => {
+    function compare(declarations, before, after, settled, extra = {}) {
+        const source = value => declarations + '\n\ndef caller() -> int:\n    return ' + value + '\n';
+        const base = { 'app.py': source(before), ...extra };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'app.py': source(after) });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            const staged = check(dir, { staged: true, forceStagedSnapshot: true });
+            for (const result of [live, staged]) {
+                const caller = result.changed.find(item => item.name === 'caller');
+                assert.ok(caller, after);
+                assert.strictEqual(caller.verdict === 'ready', settled, after + ' ' + JSON.stringify(caller));
+            }
+        } finally { rm(dir); }
+    }
+
+    const owner = 'class Meter:\n    def read(self, n: int) -> int:\n        return n\n';
+    it('checks the receiver, argument and exact keyword of a direct method call', () => {
+        for (const [argumentsText, settled] of [
+            ['Meter(), 3', true], ['Meter(), n=3', true], ['Meter(), value=3', false],
+            ['3, 3', false], ['Meter(), "x"', false], ['Meter(1), 3', false],
+        ]) compare(owner, 'Meter().read(3)', 'Meter.read(' + argumentsText + ')', settled);
+        compare(owner.replace('    def read(self, ', '    @staticmethod\n    def read('),
+            'Meter().read(3)', 'Meter.read(Meter(), 3)', false);
+    });
+
+    it('follows an imported, empty subclass only when it inherits the very same call', () => {
+        const imports = 'from source import Meter, Gauge\n';
+        for (const [member, settled] of [
+            ['pass', true], ['def __init__(self, x: int): pass', false],
+            ['def read(self, n: int) -> str: return str(n)', false],
+        ]) {
+            compare(imports, 'Meter().read(3)', 'Gauge.read(Gauge(), 3)', settled,
+                { 'source.py': owner + '\nclass Gauge(Meter):\n    ' + member + '\n' });
+        }
+        compare(imports, 'Meter().read(3)', 'Gauge.read(Gauge(), 3)', false, {
+            'source.py': owner + '\nclass Gauge(Meter): pass\n',
+            'typings/source.pyi': owner + '\nclass Gauge(Meter):\n    def __init__(self, x: str): ...\n',
+        });
+    });
+
+    it('tracks a constructor assignment through an alias to the exact field read', () => {
+        const alias = 'class Point:\n    def __init__(self, x: int) -> None:\n        self.column = x\n\nLocation = Point\n';
+        for (const [expression, settled] of [
+            ['Location(2).column', true], ['Location(2).row', false], ['Location("x").column', false],
+        ]) compare(alias, '2', expression, settled);
+        compare(alias.replace('self.column = x', 'self.column = str(x)'), '2', 'Location(2).column', false);
+    });
+
+    it('requires the typing.NewType factory and the original integer under an unshadowed int', () => {
+        const alias = 'from typing import NewType\nItem = NewType("Item", int)\n';
+        compare(alias, '2', 'Item(2)', true);
+        compare(alias, '2', 'Item("bad")', false);
+        compare(alias, '2', 'Item(2, 2)', false);
+        compare(alias, '2', 'Item(2)', false, {
+            'typings/typing.pyi': 'def NewType(name: str, parent: type[int]) -> type[str]: ...\n',
+        });
+        compare(alias.replace('int)', 'str)'), '2', 'Item(2)', false);
+        compare(alias + 'class int: pass\n', '2', 'Item(2)', false);
+        compare(alias + 'def Item(x: str) -> str: return x\n', '2', 'Item(2)', false);
+    });
+});
+
 describe('fix #502: outgoing calls in changed code', () => {
     for (const fixture of cases) it(fixture.id, () => {
         const dir = tmp(fixture.base);

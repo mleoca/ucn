@@ -169,8 +169,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "selfparam-py-unbound-call-writes-receiver-and-keyword",
@@ -183,8 +183,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "selfparam-py-unbound-call-without-arguments",
@@ -212,8 +212,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "selfparam-py-unbound-call-through-subclass-without-receiver",

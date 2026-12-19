@@ -459,6 +459,8 @@ function settledCallEdit(index, definition, change, language, issues) {
         prior.descendantsOfType(['comment', 'line_comment', 'block_comment']).length ||
         next.descendantsOfType(['comment', 'line_comment', 'block_comment']).length) return false;
     const ordinary = issues.every(issue => expressionQuestions.has(issue.reason));
+    if (syntax === 'python' && (ordinary || issues.every(issue => issue.reason === 'callable-value')) &&
+        require('./python-preserved-call').pythonCallEdit(index, definition, change)) return true;
     if (!ordinary) return false;
     if (syntax === 'cpp' && require('../languages/cpp-call').scalarConversion(caller, prior, next)) return true;
     if (require('./preserved-method-call').preservedMethodCall(index, change, syntax)) return true;

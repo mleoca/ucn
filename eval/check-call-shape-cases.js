@@ -707,8 +707,8 @@ module.exports = [
         },
         "name": "make",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "make:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "make:modified=ready"
     },
     {
         "id": "callshape-py-newtype",
@@ -721,8 +721,8 @@ module.exports = [
         },
         "name": "user",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "user:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "user:modified=ready"
     },
     {
         "id": "callshape-go-function-typed-field",
