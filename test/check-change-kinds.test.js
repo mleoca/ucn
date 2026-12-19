@@ -2781,3 +2781,48 @@ describe('fix #650: a TypeScript method can leave every observed shape compatibl
         });
     }
 });
+
+describe('fix #655: a typed call edit preserves both its inputs and its observed result', () => {
+    const numeric = 'function pick(n: number): number { return n; }\n';
+    const use = 'function read(): number { return pick(1); }\n';
+    const moduleUse = 'import { pick } from "./lib";\nexport ' + use;
+    const overload = 'export function pick(x: number): number;\nexport function pick(x: string): number;\n' +
+        'export function pick(x: number | string): number { return Number(x); }\n';
+    const predicate = 'export function first(x: unknown): x is number { return typeof x === "number"; }\n' +
+        'export function second(x: unknown): x is number { return Number.isInteger(x); }\n' +
+        'export function read(x: unknown): number { if (!first(x)) return 0; return x; }\n';
+    const tuple = 'const a: [number] = [2]; return pick(...a);';
+    for (const [label, source, from, to, ready, lib] of [
+        ['a boxed parameter accepts a primitive', numeric.replace('n: number', 'n: Number').replace('return n;', 'return +n;') +
+            use, 'pick(1)', 'pick(2)', true],
+        ['a boxed argument is not a primitive', numeric + use.replace('read()', 'read(n: Number)'),
+            'pick(1)', 'pick(n)', false],
+        ['a type alias local to the imported declaration shadows Number', moduleUse, 'pick(1)', 'pick(2)', false,
+            'type Number = 1;\nexport ' + numeric.replace('n: number', 'n: Number')],
+        ['a different overload with the same result', moduleUse, 'pick(1)', 'pick("a")', true, overload],
+        ['a broad implementation cannot supply a missing overload', moduleUse, 'pick(1)', 'pick("a")', false,
+            overload.replace('export function pick(x: string): number;\n', '')],
+        ['a tuple initialized by matching literals', moduleUse, 'return pick(1);', tuple, true, 'export ' + numeric],
+        ['the tuple annotation disagrees with its initializer', moduleUse, 'return pick(1);',
+            tuple.replace('[2]', '["a"]'), false, 'export ' + numeric],
+        ['the predicate still narrows its argument', predicate, 'first(x)', 'second(x)', true],
+        ['the predicate now narrows to a different type', predicate.replace('second(x: unknown): x is number',
+            'second(x: unknown): x is string'), 'first(x)', 'second(x)', false],
+        ['a new property read on a parameter narrowed to never',
+            numeric + 'function read(s: string): number { return typeof s !== "string" && pick(1) || 0; }\n',
+            'pick(1)', 'pick(s.length)', false],
+    ]) {
+        it(label, () => {
+            const dir = repo({ 'main.ts': source, ...(lib && { 'lib.ts': lib }) });
+            try {
+                edit(dir, 'main.ts', from, to);
+                const live = checked(dir);
+                git(dir, 'add', 'main.ts');
+                assert.deepStrictEqual(verdicts(live), verdicts(checked(dir, { staged: true, forceStagedSnapshot: true })));
+                const row = live.changed.find(item => item.name === 'read');
+                assert.strictEqual(row?.verdict === 'ready', ready, verdicts(live).join(' '));
+                if (!ready) assert.ok(row.reasons.includes('outgoing-call-unverified'));
+            } finally { rm(dir); }
+        });
+    }
+});

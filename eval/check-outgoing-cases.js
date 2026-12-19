@@ -346,8 +346,8 @@ module.exports = [
         },
         "name": "useScale",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "useScale:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "useScale:modified=ready"
     },
     {
         "id": "outgoing-ts-overload-valid",
@@ -362,8 +362,8 @@ module.exports = [
         },
         "name": "useScale",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "useScale:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "useScale:modified=ready"
     },
     {
         "id": "outgoing-ts-method-missing",
@@ -663,8 +663,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "outgoing-review-ts-same-line-alias-bad",
@@ -945,8 +945,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "outgoing-review2-ts-alias-number-valid",
@@ -959,8 +959,8 @@ module.exports = [
         },
         "expect": "clean",
         "name": "changed",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "changed:modified=ready"
     },
     {
         "id": "outgoing-review2-ts-small-int-bigint",

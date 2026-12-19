@@ -461,6 +461,8 @@ function settledCallEdit(index, definition, change, language, issues) {
     const ordinary = issues.every(issue => expressionQuestions.has(issue.reason));
     if (syntax === 'python' && (ordinary || issues.every(issue => issue.reason === 'callable-value')) &&
         require('./python-preserved-call').pythonCallEdit(index, definition, change)) return true;
+    if (syntax === 'typescript' && (ordinary || issues.every(issue => issue.reason === 'argument-count-not-static')) &&
+        require('./typed-call-edit').typedCallEdit(index, definition, change)) return true;
     if (!ordinary) return false;
     if (syntax === 'cpp') {
         const { preprocessed, scalarConversion } = require('../languages/cpp-call');

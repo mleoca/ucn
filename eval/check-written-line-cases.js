@@ -301,8 +301,8 @@ module.exports = [
             "lib.ts": "export function g(x: number): number { return x; }\nexport function h(x: number): string { return String(x); }\nexport function f(a: string): number {\n  const xs = [];\n  xs.push(g(a.length + 1));\n  return xs[0];\n}\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "f:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "f:modified=ready"
     },
     {
         "id": "written-py-value-appended-to-empty-list",
@@ -366,8 +366,8 @@ module.exports = [
             "lib.ts": "export function isNum(x: unknown, tag: string): x is number { return typeof x === \"number\" && tag !== \"\"; }\nexport function isInt(x: unknown, tag: string): x is number { return Number.isInteger(x) && tag !== \"\"; }\nexport function f(v: unknown, name: string): number {\n  const tag = name.trim();\n  if (!isInt(v, tag)) return 0;\n  return v;\n}\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "f:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "f:modified=ready"
     },
     {
         "id": "written-ts-assertion-call",
@@ -972,8 +972,8 @@ module.exports = [
             "lib.ts": "export function g(x: number, y = 0): number { return x + y; }\nexport function f(a: string): number {\n  g(a.length, a.length);\n  return 1;\n}\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "f:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "f:modified=ready"
     },
     {
         "id": "written-rs-loop-binding-moved-by-a-call",
