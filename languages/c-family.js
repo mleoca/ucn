@@ -2507,19 +2507,7 @@ function recoveryRange(recovered, start, end) {
     return /\S/.test(text) ? [start, end, text] : [start, end];
 }
 
-/**
- * The tree a recovery selects for `code`, rebuilt from its persisted blank
- * ranges with one parse (null when the recovery changed nothing: the literal
- * tree is the recovered tree). Identical header bytes can have different
- * macro definitions in different include closures. The persisted ranges,
- * including keyword replacements, identify that view (fix #614).
- */
-function treeFromRecoveryBlanks(parser, code, blanks) {
-    if (blanks.length === 0) return null;
-    const view = createHash('sha256').update(JSON.stringify(blanks)).digest('base64url');
-    const cacheKey = `blanks:${treeCacheKey(code)}:${view}`;
-    const cached = cachedCFamilyTree(parser, cacheKey);
-    if (cached) return cached;
+function recoverySource(code, blanks) {
     let source = '';
     let at = 0;
     for (const [start, end, text] of blanks) {
@@ -2528,7 +2516,124 @@ function treeFromRecoveryBlanks(parser, code, blanks) {
         at = end;
     }
     source += code.slice(at);
-    const tree = safeParse(parser, source, undefined, PARSE_OPTIONS);
+    return source;
+}
+
+// Only sparse, whitespace-only recoveries of large files amortize the
+// extra check during indexing. Leave line breaks in the input, even when
+// a single blank spans several preprocessor directives (fix #706).
+function recoveryIncludedRanges(code, blanks) {
+    if (code.length < 65536 || !blanks.length || blanks.length > 512 ||
+        blanks.length * 2048 > code.length) return null;
+    const ranges = [];
+    let row = 0, lineStart = 0, newline = code.indexOf('\n');
+    const point = offset => {
+        while (newline >= 0 && newline < offset) {
+            lineStart = newline + 1;
+            row++;
+            newline = code.indexOf('\n', lineStart);
+        }
+        return { row, column: offset - lineStart };
+    };
+    let startIndex = 0;
+    for (const [start, end, text] of blanks) {
+        if (text != null || start <= startIndex || end <= start || end >= code.length ||
+            !(' \t\r\n'.includes(code[start - 1]) || ' \t\r\n'.includes(code[end]))) return null;
+        for (let at = start; at < end;) {
+            if (code[at] === '\r' || code[at] === '\n') { at++; continue; }
+            if (ranges.length >= 512) return null;
+            ranges.push({ startIndex, startPosition: point(startIndex), endIndex: at, endPosition: point(at) });
+            while (at < end && code[at] !== '\n' && code[at] !== '\r') at++;
+            startIndex = at;
+        }
+    }
+    ranges.push({ startIndex, startPosition: point(startIndex), endIndex: code.length, endPosition: point(code.length) });
+    return ranges;
+}
+
+// Changing the included ranges invalidates intersecting subtrees without
+// editing the shared literal tree. An incremental parse can resolve a C++
+// ambiguity differently even when getChangedRanges returns no differences.
+// Authorize reuse only for this exact input, view and pinned grammar after
+// comparing against the full recovery selected at index time.
+function replayKey(parser, code, blanks) {
+    const grammar = parser.getLanguage().name;
+    const versions = require('../package.json').dependencies;
+    return createHash('sha256').update(versions['tree-sitter']).update(grammar)
+        .update(versions['tree-sitter-' + grammar]).update(JSON.stringify(blanks))
+        .update(code, 'utf16le').digest('base64url');
+}
+
+function replayRecovery(parser, code, source, literal, includedRanges) {
+    if (!includedRanges || literal?.input !== code || literal.language !== parser.getLanguage() ||
+        literal.rootNode.hasChanges) return null;
+    const ranges = literal.getIncludedRanges();
+    if (ranges.length !== 1 || ranges[0].startIndex !== 0 || ranges[0].endIndex < code.length) return null;
+    return safeParse(parser, source, literal, { ...PARSE_OPTIONS, includedRanges });
+}
+
+function sameRecoverySyntax(a, b) {
+    if (a.rootNode.descendantCount !== b.rootNode.descendantCount) return false;
+    const left = a.walk(), right = b.walk();
+    // Check anonymous tokens and positions as well as named nodes.
+    for (;;) {
+        if (left.nodeTypeId !== right.nodeTypeId || left.currentFieldId !== right.currentFieldId ||
+            left.startIndex !== right.startIndex || left.endIndex !== right.endIndex ||
+            left.nodeIsMissing !== right.nodeIsMissing || left.nodeIsNamed !== right.nodeIsNamed) return false;
+        const child = left.gotoFirstChild();
+        if (child !== right.gotoFirstChild()) return false;
+        if (child) continue;
+        for (;;) {
+            const sibling = left.gotoNextSibling();
+            if (sibling !== right.gotoNextSibling()) return false;
+            if (sibling) break;
+            const parent = left.gotoParent();
+            if (parent !== right.gotoParent()) return false;
+            if (!parent) return true;
+        }
+    }
+}
+
+function certifiedReplay(parser, code, tree, blanks, literal) {
+    const ranges = recoveryIncludedRanges(code, blanks);
+    if (!ranges) return null;
+    const source = recoverySource(code, blanks);
+    if (source !== selectedSourceByTree.get(tree) || source !== tree.input) return null;
+    let candidate;
+    try {
+        candidate = replayRecovery(parser, code, source, literal || safeParse(parser, code), ranges);
+        if (!candidate || !sameRecoverySyntax(tree, candidate)) return null;
+        return replayKey(parser, code, blanks);
+    } catch {
+        return null;
+    } finally {
+        candidate?.delete?.();
+    }
+}
+
+/**
+ * The tree a recovery selects for `code`, rebuilt from its persisted blank
+ * ranges with one parse (null when the recovery changed nothing: the literal
+ * tree is the recovered tree). Identical header bytes can have different
+ * macro definitions in different include closures. The persisted ranges,
+ * including keyword replacements, identify that view (fix #614).
+ */
+function treeFromRecoveryBlanks(parser, code, blanks, literal, replay) {
+    if (blanks.length === 0) return null;
+    const view = createHash('sha256').update(JSON.stringify(blanks)).digest('base64url');
+    const cacheKey = `blanks:${treeCacheKey(code)}:${view}`;
+    const cached = cachedCFamilyTree(parser, cacheKey);
+    if (cached) return cached;
+    const source = recoverySource(code, blanks);
+    let tree;
+    if (replay && literal) {
+        try {
+            if (replay === replayKey(parser, code, blanks)) {
+                tree = replayRecovery(parser, code, source, literal, recoveryIncludedRanges(code, blanks));
+            }
+        } catch { /* Optional optimization. Reparse the complete view below. */ }
+    }
+    tree ||= safeParse(parser, source, undefined, PARSE_OPTIONS);
     if (tree) cacheCFamilyTree(parser, cacheKey, tree, Buffer.byteLength(code));
     return tree;
 }
@@ -7580,7 +7685,7 @@ function parse(code, parser, mode, options = {}) {
     if (options.externalMacros && !externalMacroContext) {
         return withExternalMacros(options.externalMacros, () => parse(code, parser, mode, options));
     }
-    const rawCapture = mode === 'cpp' ? { source: code, tree: null } : null;
+    const rawCapture = { source: code, tree: null };
     const tree = parseTree(parser, code, rawCapture);
     const literal = literalRecoveryTree(parser, code, tree);
     try {
@@ -7664,6 +7769,8 @@ function parse(code, parser, mode, options = {}) {
             ...(tree.rootNode.hasError && { parseErrorRegions: cFamilyErrorRegions(tree.rootNode) }),
             recoveryBlanks: recoveryBlanksOf(code, selectedSourceByTree.get(tree)),
         };
+        const replay = certifiedReplay(parser, code, tree, result.recoveryBlanks, rawCapture.tree);
+        if (replay) result.recoveryReplay = replay;
         // Names at the damage the recovery could not read, and the project
         // macro definitions it used (fix #396): a build re-reads the file
         // when their definitions change.
@@ -7764,8 +7871,8 @@ function createCFamilyLanguage(mode) {
         // The tree the index reads (macro recoveries applied; offsets and
         // lines of every kept token are those of `code`), memoized. With the
         // file's persisted blank ranges it is one parse (null: no recovery).
-        recoveredTree: (code, parser, blanks = null) => (Array.isArray(blanks)
-            ? treeFromRecoveryBlanks(parser, code, blanks) : parseTree(parser, code)),
+        recoveredTree: (code, parser, blanks = null, literal, replay) => (Array.isArray(blanks)
+            ? treeFromRecoveryBlanks(parser, code, blanks, literal, replay) : parseTree(parser, code)),
     };
 }
 

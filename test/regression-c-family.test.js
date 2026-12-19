@@ -8785,6 +8785,77 @@ describe('fix #515: a C# local or lambda parameter spelled like a class is that 
     });
 });
 
+describe('fix #706: verified incremental C/C++ recovery', () => {
+    const { LANGUAGES } = require('../languages');
+    const { sameNode } = require('../languages/utils');
+    const fixture = tag => [
+        '/* 🌐 */', '// ' + tag.padEnd(65536, 'a'), 'int a;', 'enum X { A, B=A };',
+        'LIB_NODISCARD', 'LIB_INLINE int Fn(int a) { return a; }', '',
+    ].join('\r\n');
+
+    for (const language of ['c', 'cpp']) {
+        const { recoveredTree } = LANGUAGES[language].module();
+        it(language + ' agrees with a full parse across CRLF and preserves the literal tree', () => {
+            const parser = getParser(language);
+            const code = fixture('verified');
+            const { recoveryBlanks, recoveryReplay } = getLanguageAdapter(language).parse(code, parser);
+            assert.ok(recoveryReplay);
+            const literal = parser.parse(code, undefined, { bufferSize: code.length * 2 });
+            const replay = recoveredTree(code, parser, recoveryBlanks, literal, recoveryReplay);
+            assert.strictEqual(replay.getIncludedRanges().length, 3);
+            const full = recoveredTree(code, parser);
+            const describeNode = n => [n.type, n.startIndex, n.endIndex, n.startPosition, n.endPosition,
+                n.isNamed, n.isMissing, n.children.map(describeNode)];
+            assert.deepStrictEqual(describeNode(replay.rootNode), describeNode(full.rootNode));
+            assert.strictEqual(replay.input, full.input);
+            assert.strictEqual(literal.input, code);
+            assert.strictEqual(literal.rootNode.hasChanges, false);
+            const enumeration = t => t.rootNode.descendantsOfType('enum_specifier')[0];
+            assert.ok(sameNode(enumeration(literal), enumeration(literal)));
+            assert.ok(!sameNode(enumeration(replay), enumeration(literal)));
+        });
+
+        it(language + ' reparses on stale content, a different blank view or a mismatched literal', () => {
+            const parser = getParser(language);
+            const code = fixture('original');
+            const { recoveryBlanks, recoveryReplay } = getLanguageAdapter(language).parse(code, parser);
+            assert.ok(recoveryReplay);
+            const raw = text => parser.parse(text, undefined, { bufferSize: text.length * 2 });
+            const other = fixture('modified');
+            for (const [source, ranges, literal] of [
+                [other, recoveryBlanks, raw(other)],
+                [code, [[code.indexOf('int a;'), code.indexOf('int a;') + 6]], raw(code)],
+                [code, recoveryBlanks, raw(other)],
+            ]) {
+                const tree = recoveredTree(source, parser, ranges, literal, recoveryReplay);
+                assert.strictEqual(tree.getIncludedRanges().length, 1);
+                const reference = raw(tree.input);
+                assert.strictEqual(tree.rootNode.toString(), reference.rootNode.toString());
+            }
+        });
+
+        it(language + ' declines reuse when an incremental parse produces a different token', () => {
+            const parser = new (require('tree-sitter'))();
+            parser.setLanguage(getParser(language).getLanguage());
+            const original = parser.parse.bind(parser);
+            let attempted = false;
+            parser.parse = (source, old, options) => {
+                if (old && options?.includedRanges) {
+                    attempted = true;
+                    // Identical number of nodes and offsets, different operator.
+                    return original(source.replace('a + 1', 'a - 1'), undefined, options);
+                }
+                return original(source, old, options);
+            };
+            const code = fixture('different').replace('return a;', 'return a + 1;');
+            const parsed = getLanguageAdapter(language).parse(code, parser);
+            assert.ok(attempted);
+            assert.strictEqual(parsed.recoveryReplay, undefined);
+            assert.ok(recoveredTree(code, parser, parsed.recoveryBlanks).input.includes('a + 1'));
+        });
+    }
+});
+
 describe('fix #614: persisted C/C++ recovery trees depend on the complete blank ranges', () => {
     const { LANGUAGES } = require('../languages');
     for (const language of ['c', 'cpp']) {

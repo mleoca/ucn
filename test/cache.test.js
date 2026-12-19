@@ -123,6 +123,31 @@ describe('fix #529: discovery changes between cached requests', () => {
     });
 });
 
+describe('fix #706: persisted C-family recovery', () => {
+    it('carries the same verified view through sequential, worker and cached builds', () => {
+        const code = '// ' + 'x'.repeat(65536) + '\nLIB_INLINE int twice(int n) { return n + n; }\n';
+        const dir = tmp({ 'example.cpp': code, 'example.c': code });
+        try {
+            const views = index => [...index.files.values()].map(e => {
+                assert.ok(e.recoveryReplay);
+                return [e.language, e.recoveryReplay, e.recoveryBlanks];
+            });
+            const fresh = new ProjectIndex(dir), parallel = new ProjectIndex(dir);
+            fresh.build(null, { quiet: true, workers: 1 });
+            parallel.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(parallel.lastBuildWorkerCount, 2);
+            const expected = views(fresh);
+            assert.strictEqual(expected.length, 2);
+            assert.notStrictEqual(expected[0][1], expected[1][1]);
+            assert.deepStrictEqual(views(parallel), expected);
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(views(cached), expected);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #581: wrapped arrow fields on fresh and cached indexes', () => {
     for (const [ext, head, tail] of [
         ['js', '(', ')'],

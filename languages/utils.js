@@ -1221,10 +1221,11 @@ function extractSprintfPrefix(callNode) {
  * (the CI macro-flake root cause: assert_eq!-wrapped calls flipped
  * 'call'→'reference' on the second index build in a process because
  * _indexInParent returned -1). `.id` is node-tree-sitter's stable native
- * node identity — compare that, never the wrapper reference.
+ * node identity within a tree. Incremental parses can share native nodes
+ * whose parents and binding scopes belong to different trees (fix #706).
  */
 function sameNode(a, b) {
-    return !!a && !!b && (a === b || a.id === b.id);
+    return !!a && !!b && (a === b || (a.tree === b.tree && a.id === b.id));
 }
 
 /**

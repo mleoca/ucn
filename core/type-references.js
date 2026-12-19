@@ -2641,7 +2641,7 @@ function scanFile(index, resolver, file, entry, language, lineNumbers) {
         const blanks = Array.isArray(entry.recoveryBlanks) && indexedContent(index, file, entry, content)
             ? entry.recoveryBlanks : null;
         const recoveredTree = typeof module?.recoveredTree === 'function'
-            ? module.recoveredTree(content, parser, blanks) : null;
+            ? module.recoveredTree(content, parser, blanks, tree, entry.recoveryReplay) : null;
         if (recoveredTree) {
             const literal = tokens;
             tokens = collect(recoveredTree.rootNode, rows, false);

@@ -146,7 +146,7 @@ function declarationTrees(index, file, content, language) {
             require('./source-memo').indexedContent(index, file, entry, content)
             ? entry.recoveryBlanks : null;
         const module = LANGUAGES[language]?.module();
-        if (module?.recoveredTree) recovered = module.recoveredTree(content, parser, blanks);
+        if (module?.recoveredTree) recovered = module.recoveredTree(content, parser, blanks, literal, entry?.recoveryReplay);
     }
     const trees = [recovered, literal].filter(Boolean);
     memo?.set(file, trees);

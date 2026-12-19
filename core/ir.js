@@ -323,6 +323,7 @@ function createFileIR({
         ...(Array.isArray(parsed.cppBaseSyntax) && { cppBaseSyntax: parsed.cppBaseSyntax.map(row => ({
             ...row, syntax: row.syntax && { ...row.syntax, namespaces: [...row.syntax.namespaces], classes: [...row.syntax.classes] },
         })) }),
+        ...(parsed.recoveryReplay && { recoveryReplay: parsed.recoveryReplay }),
         ...(Array.isArray(parsed.recoveryBlanks) && {
             recoveryBlanks: parsed.recoveryBlanks.map(range => [...range]),
         }),

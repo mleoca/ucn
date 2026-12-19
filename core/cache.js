@@ -1002,7 +1002,8 @@ function clearAllCaches() {
 // v346 (fix #541): track resolution inputs, including absent manifests.
 // v347 (fix #581): JS/TS wrapped arrow fields and callable declarations
 // behind comments in wrappers are indexed as callables.
-const CACHE_FORMAT_VERSION = 347;
+// v348 (fix #706): optional verified C-family recovery replay keys.
+const CACHE_FORMAT_VERSION = 348;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
