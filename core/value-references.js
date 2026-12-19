@@ -639,8 +639,8 @@ class ValueReferenceResolver extends TypeReferenceResolver {
                 this.scopeRelation(file, d.nameLine || d.startLine, this.siteNode) !== 'no'));
     }
 
-    syntaxNodes(file, tree, name) {
-        const key = `${file}\0${tree.rootNode.id}\0${name}`;
+    syntaxNodes(file, tree, name, region = null) {
+        let key = `${file}\0${tree.rootNode.id}\0${name}`;
         if (this.syntaxMemo.has(key)) return this.syntaxMemo.get(key);
         const language = GRAMMAR_LANGUAGES.get(tree.language?.name) || this.index.files.get(file)?.language;
         // The tokens of a name in a tree are syntax alone: every resolver of
@@ -656,6 +656,13 @@ class ValueReferenceResolver extends TypeReferenceResolver {
                 this.syntaxMemo.set(key, nodes);
                 return nodes;
             }
+        }
+        // A whole-tree inventory works for local lookup too. A partial
+        // scan stays private to this resolver and region (fix #707).
+        if (region) {
+            key += `\0${region.id}`;
+            if (this.syntaxMemo.has(key)) return this.syntaxMemo.get(key);
+            shared = null;
         }
         const source = typeof tree.input === 'string' ? tree.input : this.index._readFile(file);
         const nodes = [];
@@ -674,7 +681,7 @@ class ValueReferenceResolver extends TypeReferenceResolver {
             }
             nodes.push({ node, role, scope });
             return true;
-        });
+        }, region);
         this.syntaxMemo.set(key, nodes);
         if (shared) {
             if (shared.size >= 64) shared.delete(shared.keys().next().value);
@@ -782,7 +789,7 @@ class ValueReferenceResolver extends TypeReferenceResolver {
         }
         const lexical = referenceScope(node, language, memo, name);
         if (lexical === 'none' && !contextualValue) return { verdict: 'no', reason: 'non-value-position' };
-        let bindings = this.syntaxNodes(file, node.tree, name).filter(binding =>
+        const candidates = region => this.syntaxNodes(file, node.tree, name, region).filter(binding =>
             binding.role.binding &&
             this.scopeRelation(file, binding.node.startPosition.row + 1, node,
                 binding.node.startPosition.column) !== 'no' &&
@@ -792,6 +799,14 @@ class ValueReferenceResolver extends TypeReferenceResolver {
             !['class_body', 'declaration_list', 'field_declaration_list'].includes(binding.scope?.type) &&
             contains(binding.scope, node)).map(binding => ({ ...binding,
             scope: binding.scope || node.tree.rootNode }));
+        // C/C++ receivers often share a name across many functions. A
+        // binding scoped inside the outermost local region beats every
+        // declaration outside it. Read the entire region for same-scope
+        // conflicts and fall back to the file when no local wins.
+        const outer = includeModule && name !== this.name && langTraits(language)?.nameReferenceFamily === 'c'
+            ? cppLocalImportScope(node) : null;
+        let bindings = candidates(outer);
+        if (outer && !bindings.some(binding => contains(outer, binding.scope))) bindings = candidates();
         // A pattern variable is in scope where its pattern's flow puts it
         // (fix #420: Java `instanceof`/switch patterns), not in its block.
         const patternReach = langTraits(language)?.patternBindingReach;

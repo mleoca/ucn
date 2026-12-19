@@ -5064,6 +5064,49 @@ describe('fix #683: value reference lookup', () => {
     });
 });
 
+describe('fix #707: local receiver lookup', () => {
+    for (const ext of ['c', 'cpp']) {
+        it(`${ext} skips unrelated parameters and keeps global fallback and same-scope conflicts`, () => {
+            const source = [
+                'struct Item { int count; };',
+                'struct Other { int count; };',
+                '/* 🌐 */ struct Item shared;',
+                'int from_arg(struct Item shared) { return shared.count; }',
+                'int from_other(struct Other shared) { return shared.count; }',
+                'int from_global() { return shared.count; }',
+                'int isolated(struct Item xs) { return xs.count; }',
+                'int unrelated(struct Other xs) { return 0; }',
+                'int conflict() { struct Item dup; int n = dup.count; struct Other dup; return n; }',
+                ...(ext === 'cpp' ? ['int outer(struct Item xs) { auto f = [&] { return xs.count; }; return f(); }'] : []),
+            ].join('\n');
+            const file = `values.${ext}`;
+            const dir = tmp({ [file]: source });
+            const { SyntaxNode } = require('tree-sitter');
+            const original = SyntaxNode.prototype.descendantForIndex;
+            try {
+                const index = idx(dir);
+                const visited = new Set();
+                SyntaxNode.prototype.descendantForIndex = function (at, ...rest) {
+                    visited.add(at);
+                    return original.call(this, at, ...rest);
+                };
+                const query = line => execute(index, 'impact', { name: `${file}:${line}:count` }).result.valueAccesses;
+                const first = query(1);
+                assert.deepStrictEqual(first.byFile[0].sites.map(site => site.line),
+                    ext === 'cpp' ? [4, 6, 7, 10] : [4, 6, 7]);
+                assert.deepStrictEqual(first.unverifiedSites.map(site => site.line), [9]);
+                assert.deepStrictEqual(query(2).byFile[0].sites.map(site => site.line), [5]);
+                assert.deepStrictEqual(query(1), first);
+                assert.ok(visited.has(source.indexOf('xs) { return xs.count;')));
+                assert.ok(!visited.has(source.indexOf('xs) { return 0;')));
+            } finally {
+                SyntaxNode.prototype.descendantForIndex = original;
+                rm(dir);
+            }
+        });
+    }
+});
+
 describe('caller record lookups after a type query', () => {
     it('reuses the name index without treating a receiver as a call or mixing chained producers', () => {
         const dir = tmp({ 'demo.ts': [

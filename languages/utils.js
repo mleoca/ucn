@@ -996,23 +996,26 @@ function traverseTreeCached(rootNode, callback) {
  * or the token would extend past the name).
  *
  * node-tree-sitter indexes are UTF-16 code units, same as JS string
- * offsets — unicode content needs no special handling.
+ * offsets — unicode content needs no special handling. An optional AST
+ * region limits candidate discovery, keeping offsets and word boundaries
+ * relative to the original source.
  */
-function visitNameNodes(tree, code, name, callback) {
+function visitNameNodes(tree, code, name, callback, region = null) {
     const isWordCode = (c) =>
         (c >= 48 && c <= 57) || (c >= 65 && c <= 90) ||
         (c >= 97 && c <= 122) || c === 95 || c === 36; // [0-9A-Za-z_$]
     const len = name.length;
-    let idx = code.indexOf(name);
+    const begin = region ? region.startIndex : 0;
+    const source = region ? code.slice(begin, region.endIndex) : code;
     let root;
-    while (idx !== -1) {
+    for (let at = source.indexOf(name); at !== -1; at = source.indexOf(name, at + len)) {
+        const idx = begin + at;
         if ((idx === 0 || !isWordCode(code.charCodeAt(idx - 1))) &&
             (idx + len >= code.length || !isWordCode(code.charCodeAt(idx + len)))) {
             root ||= tree.rootNode;
             const node = root.descendantForIndex(idx);
             if (node) callback(node);
         }
-        idx = code.indexOf(name, idx + len);
     }
 }
 
