@@ -17,6 +17,8 @@
 
 'use strict';
 
+const { outgoingSummary } = require('../core/output/check');
+
 const STATUS = Object.freeze({
     ready: 'READY_FOR_TOOLCHAIN',
     review: 'REVIEW_REQUIRED',
@@ -149,6 +151,34 @@ function compareOutgoing(a, b) {
     return b.calls - a.calls || codeUnitCompare(a.reason, b.reason);
 }
 
+// The same site can have more than one reason or appear in an enclosing
+// and a nested declaration. Count once per commit with the same span and
+// fallback location rules as check. A verdict row wins over a note.
+function outgoingSites(items) {
+    const calls = [];
+    for (const item of items) {
+        const rows = item.outgoingReview;
+        const holds = Array.isArray(item.reasons) && item.reasons.includes('outgoing-call-unverified');
+        if (!rows && !item.outgoingCalls && !holds) continue;
+        // Earlier CLIs may supply only a histogram. There is no way to
+        // recover the overlap or distinguish notes from those counts.
+        if (!Array.isArray(rows) || !rows.length || rows.some(r => !r || !['note', 'verdict'].includes(r.role) ||
+            typeof r.reason !== 'string' || !r.file || !Number.isInteger(r.line))) return null;
+        const { unverified, notes } = outgoingSummary(rows);
+        if (unverified !== item.outgoingCalls?.unverified || notes !== item.outgoingCalls.notes ||
+            (holds && unverified === notes)) return null;
+        for (const row of rows) calls.push(row);
+    }
+    const held = outgoingSummary(calls.filter(r => r.role === 'verdict'));
+    return { verdict: held.unverified, notes: outgoingSummary(calls).notes, verdictReasons: held.reasons };
+}
+
+function soleReviewReason(row) {
+    if (row.status !== STATUS.review || row.truncated || !row.reasonSets?.length) return null;
+    const reason = row.reasonSets[0].reasons[0];
+    return row.reasonSets.every(set => set.reasons.length === 1 && set.reasons[0] === reason) ? reason : null;
+}
+
 /**
  * One check answer (the `data` of `check --json`) as a scored row: the
  * status, verdict counts per item kind, the reason set of every item that
@@ -224,8 +254,10 @@ function summarizeCheck(data) {
     for (const kind of [...counts.keys()].sort(compareKinds)) items[kind] = counts.get(kind);
     return {
         status,
+        ...(data.truncated && { truncated: true }),
         items,
         reasonSets: [...sets.values()].sort(compareReasonSets),
+        outgoingSites: outgoingSites(data.changed),
         outgoingReasons: [...outgoing].map(([reason, calls]) => ({ reason, calls })).sort(compareOutgoing),
         blocked: blocked.sort(compareLocation),
     };
@@ -267,8 +299,20 @@ function summarizeRows(rows) {
     const kinds = new Map();
     const sets = new Map();
     const outgoing = new Map();
+    const sole = new Map();
+    const outgoingOnly = { commits: 0, missing: 0, verdict: 0, notes: 0 };
     for (const row of rows) {
         statuses[ROW_STATUSES.includes(row.status) ? row.status : STATUS.error]++;
+        const reason = soleReviewReason(row);
+        if (reason) sole.set(reason, (sole.get(reason) || 0) + 1);
+        if (reason === 'outgoing-call-unverified') {
+            outgoingOnly.commits++;
+            if (!row.outgoingSites) outgoingOnly.missing++;
+            else {
+                outgoingOnly.verdict += row.outgoingSites.verdict;
+                outgoingOnly.notes += row.outgoingSites.notes;
+            }
+        }
         for (const [kind, counts] of Object.entries(row.items || {})) {
             if (!kinds.has(kind)) kinds.set(kind, { ready: 0, review: 0, blocked: 0 });
             const total = kinds.get(kind);
@@ -304,6 +348,9 @@ function summarizeRows(rows) {
         items,
         reasonSets,
         levers: leverList(reasonSets),
+        soleReviewReasons: [...sole].map(([reason, commits]) => ({ reason, commits }))
+            .sort((a, b) => b.commits - a.commits || codeUnitCompare(a.reason, b.reason)),
+        outgoingOnly,
         outgoingReasons: [...outgoing].map(([reason, calls]) => ({ reason, calls })).sort(compareOutgoing),
     };
 }
@@ -485,6 +532,29 @@ function formatRollup(reports, { date, cli, limit, top = 15 } = {}) {
     }
     lines.push('');
 
+    if (overall.soleReviewReasons.length) {
+        lines.push('## Whole commits held by one reason', '',
+            'Every review item in the commit has that reason alone. Truncated answers are excluded.', '',
+            '| Reason | Commits |', '|---|---:|');
+        for (const { reason, commits } of overall.soleReviewReasons) lines.push(`| ${reason} | ${commits} |`);
+        lines.push('');
+    }
+    const only = overall.outgoingOnly;
+    if (only.commits) {
+        lines.push('## Commits held only by outgoing calls', '',
+            `Of ${only.commits} commits, ${only.commits - only.missing} have site details. ` +
+            `Those contain ${only.verdict} calls affecting the verdict and ${only.notes} notes, counted once per location per commit.`, '',
+            '| Repository | Commit | Affect verdict | Notes | Reasons affecting the verdict |', '|---|---|---:|---:|---|');
+        const ranked = allRows.filter(row => soleReviewReason(row) === 'outgoing-call-unverified').sort((a, b) =>
+            (a.outgoingSites?.verdict ?? Infinity) - (b.outgoingSites?.verdict ?? Infinity) ||
+            codeUnitCompare(a.repo, b.repo) || codeUnitCompare(a.commit, b.commit));
+        for (const row of ranked) {
+            const s = row.outgoingSites;
+            const reasons = s?.verdictReasons.map(r => `${r.reason} (${r.calls})`).join(', ');
+            lines.push(`| ${row.repo} | ${row.commit?.slice(0, 12) || '-'} | ${s?.verdict ?? '-'} | ${s?.notes ?? '-'} | ${reasons || '-'} |`);
+        }
+        lines.push('');
+    }
     lines.push('## Levers: reasons that alone hold an item', '');
     if (overall.levers.length === 0) {
         lines.push('No item is held by a reason.', '');
@@ -511,7 +581,8 @@ function formatRollup(reports, { date, cli, limit, top = 15 } = {}) {
     if (overall.outgoingReasons.length === 0) {
         lines.push('None.', '');
     } else {
-        lines.push('| Reason | Calls |', '|---|---:|');
+        lines.push('Counts include notes and calls on ready items. A location can have multiple reasons or appear in multiple items.', '',
+            '| Reason | Calls |', '|---|---:|');
         for (const entry of overall.outgoingReasons) lines.push(`| ${entry.reason} | ${entry.calls} |`);
         lines.push('');
     }

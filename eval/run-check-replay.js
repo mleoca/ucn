@@ -52,7 +52,7 @@ const CHECK_TIMEOUT_MS = 10 * 60 * 1000;
 const GIT_TIMEOUT_MS = 10 * 60 * 1000;
 const MAX_BUFFER = 256 * 1024 * 1024;
 const EXIT = Object.freeze({ ok: 0, gate: 1, infrastructure: 2 });
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 // Variables that would point git at another repository than the clone.
 const GIT_REDIRECTS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
     'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE'];
@@ -304,6 +304,9 @@ function printSummary(reports, run) {
     for (const row of [header, ...table]) out(row.map((cell, column) => String(cell).padEnd(widths[column])).join('  ').trimEnd());
     out(`READY share: commits ${overall.shares.ready ?? '-'}; items ` +
         (Object.entries(overall.items).map(([kind, counts]) => `${kind} ${counts.ready}/${counts.total}`).join(', ') || '-'));
+    const only = overall.outgoingOnly;
+    if (only.commits) out(`Outgoing calls alone hold ${only.commits} commits. ` +
+        `${only.commits - only.missing} have details covering ${only.verdict} verdict sites and ${only.notes} notes.`);
     const levers = overall.levers.slice(0, 8);
     if (levers.length > 0) {
         out('levers (items a reason alone holds / items holding it): ' +

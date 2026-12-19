@@ -322,6 +322,50 @@ describe('fix #510: rates and the lever list', () => {
     });
 });
 
+describe('fix #760: whole reviews and distinct outgoing calls', () => {
+    const reason = 'outgoing-call-unverified';
+    const site = (end, why, role = 'verdict') => ({
+        file: 'a.ts', line: 5, column: 7, span: { start: 30, end }, role, reason: why,
+    });
+    const held = (rows, unverified, notes) => item('modified', 'review', [reason], {
+        outgoingReview: rows,
+        outgoingCalls: { unverified, notes, reasons: rows.map(r => ({ reason: r.reason, calls: 1 })) },
+    });
+
+    it('counts shared spans once across items and keeps nested calls with a shared start distinct', () => {
+        const inner = held([site(40, 'b'), site(40, 'a'), site(45, 'a')], 2, 0);
+        const outer = held([site(40, 'b'), site(45, 'c', 'note'), site(58, 'd', 'note')], 3, 2);
+        const one = policy.summarizeCheck(answer([inner, outer]));
+        assert.deepStrictEqual(one.outgoingSites, {
+            verdict: 2, notes: 1, verdictReasons: [{ reason: 'a', calls: 2 }, { reason: 'b', calls: 1 }],
+        });
+        assert.deepStrictEqual(policy.summarizeCheck(answer([outer, inner])), one);
+        const mixed = policy.summarizeCheck(answer([inner, item('modified', 'review', ['header'])]));
+        const truncated = policy.summarizeCheck(answer([inner], { truncated: true }));
+        const summary = policy.summarizeRows([one, mixed, truncated, one]);
+        assert.deepStrictEqual(summary.soleReviewReasons, [{ reason, commits: 2 }]);
+        assert.deepStrictEqual(summary.outgoingOnly, { commits: 2, missing: 0, verdict: 4, notes: 2 });
+    });
+
+    it('discloses missing detail and orders whole commits by verdict count, then repository and commit', () => {
+        const row = (commit, change) => ({ commit, ...policy.summarizeCheck(answer([change])) });
+        const rows = [
+            row('a', held([site(40, 'b')], 2, 0)),
+            row('d', held([site(40, 'b'), site(56, 'b')], 2, 0)),
+            row('c', held([site(40, 'a')], 1, 0)),
+            row('b', held([site(40, 'a')], 1, 0)),
+            row('e', item('modified', 'review', [reason], { outgoingCalls: { reasons: [] } })),
+        ];
+        const summary = policy.summarizeRows(rows);
+        assert.deepStrictEqual(summary.outgoingOnly, { commits: 5, missing: 2, verdict: 4, notes: 0 });
+        const evaluation = policy.evaluateReplay(rows.map(r => ({ ...r, repo: 'demo' })), [repo('demo', 5)]);
+        const text = policy.formatRollup([{ repo: 'demo', scored: { rows, summary, evaluation } }], { date: '2026-12-19' });
+        assert.match(text, /Of 5 commits, 3 have site details/);
+        assert.match(text, /\| demo \| a \| - \| - \| - \|/);
+        assert.deepStrictEqual([...text.matchAll(/\| demo \| ([a-e]) \|/g)].map(m => m[1]), ['b', 'c', 'd', 'a', 'e']);
+    });
+});
+
 describe('fix #510: runner options', () => {
     it('reads the documented options and refuses anything else', () => {
         assert.deepStrictEqual(parseArgs([]), { repos: null, limit: null, gate: false, cli: null, cacheDir: null, help: false });
