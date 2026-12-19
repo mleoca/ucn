@@ -12,6 +12,13 @@ const simple = type => type?.type === 'type_identifier' ? type.text : null;
 const unique = list => list.length === 1 ? list[0] : null;
 const predeclared = new Set([...primitive, ...('any comparable complex64 complex128 error true false iota nil ' +
     'append cap clear close complex copy delete imag len make max min new panic print println real recover init _').split(' ')]);
+// A new zero-argument method can trigger a go vet stdmethods diagnostic
+// even when no source refers to the interface. Include protocols whose
+// correct method takes arguments, since the *missing* arguments matter.
+// String and Error also affect implicit formatting and error handling.
+const protocolNames = new Set(['String', 'Error', 'Is', 'As', 'Unwrap', 'GobDecode', 'GobEncode',
+    'MarshalJSON', 'MarshalXML', 'UnmarshalJSON', 'UnmarshalXML', 'ReadByte', 'ReadRune',
+    'UnreadByte', 'UnreadRune', 'WriteByte']);
 
 // The only edits in this owner are the specified identifier changes.
 function substitutions(a, b, kind, accept) {
@@ -92,7 +99,7 @@ function embedded(root, type) {
 }
 
 function privateRename(index, file, a, b, type, from, to) {
-    if (from[0] < 'a' || from[0] > 'z' || ['String', 'Error'].includes(to) ||
+    if (from[0] < 'a' || from[0] > 'z' || protocolNames.has(to) ||
         index.symbols.has(from) || index.symbols.get(to)?.length !== 1 || index.files.size > 80 ||
         embedded(b.parent, type) || struct(b.parent, type).descendantsOfType('field_declaration').some(n => !name(n)) ||
         a.parent.descendantsOfType('field_identifier').some(n => n.text === to) ||

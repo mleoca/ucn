@@ -353,3 +353,46 @@ describe('fix #714: only complete substitutions preserve Go outgoing calls and l
         pair(promoted, promoted.replace('w.dirty = true', 'w.B.flush()'), false);
     });
 });
+
+describe('fix #724: a newly exported Go method can violate a standard signature', () => {
+    const { materialize, answersFor, detailOf } = require('../eval/run-check-matrix');
+    const methods = ['As', 'Is', 'Unwrap', 'GobDecode', 'GobEncode', 'MarshalJSON', 'MarshalXML',
+        'UnmarshalJSON', 'UnmarshalXML', 'ReadByte', 'ReadRune', 'UnreadByte', 'UnreadRune', 'WriteByte',
+        'Label'];
+    function source(spelling) {
+        const types = methods.map((key, i) => {
+            const name = spelling(key, i);
+            const receiver = '(r *Item' + i + ') ';
+            return [
+                'type Item' + i + ' struct{}',
+                ...(['As', 'Is', 'Unwrap'].includes(key) ? ['func ' + receiver + 'Error() string { return "err" }'] : []),
+                'func ' + receiver + name + '() string { return "data" }',
+                'func ' + receiver + 'run' + i + '() {',
+                ' value := r.' + name + '()',
+                ' consume(value)',
+                '}',
+            ].join('\n');
+        });
+        return 'package p\nfunc consume(string) {}\n' + types.join('\n') + '\n';
+    }
+
+    for (const [label, old] of [
+        ['capitalization change', key => key[0].toLowerCase() + key.slice(1)],
+        ['unrelated spelling', (_, i) => 'local' + i],
+    ]) it(label, () => {
+        const input = {
+            lang: 'go',
+            base: { 'go.mod': 'module example.com/standard\n\ngo 1.22\n', 'main.go': source(old) },
+            after: { 'main.go': source(key => key) },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            for (const [i, key] of methods.entries()) {
+                const caller = worktree.changed.find(item => item.name === 'run' + i);
+                assert.strictEqual(caller?.verdict, key === 'Label' ? 'ready' : 'review', key);
+            }
+        } finally { rm(dir); }
+    });
+});
