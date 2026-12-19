@@ -91,14 +91,17 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         const records = data.calls.filter(call => {
             if (callableReferenceUse(call) || call.line < definition.startLine || call.line > definition.endLine) return false;
             const { start, end } = recordSite(call);
-            if (changedRanges) return changedRanges.some(range => range.start <= start && range.end >= (end ?? start));
-            if (!added && !lines.has(call.line)) return false;
             if (start == null && call.isConstructor && definition.sourceSpan) {
                 const construction = locate(call);
                 if (construction && (construction.startIndex < definition.sourceSpan.start ||
                     construction.endIndex > definition.sourceSpan.end)) return false;
+                // changedCalls tracks positional invocations. A change to
+                // a named field can break a literal with no invocation.
+                if (changedRanges) return construction &&
+                    require('./struct-literal').fieldRisk(index, definition, call, construction, lines);
             }
-            return true;
+            if (changedRanges) return changedRanges.some(range => range.start <= start && range.end >= (end ?? start));
+            return added || lines.has(call.line);
         });
         if (records.length === 0) return { mismatches, unsettled };
         const bySite = new Map();

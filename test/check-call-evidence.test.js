@@ -202,3 +202,35 @@ describe('fix #726: missing Go selectors through parentheses and closures', () =
         ].join('\n'), Array.from('abcd', key => ['w.' + key + '.apply()', false]));
     });
 });
+
+describe('fix #725: named fields in a changed struct literal', () => {
+    for (const [lang, file, header, statement, cases] of [
+        ['rs', 'lib.rs', 'struct A { n: u64, m: u64 }\n',
+            literal => 'fn edit(n: u64, m: u64) -> A { ' + literal + ' }\n', [
+                ['A { m, n }', true], ['A { n }'], ['A { bad, n }'], ['A { m, n, n }'],
+                ['A { /* none */ }'], ['self::A { n: 1, bad: 0 }'], ['A { n: false, m }'],
+            ]],
+        ['go', 'lib.go', 'package p\ntype ( B struct{}; A struct{ N, M int } )\n',
+            literal => 'func Edit() A { return ' + literal + ' }\n', [
+                ['A{M:1, N:2}', true], ['A{N:1,N:2}'], ['A{Bad:0}'], ['A{N:false}'], ['A{1, 2, 3}'],
+            ]],
+    ]) it('checks changed ' + lang + ' fields without confusing the declaration with an ordinary call', () => {
+        for (const [literal, valid] of cases) {
+            const original = lang === 'rs' ? 'A { n: 1, m }' : 'A{N:1}';
+            const input = {
+                lang,
+                base: { [file]: header + statement(original),
+                    ...(lang === 'go' && { 'go.mod': 'module example.com/edited\n\ngo 1.22\n' }) },
+                after: { [file]: header + statement(literal) },
+            };
+            const dir = materialize(input);
+            try {
+                const { worktree, staged } = answersFor(input, dir);
+                assert.strictEqual(detailOf(worktree), detailOf(staged));
+                const item = worktree.changed.find(i => i.name.toLowerCase() === 'edit');
+                assert.strictEqual(item.verdict, valid ? 'ready' : 'review', literal);
+                if (!valid) assert.strictEqual(item.outgoingReview[0].reach, 'construction-unverified');
+            } finally { rm(dir); }
+        }
+    });
+});
