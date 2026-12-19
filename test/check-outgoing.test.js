@@ -844,3 +844,24 @@ describe('fix #627: TypeScript nullish constants and shadowed undefined guards',
         ['conditionalReset', param, 'k = flag ? "v" : undefined; audit(k);', absent],
     ]);
 });
+
+describe('fix #629: defined defaults are initial evidence for primitive unions', () => {
+    const absent = 'possibly-undefined-argument';
+    const missing = 'k: string | undefined = undefined';
+    const initial = 'k: undefined | string = "ok"';
+    const conditional = 'k: string | undefined = flag ? "ok" : undefined';
+    assertWrittenArguments([
+        ['absentDefault', missing, 'audit(k);', absent],
+        ['checkedDefault', missing, 'if (k !== undefined) audit(k);'],
+        ['assignedDefault', missing, 'k ??= "ok"; audit(k);'],
+        ['safeDefault', initial, 'audit(k);'],
+        ['lostDefault', initial, 'k = undefined; audit(k);', absent],
+        ['conditionalReset', initial, 'if (flag) k = undefined; audit(k);', absent],
+        ['afterReset', initial, 'if (flag) k = undefined; if (k) audit(k);'],
+        ['maybeDefault', conditional, 'audit(k);', absent],
+        ['checkedMaybe', conditional, 'if (k) audit(k);'],
+        ['bothDefined', 'k: string | undefined = flag ? "a" : "b"', 'audit(k);'],
+        ['missingLiteral', initial, 'const v: string | undefined = undefined; audit(v);', absent],
+        ['validLiteral', initial, 'const v: undefined | string = "ok"; audit(v);'],
+    ]);
+});

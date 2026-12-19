@@ -7619,6 +7619,25 @@ function argumentLiteral(node) {
     return primitiveLiteral(node);
 }
 
+// Only a two-part primitive | undefined union. Wider unions and type
+// aliases need the type checker.
+function optionalPrimitive(union) {
+    if (union?.type !== 'union_type' || union.namedChildCount !== 2) return null;
+    const members = union.namedChildren;
+    if (!members.some(m => m.type === 'literal_type' && m.firstNamedChild?.type === 'undefined')) return null;
+    const type = members.find(m => m.type === 'predefined_type')?.text;
+    return TS_PRIMITIVES.has(type) ? type : null;
+}
+
+// An explicit undefined default can leave the parameter missing. Check
+// both branches of a direct conditional without guessing what calls return.
+function absentDefault(value) {
+    value = withoutParens(value);
+    if (value?.type !== 'ternary_expression') return globalUndefined(value);
+    return globalUndefined(withoutParens(value.childForFieldName('consequence'))) ||
+        globalUndefined(withoutParens(value.childForFieldName('alternative')));
+}
+
 function primitiveAt(node, { index, callable, definition }) {
     node = withoutParens(node);
     if (node?.type !== 'identifier') return argumentLiteral(node);
@@ -7629,6 +7648,7 @@ function primitiveAt(node, { index, callable, definition }) {
             binding.declarator.parent?.childForFieldName('kind')?.text !== 'const') return null;
         const annotation = binding.declarator.childForFieldName('type');
         if (annotation) {
+            if (optionalPrimitive(annotation.firstNamedChild)) return argumentLiteral(binding.value);
             const type = annotation.firstNamedChild?.text;
             return TS_PRIMITIVES.has(type) ? { type } : null;
         }
@@ -7639,18 +7659,17 @@ function primitiveAt(node, { index, callable, definition }) {
     if (!parameter || parameter.rest) return null;
     let type = parameter.type;
     let optional = parameter.optional && parameter.default === undefined;
+    let initiallyPresent = false;
     if (!TS_PRIMITIVES.has(type)) {
-        // Only a two-part primitive | undefined union. Wider unions and
-        // type aliases need the type checker.
         const declaration = callable.childForFieldName('parameters')?.namedChildren.find(
             param => param.childForFieldName('pattern')?.text === node.text);
-        const union = declaration?.childForFieldName('type')?.firstNamedChild;
-        if (union?.type !== 'union_type' || union.namedChildCount !== 2) return null;
-        const members = union.namedChildren;
-        if (!members.some(m => m.type === 'literal_type' && m.firstNamedChild?.type === 'undefined')) return null;
-        type = members.find(m => m.type === 'predefined_type')?.text;
-        if (!TS_PRIMITIVES.has(type)) return null;
-        optional = parameter.default === undefined;
+        type = optionalPrimitive(declaration?.childForFieldName('type')?.firstNamedChild);
+        if (!type) return null;
+        // A default applies only at entry. A later assignment can still
+        // reset the parameter to undefined, or a guard can narrow it (#629).
+        optional = true;
+        const value = declaration.childForFieldName('value');
+        initiallyPresent = !!value && !absentDefault(value);
     }
     let present;
     for (let child = node, up = child.parent; up && !sameNode(up, callable); child = up, up = up.parent) {
@@ -7667,7 +7686,7 @@ function primitiveAt(node, { index, callable, definition }) {
             if ((op === '&&' || op === '||') && guardedNames(up.childForFieldName('left'), op === '&&').has(node.text)) present = true;
         }
     }
-    return { type, optional: optional && !present };
+    return { type, optional: optional && !(present ?? initiallyPresent) };
 }
 
 function argumentPrimitive(argument, context) {
