@@ -634,3 +634,108 @@ describe('fix #592: an unchanged file can move away from its importers', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #593: changes without Git patch headers', () => {
+    it('checks a signature hidden by -diff within the requested subproject and file', () => {
+        const dir = repo({ '.gitattributes': '*.py -diff\n', 'app/package.json': '{}',
+            'app/lib.py': LIB, 'app/use.py': USE, 'outside.py': LIB });
+        try {
+            const project = path.join(dir, 'app');
+            const broken = 'def widened(a, b):\n    return a\n';
+            write(project, 'lib.py', broken);
+            write(dir, 'outside.py', broken);
+            git(dir, 'add', 'app/lib.py', 'outside.py');
+            for (const staged of [false, true]) {
+                if (staged) write(project, 'lib.py', LIB); // Only the worktree is repaired.
+                const index = idx(project);
+                const answer = check(index, { staged, file: 'lib.py' });
+                assert.strictEqual(answer.trust?.status, 'BLOCKED');
+                assert.strictEqual(answer.changed[0].mismatches[0].file, 'use.py');
+                const impact = execute(index, 'impact', { staged }).result;
+                assert.strictEqual(impact.changedPaths, 1);
+                assert.deepStrictEqual(impact.functions.map(fn => fn.relativePath), ['lib.py']);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('checks imports of a deleted zero-byte file and records its empty replacement', () => {
+        const dir = repo({ 'old.ts': '', 'use.ts': 'import "./old";\n' });
+        try {
+            git(dir, 'mv', 'old.ts', 'new.ts');
+            const index = idx(dir);
+            for (const staged of [false, true]) {
+                const answer = check(index, { staged, file: 'old.ts' });
+                assert.strictEqual(answer.trust?.status, 'BLOCKED');
+                assert.deepStrictEqual(answer.changed[0].sites, [{ file: 'use.ts', line: 1, kind: 'import' }]);
+                const impact = execute(index, 'impact', { staged }).result;
+                assert.deepStrictEqual(impact.deletedFiles, ['old.ts']);
+                assert.deepStrictEqual(impact.addedFiles, ['new.ts']);
+                assert.strictEqual(impact.changedPaths, 2);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('counts an executable-bit change without attributing source edits to it', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        try {
+            git(dir, 'update-index', '--chmod=+x', 'lib.py');
+            const answer = staged(dir);
+            assert.deepStrictEqual([answer.changedPaths, answer.nonSourcePaths, answer.empty], [1, 0, true]);
+        } finally { rm(dir); }
+    });
+
+    it('counts a binary asset once alongside ordinary hunks and untracked source', () => {
+        const dir = repo({ 'asset.png': '\0before', 'lib.py': LIB, 'use.py': USE });
+        try {
+            write(dir, 'asset.png', '\0after');
+            write(dir, 'lib.py', 'def widened(a, b):\n    return a\n');
+            git(dir, 'add', 'asset.png', 'lib.py');
+            write(dir, 'scratch.py', 'def scratch():\n    return 1\n');
+            const index = idx(dir);
+            for (const staged of [false, true]) {
+                const answer = check(index, { staged });
+                assert.strictEqual(answer.trust.status, 'BLOCKED');
+                assert.deepStrictEqual([answer.changedPaths, answer.nonSourcePaths, answer.untrackedPaths],
+                    staged ? [2, 1, 0] : [3, 1, 1]);
+                const impact = execute(index, 'impact', { staged }).result;
+                assert.deepStrictEqual(impact.newFunctions.map(fn => fn.name), staged ? [] : ['scratch']);
+                assert.deepStrictEqual(impact.functions.map(fn => fn.name), ['widened']);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('counts a many-line non-source change under a 48 MiB heap', () => {
+        const dir = repo({ 'bundle.js.map': '', 'lib.py': LIB, 'use.py': USE });
+        try {
+            // Only 1.1 MB of data, but collecting every line number in an
+            // array and a Set for this source map exhausts the child heap.
+            write(dir, 'bundle.js.map', '\n'.repeat(1_100_000));
+            write(dir, 'lib.py', 'def widened(a, b):\n    return a\n');
+            const cli = path.join(__dirname, '..', 'cli', 'index.js');
+            const text = execFileSync(process.execPath, ['--max-old-space-size=48', cli, dir, 'impact',
+                '--json', '--no-cache'], { encoding: 'utf8', timeout: 120000, stdio: ['ignore', 'pipe', 'pipe'] });
+            const { data } = JSON.parse(text);
+            assert.deepStrictEqual([data.changedPaths, data.nonSourcePaths], [2, 1]);
+            assert.deepStrictEqual(data.functions.map(fn => fn.name), ['widened']);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #593: source paths remain literal during binary patch recovery', () => {
+    it('preserves Unicode line separators even with pathspec magic disabled', () => {
+        const name = 'x\u2028[lib].py';
+        const dir = repo({ '.gitattributes': '*.py -diff\n', [name]: LIB });
+        const previous = process.env.GIT_LITERAL_PATHSPECS;
+        try {
+            write(dir, name, 'def widened(a, b):\n    return a\n');
+            process.env.GIT_LITERAL_PATHSPECS = '1';
+            const result = execute(idx(dir), 'impact', {});
+            assert.ok(result.ok, result.error);
+            assert.deepStrictEqual(result.result.functions.map(fn => fn.relativePath), [name]);
+        } finally {
+            if (previous == null) delete process.env.GIT_LITERAL_PATHSPECS;
+            else process.env.GIT_LITERAL_PATHSPECS = previous;
+            rm(dir);
+        }
+    });
+});

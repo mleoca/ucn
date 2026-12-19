@@ -2310,11 +2310,13 @@ function calleeFacts(index, entry, filePath, cache) {
 // A partial patch or untracked listing can omit exactly the change that
 // breaks a caller. Neither Git invocation requests --exit-code, so even
 // a failure with stdout must stop the check. Keep stderr out of the CLI.
-function readChangeOutput(cwd, args) {
+function readChangeOutput(cwd, args, literalPaths = false) {
     const limitMiB = 64;
     try {
         return execFileSync('git', args, {
             cwd, encoding: 'utf8', maxBuffer: limitMiB * 1024 * 1024,
+            ...(literalPaths && { env: { ...process.env, GIT_LITERAL_PATHSPECS: '1',
+                GIT_GLOB_PATHSPECS: '0', GIT_NOGLOB_PATHSPECS: '0', GIT_ICASE_PATHSPECS: '0' } }),
             stdio: ['ignore', 'pipe', 'pipe'],
         });
     } catch (error) {
@@ -2324,6 +2326,79 @@ function readChangeOutput(cwd, args) {
             : fatal ? fatal.slice(6).trim() : (error.code || error.signal || `exit ${error.status}`);
         throw new UcnError(`git ${args[0]} failed — ${detail}`, { cause: error });
     }
+}
+
+// The raw records name every path, including empty additions/deletions,
+// mode changes and files Git considers binary. Patch headers alone cannot
+// distinguish these cases from a clean tree. Read both in one Git call.
+function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file) {
+    const args = [...diffArgs, '--raw', '-z', '--no-abbrev'];
+    if (file) args.push('--', file);
+    const text = readChangeOutput(repoRoot, args);
+    if (!text) return [];
+    const boundary = text.indexOf('\0\0');
+    if (boundary < 0) throw new UcnError('git diff failed — incomplete path inventory');
+    const records = text.slice(0, boundary).split('\0');
+    const changes = [];
+    const source = new Map();
+    for (let i = 0; i < records.length; i += 2) {
+        const gitRelativePath = records[i + 1];
+        const header = /^:\d+ \d+ ([0-9a-f]+) [0-9a-f]+ ([A-Z])$/.exec(records[i]);
+        if (!header || !gitRelativePath) throw new UcnError('git diff failed — invalid path inventory');
+        if (projectPrefix && !gitRelativePath.startsWith(projectPrefix + '/')) continue;
+        const relativePath = projectPrefix ? gitRelativePath.slice(projectPrefix.length + 1) : gitRelativePath;
+        const filePath = path.join(index.root, relativePath);
+        const [, oldOid, status] = header;
+        const change = { filePath, relativePath, gitRelativePath, addedLines: [], deletedLines: [],
+            ...(status === 'A' ? { isNew: true } : { oldOid }),
+            ...(status === 'D' && { isDeleted: true }) };
+        changes.push(change);
+        // An unsupported file counts once. Expanding millions of line
+        // numbers (and a Set of them) cannot affect any source verdict.
+        if (index.languageOf(filePath)) {
+            if (!['M', 'A', 'D', 'T'].includes(status)) {
+                throw new UcnError(`git diff failed — unresolved path ${relativePath}`);
+            }
+            source.set(gitRelativePath, change);
+        }
+    }
+
+    const collect = patch => {
+        for (const row of parseDiff(patch, gitRoot, name => source.has(name))) {
+            const change = source.get(row.relativePath);
+            // A type change can have a deletion and an addition for one path.
+            if (row.addedLines.length) change.addedLines = row.addedLines;
+            if (row.deletedLines.length) change.deletedLines = row.deletedLines;
+        }
+    };
+    if (source.size) collect(text.slice(boundary + 2));
+    // Attributes can hide an ordinary source edit behind a "binary files
+    // differ" message. Retry only the missing source paths, as literal
+    // pathspecs, leaving binary assets out. Empty files can still lack hunks.
+    const missing = [...source.values()].filter(row => !row.addedLines.length && !row.deletedLines.length);
+    if (missing.length) {
+        const paths = missing.map(row => row.relativePath);
+        const retry = readChangeOutput(repoRoot, [...diffArgs, '--text', '--numstat', '-z', '--', ...paths], true);
+        const split = retry.indexOf('\0\0');
+        if (split < 0) throw new UcnError('git diff failed — missing source patch');
+        collect(retry.slice(split + 2));
+        // Require an exact path match on retry, even for empty files.
+        // Git retains "- -" counts for -diff attributes under --text,
+        // although it now writes ordinary hunks for the changed lines.
+        const counts = new Map();
+        for (const record of retry.slice(0, split).split('\0')) {
+            const stat = /^(\d+|-)\t(\d+|-)\t(.+)$/s.exec(record);
+            if (stat) counts.set(stat[3], stat);
+        }
+        for (const row of missing) {
+            const stat = counts.get(row.gitRelativePath);
+            if (!stat || (stat[1] !== '-' && (Number(stat[1]) !== row.addedLines.length ||
+                Number(stat[2]) !== row.deletedLines.length))) {
+                throw new UcnError(`git diff failed — could not account for source patch in ${row.relativePath}`);
+            }
+        }
+    }
+    return changes;
 }
 
 /**
@@ -2361,18 +2436,13 @@ function diffImpact(index, options = {}) {
     // Git's user-facing diff is configured for other prefixes or color.
     // A rename-only patch has no hunks. Ask for the old and new paths
     // separately so callers still importing the old module are checked.
-    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0', '--no-renames',
+    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--patch', '--unified=0', '--no-renames',
         '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/'];
     if (staged) {
         diffArgs.push('--staged');
     } else {
         diffArgs.push(base);
     }
-    if (file) {
-        diffArgs.push('--', file);
-    }
-
-    const diffText = readChangeOutput(repoRoot, diffArgs);
 
     // Diff paths are git-root-relative. Resolve to index.root for file lookup.
     // Normalize both through realpath to handle macOS /var → /private/var symlinks.
@@ -2383,15 +2453,7 @@ function diffImpact(index, options = {}) {
         ? ''
         : path.relative(realGitRoot, realProjectRoot);
 
-    const rawChanges = parseDiff(diffText, gitRoot);
-    // Filter to files under index.root and remap paths.
-    // Preserve gitRelativePath (repo-relative) for reading base blobs.
-    const changes = [];
-    for (const c of rawChanges) {
-        if (projectPrefix && !c.relativePath.startsWith(projectPrefix + '/')) continue;
-        const localRel = projectPrefix ? c.relativePath.slice(projectPrefix.length + 1) : c.relativePath;
-        changes.push({ ...c, gitRelativePath: c.relativePath, filePath: path.join(index.root, localRel), relativePath: localRel });
-    }
+    const changes = trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file);
 
     // fix #346: untracked files are new work too. `git diff <base>` only
     // sees tracked paths, so a session's brand-new modules were invisible to
@@ -3243,9 +3305,10 @@ function unquoteDiffPath(raw) {
  * Parse unified diff output into structured change data
  * @param {string} diffText - Output from `git diff --unified=0`
  * @param {string} root - Project root directory
+ * @param {Function} [include] - Select the file paths whose hunks to expand
  * @returns {Array<{ filePath, relativePath, addedLines, deletedLines }>}
  */
-function parseDiff(diffText, root) {
+function parseDiff(diffText, root, include = null) {
     const changes = [];
     let currentFile = null;
     let pendingOldPath = null; // Track --- a/ path for deleted files
@@ -3257,6 +3320,7 @@ function parseDiff(diffText, root) {
     for (let start = 0, end; start < diffText.length; start = end + 1) {
         end = diffText.indexOf('\n', start);
         if (end < 0) end = diffText.length;
+        if (inHunk && diffText[start] !== '@' && diffText[start] !== 'd') continue;
         const line = diffText.slice(start, end);
         if (line.startsWith('diff --git ')) {
             currentFile = null;
@@ -3269,7 +3333,7 @@ function parseDiff(diffText, root) {
         if (line === '--- /dev/null') pendingNewFile = true;
         // Track old file path from --- header for deleted-file detection
         // Handles both unquoted (--- a/path) and quoted (--- "a/path") formats
-        const oldMatch = line.match(/^--- (?:"a\/((?:[^"\\]|\\.)*)"|a\/(.+?))\s*$/);
+        const oldMatch = line.match(/^--- (?:"a\/((?:[^"\\]|\\.)*)"|a\/(.+?))\s*$/s);
         if (oldMatch) {
             const raw = oldMatch[1] !== undefined ? oldMatch[1] : oldMatch[2];
             pendingOldPath = unquoteDiffPath(raw);
@@ -3285,12 +3349,20 @@ function parseDiff(diffText, root) {
                 if (!pendingOldPath) continue;
                 relativePath = pendingOldPath;
             } else {
-                const newMatch = line.match(/^\+\+\+ (?:"b\/((?:[^"\\]|\\.)*)"|b\/(.+?))\s*$/);
+                const newMatch = line.match(/^\+\+\+ (?:"b\/((?:[^"\\]|\\.)*)"|b\/(.+?))\s*$/s);
                 if (!newMatch) continue;
                 const raw = newMatch[1] !== undefined ? newMatch[1] : newMatch[2];
                 relativePath = unquoteDiffPath(raw);
             }
             pendingOldPath = null;
+            if (include && !include(relativePath)) {
+                currentFile = null;
+                pendingNewFile = false;
+                // No payload line begins with a bare Git file header.
+                end = diffText.indexOf('\ndiff --git ', end);
+                if (end < 0) break;
+                continue;
+            }
             currentFile = {
                 filePath: path.join(root, relativePath),
                 relativePath,
