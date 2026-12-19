@@ -281,7 +281,7 @@ function sectionAwareCut(text, budget, lineCost = line => line.length, options =
     }
     const sections = blocks.filter(block => block.kind === 'section');
     if (!sawSection || sections.every(section => section.body.length === 0)) return null;
-    const moreLine = count => `  ... +${count} more`;
+    const moreLine = count => `  ... +${count} more line${count === 1 ? '' : 's'}`;
     const gapLine = '  ...';
     let used = 0;
     for (const block of blocks) {
@@ -300,7 +300,11 @@ function sectionAwareCut(text, budget, lineCost = line => line.length, options =
     // definitions) cannot crowd every site out; then lines in source order.
     const orders = new Map();
     for (const section of sections) {
-        const first = section.body.findIndex(line => /^\s+\[\d+\]/.test(line));
+        // Impact lists sites without numbers. Its two optional summaries
+        // can exceed the remaining budget before even one location fits.
+        const first = section.header.startsWith('UNVERIFIED CALL SITES (')
+            ? section.body.findIndex(line => !/^  by (?:reason|receiver spelling)\b/.test(line))
+            : section.body.findIndex(line => /^\s+\[\d+\]/.test(line));
         const order = [];
         if (first > 0) {
             const chain = [];

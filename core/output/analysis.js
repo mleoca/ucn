@@ -231,7 +231,7 @@ function unverifiedRowCap(options) {
 
 // A count is of matching spellings, including across different scopes.
 // Only an agreed inspection handle can guide a whole group to one source.
-function receiverLines(groups, options, allHint, standalone = false) {
+function receiverLines(groups, options, allHint, total) {
     if (!groups?.length) return [];
     const shown = groups.slice(0, options?.all ? Infinity : Math.min(6, unverifiedRowCap(options)));
     const labels = shown.map(({ expression, count, inspect }) => {
@@ -240,7 +240,8 @@ function receiverLines(groups, options, allHint, standalone = false) {
         return `${formatScopePath(label, true)} (${count})${hint}`;
     });
     if (shown.length < groups.length) labels.push(`+${groups.length - shown.length} more (${allHint})`);
-    const title = standalone ? 'UNVERIFIED RECEIVERS by spelling' : '  by receiver spelling (binding unverified)';
+    const title = total > 1 ? `  by receiver spelling across ${total} unverified sites` :
+        '  by receiver spelling (binding unverified)';
     return [`${title}: ${labels.join(', ')}`];
 }
 
@@ -686,9 +687,10 @@ function formatContext(ctx, options = {}) {
     // can investigate.
     const unverified = ctx.unverifiedCallers || [];
     const receiverGroups = ctx.unverifiedReceivers || [];
-    if (receiverGroups.some(group => group.count > 1 || group.inspect) || ctx.meta?.all) {
-        lines.push(...receiverLines(receiverGroups, ctx.meta, allHint, true));
-    }
+    // A summary across bands belongs inside the first unverified section.
+    // The text budget can then keep the actual sites ahead of a long hint.
+    const receiverSummary = receiverGroups.some(group => group.count > 1 || group.inspect) || ctx.meta?.all
+        ? receiverLines(receiverGroups, ctx.meta, allHint, unverified.length) : [];
     // One classification for the text, the JSON and the review counts
     // (core/review-items.js).
     const {
@@ -705,6 +707,7 @@ function formatContext(ctx, options = {}) {
             `(${runtimeDispatch.length} site${runtimeDispatch.length === 1 ? '' : 's'}, ` +
             `${groups.size} ${groups.size === 1 ? 'family' : 'families'}) — ` +
             'implementation selected at runtime:');
+        lines.push(...receiverSummary);
         const showAll = !!ctx.meta?.all;
         let summarized = 0;
         for (const sites of groups.values()) {
@@ -755,6 +758,7 @@ function formatContext(ctx, options = {}) {
             `(${compileTimeDispatch.length} site${compileTimeDispatch.length === 1 ? '' : 's'}, ` +
             `${groups.size} ${groups.size === 1 ? 'family' : 'families'}) — ` +
             'exact overload depends on template substitution or constraints:');
+        if (!runtimeDispatch.length) lines.push(...receiverSummary);
         const showAll = !!ctx.meta?.all;
         let summarized = 0;
         for (const sites of groups.values()) {
@@ -791,6 +795,7 @@ function formatContext(ctx, options = {}) {
     // Always visible; ten one-liners unless --top or --all says otherwise.
     if (actionableUnverified.length > 0) {
         lines.push(`${compact ? '' : '\n'}CALLERS — UNVERIFIED (${actionableUnverified.length}) — call or callable-reference syntax, no binding/receiver evidence:`);
+        if (!runtimeDispatch.length && !compileTimeDispatch.length) lines.push(...receiverSummary);
         formatAmbiguityCandidates(lines, ctx.ambiguityCandidates);
         const reasons = reasonSummaryLine(actionableUnverified, options.evidenceBands);
         if (reasons) lines.push(reasons);

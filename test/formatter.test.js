@@ -16,6 +16,39 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, CLI_PATH } = require('./helpers');
 
+describe('fix #571: receiver summaries yield to sites under a text limit', () => {
+    it('keeps confirmed and unverified evidence as well as the trust lines', () => {
+        const { execute } = require('../core/execute');
+        const { applyOutputBudget } = require('../core/output-budget');
+        const dir = tmp({
+            'lib.js': 'export function target() {}',
+            'use.js': [
+                'import { target } from "./lib.js";',
+                ...Array.from({ length: 25 }, () => 'target();'),
+                ...Array.from({ length: 12 }, (_, i) =>
+                    `someLongFactoryOrWrapperWithAnotherVeryLongName${i % 6}().target();`),
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (const command of ['show', 'impact']) {
+                const params = { name: 'lib.js:1:target', ...(command === 'show' && { sections: ['callers'] }) };
+                const { result } = execute(index, command, params);
+                for (const surface of ['cli', 'mcp']) {
+                    const full = output.formatPublicText(command, result, params, { surface });
+                    assert.match(full, /by receiver spelling/);
+                    const { text } = applyOutputBudget(full, { command, surface, maxChars: 900 });
+                    assert.ok(text.length <= 900);
+                    assert.match(text, /use\.js:2: target/);
+                    assert.match(text, /use\.js:27: .*target.*method-ambiguous/);
+                    assert.match(text, /^ACCOUNT: .*25 confirmed, 12 unverified/m);
+                    assert.match(text, /^CONTRACT: text-complete/m);
+                }
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #504: usable test selectors and qualified empty audit results', () => {
     it('prints the selected test command as well as the broader file command', () => {
         const dir = tmp({
