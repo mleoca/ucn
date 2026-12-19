@@ -317,6 +317,7 @@ describe('fix #718: preserve a constant through a TypeScript namespace re-export
     for (const [label, before, after, ready, more] of [
         ['a direct value import', left, right, true],
         ['fix #734: a new type reference', left, '/// <reference types="missing" />\n' + right, false],
+        ['fix #735: a decorative divider', left + '////////////\n', right + '////////////\n', true],
         ['a re-export instead', right, left, true],
         ['a type import', left, right.replace('import * as src', 'import type * as src'), false],
         ['a type re-export', right, left, false, { 'index.ts': hub.replace('export * as', 'export type * as') }],
