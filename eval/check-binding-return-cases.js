@@ -58,6 +58,19 @@ function narrowerResult(id, lines, detail = 'h:modified=review(inferred-return-c
     };
 }
 
+// A named function expression can use its own inferred return type even
+// when the variable holding it has a wider signature (fix #596).
+function selfResult(id, lines, expect) {
+    const text = lines.join('\n') + '\n';
+    const ready = expect === 'clean';
+    return {
+        id: `bindret-ts-self-${id}`, lang: 'ts', expect,
+        base: { 'lib.ts': text }, after: { 'lib.ts': text.replace('return true;', 'return false;') },
+        answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: ready ? 'h:modified=ready' : 'h:modified=review(inferred-return-contract)',
+    };
+}
+
 // A function returned under a written type can fail at the outer return
 // even when the changed line is inside the inner body (fix #579).
 function returnedResult(id, body, from, to, expect, ready = false) {
@@ -660,6 +673,16 @@ module.exports = [
         'function make<Handler extends (x:number)=>1>() { const h = ((x: number) => {',
         '  return 1;', '}) as Handler; }',
     ], 'h:modified=review(inferred-return-contract) make:modified=ready'),
+    selfResult('assertion', ['export const h = (function inner() {',
+        '  const f: () => true = inner;', '  return true;', '}) as () => boolean;'], 'break'),
+    selfResult('annotation', ['export const h: () => boolean = function inner() {',
+        '  const flag: ReturnType<typeof inner> = true;', '  return true;', '};'], 'break'),
+    selfResult('default', ['export const h = (function inner(f: () => true = inner) {',
+        '  return true;', '}) as (f?: () => true) => boolean;'], 'break'),
+    selfResult('unused-name', ['export const h = (function inner() {',
+        '  return true;', '}) as () => boolean;'], 'clean'),
+    selfResult('outer-name', ['export const h = (() => {',
+        '  const flag: ReturnType<typeof h> = true;', '  return true;', '}) as () => boolean;'], 'clean'),
     checkedResult('plain-annotation', 'const h: Handler = (c: number) => {', '};', '42', 'clean', true),
     checkedResult('parentheses-only', 'const h = (((c: number) => {', '}));', '"ok"', 'clean', true),
     returnedResult('arrow', factory, 'c + offset', 'String(c)', 'break'),

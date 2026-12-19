@@ -695,6 +695,16 @@ function boundReturnOf(node, derivation, traits, readType) {
     const written = wrapped ? wrapped.written :
         holder.namedChildren.find(child => child.type === rules.annotation)?.namedChild(0);
     if (!written) return null;
+    // Inside a named function expression its own name has the inferred
+    // signature, even if the holder promises a wider result (fix #596).
+    // A parameter default or nested closure can use it too. Escaped
+    // identifiers can spell the same name with different source text.
+    const self = node.childForFieldName('name');
+    if (self) {
+        const name = self.text;
+        if (name.includes('\\') || node.descendantsOfType([...VARIABLE_LEAVES]).some(ref =>
+            !sameNode(ref, self) && (ref.text === name || ref.text.includes('\\')))) return null;
+    }
     let type = null;
     if (rules.functionTypes.includes(written.type)) {
         const returned = written.childForFieldName('return_type');

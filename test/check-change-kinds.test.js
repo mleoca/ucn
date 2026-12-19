@@ -1950,6 +1950,29 @@ describe('fix #586: a literal result under a fixed written signature', () => {
         }
     });
 
+    it('fix #596: the inner name of a function expression keeps its inferred result', () => {
+        for (const language of ['typescript', 'tsx']) {
+            const change = source => compare(source, source.replace('return true;', 'return false;'), language);
+            for (const [head, tail] of [
+                ['const h: () => boolean = function inner() {', '};'],
+                ['const h: () => boolean = (function inner() {', '});'],
+                ['const h = (function inner() {', '}) as () => boolean;'],
+            ]) {
+                for (const use of [
+                    'const flag: true = inner();',
+                    'const read = () => { const f: () => true = inner; };',
+                    'const box: { inner: () => true } = { inner };',
+                    'const f: () => true = inn\\u0065r;',
+                ]) {
+                    const source = [head, use, 'return true;', tail].join('\n');
+                    assert.deepStrictEqual(change(source).reasons, ['inferred-return-contract'], source);
+                }
+                const unused = [head, '/* inner */ const box = { inner: 1 };', 'return true;', tail].join('\n');
+                assert.strictEqual(change(unused).kind, 'inert', unused);
+            }
+        }
+    });
+
     it('requires an unchanged, non-generic signature from the same revision', () => {
         const local = 'type Handler = (x: number) => number;\n';
         const body = 'const h = ((x: number) => { return 1; }) as Handler;';
