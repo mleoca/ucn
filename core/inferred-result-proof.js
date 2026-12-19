@@ -306,6 +306,16 @@ function stableResult(before, after) {
         a.result.every((type, i) => type === b.result[i]);
 }
 
+// The initializer must be the only edit in the entire source file.
+function sameSurroundings(a, b) {
+    const around = n => {
+        const root = n.tree.rootNode;
+        return [root.text.slice(0, n.startIndex - root.startIndex), root.text.slice(n.endIndex - root.startIndex)];
+    };
+    const [prefix, suffix] = around(a), [start, end] = around(b);
+    return prefix === start && suffix === end;
+}
+
 // In a standalone, unannotated const array, TypeScript widens each
 // mutable property. Its strings, numbers and booleans can change without
 // changing a reader's type. A tuple, a contextual element type, or a
@@ -315,12 +325,7 @@ function recordArray(a, b) {
         plain(decl, field(decl, 'name'), '=', field(decl, 'value')) && field(decl, 'value');
     const x = array(a), y = array(b);
     if (x?.type !== 'array' || y?.type !== 'array') return false;
-    const around = n => {
-        const root = n.tree.rootNode;
-        return [root.text.slice(0, n.startIndex - root.startIndex), root.text.slice(n.endIndex - root.startIndex)];
-    };
-    const [prefix, suffix] = around(x), [start, end] = around(y);
-    if (prefix !== start || suffix !== end) return false;
+    if (!sameSurroundings(x, y)) return false;
     let shape;
     for (const list of [x, y]) {
         if (!list.namedChildCount || list.namedChildCount > 256 || !completeList(list)) return false;
@@ -345,15 +350,123 @@ function recordArray(a, b) {
     return true;
 }
 
-function localRecordEdit(before, after) {
-    if (!before || !after || before.type !== after.type || before.tree.rootNode.hasError || after.tree.rootNode.hasError ||
-        before.tree.rootNode.endIndex + after.tree.rootNode.endIndex > 128 * 1024) return false;
+// An explicit optional mapped type over all strings fixes the type of
+// every read independently of which own keys the initializer supplies.
+// The union idiom keeps editor suggestions for the named keys. Require
+// the open arm itself, never infer openness from the name of an alias.
+function openKey(type) {
+    if (type?.type === 'union_type') {
+        if (type.firstNamedChild.type !== 'type_identifier') return false;
+        type = type.lastNamedChild;
+    }
+    if (type?.type === 'parenthesized_type') type = only(type);
+    if (primitive(type) === 'string') return true;
+    if (type?.type !== 'intersection_type' || type.namedChildCount !== 2) return false;
+    const [name, empty] = type.namedChildren;
+    return primitive(name) === 'string' && empty.type === 'object_type' && plain(empty, '{', '}');
+}
+
+function literalObject(node, fits) {
+    if (node?.type !== 'object' || node.namedChildCount > 256 || !completeList(node)) return false;
+    const seen = new Set();
+    for (const pair of node.namedChildren) {
+        const key = field(pair, 'key'), value = field(pair, 'value');
+        if (pair.type !== 'pair' || key.type !== 'property_identifier' || !plain(pair, key, ':', value) ||
+            key.text.includes('\\') || key.text === '__proto__' || seen.has(key.text) || !fits(key.text, value)) return false;
+        seen.add(key.text);
+    }
+    return true;
+}
+
+// A string or a complete record of strings and literal string tags.
+// No computed values, dependent types, coercions or assertions.
+function textValue(type, value, record = true) {
+    if (record && type?.type === 'object_type') {
+        const props = new Map();
+        for (const prop of type.namedChildren) {
+            const key = field(prop, 'name'), annotation = field(prop, 'type');
+            if (prop.type !== 'property_signature' || key?.type !== 'property_identifier' ||
+                !plain(prop, key, annotation) || props.has(key.text)) return false;
+            props.set(key.text, only(annotation));
+        }
+        return props.size > 0 && value.namedChildCount === props.size &&
+            literalObject(value, (key, v) => textValue(props.get(key), v, false));
+    }
+    if (!quoted(value) || value.text.includes('\n') || value.text.includes('\r')) return false;
+    if (primitive(type) === 'string') return true;
+    const tags = type?.type === 'union_type' ? type.namedChildren : [type];
+    return tags.every(t => t?.type === 'literal_type' && quoted(only(t))) &&
+        tags.some(t => only(t).text.slice(1, -1) === value.text.slice(1, -1));
+}
+
+function localDictionary(a, b) {
+    if (!a || !b || !id(field(b, 'name'))) return false;
+    // Exclude unresolved type parameters, including those of an outer
+    // generic class or factory. Stay in a module-level function.
+    let owner = b.parent.parent.parent;
+    if (field(owner, 'type_parameters')) return false;
+    if (owner.type === 'arrow_function' && owner.parent.type === 'variable_declarator') owner = owner.parent.parent;
+    else if (owner.type !== 'function_declaration') return false;
+    if (owner.parent.type === 'export_statement') owner = owner.parent;
+    if (owner.parent.type !== 'program') return false;
+    const x = field(a, 'value'), y = field(b, 'value');
+    if (x?.type !== 'object' || y?.type !== 'object' || !sameSurroundings(x, y)) return false;
+    const shape = only(field(b, 'type')), index = only(shape);
+    if (shape?.type !== 'object_type' || index?.type !== 'index_signature') return false;
+    const clause = index.firstNamedChild, value = field(index, 'type'), keys = field(clause, 'type');
+    if (clause.type !== 'mapped_type_clause' || !plain(clause, field(clause, 'name'), 'in', keys) ||
+        !openKey(keys) || value?.type !== 'opting_type_annotation' || !plain(value, '?:', only(value))) return false;
+    const fits = (_, v) => textValue(only(value), v);
+    return literalObject(x, fits) && literalObject(y, fits);
+}
+
+// In an uncontextualized const arrow a plain interpolated template
+// widens to string. Recheck the operands so neither a tagged template,
+// a literal-preserving context nor a changed use can ride on that fact.
+function plainTemplate(fn) {
+    const decl = fn.parent, params = field(fn, 'parameters'), value = field(fn, 'body');
+    if (fn.type !== 'arrow_function' || decl?.type !== 'variable_declarator' ||
+        !id(field(decl, 'name')) || !plain(decl, field(decl, 'name'), '=', fn) ||
+        decl.parent.type !== 'lexical_declaration' || decl.parent.firstChild.text !== 'const' ||
+        !params || !plain(fn, params, '=>', value) || value.text.includes('\\')) return null;
+    // Unrelated top-level declarations can use unsupported syntax
+    // (e.g. variance annotations). Require a clean enclosing statement
+    // all the way out to the program and compare all other text exactly.
+    let enclosing = decl.parent;
+    while (enclosing.parent && enclosing.parent.type !== 'program') enclosing = enclosing.parent;
+    if (!enclosing.parent || enclosing.hasError) return null;
+    const names = new Set();
+    for (const p of params.namedChildren) {
+        const key = field(p, 'pattern'), type = field(p, 'type');
+        if (!id(key) || !plain(p, key, type) || !scalar(primitive(only(type)))) return null;
+        names.add(key.text);
+    }
+    const parts = [];
+    for (const part of value.namedChildren) {
+        if (part.type === 'string_fragment') continue;
+        const ref = only(part);
+        if (part.type !== 'template_substitution' || !id(ref) || !names.has(ref.text)) return null;
+        parts.push(ref.text);
+    }
+    return parts.length ? JSON.stringify(parts) : null;
+}
+
+function localImplementationEdit(before, after) {
+    if (!before || !after || before.type !== after.type) return false;
     const a = field(before, 'body'), b = field(after, 'body');
+    const size = before.tree.rootNode.endIndex + after.tree.rootNode.endIndex;
+    if (a?.type === 'template_string' && b?.type === 'template_string' && size <= 512 * 1024) {
+        const prior = plainTemplate(before);
+        return !!prior && prior === plainTemplate(after) && sameSurroundings(a, b);
+    }
+    if (size > 128 * 1024 || before.tree.rootNode.hasError || after.tree.rootNode.hasError) return false;
     if (a?.type !== 'statement_block' || b?.type !== 'statement_block' || a.namedChildCount !== b.namedChildCount) return false;
     const left = a.namedChildren, right = b.namedChildren;
     const i = right.findIndex((stmt, j) => stmt.text !== left[j].text);
     const decl = stmt => stmt?.type === 'lexical_declaration' && stmt.firstChild.text === 'const' && only(stmt);
-    return i >= 0 && recordArray(decl(left[i]), decl(right[i]));
+    if (i < 0) return false;
+    const x = decl(left[i]), y = decl(right[i]);
+    return recordArray(x, y) || localDictionary(x, y);
 }
 
-module.exports = { stableResult, recordArray, localRecordEdit };
+module.exports = { stableResult, recordArray, localImplementationEdit };

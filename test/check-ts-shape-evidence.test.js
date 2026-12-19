@@ -492,3 +492,83 @@ describe('fix #740: standalone TypeScript record arrays', () => {
         }
     });
 });
+
+describe('fix #747: local TypeScript dictionaries with an open, optional key set', () => {
+    const source = (items, {
+        keys = 'Known | (string & {})', value = 'string', suffix = '?',
+        read = 'names[key] ?? key', generic = '',
+    } = {}) => 'type Known = "red" | "green";\n' +
+        'export const lookup: () => (key: string) => string = ' + generic + '() => {\n' +
+        '    const names: { [K in ' + keys + ']' + suffix + ': ' + value + '; } = { ' + items + ' };\n' +
+        '    return key => ' + read + ';\n};\n';
+    const a = 'red: "R"', b = a + ', blue: "B"';
+    it('checks both initializers against the declared type, including every field of a record', () => {
+        for (const keys of ['Known | (string & {})', 'string']) {
+            compare({ before: source(a, { keys }), after: source(b, { keys }), ready: true });
+            compare({ before: source(b, { keys }), after: source(a, { keys }), ready: true, file: 'lib.tsx' });
+        }
+        const entries = items => source(items, {
+            value: '{ label: string; tag: "x" | "y" }', read: 'names[key]?.label ?? key',
+        });
+        const before = entries('red: { label: "R", tag: "x" }');
+        compare({ before, after: entries('blue: { label: "B", tag: "y" }'), ready: true });
+        for (const row of ['label: "B"', 'label: "B", tag: "z"', 'label: "B", tag: "x", extra: 1',
+            'label: "B", unknown: "x"', 'label: "B", tag: undefined']) {
+            compare({ before, after: entries('blue: { ' + row + ' }'), ready: false });
+        }
+    });
+    it('retains unresolved keys, restrictions, duplicate spellings and unrelated edits', () => {
+        for (const row of ['blue: 1', 'blue: missing()', 'red: "R", red: "r"', 'red: "R", \\u0072ed: "r"',
+            'red: "R", "red": "r"', '...other', 'red: "\\xZZ"', '__proto__: "abc"']) {
+            compare({ before: source(a), after: source(row), ready: false });
+        }
+        for (const opts of [{ keys: 'Known', read: 'names.red ?? key' },
+            { keys: 'string as "red"', read: 'names.red ?? key' }, { value: '"R"' }]) {
+            compare({ before: source(a, opts), after: source(b, opts), ready: false });
+        }
+        const restricted = { value: 'K extends "green" ? "G" : string' };
+        compare({ before: source(a, restricted), after: source('green: "B"', restricted), ready: false });
+        const required = { suffix: '' };
+        compare({ before: source(a + ', green: "G"', required), after: source(b, required), ready: false });
+        for (const opts of [{ value: 'string & {readonly brand: unique symbol}' },
+            { keys: 'T | (string & {})', generic: '<T extends string>' }]) {
+            compare({ before: source('', opts), after: source(b, opts), ready: false });
+        }
+        compare({ before: source(a), after: source(b, { read: 'names[key]?.toFixed() ?? key' }), ready: false });
+    });
+});
+
+describe('fix #747: changed TypeScript template text and private predicate patterns', () => {
+    it('widens uncontextualized string templates with the same direct operands only', () => {
+        const template = (text, head = 'const f = (s: string) => ', tail = '') =>
+            'export interface Box<out T> { readonly x: T }\n' +
+            head + '`' + text + '`' + tail + ';\nexport const g: string = f("x");\n';
+        const start = 'left ${s}', end = 'right\n${s}';
+        compare({ before: template(start), after: template(end), ready: true });
+        for (const bad of ['right ${missing}', 'right ${s.toFixed()}', '\\xZZ ${s}', 'right ${s}${s}']) {
+            compare({ before: template(start), after: template(bad), ready: false });
+        }
+        const typed = 'const f: (s: string) => `left ${string}` = (s) => ';
+        compare({ before: template(start, typed), after: template(end, typed), ready: false });
+        const literal = ' as const; const consume: `left ${string}` = f("x")';
+        compare({ before: template(start, undefined, literal), after: template(end, undefined, literal), ready: false });
+        compare({ before: template(start), after: template(end).replace('f("x")', 'f(1)'), ready: false });
+    });
+
+    it('requires a module-private, non-stateful regex used only for boolean tests', () => {
+        const code = (pattern, flags = 'i', extra = '') => 'const re = /' + pattern + '/' + flags + ';\n' +
+            'export function matches(s: string) { return re.test(s); }\n' + extra;
+        const before = code('abc');
+        compare({ before, after: code('^a(;\\s*[a-zA-Z0-9\\-]+\\=([^;]+))*$'), ready: true });
+        for (const pattern of ['(abc', '[z-a]', '[a-\\-]', 'abc\\1', 'a{9,3}', '(?<part>foo)',
+            '*abc', '\\xZZ', 'a\u2028b']) {
+            compare({ before, after: code(pattern), ready: false });
+        }
+        for (const flags of ['ii', 'd', 'g', 'q']) compare({ before, after: code('def', flags), ready: false });
+        for (const extra of ['export { re };', 'export const copy = { re };', 'export const m = re.exec("s");',
+            'export const p = "abc".match(re);', 'export const escaped = r\\u0065;']) {
+            compare({ before: code('abc', 'i', extra), after: code('def', 'i', extra), ready: false });
+        }
+        compare({ before, after: code('def').replace('.test(s)', '.test(1)'), ready: false });
+    });
+});

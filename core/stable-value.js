@@ -65,6 +65,47 @@ function go(a, b, index) {
     }
 }
 
+// A private RegExp used solely for boolean tests cannot expose a
+// capture tuple, groups, or a changing lastIndex to other consumers.
+// Validate the regex AST's literal syntax without matching any text.
+// Stay in a bounded subset shared by TS and older ECMAScript targets.
+function testPattern(literal) {
+    const flags = field(literal, 'flags')?.text || '';
+    const source = field(literal, 'pattern')?.text;
+    if (!source || source.length > 512 || !['', 'i', 'm', 'im', 'mi'].includes(flags) ||
+        source.includes('(?') || source.includes('{') || source.includes('}')) return false;
+    // JS accepts legacy escapes that TypeScript diagnoses (e.g. a
+    // reference to a nonexistent group). Exclude them even in classes.
+    for (let i = 0; i < source.length; i++) {
+        if ('\r\n\u2028\u2029'.includes(source[i])) return false;
+        if (source[i] === '\\' && !'dDsSwW/=.\\-+*?()[]^$|'.includes(source[++i])) return false;
+    }
+    try { return new RegExp(source, flags).source.length > 0; }
+    catch { return false; }
+}
+
+function privateTestPattern(a, b, name) {
+    const x = field(a, 'value'), y = field(b, 'value');
+    if (x?.type !== 'regex' || y?.type !== 'regex' || b.parent.parent.type !== 'program' ||
+        !sameAround(x, y) || field(x, 'flags')?.text !== field(y, 'flags')?.text ||
+        !testPattern(x) || !testPattern(y)) return false;
+    const root = b.tree.rootNode;
+    if (!root.namedChildren.some(n => ['import_statement', 'export_statement'].includes(n.type))) return false;
+    const { sameNode } = require('../languages/utils');
+    let tested = false;
+    for (const ref of root.descendantsOfType(['identifier', 'shorthand_property_identifier',
+        'shorthand_property_identifier_pattern', 'type_identifier'])) {
+        if (ref.text.includes('\\')) return false;
+        if (ref.text !== name.text || sameNode(ref, name)) continue;
+        const member = ref.parent, call = member.parent;
+        if (member.type !== 'member_expression' || !sameNode(field(member, 'object'), ref) ||
+            field(member, 'property')?.text !== 'test' || call?.type !== 'call_expression' ||
+            !sameNode(field(call, 'function'), member)) return false;
+        tested = true;
+    }
+    return tested;
+}
+
 function typescript(a, b) {
     const variable = stmt => {
         const decl = stmt.type === 'export_statement' ? field(stmt, 'declaration') : stmt;
@@ -72,6 +113,7 @@ function typescript(a, b) {
     };
     const current = variable(b), name = field(current, 'name'), previous = variable(a);
     if (name?.type !== 'identifier' || !previous) return;
+    if (field(current, 'value')?.type === 'regex' && privateTestPattern(previous, current, name)) return [key(name)];
     if (field(current, 'value')?.type === 'array' &&
         require('./inferred-result-proof').recordArray(previous, current)) return [key(name)];
     // Only an explicit primitive assertion widens a literal inside an

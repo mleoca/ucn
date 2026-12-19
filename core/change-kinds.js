@@ -1686,9 +1686,9 @@ function classifyChange(before, after, language) {
         // Check the whole implementation, including local bindings and
         // every call, before asking about project-wide augmentations.
         if (!reasons.length && traits.callExpressionSyntax === 'typescript') {
-            const { localRecordEdit, stableResult } = require('./inferred-result-proof');
+            const { localImplementationEdit, stableResult } = require('./inferred-result-proof');
             const a = before.callContextNode, b = after.callContextNode;
-            provedBody = localRecordEdit(a, b) || (stableResult(a, b) && after.closedTypeContext?.());
+            provedBody = localImplementationEdit(a, b) || (stableResult(a, b) && after.closedTypeContext?.());
         }
         if (!provedBody) reasons.push('inferred-return-contract');
     }
