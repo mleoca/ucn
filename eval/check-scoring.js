@@ -55,8 +55,6 @@ const BLOCKED = 'BLOCKED';
  * local in Go, the call a Java `catch` expected).
  */
 const KNOWN_FALSE_READY = Object.freeze([
-    Object.freeze({ id: 'written-ts-property-assignment-replaced-by-a-method-call',
-        evidence: "tsc: lib.ts(2) TS2564, Property 'size' has no initializer and is not definitely assigned in the constructor" }),
     Object.freeze({ id: 'written-py-assert-condition-changed',
         evidence: "pyright: lib.py:3 reportOperatorIssue, Operator \"+\" not supported for types \"None\" and \"Literal[1]\"" }),
     Object.freeze({ id: 'written-py-binding-before-return',

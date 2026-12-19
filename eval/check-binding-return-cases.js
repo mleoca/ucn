@@ -55,6 +55,19 @@ function returnedResult(id, body, from, to, expect, ready = false) {
 }
 const factory = 'function outer(): Handler {\n  const offset = 1;\n  const other = 1;\n  return c => {\n    return c + offset;\n  };\n}';
 
+// The field's declaration is unchanged. Only its constructor's work moves.
+function fieldEdit(id, field, before, after, expect) {
+    const source = body => ({
+        'lib.ts': `export class Box {\n  ${field}\n  constructor(seed: number) {\n    ${body}\n  }\n}\n`,
+    });
+    const ready = expect === 'clean';
+    return {
+        id: `bindret-ts-field-init-${id}`, lang: 'ts', base: source(before), after: source(after), expect,
+        answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: ready ? 'constructor:modified=ready' : 'constructor:modified=review(field-initialization-removed)',
+    };
+}
+
 module.exports = [
     {
         "id": "bindret-ts-alias-string-concat",
@@ -624,4 +637,14 @@ module.exports = [
     returnedResult('format', factory, 'c + offset', 'c  + /* comment */ offset', 'clean', true),
     returnedResult('expression', 'const outer = (): Handler => c => {\n  return c;\n};', 'return c;', 'return "s";', 'break'),
     returnedResult('function', 'function outer(): Handler {\n  return function(c) {\n    return c;\n  };\n}', 'return c;', 'return "s";', 'break'),
+    fieldEdit('removed', 'size: number;', 'this.size = seed;', 'void seed;', 'break'),
+    fieldEdit('changed-value', 'size: number;', 'this.size = seed;', 'this.size = seed + 1;', 'clean'),
+    fieldEdit('optional', 'size?: number;', 'this.size = seed;', 'void seed;', 'clean'),
+    fieldEdit('asserted', 'size!: number;', 'this.size = seed;', 'void seed;', 'clean'),
+    fieldEdit('initialized', 'size: number = 0;', 'this.size = seed;', 'void seed;', 'clean'),
+    fieldEdit('undefined', 'size: number | undefined;', 'this.size = seed;', 'void seed;', 'clean'),
+    fieldEdit('private', '#size: number;', 'this.#size = seed;', 'void seed;', 'break'),
+    fieldEdit('conditional', 'size: number;', 'this.size = seed;', 'if (seed) this.size = seed;', 'break'),
+    fieldEdit('callback', 'size: number;', 'this.size = seed;', 'void (() => { this.size = seed; });', 'break'),
+    fieldEdit('brackets', 'readonly size: number;', 'this.size = seed;', 'this["size"] = seed;', 'clean'),
 ];

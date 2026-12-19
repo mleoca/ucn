@@ -1006,8 +1006,8 @@ module.exports = [
             "lib.ts": "export class Box {\n    size: number;\n\n    constructor(seed: number) {\n        this.fill(seed);\n    }\n\n    fill(seed: number): void {\n        this.size = seed;\n    }\n\n    area(): number {\n        return this.size * 2;\n    }\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "constructor:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "constructor:modified=review(field-initialization-removed)"
     },
     {
         "id": "written-go-new-local-sink",

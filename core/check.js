@@ -73,6 +73,7 @@ const BODY_TEXT = Object.freeze({
     'local-callee-rebound': 'a local binding changed for an existing call',
     'local-use-removed': 'check the local declaration after its last apparent use was removed',
     'try-call-removed': 'check whether the catch can still receive this exception',
+    'field-initialization-removed': 'check that the constructor still initializes the field on every path',
     'returned-callable-changed': 'check the returned function against the declared result type',
     'path-end-changed': 'where a path through its body ends changed (a return, a raise or throw, a break, an assertion, a call that may not return): ' +
         'the code after it, and every path that reaches the end of the body, is held to the types written there',
