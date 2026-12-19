@@ -10800,6 +10800,29 @@ describe('fix #431: Python value accesses by what each token reads', () => {
     });
 });
 
+describe('fix #807: receiver tokens identify own-class constructor arguments', () => {
+    it('matches each classmethod or instance construction without borrowing its neighbor', () => {
+        const dir = tmp({ 'service.py': [
+            'class Node:',
+            '    def __init__(self, value): self.value = value',
+            '    @classmethod',
+            '    def pair(cls): return cls(1), cls(2)',
+            '    def copies(self): return type(self)(3), self.__class__(4), type(self)(5), self.__class__(6)',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const expected = [['1'], ['2'], ['3'], ['4'], ['5'], ['6']];
+            for (const name of ['Node', '__init__']) {
+                const { def } = index.resolveSymbol(name, {});
+                const plan = require('../core/verify').computePlanCallSites(index, name, def);
+                assert.deepStrictEqual(plan.sites.map(s => s.args), expected);
+                assert.deepStrictEqual(index.impact(name).byFile[0].sites.map(s => s.args), expected);
+                assert.strictEqual(index.verify(name).valid, 6);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #434: Python own-class constructions, star imports, configuration bases, rebindings, class decorators', () => {
     const { applyRenamePlan } = require('./helpers');
     const { execFileSync } = require('child_process');

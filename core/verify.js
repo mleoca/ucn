@@ -615,7 +615,7 @@ function matchingCallName(node, funcName) {
     return null;
 }
 
-function exactCallNode(root, callTypes, row, funcName, site) {
+function exactCallNode(root, callTypes, row, funcName, site, ownClass = false) {
     if (site.start < root.startIndex || site.end <= site.start || site.end > root.endIndex) return null;
     // The span is either the whole call or the callee token. Descend once
     // directly to that span rather than scanning all calls on the row for
@@ -624,6 +624,14 @@ function exactCallNode(root, callTypes, row, funcName, site) {
         if (!callTypes.has(node.type)) continue;
         if (node.startPosition.row > row || node.endPosition.row < row) return null;
         const token = matchingCallName(node, funcName);
+        if (ownClass) {
+            // The resolver can identify a class by its receiver token:
+            // `self` inside `type(self)(x)` or `self.__class__(x)`. Pass
+            // the inner call until the receiver belongs to the callee.
+            const callee = node.childForFieldName('function') || node.childForFieldName('constructor');
+            if (!callee || callee.startIndex > site.start || callee.endIndex < site.end) continue;
+            return token ? node : null;
+        }
         if (!token) return null;
         return (node.startIndex === site.start && node.endIndex === site.end) ||
             (token.startIndex <= site.start && token.endIndex >= site.end) ? node : null;
@@ -634,11 +642,11 @@ function exactCallNode(root, callTypes, row, funcName, site) {
 /**
  * Find a call expression node at the target line matching funcName
  */
-function findCallNode(node, callTypes, targetRow, funcName, occurrence = 0, site = null) {
+function findCallNode(node, callTypes, targetRow, funcName, occurrence = 0, site = null, ownClass = false) {
     if (Number.isInteger(site?.start) && Number.isInteger(site.end)) {
         // An explicit range must justify its own call. A name elsewhere on
         // this row may belong to another receiver or declaration.
-        return exactCallNode(node, callTypes, targetRow, funcName, site);
+        return exactCallNode(node, callTypes, targetRow, funcName, site, ownClass);
     }
     // With no range, callers can only supply the per-line ordinal (#231).
     // Both the records and this walk are pre-order, including nested calls.
@@ -1746,6 +1754,7 @@ function computePlanCallSites(index, name, def, options = {}) {
             receiver: c.receiver,
             calledAs: c.calledAs,
             destructured: c.destructured,
+            ownClassConstruction: c.ownClassConstruction,
             callSite: c.provenance?.facts?.site,
             constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
         };
@@ -1923,7 +1932,8 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         // 'bound' labels Function.prototype indirection but can also be the
         // literal spelling of an import alias. Only accept that spelling at
         // the exact resolved site, never by ordinal on the same line.
-        const callNode = constructionNode || findCallNode(tree.rootNode, callTypes, targetRow, spelling, occurrence, site) ||
+        const callNode = constructionNode || findCallNode(tree.rootNode, callTypes, targetRow, spelling,
+            occurrence, site, call.ownClassConstruction) ||
             (call.calledAs === 'bound' && Number.isInteger(site?.start) && Number.isInteger(site.end) &&
                 exactCallNode(tree.rootNode, callTypes, targetRow, 'bound', site));
         if (!callNode) return { args: null, argCount: 0 };
@@ -2584,6 +2594,7 @@ function verify(index, name, options = {}, direct = null) {
         isMethod: c.isMethod,
         calledAs: c.calledAs,
         destructured: c.destructured,
+        ownClassConstruction: c.ownClassConstruction,
         callSite: c.provenance?.facts?.site,
         constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
         // Preserve receiver identity through the usage-shaped adapter. Go
