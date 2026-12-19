@@ -3495,7 +3495,7 @@ function testKey(relativePath, unit) {
  *   units: object[], tests: number, moreTests?: boolean, conditionalTests?: number,
  *   testKeys: string[], carried: Array<{filePath: string, unit: object}>}}
  */
-function linkFile(model, index, filePath, lines, extra = []) {
+function linkFile(model, index, filePath, lines, extra = [], onInherited) {
     const facts = model.fileFacts(filePath);
     const relativePath = index.files.get(filePath).relativePath;
     const rows = new Map();
@@ -3545,6 +3545,7 @@ function linkFile(model, index, filePath, lines, extra = []) {
         for (const run of runs) {
             if (run.filePath === filePath) take(run.unit);
             else carried.push(run);
+            if (run.filePath !== filePath || run.unit.inherited) onInherited?.(filePath, site, run);
         }
     }
     for (const unit of extra) take(unit);
@@ -3577,15 +3578,18 @@ function linkFile(model, index, filePath, lines, extra = []) {
  * other files' lines carried into it. A file that only receives carried
  * units (its class inherits a test whose body is elsewhere) gets a row of
  * its own.
- * @param {Map<string, number[]>} linesByFile - absolute path -> lines
+ * @param {Map<string, (number|object)[]>} linesByFile - absolute path -> lines or positions
+ * @param {function} [onInherited] - (sourcePath, site, run) for each
+ *   inherited body, including aliases in the same file. Report it once,
+ *   before the receiving file's units are deduplicated and described.
  * @returns {Map<string, object>} absolute path -> linkFile answer, plus
  *   `from`: the relative paths whose lines its carried units execute
  */
-function linkFiles(model, index, linesByFile) {
+function linkFiles(model, index, linesByFile, onInherited) {
     const carriedInto = new Map(); // absolute path -> { units: Map, from: Set }
     const own = new Map();
     for (const [filePath, lines] of linesByFile) {
-        const linked = linkFile(model, index, filePath, lines);
+        const linked = linkFile(model, index, filePath, lines, [], onInherited);
         own.set(filePath, linked);
         for (const run of linked.carried) {
             let held = carriedInto.get(run.filePath);

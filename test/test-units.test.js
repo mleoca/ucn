@@ -3595,6 +3595,85 @@ describe('fix #562: rank test files by their nearest static link', () => {
     });
 });
 
+describe('fix #568: rank inherited tests by the exact links their bodies execute', () => {
+    it('combines inherited and local links without borrowing a sibling class’s calls', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\n',
+            'lib.py': 'def leaf(): return 1\ndef bridge(): return leaf()\ndef other(): return leaf()\n',
+            'tests/__init__.py': '',
+            'tests/base.py': [
+                'from lib import leaf, other',
+                'class Cases:',
+                '    def test_shared(self):',
+                '        leaf()',
+                '        leaf()',
+                'class Other:',
+                '    def test_other(self):',
+                '        other()',
+            ].join('\n'),
+            'tests/test_mixed.py': [
+                'from tests.base import Cases',
+                'from lib import bridge',
+                'class TestMixed(Cases):',
+                '    def test_own(self):',
+                '        bridge()',
+            ].join('\n'),
+            'tests/test_inherited.py': 'from tests.base import Other\nclass TestOther(Other):\n    pass\n',
+        });
+        try {
+            const index = idx(dir);
+            const result = index.affectedTests('leaf', { depth: 2 });
+            assert.deepStrictEqual(result.testFiles.map(row => row.file),
+                ['tests/test_mixed.py', 'tests/test_inherited.py', 'tests/base.py']);
+            const [mixed, inherited] = result.testFiles;
+            assert.deepStrictEqual(mixed.linkedFunctions, ['bridge', 'leaf']);
+            assert.deepStrictEqual(mixed.nearestLink, {
+                hops: 1, unverifiedEdges: 0, via: { name: 'leaf', file: 'lib.py', line: 1 }, linkedFiles: 2,
+            });
+            assert.deepStrictEqual(mixed.matches.filter(match => match.matchType === 'inherited-test')
+                .map(match => [match.line, match.name, match.functionName]), [[3, 'test_shared', 'leaf']]);
+            assert.deepStrictEqual(mixed.matches.map(match => match.line), [2, 3, 4, 5]);
+            assert.deepStrictEqual(inherited.linkedFunctions, ['other']);
+            assert.deepStrictEqual(inherited.nearestLink, {
+                hops: 2, unverifiedEdges: 0, via: { name: 'other', file: 'lib.py', line: 3 }, linkedFiles: 2,
+            });
+            assert.strictEqual(result.summary.totalTests, 3);
+            assert.doesNotMatch(output.formatAffectedTests(result), /Only indirect/);
+            assert.deepStrictEqual(result, index.affectedTests('leaf', { depth: 2 }));
+        } finally { rm(dir); }
+    });
+
+    it('keeps possible inherited links separate and counts uncertainty on the original edge', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\n',
+            'lib.py': 'class Store:\n    def save(self): pass\ndef middle(x): x.save()\n',
+            'tests/__init__.py': '',
+            'tests/base.py': [
+                'from lib import Store, middle',
+                'class Cases:',
+                '    def test_shared(self): Store().save()',
+                '    def test_unknown(self, thing): thing.save()',
+                'class Other:',
+                '    def test_other(self): middle(None)',
+            ].join('\n'),
+            'tests/test_child.py': 'from tests.base import Cases\nclass TestChild(Cases):\n    pass\n',
+            'tests/test_other.py': 'from tests.base import Other\nclass TestOther(Other):\n    pass\n',
+        });
+        try {
+            const result = idx(dir).affectedTests('save', { depth: 2 });
+            assert.deepStrictEqual(result.commands, ['pytest tests/test_child.py']);
+            assert.strictEqual(result.summary.totalTests, 1);
+            assert.deepStrictEqual(result.testFiles[0].possiblyLinkedFunctions, ['save']);
+            assert.deepStrictEqual(result.testFiles[0].units.map(unit => unit.name), ['test_shared']);
+            assert.deepStrictEqual(result.possiblyAffectedTests.filter(row => row.role === 'tests').map(row =>
+                [row.file, row.linkedFunctions, row.nearestLink.hops, row.nearestLink.unverifiedEdges, row.units[0].name]), [
+                ['tests/test_child.py', ['save'], 1, 1, 'test_unknown'],
+                ['tests/test_other.py', ['middle'], 2, 1, 'test_other'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #503 correction: Rust cfg_attr test declarations', () => {
     const manifest = '[package]\nname="conditional_units"\nversion="0.1.0"\nedition="2021"\n';
     for (const [attribute, listed] of [

@@ -1053,6 +1053,9 @@ function affectedTests(index, name, options = {}) {
         const absoluteOf = new Map();
         const confirmedRows = new Map();
         const possibleRows = new Map();
+        // Keep the declaration and last edge of each physical site. A
+        // subclass may execute just one of several bodies in the file.
+        const origins = new Map();
         const addSite = (site, def, confirmed, uncertain = 0) => {
             const functionName = def.name;
             const filePath = site.file || site.callerFile;
@@ -1066,9 +1069,16 @@ function affectedTests(index, name, options = {}) {
                 row = { file: info.entry.relativePath, linkedFunctions: [], matches: [] };
                 rows.set(row.file, row);
             }
-            rank?.site(row, def, uncertain);
+            const key = testSiteKey(site);
+            if (rank) {
+                rank.site(row, def, uncertain);
+                if (!origins.has(row)) origins.set(row, new Map());
+                const sites = origins.get(row);
+                if (!sites.has(key)) sites.set(key, []);
+                sites.get(key).push({ def, uncertain });
+            }
             if (!row.linkedFunctions.includes(functionName)) row.linkedFunctions.push(functionName);
-            if (!row.matches.some(match => testSiteKey(match) === testSiteKey(site) && match.functionName === functionName)) {
+            if (!row.matches.some(match => testSiteKey(match) === key && match.functionName === functionName)) {
                 row.matches.push({
                     ...testSite(site),
                     content: (site.content || index.getLineContent(filePath, site.line) || '').trim(),
@@ -1079,6 +1089,9 @@ function affectedTests(index, name, options = {}) {
                 });
             }
         };
+        const matchOrder = (a, b) => a.line - b.line || codeUnitCompare(a.functionName, b.functionName) ||
+            codeUnitCompare(a.matchType, b.matchType) || codeUnitCompare(a.name || '', b.name || '') ||
+            codeUnitCompare(a.from || '', b.from || '');
         const finishRows = rows => [...rows.values()].map(row => {
             const filePath = absoluteOf.get(row.file);
             const matches = [];
@@ -1101,8 +1114,7 @@ function affectedTests(index, name, options = {}) {
                 });
                 matches.push(...own);
             }
-            row.matches = matches.sort((a, b) => a.line - b.line ||
-                codeUnitCompare(a.functionName, b.functionName) || codeUnitCompare(a.matchType, b.matchType));
+            row.matches = matches.sort(matchOrder);
             row.matchCount = row.matches.length;
             return row;
         });
@@ -1165,16 +1177,12 @@ function affectedTests(index, name, options = {}) {
         // Keep uncertainty even when the same file also has a confirmed
         // link: its possible sites may belong to other test units.
         const possibleResults = finishRows(possibleRows);
-        for (const row of results) {
-            const possible = possibleRows.get(row.file);
-            if (possible) row.possiblyLinkedFunctions = [...possible.linkedFunctions];
-        }
 
         // What each file is to its runner, which tests hold the links, and
         // how many tests that is.
         const confirmedTests = new Set();
         const conditionalTests = new Set();
-        const describeBand = (rows, confirmed) => {
+        const describeBand = (rows, byFile, confirmed) => {
             const linesByFile = new Map();
             for (const row of rows) {
                 const absFile = absoluteOf.get(row.file);
@@ -1182,35 +1190,46 @@ function affectedTests(index, name, options = {}) {
                 linesByFile.set(absFile, row.matches
                     .filter(match => ['call', 'reference', 'test-case'].includes(match.matchType)));
             }
-            const byFile = new Map(rows.map(row => [row.file, row]));
-            for (const [absFile, linked] of linkFiles(model, index, linesByFile)) {
+            const rowOf = absFile => {
                 const relativePath = index.files.get(absFile).relativePath;
                 let row = byFile.get(relativePath);
                 if (!row) {
                     // The file of a class that inherits a linked test: the
                     // test runs there, whatever file its body stands in.
-                    const sources = (linked.from || []).map(from => byFile.get(from)).filter(Boolean);
-                    row = {
-                        file: relativePath,
-                        linkedFunctions: [...new Set(sources.flatMap(source => source.linkedFunctions))]
-                            .sort(codeUnitCompare),
-                        matchCount: 0,
-                        matches: [],
-                    };
+                    row = { file: relativePath, linkedFunctions: [], matchCount: 0, matches: [] };
                     byFile.set(relativePath, row);
                     absoluteOf.set(relativePath, absFile);
                     rows.push(row);
                 }
-                for (const unit of linked.units) {
-                    if (!unit.inheritedFrom) continue;
+                return row;
+            };
+            const inherited = new Map();
+            const onInherited = (source, site, { filePath, unit }) => {
+                const links = origins.get(rowOf(source))?.get(testSiteKey(site));
+                if (!links) return; // synthetic case headers carry no edge
+                const row = rowOf(filePath);
+                if (!inherited.has(unit)) inherited.set(unit, new Set());
+                const names = inherited.get(unit);
+                for (const { def, uncertain } of links) {
+                    rank.site(row, def, uncertain);
+                    if (names.has(def.name)) continue;
+                    names.add(def.name);
+                    if (!row.linkedFunctions.includes(def.name)) row.linkedFunctions.push(def.name);
+                    if (!unit.inherited) continue;
                     row.matches.push({
                         line: unit.line,
-                        content: (index.getLineContent(absFile, unit.line) || '').trim(),
-                        matchType: 'inherited-test',
-                        functionName: row.linkedFunctions[0] || name,
+                        content: (index.getLineContent(filePath, unit.line) || '').trim(),
+                        matchType: 'inherited-test', functionName: def.name,
                         name: unit.name,
-                        from: unit.inheritedFrom,
+                        from: `${unit.inherited.file}:${unit.inherited.line}`,
                     });
+                }
+            };
+            for (const [absFile, linked] of linkFiles(model, index, linesByFile, onInherited)) {
+                const row = rowOf(absFile);
+                if (linked.from || row.matches.length !== row.matchCount) {
+                    row.linkedFunctions.sort(codeUnitCompare);
+                    row.matches.sort(matchOrder);
                     row.matchCount = row.matches.length;
                 }
                 row.role = linked.role;
@@ -1227,8 +1246,12 @@ function affectedTests(index, name, options = {}) {
                 }
             }
         };
-        describeBand(results, true);
-        describeBand(possibleResults, false);
+        describeBand(results, confirmedRows, true);
+        describeBand(possibleResults, possibleRows, false);
+        for (const row of results) {
+            const possible = possibleRows.get(row.file);
+            if (possible) row.possiblyLinkedFunctions = [...possible.linkedFunctions];
+        }
 
         rank.finish(root);
         results.sort(rank.order);
