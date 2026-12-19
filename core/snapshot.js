@@ -56,11 +56,12 @@ function assertGitBaseRef(base) {
 // rules, package and build manifests. A reader of a new one adds it here;
 // test/check-staged.test.js fails when a file name of this kind appears in
 // core/ or languages/ without being listed.
+const CARGO_CONFIGS = ['config', 'config.toml'];
 const ANALYSIS_METADATA = Object.freeze([
     '.ucn.json', '.gitignore',
     'package.json', 'tsconfig.json', 'jsconfig.json',
     'go.mod', 'go.work',
-    'Cargo.toml',
+    'Cargo.toml', ...CARGO_CONFIGS,
     'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'pytest.ini', 'tox.ini',
     'pom.xml', 'build.gradle', 'build.gradle.kts',
     'compile_commands.json', 'CMakeLists.txt', 'Makefile',
@@ -83,7 +84,9 @@ const ANALYSIS_METADATA_SUFFIXES = Object.freeze(['.csproj', '.sln']);
 const METADATA_NAMES = new Set(ANALYSIS_METADATA);
 
 function isAnalysisMetadata(relativePath) {
-    const base = String(relativePath).split('/').pop();
+    const parts = String(relativePath).split('/');
+    const base = parts.pop();
+    if (CARGO_CONFIGS.includes(base)) return parts.at(-1) === '.cargo';
     return METADATA_NAMES.has(base) || ANALYSIS_METADATA_SUFFIXES.some(suffix => base.endsWith(suffix));
 }
 
@@ -170,7 +173,19 @@ function worktreeMatchesIndex(root, index = null) {
                 const local = new Set();
                 for (const folder of folders) {
                     const config = path.join(root, folder, '.cargo');
-                    if (fs.existsSync(config)) local.add(relative(config));
+                    const stat = fs.lstatSync(config, { throwIfNoEntry: false });
+                    if (!stat) continue;
+                    local.add(relative(config));
+                    // A tracked sibling preserves the directory on export,
+                    // but not an ignored config inside it. Git may collapse
+                    // ignored entries or spell them with different case.
+                    if (!stat.isDirectory()) continue;
+                    for (const name of CARGO_CONFIGS) {
+                        const file = path.join(config, name);
+                        if (!tracked.has(relative(file)) && fs.lstatSync(file, { throwIfNoEntry: false })) {
+                            return { same: false, why: `${relative(file)} is not in the git index` };
+                        }
+                    }
                 }
                 if (local.size) {
                     for (const file of tracked) {

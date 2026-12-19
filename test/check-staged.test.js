@@ -518,10 +518,11 @@ describe('impact --staged resolves the same snapshot', () => {
 describe('analysis metadata: every non-source file analysis reads is declared', () => {
     it('names the configuration, ignore and manifest files', () => {
         for (const name of ['.ucn.json', '.gitignore', 'package.json', 'go.mod', 'Cargo.toml', 'pyproject.toml',
-            'tsconfig.json', 'compile_commands.json', 'src/app/app.csproj', 'nested/dir/package.json']) {
+            'tsconfig.json', 'compile_commands.json', 'src/app/app.csproj', 'nested/dir/package.json',
+            '.cargo/config', 'nested/.cargo/config.toml']) {
             assert.ok(isAnalysisMetadata(name), name);
         }
-        for (const name of ['notes.json', 'src/data.toml', 'README.md']) {
+        for (const name of ['notes.json', 'src/data.toml', 'README.md', 'config', 'src/config.toml']) {
             assert.ok(!isAnalysisMetadata(name), name);
         }
     });
@@ -987,6 +988,25 @@ describe('fix #621: Git normalization of a recreated source file', () => {
 });
 
 describe('fix #744: ignored Cargo configuration belongs only to the worktree', () => {
+    it('fix #759: a tracked sibling does not put an ignored Cargo config into the staged tree', () => {
+        const dir = repo({
+            '.gitignore': '.cargo/config*\n',
+            'Cargo.toml': '[package]\nname = "demo"\nversion = "1.0.0"\n',
+            '.cargo/tracked': 'unchanged\n',
+            'src/lib.rs': 'pub fn f() {}\n',
+        });
+        try {
+            const live = idx(dir);
+            assert.strictEqual(worktreeMatchesIndex(dir, live).same, true);
+            for (const name of ['.cargo/config.toml', '.cargo/config']) {
+                write(dir, name, '[build]\nrustflags = ["-Dwarnings"]\n');
+                assert.strictEqual(worktreeMatchesIndex(dir, live).same, false);
+                git(dir, 'add', '-f', name);
+                assert.strictEqual(worktreeMatchesIndex(dir, live).same, true);
+            }
+        } finally { rm(dir); }
+    });
+
     it('agrees before and after an unrelated edit forces a staged export', () => {
         const before = 'pub trait T {\n    fn foo(&self) {}\n}\n';
         const after = before.replace('    fn foo', '    #[inline]\n    fn foo');
