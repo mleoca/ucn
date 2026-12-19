@@ -109,10 +109,11 @@ function stableModule(a, b) {
     const extra = right.findIndex((n, i) => n.text !== left[i]?.text);
     if (!left.every((n, i) => n.text === right[i < extra ? i : i + 1].text)) return false;
     const item = right[extra], decl = field(item, 'declaration'), variable = only(decl);
-    const id = field(variable, 'name'), value = field(variable, 'value'), type = only(field(variable, 'type'));
+    const id = field(variable, 'name'), value = field(variable, 'value');
+    const annotation = field(variable, 'type'), type = only(annotation);
     if (item.type !== 'export_statement' || decl?.firstChild.type !== 'const' || !validBinding(id) ||
         !value || !['number', 'string', 'regex'].includes(value.type) ||
-        (type && type.text !== (value.type === 'regex' ? 'RegExp' : value.type))) return false;
+        (annotation && type?.text !== (value.type === 'regex' ? 'RegExp' : value.type))) return false;
     if (value.type === 'number' && String(Number(value.text)) !== value.text) return false;
     if (value.type === 'string' && value.text.includes('\\')) return false;
     if (value.type === 'regex' && (field(value, 'flags') || !type ||

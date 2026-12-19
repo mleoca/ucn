@@ -334,6 +334,9 @@ describe('fix #718: preserve a constant through a TypeScript namespace re-export
         ['a changed constant', { 'value.ts': 'export const hint: string = "one";\n' }, false],
         ['fix #727: an invalid numeric addition', { 'value.ts': extra['value.ts'] + 'export const other = 010;\n' }, false],
         ['a mismatched integer kind', { 'value.ts': extra['value.ts'] + 'export const other: number = 1n;\n' }, false],
+        ['fix #733: a comment cannot hide an annotation', {
+            'value.ts': extra['value.ts'] + 'export const other: /*note*/ string = 1;\n',
+        }, false],
         ['a conflicting regex type', { 'value.ts': extra['value.ts'] + 'export const other: RegExp = /ok/;\n' }, false],
         ['fix #721: a duplicate export', {
             'value.ts': extra['value.ts'] + 'const other = "oops"; export { other as hint };\n',
