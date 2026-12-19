@@ -2826,3 +2826,54 @@ describe('fix #655: a typed call edit preserves both its inputs and its observed
         });
     }
 });
+
+describe('fix #660: TypeScript class shape only scans modules that can matter', () => {
+    const { parseRevision } = require('../core/change-kinds');
+    const { classMethodShapeSafe } = require('../languages/typescript-shape');
+    const owner = 'class Item {\n    fresh(): number { return 1; }\n}\n';
+    const local = 'const item = new Item();\n';
+    const peer = 'export const n = 1;\n';
+    function inspect(index) {
+        const type = index.symbols.get('Item')[0];
+        const peers = [];
+        const read = file => parseRevision(index._readFile(file), index.files.get(file).language);
+        const root = read(type.file);
+        const rootOf = file => {
+            if (file === type.file) return root;
+            peers.push(index.files.get(file).relativePath);
+            return read(file);
+        };
+        const safe = classMethodShapeSafe({ index, rootOf, owner: type, node: root.firstNamedChild,
+            definition: index.symbols.get('fresh')[0], member: { role: 'instance' } });
+        return { safe, peers };
+    }
+
+    it('recognizes private products, local observations and incoming edges before reading siblings', () => {
+        for (const [product, sibling, safe] of [
+            [local + 'export {};\n', peer, true],
+            [local, peer, false],
+            [local + 'export { item };\n', peer, false],
+            ['export ' + local + 'type Keys = keyof typeof item;\n', peer, false],
+            ['export ' + local, 'export { item } from "./main";\n', false],
+        ]) {
+            const dir = tmp({ 'main.ts': owner + product, 'other.ts': sibling });
+            try { assert.deepStrictEqual(inspect(idx(dir)), { safe, peers: [] }, product + sibling); }
+            finally { rm(dir); }
+        }
+    });
+
+    it('reuses unchanged syntax and checks a new barrier even when there are no new imports', () => {
+        const dir = tmp({ 'main.ts': owner + 'export ' + local, 'other.ts': peer });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(inspect(index), { safe: true, peers: ['other.ts'] });
+            assert.deepStrictEqual(inspect(index), { safe: true, peers: [] });
+            for (const [text, safe] of [['// @ts-check\n' + peer, false], [peer, true]]) {
+                write(dir, 'other.ts', text);
+                index.build(null, { quiet: true });
+                assert.deepStrictEqual(inspect(index), { safe, peers: ['other.ts'] });
+                assert.strictEqual(inspect(idx(dir)).safe, safe);
+            }
+        } finally { rm(dir); }
+    });
+});

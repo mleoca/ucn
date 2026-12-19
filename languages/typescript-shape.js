@@ -80,6 +80,40 @@ function compatibleLiteral(value, key, result, isStatic) {
     return matched;
 }
 
+// Cache only a negative syntax fact for an indexed revision. No tree, import
+// resolution or answer survives an operation. A new entry or hash means the
+// source must be inspected again, even if its ordinary imports are unchanged.
+const isolatedSyntax = new WeakMap();
+
+function inspectModule(entry, rootOf, targets) {
+    if (entry.hash && isolatedSyntax.get(entry) === entry.hash) return true;
+    const tree = rootOf(entry.path, false);
+    if (!tree || tree.hasError || !tree.namedChildren.some(c =>
+        c.type === 'export_statement' || c.type === 'import_statement')) return false;
+    let hasSource = false;
+    for (const n of tree.descendantsOfType(['import', 'export_statement', 'ambient_declaration',
+        'identifier', 'comment'])) {
+        if (n.type === 'comment') {
+            if (checkDirectiveComment(n.text) || n.text.startsWith('///')) return false;
+        } else if (n.type === 'identifier') {
+            if (n.text.includes('\\') || ['require', 'eval', 'module'].includes(n.text)) return false;
+        } else if (n.type === 'ambient_declaration') return false;
+        else {
+            const stmt = n.type === 'import' ? n.parent : n;
+            if (stmt.type === 'export_statement' && !stmt.childForFieldName('source')) continue;
+            const src = stmt.childForFieldName('source');
+            if (src?.type !== 'string') return false;
+            const source = src.text.slice(1, -1);
+            const resolved = entry.moduleResolved?.[source];
+            if (!(source.startsWith('./') || source.startsWith('../')) || !resolved) return false;
+            targets?.add(resolved);
+            hasSource = true;
+        }
+    }
+    if (!hasSource && entry.hash) isolatedSyntax.set(entry, entry.hash);
+    return true;
+}
+
 // Module scope isolates namesakes. An exported instance still carries
 // its inferred type to importers. Withhold on an inbound or unresolved
 // edge, including type-only import(), re-exports and module augmentation.
@@ -92,33 +126,14 @@ function incomingModules(index, rootOf) {
             targets.add(entry.moduleResolved[source]);
         }
     }
-    for (const path of index.files.keys()) {
-        const tree = rootOf(path, false); // never retain the project's trees
-        if (!tree || tree.hasError || !tree.namedChildren.some(c =>
-            c.type === 'export_statement' || c.type === 'import_statement')) return null;
-        for (const n of tree.descendantsOfType(['import', 'export_statement', 'ambient_declaration',
-            'identifier', 'comment'])) {
-            if (n.type === 'comment') {
-                if (checkDirectiveComment(n.text) || n.text.startsWith('///')) return null;
-            } else if (n.type === 'identifier') {
-                if (n.text.includes('\\') || ['require', 'eval', 'module'].includes(n.text)) return null;
-            } else if (n.type === 'ambient_declaration') return null;
-            else {
-                const stmt = n.type === 'import' ? n.parent : n;
-                if (stmt.type === 'export_statement' && !stmt.childForFieldName('source')) continue;
-                const src = stmt.childForFieldName('source');
-                if (src?.type !== 'string') return null;
-                const source = src.text.slice(1, -1);
-                const resolved = index.files.get(path).moduleResolved?.[source];
-                if (!(source.startsWith('./') || source.startsWith('../')) || !resolved) return null;
-                targets.add(resolved);
-            }
-        }
+    for (const entry of index.files.values()) {
+        if (!inspectModule(entry, rootOf, targets)) return null;
     }
     return targets;
 }
 
 function closedModule(index, owner, rootOf) {
+    if (index.exportGraph?.get(owner.file)?.size) return false;
     const memo = index._opMemo?.('tsIncomingModules');
     const targets = memo?.has('targets') ? memo.get('targets') : incomingModules(index, rootOf);
     memo?.set('targets', targets);
@@ -150,6 +165,7 @@ function classChain(root, node) {
 function classMethodShapeSafe({ index, rootOf, owner, node, definition, member }) {
     if (member.hidden || member.role === 'optional') return false;
     const root = rootOf(owner.file);
+    if (!root || root.hasError || langTraits(index.files.get(owner.file)?.language)?.declarationFilePattern?.test(owner.file)) return false;
     const body = node.childForFieldName('body');
     const method = body.namedChildren.find(m => m.childForFieldName('name')?.text === definition.name &&
         m.startPosition.row + 1 <= definition.startLine && m.endPosition.row + 1 >= definition.startLine);
@@ -160,7 +176,8 @@ function classMethodShapeSafe({ index, rootOf, owner, node, definition, member }
     if (!chain) return false;
     const isStatic = member.role === 'static';
     const result = methodResult(method, owner.name, isStatic && chain.length === 1);
-    if (!result || !closedModule(index, owner, rootOf)) return false;
+    if (!result) return false;
+    let exported = chain.some(type => type.parent.type === 'export_statement');
     const names = new Set([owner.name]);
     const accepted = new Set();
     const fields = new Set();
@@ -202,6 +219,7 @@ function classMethodShapeSafe({ index, rootOf, owner, node, definition, member }
         const binding = decl.childForFieldName('name');
         if (binding.type !== 'identifier' || !topLevel(decl.parent) || decl.parent.firstChild.type !== 'const' ||
             (annotation && !typed) || (!instance && !compatibleLiteral(value, key, result, isStatic))) return false;
+        if (decl.parent.parent.type === 'export_statement') exported = true;
         names.add(binding.text);
         accepted.add(binding.id);
         if (instance) accepted.add(ctor.id);
@@ -223,7 +241,11 @@ function classMethodShapeSafe({ index, rootOf, owner, node, definition, member }
         if (ref.parent.type === 'nested_type_identifier' && sameNode(ref.parent.childForFieldName('name'), ref)) continue;
         return false;
     }
-    return true;
+    // All uses, including export lists, have now been counted. A class
+    // and products confined to an external module cannot be observed by
+    // its importers. Otherwise check the whole incoming module graph.
+    if (!exported) return inspectModule(index.files.get(owner.file), rootOf);
+    return closedModule(index, owner, rootOf);
 }
 
 module.exports = { classMethodShapeSafe };
