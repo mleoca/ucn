@@ -162,6 +162,49 @@ it('fix #705: a quoted import can observe a callable type under another name', (
     }, false);
 });
 
+describe('fix #708: contextual arguments and names in a changed header', () => {
+    const generic = 'function mapValue<T>(fn: (value: T) => T): T { throw Error(); }\n';
+
+    it('checks the widened TypeScript argument for contextual inference', () => {
+        const copy = generic + 'export function copy(xs: number[]): number[] { return xs.map(n => n + 1); }\n';
+        const readonly = (call, ready) => check('lib.ts', copy + call,
+            copy.replace('xs: number[]', 'xs: readonly number[]') + call, {}, ready);
+        readonly('copy(mapValue(xs => { xs.push(1); return xs; }));', false);
+        readonly('const values = [1]; copy(values);', true);
+        const read = generic + 'export function read(k: "a" | "b"): string { return k === "a" ? "x" : "y"; }\n';
+        const widen = (call, ready) => check('lib.ts', read + call, read.replace('"b"', '"b" | "c"') + call, {}, ready);
+        widen('read(mapValue(k => { const original: "a" | "b" = k; return k; }));', false);
+        widen('read("a");', true);
+    });
+
+    it('retains review for escapes in new TypeScript defaults and union literals', () => {
+        const show = 'export function show(x: number): void { console.log(x); }\nshow(1);';
+        const read = 'export function read(k: "a" | "b"): string { return k === "a" ? "x" : "y"; }\nread("a");';
+        for (const [value, ready] of [['plain', true], ['\\1', false], ['\\8', false], ['\\t', false]]) {
+            check('lib.ts', show, show.replace('x: number', 'x: number, sep = "' + value + '"'), {}, ready);
+            check('lib.ts', read, read.replace('"b"', '"b" | "' + value + '"'), {}, ready);
+        }
+    });
+
+    it('requires an accessible Java varargs element type even at an empty tail', () => {
+        const job = 'class Job {\n  public int run(int id) { return id; }\n}\n';
+        const nested = job.replace('  public', '  private static class String {}\n  public');
+        const caller = { 'Test.java': 'class Test { int x(Job job) { return job.run(1); } }' };
+        const tail = (code, type, ready) => check('Job.java', code,
+            code.replace('int id)', 'int id, ' + type + '... rest)'), caller, ready);
+        tail(job, 'String', true);
+        tail(nested, 'String', false);
+        tail(nested, 'int', true);
+    });
+
+    it('checks Go import aliases before adding a variadic int parameter', () => {
+        const base = 'package p\nimport int "fmt"\nfunc Value(s string) string { return int.Sprint(s) }\nvar _ = Value("foo")\n';
+        const tail = (code, ready) => check('lib.go', code, code.replace('s string)', 's string, more ...int)'), {}, ready);
+        tail(base, false);
+        tail(base.replace('int "fmt"', 'fmt "fmt"').replace('int.Sprint', 'fmt.Sprint'), true);
+    });
+});
+
 describe('fix #702: the type or exact value observed by retained consumers', () => {
     it('requires explicit widening inside as const, including in TSX', () => {
         const before = 'export const cfg = { major: 2, minor: 3 as number } as const;\n';

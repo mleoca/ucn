@@ -13,6 +13,8 @@ const params = fn => field(fn?.type === 'function_definition' && field(fn, 'decl
     field(fn, 'declarator') : fn, 'parameters');
 const plainName = s => !!s && /^[a-zA-Z_][a-zA-Z_0-9]*$/.test(s);
 const smallInt = s => /^(?:0|[1-9][0-9]{0,3})$/.test(s);
+// The parser also accepts decimal escapes rejected in strict TypeScript.
+const plainString = n => n?.type === 'string' && !n.text.includes('\\');
 const ids = ['identifier', 'type_identifier', 'field_identifier', 'shorthand_property_identifier',
     'shorthand_property_identifier_pattern', 'property_identifier'];
 const single = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
@@ -105,7 +107,7 @@ function validDefault(p, syntax) {
             if (p.type !== 'required_parameter' || !field(p, 'value') ||
                 p.childCount !== (typed ? 4 : 3)) return false;
             const kind = value.type === 'number' && smallInt(value.text) ? 'number' :
-                value.type === 'string' ? 'string' : ['true', 'false'].includes(value.type) ? 'boolean' : null;
+                plainString(value) ? 'string' : ['true', 'false'].includes(value.type) ? 'boolean' : null;
             return !!kind && (!typed || single(typed)?.text === kind);
         }
         case 'python':
@@ -156,6 +158,11 @@ function parameterChange(prior, next, syntax) {
     if (syntax === 'java') {
         if (at !== from.length || to.length !== at + 1 || changed.type !== 'spread_parameter' ||
             changed.childCount !== 3 || !['String', 'int', 'long', 'boolean', 'double'].includes(changed.firstNamedChild.text)) return;
+        // A caller omitting the tail still needs access to its array
+        // element type. A private nested String can hide java.lang.String.
+        if (changed.firstNamedChild.text === 'String' && next.parent.namedChildren.some(n =>
+            ['class_declaration', 'record_declaration', 'enum_declaration', 'annotation_type_declaration'].includes(n.type) &&
+            name(n) === 'String')) return;
         const id = field(changed.lastNamedChild, 'name');
         if (id?.type === 'identifier') return { extra: id, cutoff };
         return;
@@ -262,7 +269,14 @@ function safeContext(tree, syntax) {
     }
 }
 
-function allDirect(roots, next, syntax, cutoff) {
+// A widened parameter can change generic inference inside an unchanged
+// argument. Accept only values independent of that contextual type.
+function simpleArgument(arg) {
+    const scalar = n => ['identifier', 'number', 'string', 'true', 'false', 'null', 'undefined'].includes(n.type);
+    return scalar(arg) || (arg.type === 'array' && arg.namedChildren.every(scalar));
+}
+
+function allDirect(roots, next, syntax, cutoff, widenedIndex = -1) {
     const id = declaredName(next, syntax);
     if (!plainName(id?.text)) return false;
     let calls = 0;
@@ -277,6 +291,7 @@ function allDirect(roots, next, syntax, cutoff) {
             const args = field(directCall(n, syntax) || null, 'arguments');
             if (!args || args.namedChildren.some((arg, i) => {
                 if (['spread_element', 'dictionary_splat', 'list_splat', 'generator_expression'].includes(arg.type)) return true;
+                if (i === widenedIndex && !simpleArgument(arg)) return true;
                 return i >= cutoff && arg.type !== 'keyword_argument' && !(syntax === 'csharp' && name(arg));
             })) return false;
             calls++;
@@ -321,7 +336,7 @@ function tsWidening(prior, next, roots) {
         // Appending a literal preserves every currently accepted value.
         // Require an equality against an existing literal in a ternary.
         if (after.firstNamedChild.text !== before.text || after.lastNamedChild.type !== 'literal_type' ||
-            single(after.lastNamedChild)?.type !== 'string' || before.type !== 'union_type' ||
+            !plainString(single(after.lastNamedChild)) || before.type !== 'union_type' ||
             use.type !== 'binary_expression' || use.parent.type !== 'ternary_expression' ||
             !sameNode(field(use.parent, 'condition'), use) || field(use, 'operator').text !== '===' ||
             field(use, 'right').type !== 'string' ||
@@ -339,7 +354,7 @@ function tsWidening(prior, next, roots) {
             roots.some(root => root.descendantsOfType(['interface_declaration', 'internal_module',
                 'class_declaration', 'type_alias_declaration']).length)) return false;
     } else return false;
-    return allDirect(roots, next, 'typescript', old.length);
+    return allDirect(roots, next, 'typescript', old.length, i);
 }
 
 function rustVisibility(prior, next, roots) {

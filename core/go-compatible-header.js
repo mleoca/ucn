@@ -146,6 +146,10 @@ function compatibleHeader(index, before, after, file) {
         field(tail, 'type')?.text !== 'int' || name(after) === 'main' || name(after) === 'init' ||
         file.endsWith('_test.go') || predeclared.has(id) || index.symbols.has('len') || index.symbols.has('int') ||
         before.descendantsOfType(ids).some(n => [id, 'len'].includes(n.text))) return false;
+    // File-local imports can hide predeclared names without a symbol
+    // declaration. An unaliased import can also supply its package name.
+    if (after.parent.descendantsOfType(['package_identifier', 'identifier']).some(n =>
+        ['int', 'len'].includes(n.text) && ['import_spec', 'qualified_type', 'selector_expression'].includes(n.parent.type))) return false;
     return tailBody(field(before, 'body'), field(after, 'body'), id) && onlyCalls(index, file, after, false);
 }
 
