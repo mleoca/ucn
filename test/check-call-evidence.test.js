@@ -47,3 +47,41 @@ describe('fix #672: a call chain requires the actual receiver and its complete c
         } finally { rm(dir); }
     });
 });
+
+describe('fix #717: missing method on a direct Go receiver field', () => {
+    const cases = [
+        ['local struct', 'type B struct{}\ntype W struct{ B }', true],
+        ['different B', 'type B struct{}\nfunc (B) apply() {}\ntype W struct{ B int }', true],
+        ['grouped field', 'type W struct{ A, B uint16 }', true],
+        ['function field', 'type B struct{ apply func() }\ntype W struct{ B }', false],
+        ['promotion', 'type B struct{ C }\ntype C struct{ apply func() }\ntype W struct{ B }', false],
+        ['alias', 'type T struct{}\nfunc (T) apply() {}\ntype B = T\ntype W struct{ B }', false],
+        ['generic', 'type B[T any] struct{ apply func() }\ntype W struct{ B[int] }', false],
+        ['other file', 'type B struct{}\ntype W struct{ B }', false, 'func (B) apply() {}'],
+        ['shadow', 'type W struct{ B int }\ntype V struct{ B struct{ apply func() } }', false, '', 'w := V{}; '],
+    ];
+
+    for (const [label, types, missing, other, setup = ''] of cases) it(label, () => {
+        const owner = statement => 'package p\n' + types + '\nfunc (w *W) run() {\n {\n' +
+            setup + statement + '\n }\n}\n';
+        const input = {
+            lang: 'go',
+            base: {
+                'go.mod': 'module example.com/field\n\ngo 1.22\n',
+                'main.go': owner('println(&w)'),
+                ...(other && { 'other.go': 'package p\n' + other + '\n' }),
+            },
+            after: { 'main.go': owner('w.B.apply()') },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            for (const result of [worktree, staged]) {
+                const run = result.changed.find(item => item.name === 'run');
+                const unresolved = (run.outgoingReview || []).filter(r => r.reason === 'unresolved-callee');
+                assert.deepStrictEqual(unresolved.map(r => r.name), missing ? ['apply'] : []);
+                if (missing) assert.strictEqual(result.trust.status, 'REVIEW_REQUIRED');
+            }
+        } finally { rm(dir); }
+    });
+});

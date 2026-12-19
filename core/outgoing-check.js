@@ -254,6 +254,15 @@ function outgoingChecker(index, judge, addedLinesByFile) {
                 }
             }
         }
+        if (langTraits(language)?.callExpressionSyntax === 'go') {
+            for (const [key, record] of bySite) {
+                if (answered.has(key) || !record.isMethod || !lines.has(record.line)) continue;
+                const call = callNodeAt(index, definition.file, recordSite(record));
+                if (require('./go-missing-member').missingGoMember(index, call, record.name)) {
+                    uncertain({ line: record.line, column: record.callSite?.column }, record.name, 'unresolved-callee', record);
+                }
+            }
+        }
         if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
             (require('./retained-call').retainedCalls(...change.callExpressionNodes,
                 langTraits(language)?.callExpressionSyntax, unsettled, index) ||
