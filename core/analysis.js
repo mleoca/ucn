@@ -11,6 +11,7 @@ const fs = require('fs');
 const path = require('path');
 const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
+const { readBaseBlobs } = require('./base-blobs');
 const { assertGitBaseRef, SOURCE_DIFF_FLAGS } = require('./snapshot');
 const { paramFact } = require('./registry');
 const { parse } = require('./parser');
@@ -2529,6 +2530,12 @@ function diffImpact(index, options = {}) {
     // unsupported languages) so "no changes to analyze" can say why.
     let nonSourcePaths = 0;
 
+    // Use the object IDs of this exact diff. A later ref lookup might
+    // already describe a different tree. Skip paths needing no base read.
+    const getBase = readBaseBlobs(repoRoot, changes.filter(change =>
+        change.oldOid && (change.addedLines.length || change.deletedLines.length) &&
+        (index.files.has(change.filePath) || (change.isDeleted && index.languageOf(change.filePath)))));
+
     for (const change of changes) {
         const lang = index.languageOf(change.filePath);
         if (!lang || (change.untracked && !index.files.has(change.filePath))) {
@@ -2542,25 +2549,17 @@ function diffImpact(index, options = {}) {
         if (!fileEntry) {
             if (change.isDeleted) deletedFiles.push(change.relativePath);
             if (change.isDeleted && change.deletedLines.length > 0) {
-                const ref = staged ? 'HEAD' : base;
-                try {
-                    const oldContent = execFileSync(
-                        'git', ['cat-file', 'blob', `${ref}:${change.gitRelativePath}`],
-                        { cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
-                    );
-                    const oldParsed = parse(oldContent, lang);
-                    collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options);
-                    const baseEntry = index.fileEntryForContent(change.filePath, oldContent);
-                    for (const oldFn of extractCallableSymbols(oldParsed)) {
-                        deletedFunctions.push(withBaseDeclaration({
-                            name: oldFn.name,
-                            filePath: change.filePath,
-                            relativePath: change.relativePath,
-                            startLine: oldFn.startLine
-                        }, baseEntry, oldFn));
-                    }
-                } catch (e) {
-                    // Base blob unavailable — skip
+                const oldContent = getBase(change);
+                const oldParsed = parse(oldContent, lang);
+                collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options);
+                const baseEntry = index.fileEntryForContent(change.filePath, oldContent);
+                for (const oldFn of extractCallableSymbols(oldParsed)) {
+                    deletedFunctions.push(withBaseDeclaration({
+                        name: oldFn.name,
+                        filePath: change.filePath,
+                        relativePath: change.relativePath,
+                        startLine: oldFn.startLine
+                    }, baseEntry, oldFn));
                 }
             }
             continue;
@@ -2586,32 +2585,18 @@ function diffImpact(index, options = {}) {
         // authoritative source for "did this function exist before?". Avoids the
         // line-arithmetic guess that was wrong for tightly-packed 1-line functions.
         // The identity key is `name\0className` (matches deletion-detection below).
-        let oldSymbolIdentities = null; // null = unknown (file untracked or git failed)
+        let oldSymbolIdentities = null; // null = no base file (new or untracked)
         let oldCallables = null;        // old symbols WITH ranges — deleted lines are old-file coordinates
         let oldParsed = null;
         let oldLines = null;
         let oldText = null;
         if (!change.isNew && !change.untracked && (change.deletedLines.length > 0 || change.addedLines.length > 0)) {
-            const ref = staged ? 'HEAD' : base;
-            try {
-                const oldContent = execFileSync(
-                    'git', ['cat-file', 'blob', `${ref}:${change.gitRelativePath}`],
-                    { cwd: repoRoot, encoding: 'utf-8', maxBuffer: 10 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }
-                );
-                const fileLang = index.languageOf(change.filePath);
-                if (fileLang) {
-                    oldParsed = parse(oldContent, fileLang);
-                    oldText = oldContent;
-                    oldLines = oldContent.split('\n');
-                    oldSymbolIdentities = new Set();
-                    oldCallables = extractCallableSymbols(oldParsed);
-                    for (const oldFn of oldCallables) {
-                        oldSymbolIdentities.add(`${oldFn.name}\0${oldFn.className || ''}`);
-                    }
-                }
-            } catch (e) {
-                // File didn't exist in base, or git error — leave null (unknown).
-            }
+            const oldContent = getBase(change);
+            oldParsed = parse(oldContent, lang);
+            oldText = oldContent;
+            oldLines = oldContent.split('\n');
+            oldCallables = extractCallableSymbols(oldParsed);
+            oldSymbolIdentities = new Set(oldCallables.map(fn => `${fn.name}\0${fn.className || ''}`));
         }
 
         collectNonCallableChanges(index, change, oldParsed, fileEntry.symbols, symbolChanges, oldLines, options);

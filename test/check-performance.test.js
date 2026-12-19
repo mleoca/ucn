@@ -355,3 +355,99 @@ describe('fix #588: one test location per reviewed callable', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #595: batch base blobs for changed source files', () => {
+    const { readBaseBlobs } = require('../core/base-blobs');
+    const { UcnError } = require('../core/errors');
+    const blob = (dir, input) => execFileSync('git', ['hash-object', '-w', '--stdin'],
+        { cwd: dir, input, encoding: 'utf8' }).trim();
+
+    function catFileCalls(dir, run) {
+        const previous = process.env.GIT_TRACE2_EVENT;
+        const trace = path.resolve(dir, '.git', 'events.json');
+        try {
+            process.env.GIT_TRACE2_EVENT = trace;
+            run();
+            return fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+                .filter(row => row.event === 'start' && row.argv[1] === 'cat-file').map(row => row.argv[2]);
+        } finally {
+            if (previous == null) delete process.env.GIT_TRACE2_EVENT;
+            else process.env.GIT_TRACE2_EVENT = previous;
+        }
+    }
+
+    it('uses one Git process for modified and deleted files together', () => {
+        const files = Object.fromEntries(Array.from({ length: 12 }, (_, i) =>
+            [`lib_${i}.py`, `def operation_${i}() -> int:\n    return ${i}\n`]));
+        const dir = repository(files);
+        try {
+            for (const [file, text] of Object.entries(files)) {
+                if (file === 'lib_0.py') fs.unlinkSync(path.join(dir, file));
+                else fs.writeFileSync(path.join(dir, file), text.replace('return ', 'return 1 + '));
+            }
+            const index = idx(dir);
+            const calls = catFileCalls(dir, () => {
+                const answer = check(index, false);
+                assert.strictEqual(answer.changed.filter(row => row.kind === 'modified').length, 11);
+                assert.strictEqual(answer.changed.filter(row => row.kind === 'deleted').length, 1);
+            });
+            assert.deepStrictEqual(calls, ['--batch']);
+        } finally { rm(dir); }
+    });
+
+    it('frames empty and multibyte SHA-256 blobs by bytes, reads a duplicate object only once and ignores path syntax', t => {
+        const dir = tmp({ 'nested/empty.py': '' });
+        try {
+            try { execFileSync('git', ['init', '-q', '--object-format=sha256'], { cwd: dir, stdio: 'pipe' }); }
+            catch (error) {
+                if (/unknown option|unsupported|not supported/i.test(String(error.stderr))) return t.skip('Git lacks SHA-256 support');
+                throw error;
+            }
+            const utf8 = '東京\0☀\n' + 'a'.repeat(64) + ' blob 10\n' + '🐍'.repeat(65000);
+            const id = blob(dir, utf8);
+            assert.strictEqual(id.length, 64);
+            // Without deduplication this window would overflow and retry.
+            const rows = Array.from({ length: 100 }, (_, i) => ({ oldOid: id, relativePath: `-x\n${i}\t.py` }));
+            rows.splice(1, 0, { oldOid: blob(dir, ''), relativePath: 'empty.py' });
+            const calls = catFileCalls(dir, () => {
+                const get = readBaseBlobs(path.join(dir, 'nested'), rows);
+                assert.strictEqual(get(rows[0]), utf8);
+                assert.strictEqual(get(rows[1]), '');
+                assert.strictEqual(get(rows.at(-1)), utf8);
+            });
+            assert.deepStrictEqual(calls, ['--batch']);
+        } finally { rm(dir); }
+    });
+
+    it('splits an overflowing batch and preserves the exact 10 MiB per-file limit', () => {
+        const dir = tmp({});
+        const limit = 10 * 1024 * 1024;
+        try {
+            execFileSync('git', ['init', '-q'], { cwd: dir });
+            const rows = ['a', 'b', 'c'].map((letter, i) => ({ relativePath: letter + '.py',
+                oldOid: blob(dir, letter.repeat(i === 2 ? 4096 : limit)) }));
+            const calls = catFileCalls(dir, () => {
+                const get = readBaseBlobs(dir, rows);
+                for (const [i, row] of rows.entries()) {
+                    assert.strictEqual(get(row), row.relativePath[0].repeat(i === 2 ? 4096 : limit));
+                }
+            });
+            assert.deepStrictEqual(calls, ['--batch', '--batch-check', '--batch', '--batch']);
+            const tooLarge = { oldOid: blob(dir, 'x'.repeat(limit + 1)), relativePath: 'large.py' };
+            assert.throws(() => readBaseBlobs(dir, [tooLarge])(tooLarge), error =>
+                error instanceof UcnError && /large\.py.*10 MiB/.test(error.message));
+        } finally { rm(dir); }
+    });
+
+    it('rejects invalid IDs, missing objects and non-blobs with the affected path', () => {
+        const dir = repository({ 'lib.py': 'x = 0\n' });
+        try {
+            const commit = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+            for (const oldOid of [commit + '\nHEAD', '0'.repeat(commit.length), commit]) {
+                const change = { oldOid, relativePath: 'bad\nname.py' };
+                assert.throws(() => readBaseBlobs(dir, [change])(change), error =>
+                    error instanceof UcnError && error.message.includes('bad\\nname.py'));
+            }
+        } finally { rm(dir); }
+    });
+});
