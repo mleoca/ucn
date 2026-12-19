@@ -416,6 +416,9 @@ function main() {
         repos = REPLAY_REPOS.filter(repo => options.repos.includes(repo.name));
     }
 
+    // Share the selected Apple Git with the CLI children as well as the
+    // clone and checkout steps. Leave imported replay helpers side-effect free.
+    require('../test/helpers/fixture-git').useFixtureGit();
     const treeCli = fs.realpathSync(TREE_CLI);
     let cli = treeCli;
     if (options.cli) {

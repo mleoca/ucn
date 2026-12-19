@@ -197,6 +197,9 @@ const COLUMNS = [
 ];
 
 function main() {
+    // The full matrix starts thousands of short Git processes. On macOS
+    // resolve Apple's launcher once, just as the matrix test workers do.
+    require('../test/helpers/fixture-git').useFixtureGit();
     const args = process.argv.slice(2);
     const allowMissing = args.includes('--allow-missing');
     const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
