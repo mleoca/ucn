@@ -19,6 +19,92 @@ const fixture = {
     'app.js': 'const { helper } = require("./lib");\nfunction run() { return helper(1); }',
 };
 
+describe('fix #790: show and impact report the full scope of limited rows', () => {
+    const files = {
+        'package.json': '{}',
+        'src/api.js': [
+            'function parse(x) { return x; }',
+            'function clean(x) { return x; }',
+            'function record(x) { return x; }',
+            'export function target(x) { return record(clean(parse(x))); }',
+            'export function byReference(xs) { return xs.map(target); }',
+            'export function byBoth(xs) { target(0); return xs.map(target); }',
+        ].join('\n'),
+        'clients/a.js': 'import {target} from "../src/api";\nexport function run(x) { return target(x); }',
+        'clients/b.js': 'import {target} from "../src/api";\nexport function run2(x) { return target(2)+target(3); }',
+        'tests/t.test.js': 'import {target} from "../src/api";\nit("called", () => target(4));',
+        'other.js': 'export function maybe(service) { service.target(5); service.target(6); }',
+    };
+
+    it('sends omitted confirmed counts to stderr and keeps every other site on stdout', () => {
+        const dir = tmp(files);
+        try {
+            const cliResult = run(dir, 'show', 'target', '--lines', '--sections=callers,callees', '--top=1');
+            assert.equal(cliResult.status, 0, cliResult.stderr);
+            assert.doesNotMatch(cliResult.stdout, /^# /m);
+            assert.equal(records(cliResult.stdout).length, 6);
+            assert.equal(records(cliResult.stdout).filter(row => row.includes('# unverified:')).length, 2);
+            assert.equal(records(cliResult.stdout).filter(row => row.includes('callable reference:')).length, 2);
+            assert.match(cliResult.stderr, /^# 4 confirmed caller site\(s\) omitted by --top$/m);
+            assert.match(cliResult.stderr, /^# 2 confirmed callee\(s\) omitted by --top$/m);
+            assert.match(cliResult.stderr, /^# ACCOUNT:/m);
+            assert.match(cliResult.stderr, /^# CALLEE ACCOUNT:/m);
+
+            const index = idx(dir);
+            const listing = (command, extra) => {
+                const params = { name: 'target', lines: true, ...extra };
+                const response = execute(index, command, { ...params });
+                assert.ok(response.ok, response.error);
+                return formatPublicText(command, response.result, params, { ...response, surface: 'mcp' });
+            };
+            const callers = listing('show', { top: 1, exclude: 'tests' });
+            assert.match(callers, /^# 3 confirmed caller site\(s\) omitted by top$/m);
+            assert.doesNotMatch(callers, /confirmed callee|--top/);
+            assert.doesNotMatch(listing('show', { sections: 'callers,callees' }), /omitted by/);
+            const impact = listing('impact', { limit: 1 });
+            assert.match(impact, /^# 4 .*confirmed call site\(s\) omitted by top\/limit$/m);
+            assert.equal(records(impact).filter(row => row.includes('# unverified:')).length, 2);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes references from invocations in the callee tag', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const [name, tag] of [
+                ['byReference', '# callee [callable reference: callback position to map]'],
+                ['byBoth', '# callee x2 (1 of 2 as a callable reference)'],
+            ]) {
+                const params = { name, sections: 'callees', lines: true };
+                const response = execute(index, 'show', { ...params });
+                const text = formatPublicText('show', response.result, params, response);
+                assert.equal(records(text)[0], 'src/api.js:4:target(x)\t' + tag);
+                assert.doesNotMatch(text, /confirmed caller|omitted by/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps file and pattern totals stable before slicing confirmed calls', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const [scope, count] of [[{}, 4], [{ exclude: 'tests' }, 3], [{ exclude: 'src' }, 3]]) {
+                const params = { name: 'target', ...scope };
+                const full = execute(index, 'impact', { ...params });
+                const limited = execute(index, 'impact', { ...params, limit: 1 });
+                assert.equal(limited.result.shownCallSites, 1);
+                assert.equal(limited.result.byFile.length, 1);
+                assert.equal(limited.result.totalCallSites, full.result.totalCallSites);
+                assert.equal(limited.result.affectedFiles, count);
+                assert.deepEqual(limited.result.patterns, full.result.patterns);
+                assert.deepEqual(limited.result.account, full.result.account);
+                const text = formatPublicText('impact', limited.result, params, limited);
+                assert.ok(text.includes('Files affected: ' + count), text);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #504: result summaries survive bounded output with their warnings', () => {
     const { applyOutputBudget } = require('../core/output-budget');
     it('keeps the result and every warning, or explicitly withholds across both surfaces', () => {

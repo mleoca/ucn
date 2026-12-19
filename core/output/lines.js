@@ -17,6 +17,7 @@
 const { CALLABLE_SYMBOL_KINDS } = require('../shared');
 const { CANONICAL_COMMANDS, FLAG_APPLICABILITY, formatSurfaceMessage } = require('../registry');
 const { formatAccountLines, formatCalleeAccountLine } = require('./analysis');
+const { referenceEdgeSuffix } = require('./shared');
 
 // The commands that take `lines`: the registry's applicability.
 const LINES_COMMANDS = new Set(CANONICAL_COMMANDS.filter(command => FLAG_APPLICABILITY[command].includes('lines')));
@@ -180,7 +181,8 @@ function showRecords(result, params = {}) {
         if (selected.has('callees')) {
             for (const callee of context.callees || []) {
                 const count = callee.callCount > 1 ? ` x${callee.callCount}` : '';
-                out.push(record(pathOf(callee), callee.startLine, signatureOf(callee), `callee${count}`));
+                const references = referenceEdgeSuffix(callee, callee.callCount);
+                out.push(record(pathOf(callee), callee.startLine, signatureOf(callee), `callee${count}${references}`));
             }
             for (const callee of context.unverifiedCallees || []) {
                 for (const site of callee.sites || []) {
@@ -191,6 +193,14 @@ function showRecords(result, params = {}) {
         notes.push(...accountComments(context.meta && context.meta.account));
         if (context.meta && context.meta.calleeAccount && selected.has('callees')) {
             notes.push(`# ${formatCalleeAccountLine(context.meta.calleeAccount)}`);
+        }
+        // --top slices the confirmed arrays independently. Unverified sites
+        // and the separate callable-reference band stay in the listing.
+        if (selected.has('callers') && context.meta?.callerTotal > context.callers?.length) {
+            notes.push(`# ${context.meta.callerTotal - context.callers.length} confirmed caller site(s) omitted by --top`);
+        }
+        if (selected.has('callees') && context.meta?.calleeTotal > context.callees?.length) {
+            notes.push(`# ${context.meta.calleeTotal - context.callees.length} confirmed callee(s) omitted by --top`);
         }
     }
     if (result && result.target && result.target.alternatives && result.target.alternatives.length > 0) {
@@ -269,7 +279,7 @@ function impactRecords(result) {
     for (const warning of result.warnings || []) notes.push(...commentLines(warning.message));
     if (result.scopeWarning?.hint) notes.push(...commentLines(result.scopeWarning.hint));
     if (result.shownCallSites < result.totalCallSites) {
-        notes.push(`# ${result.totalCallSites - result.shownCallSites} more call site(s) omitted by --top/--limit`);
+        notes.push(`# ${result.totalCallSites - result.shownCallSites} more confirmed call site(s) omitted by --top/--limit`);
     }
     return { records: out, notes };
 }

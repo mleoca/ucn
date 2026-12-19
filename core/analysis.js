@@ -1630,7 +1630,21 @@ function impact(index, name, options = {}) {
         return count;
     })() : 0;
 
-    // Apply top limit if specified (limits total call sites shown)
+    // File and pattern totals describe the full post-filter set. A row
+    // limit only bounds the confirmed call sites returned in byFile.
+    const affectedFiles = new Set([
+        ...callableReferences.map(site => site.file),
+        ...(propertyAccesses?.byFile || []).map(group => group.file),
+        ...(propertyAccesses?.unverifiedSites || []).map(site => site.file),
+        ...(typeReferences?.byFile || []).map(group => group.file),
+        ...(typeReferences?.unverifiedSites || []).map(site => site.file),
+        ...(valueAccesses?.byFile || []).map(group => group.file),
+        ...(valueAccesses?.unverifiedSites || []).map(site => site.file),
+    ]);
+    for (const site of filteredSites) affectedFiles.add(site.file);
+    tagInTestCase(index, filteredSites);
+    const patterns = index.identifyCallPatterns(filteredSites, name);
+
     const totalBeforeLimit = filteredSites.length;
     if (options.top && options.top > 0 && filteredSites.length > options.top) {
         filteredSites = filteredSites.slice(0, options.top);
@@ -1644,14 +1658,6 @@ function impact(index, name, options = {}) {
         }
         byFile.get(site.file).push(site);
     }
-
-    // Feature A: tag each call site with `inTestCase` (whether the enclosing
-    // function is a test entry per language's getEntryPointKind predicate).
-    // Done BEFORE identifyCallPatterns so the aggregate count is correct.
-    tagInTestCase(index, filteredSites);
-
-    // Identify patterns
-    const patterns = index.identifyCallPatterns(filteredSites, name);
 
     // Detect scope pollution: multiple class definitions for the same method name
     let scopeWarning = null;
@@ -1672,16 +1678,6 @@ function impact(index, name, options = {}) {
     }
 
     const scriptHints = require('./runtime-hints').serializedScriptHints(index, def, options);
-    const affectedFiles = new Set([
-        ...Array.from(byFile.keys()),
-        ...callableReferences.map(site => site.file),
-        ...(propertyAccesses?.byFile || []).map(group => group.file),
-        ...(propertyAccesses?.unverifiedSites || []).map(site => site.file),
-        ...(typeReferences?.byFile || []).map(group => group.file),
-        ...(typeReferences?.unverifiedSites || []).map(site => site.file),
-        ...(valueAccesses?.byFile || []).map(group => group.file),
-        ...(valueAccesses?.unverifiedSites || []).map(site => site.file),
-    ]);
 
     return {
         function: name,
@@ -1695,23 +1691,19 @@ function impact(index, name, options = {}) {
         shownCallSites: filteredSites.length,
         unverifiedSites,
         ...(unverifiedReceivers.length && { unverifiedReceivers }),
-        ...(callableReferences.length && {
-            callableReferences, affectedFiles: affectedFiles.size,
-        }),
+        affectedFiles: affectedFiles.size,
+        ...(callableReferences.length && { callableReferences }),
         ...(propertyAccesses && {
             propertyAccesses,
             totalDependencySites: totalBeforeLimit + propertyAccesses.confirmedCount,
-            affectedFiles: affectedFiles.size,
         }),
         ...(typeReferences && {
             typeReferences,
             totalDependencySites: totalBeforeLimit + typeReferences.confirmedCount,
-            affectedFiles: affectedFiles.size,
         }),
         ...(valueAccesses && {
             valueAccesses,
             totalDependencySites: totalBeforeLimit + valueOnlyCount,
-            affectedFiles: affectedFiles.size,
         }),
         account: impactAccount,
         hasEntrypoints: !!impactReachable && impactReachable.size > 0,
