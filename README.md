@@ -213,11 +213,13 @@ To reproduce the checks with the required toolchains installed, run
 and reads the staged tree from the git index, not the worktree.
 
 `deps --cycles` groups circular dependencies and, in JS/TS and Python,
-distinguishes eager imports from deferred or type-only edges. Enumeration limits are disclosed. `repo`
-reports source coverage as well as project structure; its HOT ranking counts
-confirmed production callers exactly (a refinement budget only binds on very
-large repositories, and is disclosed), and `repo --sections=stats --hot` ranks
-by all callers.
+distinguishes eager imports from deferred or type-only edges. Enumeration limits are disclosed.
+
+`repo` shows entry files, shared dependencies and source coverage. When two
+displayed entry files share a dependency, the default summary defers the
+HOT ranking to save time. Use `repo --top=8` to include it. HOT counts
+confirmed production calls and discloses when its refinement budget limits
+the ranking. `repo --sections=stats --hot` ranks by all callers.
 
 `endpoints --bridge` matches server routes and client requests recognized by
 its framework extractors. `plan` handles code relationships

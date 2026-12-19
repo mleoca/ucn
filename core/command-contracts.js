@@ -229,7 +229,7 @@ const COMMAND_CONTRACTS = Object.freeze({
         purpose: 'Compose repository orientation, file inventory, statistics, and health/readiness.',
         target: 'Project directory; optional file/directory filters narrow the index view.',
         modes: [
-            { name: 'summary', when: 'Default or `sections` includes summary.', answer: 'Languages, files, symbols, hot code, entry points, and trust headline.' },
+            { name: 'summary', when: 'Default or `sections` includes summary.', answer: 'Languages, files, symbols, entry points, shared dependencies and trust. Set top for a production call ranking.' },
             { name: 'files', when: '`sections` includes files.', answer: 'Table of contents.' },
             { name: 'stats', when: '`sections` includes stats.', answer: 'Repository and optional function/hot statistics.' },
             { name: 'health', when: '`sections` includes health or `deep=true`.', answer: 'Index blind spots, cache state, command proof classification, and readiness dimensions.' },

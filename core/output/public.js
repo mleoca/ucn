@@ -306,7 +306,7 @@ function formatRepo(result, params = {}, hints = presentationHints()) {
         parts.push(legacy.formatOrient(result.summary, {
             healthHint: hints.health,
             nextHints: hints.nextRepo,
-            top: params.top,
+            rankingHint: hints.surface === 'mcp' ? 'command=repo top=8' : 'ucn repo --top=8',
         }));
     }
     if (result.files) {

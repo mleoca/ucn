@@ -431,6 +431,31 @@ describe('fix #563: entry files and shared dependencies in repo', () => {
         } finally { rm(dir); rm(cacheDir); }
     });
 
+    it('fix #567: a shared entry path defers ranking even with a warm cache, and top restores it', () => {
+        const dir = tmp({
+            'tool/cli.js': 'const { run } = require("../lib"); function main(){ run(); } main();',
+            'gui/main.js': 'const { run } = require("../lib"); function main(){ run(); } main();',
+            'lib.js': 'exports.run = function run() {}',
+        });
+        try {
+            const index = idx(dir);
+            let quick, detailed;
+            assert.strictEqual(countingCallerQueries(() => { quick = repo(index); }), 0);
+            assert.deepStrictEqual(quick.summary.hot, { deferred: true, reason: 'shared-entry-dependencies', items: [] });
+            const { formatPublicText } = require('../core/output/public');
+            const cli = formatPublicText('repo', quick);
+            assert.match(cli, /HOT ranking deferred .*ucn repo --top=8/);
+            assert.match(cli, /TRUST:/);
+            assert.match(formatPublicText('repo', quick, {}, { surface: 'mcp' }), /command=repo top=8/);
+            assert.ok(countingCallerQueries(() => { detailed = repo(index, { top: 8 }); }) > 0);
+            assert.strictEqual(detailed.summary.hot.items[0].name, 'run');
+            assert.strictEqual(detailed.summary.hot.items[0].callCount, 2);
+            assert.deepStrictEqual(repo(index), quick);
+            assert.deepStrictEqual(repo(index, { all: true }).summary.hot, detailed.summary.hot);
+            assert.ok(!repo(index, { exclude: ['gui'] }).summary.hot.deferred);
+        } finally { rm(dir); }
+    });
+
     it('applies scope to both ends, ignores self edges and respects limits', () => {
         const dir = tmp(project);
         try {

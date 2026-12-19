@@ -566,7 +566,9 @@ function formatOrient(result, options = {}) {
         lines.push('');
     }
 
-    if (result.hot?.items?.length) {
+    if (result.hot?.deferred) {
+        lines.push(`HOT ranking deferred · ${options.rankingHint || 'ucn repo --top=8'} for production call counts`, '');
+    } else if (result.hot?.items?.length) {
         const scope = result.hot.production ? 'production functions' : 'functions';
         const population = result.hot.totalKind === 'raw-call-candidates'
             ? `${result.hot.total} raw candidates`
@@ -575,7 +577,7 @@ function formatOrient(result, options = {}) {
             : result.hot.maxRefine !== undefined
                 ? `; refinement budget ${result.hot.maxRefine} reached — ranking approximate, exact list: ucn repo --sections=stats --hot`
                 : `; refinement budget reached after ${result.hot.refined} of ${result.hot.total} candidates (${result.hot.work} call records) — ranking approximate, narrow with --in=<dir> for an exact list`;
-        const items = map?.dependencyFile && !options.top ? result.hot.items.slice(0, 2) : result.hot.items;
+        const items = result.hot.items;
         lines.push(`HOT (most-called ${scope}, top ${items.length} of ${population}${budgetNote}):`);
         for (const h of items) {
             const label = h.className ? `${h.className}.${h.name}` : h.name;

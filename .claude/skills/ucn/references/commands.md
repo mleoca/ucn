@@ -249,7 +249,8 @@ Start with `summary.navigation` in JSON. The map uses the same direct file edges
 
 - `entryFiles` shows up to three files from detected entry points. UCN favors files with dependencies shared by entry files in other directories, then files with more local dependencies. Where one entry pins a unique declaration, its `handle` can be passed to `show`.
 - `shared` shows up to four files with at least two direct dependents each. It favors links from the displayed entry files, then the total number of direct dependents. `fromEntries` names only displayed entries with a direct link. The lists are printed in path order and include the full counts `entryFileCount` and `sharedCount`.
-- When a suitable file is available, `dependencyFile` gives a target for `ucn deps <file> --depth=1`. Its presence shortens the default text HOT list to two rows. `--top=N` sets the summary list limits together, up to 100. JSON retains the HOT list.
+- When a suitable file is available, `dependencyFile` gives a target for `ucn deps <file> --depth=1`.
+- When displayed entries share a dependency, the default summary skips the production call ranking. JSON marks `summary.hot.deferred` and leaves `items` empty. Use `repo --top=8` or `repo --all` to include the ranking. `--top=N` sets the summary list limits together, up to 100.
 
 #### Discovery and caching
 

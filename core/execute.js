@@ -862,7 +862,9 @@ const HANDLERS = {
             return null;
         };
         let failure;
-        if (selected.has('summary')) failure = collect('summary', 'orient', p);
+        if (selected.has('summary')) failure = collect('summary', 'orient', {
+            ...p, preferMap: !p.all && !p.hot,
+        });
         if (!failure && selected.has('files')) failure = collect('files', 'toc', {
             ...p,
             // repo's public limit caps the file result set. Direct toc's
@@ -1174,7 +1176,7 @@ const HANDLERS = {
         }
         const { orient } = require('./reporting');
         const result = orient(index, {
-            top,
+            top, preferMap: p.preferMap,
             file: p.file,
             in: p.in,
             exclude: toExcludeArray(p.exclude),

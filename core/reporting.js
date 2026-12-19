@@ -1309,19 +1309,6 @@ function orient(index, options = {}) {
         e.symbols += (fe.symbols || []).length;
         dirMap.set(dir, e);
     }
-    const stats = getStats(index, {
-        ...scope,
-        hot: true,
-        top,
-        // A production-only call count is useful only when the selected scope
-        // actually contains production files. In an all-test repository it
-        // would erase the raw ranking that orient promises as its fallback.
-        productionCallsOnly: options.includeTests !== true && files.size > 0,
-        ...(Number.isInteger(options.hotRefineBudget) && options.hotRefineBudget > 0 &&
-            { maxRefine: options.hotRefineBudget }),
-        workBudget: Number.isFinite(options.hotWorkBudget) && options.hotWorkBudget > 0
-            ? options.hotWorkBudget : ORIENT_HOT_WORK_BUDGET,
-    });
     const health = doctor(index, scope);
 
     // Densest directories (leaf dirname rollup — "where does the code live")
@@ -1365,6 +1352,26 @@ function orient(index, options = {}) {
         }
     } catch { /* detection error → entrypoints stays null, rendered as unavailable */ }
 
+    const navigation = orientationMap(index, files, entries, options);
+    // When multiple entry files visibly converge, that gives the reader a
+    // concrete path into the project. Avoid the separate caller sweeps on
+    // this first look. Never vary the answer based on a warm HOT cache.
+    const deferRanking = options.preferMap && !options.top &&
+        navigation.shared.some(dep => dep.fromEntries.length > 1);
+    const stats = getStats(index, {
+        ...scope,
+        hot: !deferRanking,
+        top,
+        // A production-only call count is useful only when the selected scope
+        // actually contains production files. In an all-test repository it
+        // would erase the raw ranking that orient promises as its fallback.
+        productionCallsOnly: options.includeTests !== true && files.size > 0,
+        ...(Number.isInteger(options.hotRefineBudget) && options.hotRefineBudget > 0 &&
+            { maxRefine: options.hotRefineBudget }),
+        workBudget: Number.isFinite(options.hotWorkBudget) && options.hotWorkBudget > 0
+            ? options.hotWorkBudget : ORIENT_HOT_WORK_BUDGET,
+    });
+
     // Orientation wants the ENGINE's hot functions, not fixture helpers —
     // prefer production-path entries (labeled as such by the formatter);
     // an all-test project falls back to the raw ranking.
@@ -1378,7 +1385,6 @@ function orient(index, options = {}) {
     const prodHot = allHot.filter(i => i.file && !isTestPath(i.file));
     const production = prodHot.length > 0;
     const hotItems = (production ? prodHot : allHot).slice(0, top);
-    const navigation = orientationMap(index, files, entries, options);
     const hottestProd = hotItems[0];
     let suggest = hottestProd?.name;
     if (suggest && index.symbols.get(suggest)?.length > 1) {
@@ -1400,7 +1406,7 @@ function orient(index, options = {}) {
         buildTimeNote: stats.buildTimeNote,
         byLanguage: stats.byLanguage,
         dirs,
-        hot: {
+        hot: deferRanking ? { deferred: true, reason: 'shared-entry-dependencies', items: [] } : {
             total: stats.hot?.total ?? 0,
             totalKind: stats.hot?.totalKind || 'confirmed',
             refined: stats.hot?.refined ?? 0,
