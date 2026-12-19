@@ -13,12 +13,8 @@
  * `out var`, a C++ template body) and what a replaced line supplied (an
  * assignment, a narrowing, a use, a thrown exception). A changed local
  * binding can change a surviving call, including a Rust closure made
- * mutable by a new call in its body (fix #580). The breaks on unwritten lines
- * that the check does not see (a binding changed before an unchanged
- * `return`, a changed guard or assertion condition, a guard added above a
- * comparison, a property its constructor assigns through a method) are
- * each pinned by id in
- * eval/check-scoring.js.
+ * mutable by a new call in its body (fix #580). Guards, assertions and literal
+ * bindings can also change the type read on a retained line (fix #584).
  * `expect` is the toolchain's verdict (eval/run-check-matrix.js);
  * `answer` and `detail` are the check's.
  */
@@ -35,8 +31,8 @@ module.exports = [
             "lib.py": "def f() -> int:\n    value = \"bad\"\n    return value\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(literal-type-changed)"
     },
     {
         "id": "written-ts-binding-before-return",
@@ -48,8 +44,8 @@ module.exports = [
             "lib.ts": "export function f(): number {\n  const value = \"bad\";\n  return value;\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(literal-type-changed)"
     },
     {
         "id": "written-py-guard-condition-changed",
@@ -61,8 +57,8 @@ module.exports = [
             "lib.py": "def f(x: int | None) -> int:\n    if x is not None:\n        return 0\n    return x\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(guard-changed)"
     },
     {
         "id": "written-py-assert-condition-changed",
@@ -74,8 +70,8 @@ module.exports = [
             "lib.py": "def f(x: int | None) -> int:\n    assert x is None\n    return x + 1\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(guard-changed)"
     },
     {
         "id": "written-ts-guard-condition-changed",
@@ -87,8 +83,8 @@ module.exports = [
             "lib.ts": "export function f(x: number | undefined): number {\n  if (x !== undefined) return 0;\n  return x;\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(guard-changed)"
     },
     {
         "id": "written-ts-guard-added-above-literal-comparison",
@@ -100,8 +96,8 @@ module.exports = [
             "lib.ts": "export function f(k: \"a\" | \"b\"): number {\n  if (k !== \"a\") return 0;\n  if (k === \"b\") return 2;\n  return 1;\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(guard-changed)"
     },
     {
         "id": "written-ts-typed-binding-unreferenced-result-type",
@@ -823,7 +819,7 @@ module.exports = [
         },
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "f:modified=review(outgoing-call-unverified)"
+        "detail": "f:modified=review(guard-changed,outgoing-call-unverified)"
     },
     {
         "id": "replaced-py-assert-kept-and-call-added",

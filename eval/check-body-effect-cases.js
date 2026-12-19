@@ -33,3 +33,29 @@ module.exports = [
         base: { 'Lib.java': java('            pause();', '            pause();') },
         after: { 'Lib.java': java('            pause();') } },
 ];
+
+// A changed local can affect an unchanged return or a later comparison.
+// Controls keep the type, change a different name, or rewrite the reader.
+function flowEdit(id, lang, base, after, expect, reason) {
+    const file = 'lib.' + lang;
+    return {
+        id: 'body-effect-' + id, lang, expect,
+        base: { [file]: base }, after: { [file]: after },
+        answer: reason ? 'REVIEW_REQUIRED' : 'READY_FOR_TOOLCHAIN',
+        detail: reason ? `f:modified=review(${reason})` : 'f:modified=ready',
+    };
+}
+const tsBinding = 'export function f(): number {\n  const n = 1;\n  return n;\n}\n';
+const pyBinding = 'def f() -> int:\n    n = 1\n    return n\n';
+const tsGuard = 'export function f(k: "a" | "b"): number {\n  if (k === "b") return 2;\n  return 1;\n}\n';
+const pyGuard = 'def f(x: int | None, y: int) -> int:\n    if x is None:\n        return 0\n    return y\n';
+module.exports.push(
+    flowEdit('ts-number', 'ts', tsBinding, tsBinding.replace('1', '2'), 'clean'),
+    flowEdit('py-number', 'py', pyBinding, pyBinding.replace('1', '2'), 'clean'),
+    flowEdit('py-float', 'py', pyBinding, pyBinding.replace('1', '1.5'), 'break', 'literal-type-changed'),
+    flowEdit('ts-boolean', 'ts', tsBinding, tsBinding.replace('1', 'false'), 'break', 'literal-type-changed'),
+    flowEdit('ts-reader-rewritten', 'ts', tsBinding, tsBinding.replace('1', '"s"').replace('return n;', 'return n.length;'), 'clean'),
+    flowEdit('py-unrelated-guard', 'py', pyGuard, pyGuard.replace('is None', 'is not None'), 'clean'),
+    flowEdit('ts-nonexit', 'ts', tsGuard, tsGuard.replace('  if', '  if (k !== "a") { void k; }\n  if'), 'clean'),
+    flowEdit('ts-early-exit', 'ts', tsGuard, tsGuard.replace('  if', '  if ("b" === k) { return 0; }\n  if'), 'break', 'guard-changed'),
+);

@@ -45,29 +45,9 @@ const BLOCKED = 'BLOCKED';
  * Judged breaks the check answers READY with an error on a line the change
  * did not write: known gaps, each named by its exact case id and the
  * toolchain diagnostic that shows it. Any other false-ready fails the run,
- * and a pin whose case is judged and is not false-ready fails it too. Each
- * is a binding or a condition the change wrote that a line it did not
- * write is checked against (eval/check-written-line-cases.js): a binding
- * changed before an unchanged `return`, a guard or assertion condition
- * changed with its end kept, a guard added above a literal comparison; a
- * settled call that changes what its surroundings are (a property its constructor assigns through a method); or text a
- * change only deleted that an unwritten line relied on (the last use of a
- * local in Go, the call a Java `catch` expected).
+ * and a pin whose case is judged and is not false-ready fails it too.
  */
-const KNOWN_FALSE_READY = Object.freeze([
-    Object.freeze({ id: 'written-py-assert-condition-changed',
-        evidence: "pyright: lib.py:3 reportOperatorIssue, Operator \"+\" not supported for types \"None\" and \"Literal[1]\"" }),
-    Object.freeze({ id: 'written-py-binding-before-return',
-        evidence: "pyright: lib.py:3 reportReturnType, Type \"Literal['bad']\" is not assignable to return type \"int\"" }),
-    Object.freeze({ id: 'written-py-guard-condition-changed',
-        evidence: "pyright: lib.py:4 reportReturnType, Type \"None\" is not assignable to return type \"int\"" }),
-    Object.freeze({ id: 'written-ts-binding-before-return',
-        evidence: "tsc: lib.ts(3) TS2322, Type 'string' is not assignable to type 'number'" }),
-    Object.freeze({ id: 'written-ts-guard-added-above-literal-comparison',
-        evidence: "tsc: lib.ts(3) TS2367, This comparison appears to be unintentional because the types '\"a\"' and '\"b\"' have no overlap" }),
-    Object.freeze({ id: 'written-ts-guard-condition-changed',
-        evidence: "tsc: lib.ts(3) TS2322, Type 'undefined' is not assignable to type 'number'" }),
-]);
+const KNOWN_FALSE_READY = Object.freeze([]);
 
 /**
  * Judged breaks the check answers READY whose every new error is on a line

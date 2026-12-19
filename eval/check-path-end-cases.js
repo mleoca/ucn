@@ -124,7 +124,7 @@ module.exports = [
         "name": "read_assert",
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "read_assert:modified=review(path-end-changed)"
+        "detail": "read_assert:modified=review(path-end-changed,guard-changed)"
     },
     {
         "id": "pathend-py-unit-result-narrowed-read",

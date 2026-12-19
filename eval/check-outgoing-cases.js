@@ -566,7 +566,7 @@ module.exports = [
         "expect": "break",
         "name": "changed",
         "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "detail": "changed:modified=review(literal-type-changed,outgoing-call-unverified)"
     },
     {
         "id": "outgoing-review-py-argument-binding-type",
@@ -580,7 +580,7 @@ module.exports = [
         "expect": "break",
         "name": "changed",
         "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "detail": "changed:modified=review(literal-type-changed,outgoing-call-unverified)"
     },
     {
         "id": "outgoing-review-ts-receiver-rebound",
@@ -1827,7 +1827,7 @@ module.exports = [
         "name": "changed",
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "changed:modified=review(outgoing-call-unverified)"
+        "detail": "changed:modified=review(literal-type-changed,outgoing-call-unverified)"
     },
     {
         "id": "outgoing-inert-js-underscore-is-a-real-argument-binding",

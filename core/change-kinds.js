@@ -35,6 +35,7 @@ const { getParser, safeParse, langTraits } = require('../languages');
 const { CALLABLE_NODES, COMMENT_NODES } = require('./ast-analysis');
 const { bodyEffects, changedBodyEffects } = require('./body-effects');
 const { fieldInitializers, changedFieldInitializers } = require('./field-initialization');
+const { localFlow, changedLocalFlow } = require('./local-flow');
 
 // Statements that end the callable with a value.
 const RESULT_NODES = new Set(['return_statement', 'return_expression']);
@@ -1390,6 +1391,7 @@ function callableContract(root, language, symbol, context = null) {
         returnedCallable: { value: returnedCallable },
         effects: { value: bodyEffects(body, traits) },
         initializedFields: { value: fieldInitializers(node, traits) },
+        localFlow: { value: localFlow(body, traits) },
     });
     return contract;
 }
@@ -1465,6 +1467,7 @@ function classifyChange(before, after, language) {
     Object.defineProperty(change, 'bodyEffects', { value: [
         ...changedBodyEffects(before.effects, after.effects),
         ...changedFieldInitializers(before.initializedFields, after.initializedFields),
+        ...changedLocalFlow(before.localFlow, after.localFlow),
     ] });
     // Not a change of what callers rely on: the callable's own body is
     // what a toolchain holds to where its paths end.

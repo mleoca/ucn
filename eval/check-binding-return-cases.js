@@ -381,7 +381,7 @@ module.exports = [
         },
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "handle:modified=review(inferred-return-contract)"
+        "detail": "handle:modified=review(inferred-return-contract,literal-type-changed)"
     },
     {
         "id": "bindret-ts-local-changed",
