@@ -127,6 +127,91 @@ describe('fix #673: retained Go calls after library substitutions and scoped che
         checkPairs(examples);
     });
 
+    it('fix #736: validates complete changes to guards, formatted writes and record tables', () => {
+        const guard = [
+            'package proof',
+            'func sink(a string) {}',
+            'func run(a string, ok bool) {',
+            '    if !(ok && a != "" && len(a) > 0) { sink(a) }',
+            '    sink(a)',
+            '}', '',
+        ].join('\n');
+        const inverted = guard.replace('!(ok && a != "" && len(a) > 0)', '!ok || a == "" || len(a) <= 0');
+        const suffix = [
+            'package proof',
+            'import "strings"',
+            'func sink(a string) {}',
+            'func run(a string) {',
+            '    if strings.Contains(a, "old") { sink(a) }',
+            '    sink(a)',
+            '}', '',
+        ].join('\n');
+        const extra = suffix.replace(' { sink(a)', ' || strings.HasPrefix(a, "new") { sink(a)');
+        const writes = [
+            'package proof',
+            'import ("bytes"; "fmt")',
+            'func text(a string) string { return a }',
+            'func run(a string) {',
+            '    buf := new(bytes.Buffer)',
+            '    buf.WriteString(fmt.Sprintf("%s", text(a)))',
+            '    buf.WriteString(fmt.Sprintf("%s", a))',
+            '    println(buf.String())',
+            '}', '',
+        ].join('\n');
+        const forwarded = writes.replaceAll('buf.WriteString(fmt.Sprintf(', 'fmt.Fprintf(buf, ').replace('text(a)))', 'text(a))').replace('a))\n    println', 'a)\n    println');
+        const cases = [
+            'package proof',
+            'func sink(a []string) {}',
+            'func run() {',
+            '    rows := []struct{ name string; n int; args []string }{',
+            '        {"old", 2, []string{"a"}},',
+            '        {name:"old", args:[]string{"a"}},',
+            '    }',
+            '    for _, row := range rows { sink(row.args) }',
+            '}', '',
+        ].join('\n');
+        const added = cases.replace('    }\n', '        {"new", 2, []string{"b"}},\n        {name:"new", args:[]string{"b"}},\n    }\n');
+        const check = [
+            'package proof',
+            'import ("fmt"; "strings")',
+            'func sink(a string) {}',
+            'func run(a string) {',
+            '    if a == "x" { panic(fmt.Sprintf("bad %s", a)) }',
+            '    if part, ok := strings.CutSuffix(a, "!"); ok {',
+            '        sink(part)',
+            '    }',
+            '    sink(a)',
+            '}', '',
+        ].join('\n');
+        const indexed = cases.replace('{name:"old"', '1: {name:"old"');
+        const more = check.replace('bad %s', 'invalid %s').replace('        sink(part)',
+            '        if part == "" { panic(fmt.Sprintf("invalid %s", a)) }\n        sink(part)');
+        const condition = value => guard.replace('!(ok && a != "" && len(a) > 0)', value);
+        const pair = src => src.replace('func run', 'func pair(a string) (string, string) { return "%s", a }\nfunc run')
+            .replace('"%s", text(a)', 'pair(a)');
+        const nestedPair = src => pair(src).replace('a, "old"', 'pair(a) /* comment */');
+        checkPairs([
+            ['de Morgan', guard, inverted, true],
+            ['altered operand', guard, inverted.replace('len(a)', 'len(ok)'), false],
+            ['additional predicate', suffix, extra, true],
+            ['comment beside pair', nestedPair(suffix), nestedPair(extra).replace('HasPrefix(a,', 'HasPrefix(pair(a),'), false],
+            ['wrong argument', suffix, extra.replace('"new"', 'true'), false],
+            ['formatted writes', writes, forwarded, true],
+            ['format mismatch', writes, forwarded.replace('%s', '%d'), false],
+            ['table rows', cases, added, true],
+            ['duplicate index', indexed, indexed.replace('1: {', '{"new", 2, []string{"b"}},\n        1: {'), false],
+            ['misplaced build tag', cases, added.replace('{"new"', '//  +build linux\n        {"new"'), false],
+            ['unknown field', cases, added.replace('name:"new"', 'typo:"new"'), false],
+            ['repeated panic', check, more, true],
+            ['repeated conjunct', condition('ok && !!ok'), condition('ok && ok'), false],
+            ['under negation', condition('!ok || !!!ok'), condition('!(ok && ok)'), false],
+            ['reversed comparisons', condition('!(a == "x") || !("y" == a)'), condition('a != "x" || "y" != a'), false],
+            ['extra edit', cases, added.replace('sink(row.args)', 'sink(row.name)'), false],
+            ['guard directive', check, more.replaceAll('invalid %s', 'invalid %d'), false],
+            ['multiple returns', pair(writes), pair(forwarded), false],
+        ]);
+    });
+
     it('does not assume the module supports benchmark or iteration APIs', () => {
         checkPairs([['benchmark loop', bench, loop, false], ['iterator', reverse, iter, false]], '1.22');
     });

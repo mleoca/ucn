@@ -262,6 +262,199 @@ function adjustedSize(index, before, after) {
     return !source.opaque.length && !source.textOnly.length;
 }
 
+// A discarded Buffer.WriteString(fmt.Sprintf(...)) can forward the same
+// argument list to fmt.Fprintf. A WriteString method alone does not prove
+// io.Writer. Require a pointer allocated in this block and reject rebindings.
+function bufferWrites(a, b) {
+    if (!imports(a, 'fmt') || !imports(a, 'bytes')) return false;
+    for (const decl of body(a).namedChildren) {
+        if (decl.type !== 'short_var_declaration') continue;
+        const id = name(only(field(decl, 'left')));
+        if (!id || only(field(decl, 'right'))?.text !== 'new(bytes.Buffer)') continue;
+        const edits = [];
+        for (const n of a.descendantsOfType(['identifier', 'type_identifier'])) {
+            if (n.text !== id || sameNode(n, only(field(decl, 'left')))) continue;
+            if (n.startIndex < decl.endIndex ||
+                !['argument_list', 'selector_expression'].includes(n.parent.type)) return false;
+            const outer = n.parent.parent;
+            if (!call(outer, id, 'WriteString') || outer.parent.type !== 'expression_statement') continue;
+            const inner = only(field(outer, 'arguments'));
+            if (call(inner, 'fmt', 'Sprintf') && strings.includes(field(inner, 'arguments').firstNamedChild?.type)) {
+                edits.push([outer, 'fmt.Fprintf(' + id + ', ' + field(inner, 'arguments').text.slice(1)]);
+            }
+        }
+        if (edits.length && substitute(a, edits) === b.text) return true;
+    }
+    return false;
+}
+
+// Prove a type-preserving negation inside an if. Comparisons keep both
+// operands. Swapping the connective preserves the types of its operands,
+// including user-defined boolean types. This does not claim equal runtime
+// behavior (in particular, floating point comparisons can involve NaN).
+function samePredicate(a, b, invert = false, depth = 0) {
+    if (!a || !b || depth > 32) return false;
+    const next = (l, r, flip = invert) => samePredicate(l, r, flip, depth + 1);
+    if (!invert && a.text === b.text) return true;
+    if (a.type === 'parenthesized_expression') return next(only(a), b);
+    if (b.type === 'parenthesized_expression') return next(a, only(b));
+    if (operator(a) === '!') return next(field(a, 'operand'), b, !invert);
+    if (operator(b) === '!') return next(a, field(b, 'operand'), !invert);
+    if (a.type !== 'binary_expression' || b.type !== 'binary_expression') return false;
+    const op = operator(a), target = operator(b);
+    if (op === '&&' || op === '||') {
+        return target === (invert ? (op === '&&' ? '||' : '&&') : op) &&
+            next(field(a, 'left'), field(b, 'left')) && next(field(a, 'right'), field(b, 'right'));
+    }
+    if (!invert || field(a, 'left').text !== field(b, 'left').text ||
+        field(a, 'right').text !== field(b, 'right').text) return false;
+    return ({ '==': '!=', '!=': '==', '>': '<=', '<=': '>', '<': '>=', '>=': '<' })[op] === target ||
+        (op === '>' && target === '==' && field(a, 'right').text === '0' &&
+         name(field(field(a, 'left'), 'function')) === 'len');
+}
+
+// An extra string predicate may reuse the expression already passed
+// as one of two arguments to a strings predicate at the same scope.
+function extendedPredicate(a, b, old, now) {
+    if (operator(now) !== '||' || field(now, 'left').text !== old.text || !imports(a, 'strings')) return false;
+    const prev = operator(old) === '||' ? field(old, 'right') : old, extra = field(now, 'right');
+    const predicate = n => ['Contains', 'HasPrefix', 'HasSuffix'].some(key => call(n, 'strings', key));
+    if (!predicate(prev) || !predicate(extra)) return false;
+    const prior = field(prev, 'arguments'), args = field(extra, 'arguments');
+    // A comment beside a two-result call is not a second argument.
+    if (prior.namedChildCount !== 2 || args.namedChildCount !== 2 ||
+        [...prior.namedChildren, ...args.namedChildren].some(n => n.type === 'comment') ||
+        prior.firstNamedChild.text !== args.firstNamedChild.text || !plainString(args.lastNamedChild)) return false;
+    const left = old.parent, right = now.parent;
+    const start = node => field(node, 'consequence').namedChildren.find(n => n.type !== 'comment');
+    const x = start(left), y = start(right);
+    return x && y && sameAround(a, b, x, y, old, now) && x.text === y.text;
+}
+
+function plainString(n) {
+    return n.type === 'interpreted_string_literal' && !['\\', '\0', '\ufeff', '\ufffd'].some(c => n.text.includes(c));
+}
+
+// A rewrite can expose a repeated term or conflicting comparisons to
+// go vet (e.g. ok && !!ok -> ok && ok). Check each entire logical chain.
+function distinctTerms(node, group, seen, depth = 0) {
+    if (!node || depth > 32) return false;
+    if (node.type === 'parenthesized_expression') return distinctTerms(only(node), group, seen, depth + 1);
+    const op = operator(node);
+    if (group && op !== group) {
+        // Vet also matches reversed comparisons (x != 1 || 2 != x).
+        const parts = op === (group === '||' ? '!=' : '==') ? [field(node, 'left'), field(node, 'right')] : [node];
+        for (const part of parts) {
+            const pending = [part], tokens = [];
+            while (pending.length) {
+                const n = pending.pop();
+                if (n.type === 'comment') continue;
+                if (n.childCount) pending.push(...n.children);
+                else if (n.type !== '(' && n.type !== ')') tokens.push(n.text);
+            }
+            const key = JSON.stringify(tokens);
+            if (seen.has(key)) return false;
+            seen.add(key);
+        }
+    }
+    if (op === '!') return distinctTerms(field(node, 'operand'), null, null, depth + 1);
+    if (op !== '&&' && op !== '||') return true;
+    const terms = op === group ? seen : new Set();
+    return distinctTerms(field(node, 'left'), op, terms, depth + 1) &&
+        distinctTerms(field(node, 'right'), op, terms, depth + 1);
+}
+
+function conditionEdit(a, b) {
+    const x = a.descendantsOfType('if_statement'), y = b.descendantsOfType('if_statement');
+    if (x.length !== y.length) return false;
+    for (let i = 0; i < x.length; i++) {
+        const old = field(x[i], 'condition'), now = field(y[i], 'condition');
+        if (old.text === now.text) continue;
+        return (sameAround(a, b, old, now) && samePredicate(old, now) && distinctTerms(now)) || extendedPredicate(a, b, old, now);
+    }
+    return false;
+}
+
+// A slice of unnamed records can gain rows with the same keyed or
+// positional fields and values as an existing row, modulo string data.
+// Keep every nonliteral row byte-identical and in order. In particular,
+// never drop a read, change an argument, or infer a type from a key.
+function rowShape(row) {
+    const record = only(row);
+    if (row.type !== 'literal_element' || record?.type !== 'literal_value') return;
+    const edits = [];
+    for (const cell of record.namedChildren) {
+        const value = only(cell.type === 'keyed_element' ? field(cell, 'value') : cell);
+        if (!value) return;
+        if (value.type === 'int_literal') continue;
+        if (plainString(value)) edits.push([value, '""']);
+        else if (value.type === 'composite_literal' && field(value, 'type').text === '[]string') {
+            for (const child of body(value).namedChildren) {
+                const item = only(child);
+                if (child.type !== 'literal_element' || !item || !plainString(item)) return;
+                edits.push([item, '""']);
+            }
+        } else return;
+    }
+    if (edits.length) return substitute(row, edits);
+}
+
+function tableEdit(a, b) {
+    const table = fn => {
+        const decl = body(fn).firstNamedChild, value = only(field(decl, 'right'));
+        if (decl?.type === 'short_var_declaration' && value?.type === 'composite_literal' &&
+            field(field(value, 'type'), 'element')?.type === 'struct_type' &&
+            field(value, 'type').type === 'slice_type') return body(value);
+    };
+    const x = table(a), y = table(b);
+    if (!x || !y || !sameAround(a, b, x, y)) return false;
+    const rows = value => value.namedChildren.filter(n => n.type !== 'comment');
+    const before = rows(x), after = rows(y);
+    // A positional insertion can collide with a later explicit index,
+    // even when that indexed row itself was left unchanged.
+    if (after.length <= before.length || after.some(row => row.type !== 'literal_element')) return false;
+    const signatures = before.map(rowShape), known = new Set(signatures.filter(Boolean));
+    let i = 0;
+    for (const row of after) {
+        if (row.text === before[i]?.text) { i++; continue; }
+        const shape = rowShape(row);
+        if (!known.has(shape)) return false;
+        if (shape === signatures[i]) i++;
+    }
+    return i === before.length;
+}
+
+// An additional empty-value check inside a strings.Cut* branch can
+// repeat the preceding guard's panic. Do not equate arbitrary format
+// changes, shadowed names, or an added check with a new argument.
+function cutGuard(a, b) {
+    if (!imports(a, 'fmt') || !imports(a, 'strings')) return false;
+    for (const n of b.descendantsOfType('if_statement')) {
+        const init = field(n, 'initializer'), prev = n.previousNamedSibling;
+        if (init?.type !== 'short_var_declaration' || prev?.type !== 'if_statement' || field(prev, 'initializer')) continue;
+        const split = only(field(init, 'right'));
+        if (!['Cut', 'CutPrefix', 'CutSuffix'].some(key => call(split, 'strings', key))) continue;
+        const ids = field(init, 'left').namedChildren.map(name), guard = field(n, 'consequence').firstNamedChild;
+        if (ids.length !== 2 || !ids[0] || guard?.type !== 'if_statement' || field(guard, 'initializer') ||
+            field(guard, 'alternative') || field(guard, 'condition').text !== ids[0] + ' == ""') continue;
+        const stmt = only(field(guard, 'consequence')), invoke = only(stmt);
+        if (stmt?.type !== 'expression_statement' || name(field(invoke, 'function')) !== 'panic' ||
+            stmt.text !== only(field(prev, 'consequence'))?.text ||
+            ids.some(id => id && contains(stmt, id))) continue;
+        const fmt = only(field(invoke, 'arguments')), args = field(fmt, 'arguments');
+        if (!call(fmt, 'fmt', 'Sprintf') || args.namedChildCount !== 2 || !name(args.lastNamedChild)) continue;
+        const simple = lit => plainString(lit) && lit.text.split('%').length === 2 && lit.text.includes('%s');
+        const literal = args.firstNamedChild;
+        if (!simple(literal)) continue;
+        const source = b.text.slice(0, field(n, 'consequence').startIndex + 1 - b.startIndex) +
+            b.text.slice(guard.endIndex - b.startIndex);
+        const offset = only(field(prev, 'consequence')).startIndex + literal.startIndex - stmt.startIndex - b.startIndex;
+        const old = a.descendantsOfType(strings).find(s => s.startIndex - a.startIndex === offset);
+        if (old && simple(old) && substitute(a, [[old, literal.text]]) === source) return true;
+    }
+    return false;
+}
+
 function settledGoEdit(index, definition, before, after, issues) {
     if (!before || !after || before.type !== after.type || !body(before) || !body(after) ||
         before.parent?.type !== 'source_file' || after.parent?.type !== 'source_file' ||
@@ -276,7 +469,14 @@ function settledGoEdit(index, definition, before, after, issues) {
     const sameImports = JSON.stringify(prior) === JSON.stringify(current);
     const conditional = root => root.namedChildren.some(n => n.type === 'comment' &&
         (n.text.startsWith('//go:build') || n.text.startsWith('// +build') || n.text.startsWith('//+build')));
-    if (sameImports && !conditional(before.parent) && !conditional(after.parent) && issues.every(i => (ordinary.has(i.reason) ||
+    const stableHeader = sameImports && !conditional(before.parent) && !conditional(after.parent);
+    if (stableHeader && issues.every(i => (ordinary.has(i.reason) && ['unwritten-line', 'lines-replaced'].includes(i.reach)) ||
+            (i.reach === 'unwritten-line' && ['single-owner', 'uncertain-receiver'].includes(i.reason))) &&
+        !after.descendantsOfType('comment').some(n => n.text.includes('+build') ||
+            ['//go:', '//line ', '/*line '].some(tag => n.text.startsWith(tag))) &&
+        (conditionEdit(before, after) || bufferWrites(before, after) ||
+            tableEdit(before, after) || cutGuard(before, after))) return true;
+    if (stableHeader && issues.every(i => (ordinary.has(i.reason) ||
         (i.reason === 'single-owner' && i.reach === 'unwritten-line')) &&
         ['unwritten-line', 'lines-replaced'].includes(i.reach)) &&
         require('./go-local-edit').localEdit(index, definition.file, before, after)) return true;
