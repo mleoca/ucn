@@ -181,6 +181,21 @@ describe('fix #504: usable test selectors and qualified empty audit results', ()
         assert.deepStrictEqual(outgoingSummary(held.map(row => ({ ...row, role: undefined }))).notes, 0);
     });
 
+    it('fix #618: suggests an inspection at the first specific risk and counts all other sites', () => {
+        const { outgoingSummary, outgoingAction } = require('../core/output/check');
+        const site = { file: 'app.py', line: 8, column: 3, reason: 'call-interface-unverified', role: 'verdict' };
+        const outgoingReview = [
+            { ...site, line: 7, name: 'first', role: 'note', reach: 'argument-type-conflict' },
+            { ...site, name: 'Box', reach: 'lines-replaced' },
+            { ...site, name: '__init__', reach: 'lines-replaced' },
+            { ...site, name: 'send', line: 9, reach: 'discarded-coroutine' },
+            { ...site, name: 'audit', line: 11, reach: 'argument-type-conflict' },
+        ];
+        assert.strictEqual(outgoingAction({ name: 'run', outgoingReview, outgoingCalls: outgoingSummary(outgoingReview) }),
+            'run: review send at app.py:9:4 (check whether to await or schedule this coroutine) (+2 more)');
+        assert.strictEqual(outgoingReview[3].reach, 'discarded-coroutine');
+    });
+
     it('fix #578: the action points past notes and counts remaining sites once', () => {
         const { outgoingSummary, outgoingAction } = require('../core/output/check');
         const site = { file: 'app.py', line: 8, column: 3, reason: 'call-interface-unverified', reach: 'lines-replaced' };

@@ -46,14 +46,28 @@ function checkItemName(item) {
     return item.className ? `${item.className}.${item.name}` : item.name;
 }
 
-// Keep a usable starting point even when the output budget cuts the detail
-// under the symbol. Rows are in source order. Count distinct sites, not
-// reasons or constructor/initializer rows, and never send a reader to a note.
+// Keep the evidence codes in the detailed rows. The action should tell
+// the reader what to inspect even when the detail exceeds the budget.
+const CALL_ADVICE = new Map([
+    ['discarded-coroutine', 'check whether to await or schedule this coroutine'],
+    ['argument-type-conflict', 'compare the argument type with the declared parameter type'],
+    ['inherited-argument-type-conflict', 'compare the argument type with the inherited parameter type'],
+    ['operator-type-conflict', 'check that the two operands of + have compatible types'],
+    ['possibly-undefined-argument', 'guard the argument against undefined or supply a default'],
+    ['possibly-undefined-receiver', 'check the receiver for undefined before calling its method'],
+    ['this-rebound', 'check which object this refers to inside the callback'],
+]);
+
+// Prefer the first concrete risk in source order. Count distinct sites,
+// including earlier generic review sites, and never send a reader to a note.
 function outgoingAction(item) {
-    const first = item.outgoingReview.find(row => row.role !== 'note');
+    const rows = item.outgoingReview;
+    const first = rows.find(row => row.role !== 'note' && CALL_ADVICE.has(row.reach)) ||
+        rows.find(row => row.role !== 'note');
     const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
+    const advice = CALL_ADVICE.get(first.reach);
     const why = first.reach && first.reach !== first.reason ? `${first.reason}, ${first.reach}` : first.reason;
-    return `${checkItemName(item)}: review ${first.name} at ${siteLocation(first)} (${why})` +
+    return `${checkItemName(item)}: review ${first.name} at ${siteLocation(first)} (${advice || why})` +
         (more > 0 ? ` (+${more} more)` : '');
 }
 
