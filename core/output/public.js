@@ -263,16 +263,45 @@ function formatTests(result, params = {}, hints = presentationHints()) {
     const candidates = result?.integrationCandidates;
     if (!candidates?.length) return text;
     const lines = ['INTEGRATION CANDIDATES (subprocess launches; runtime coverage unknown)'];
-    for (const row of candidates) {
-        const context = row.scope === 'test' ? `test "${row.test}" at L${row.testLine}`
-            : row.scope === 'test-file' ? 'test file, individual scenario unknown'
-            : 'script under a test path, invocation requirements unknown';
-        const status = [context, row.runner, row.skipped && 'skipped test', row.conditionalTest && 'conditional test',
-            row.conditionalCommand && 'one command alternative'].filter(Boolean).join(', ');
-        lines.push(`  ${row.file}:${row.line}  ${row.launcher} → ${row.entry} (${status})`);
-        const cwd = row.cwdLine ? `, working directory L${row.cwdLine}` : '';
-        const imports = row.importPath.length > 1 ? `; import path: ${row.importPath.join(' → ')}` : '';
-        lines.push(`    entry path L${row.pathLine}${cwd}${imports}`);
+    // Candidates are already in source order. Share only consecutive
+    // routes, keeping every launch and its own test and conditions.
+    for (let at = 0; at < candidates.length;) {
+        const first = candidates[at];
+        let end = at + 1;
+        if (!params.all) {
+            while (end < candidates.length) {
+                const next = candidates[end];
+                if (first.file !== next.file || first.entry !== next.entry || first.launcher !== next.launcher ||
+                    first.importPath.length !== next.importPath.length ||
+                    first.importPath.some((file, i) => file !== next.importPath[i])) break;
+                end++;
+            }
+        }
+        const shared = end > at + 1;
+        const file = formatScopePath(first.file);
+        const launch = `${first.launcher} → ${formatScopePath(first.entry)}`;
+        const chain = first.importPath.length > 1
+            ? `import path: ${first.importPath.map(part => formatScopePath(part)).join(' → ')}` : '';
+        if (shared) {
+            lines.push(`  ${file}  ${launch} (${end - at} candidates)`);
+            if (chain) lines.push(`    ${chain}`);
+        }
+        for (; at < end; at++) {
+            const row = candidates[at];
+            const context = row.scope === 'test' ? `test ${formatScopePath(row.test, true)} at L${row.testLine}`
+                : row.scope === 'test-file' ? 'test file, individual scenario unknown'
+                : 'script under a test path, invocation requirements unknown';
+            const status = [context, row.runner, row.skipped && 'skipped test', row.conditionalTest && 'conditional test',
+                row.conditionalCommand && 'one command alternative'].filter(Boolean).join(', ');
+            const cwd = row.cwdLine ? `, working directory L${row.cwdLine}` : '';
+            const entry = `entry path L${row.pathLine}${cwd}`;
+            if (shared) {
+                lines.push(`    L${row.line} (${entry}) · ${status}`);
+            } else {
+                lines.push(`  ${file}:${row.line}  ${launch} (${status})`);
+                lines.push(`    ${entry}${chain ? '; ' + chain : ''}`);
+            }
+        }
     }
     return text + '\n\n' + lines.join('\n');
 }

@@ -8,6 +8,37 @@ const { idx, tmp, rm } = require('./helpers');
 const { execute } = require('../core/execute');
 const { formatPublicText, formatPublicJson } = require('../core/output/public');
 
+describe('fix #574: compact integration candidates', () => {
+    it('shares only adjacent identical routes and preserves every launch, status and import path', () => {
+        const launch = {
+            file: 'test/a.js', line: 12, pathLine: 10, entry: 'cli.js', launcher: 'spawn',
+            importPath: ['cli.js', 'lib.js'], scope: 'test', test: 'example', testLine: 11,
+        };
+        const rows = [
+            launch,
+            { ...launch, line: 13, test: 'other', skipped: true, cwdLine: 4, conditionalCommand: true },
+            { ...launch, line: 14, importPath: ['cli.js', 'via.js', 'lib.js'], conditionalTest: true },
+            { ...launch, line: 15 },
+            { ...launch, file: 'test/b.js', line: 2, scope: 'test-file' },
+        ];
+        const result = Object.assign([], { integrationCandidates: rows });
+        for (const surface of ['cli', 'mcp']) {
+            const compact = formatPublicText('tests', result, { name: 'work' }, { surface });
+            assert.match(compact, /test\/a\.js .*spawn → cli\.js \(2 candidates\)/);
+            assert.match(compact, /L12 \(entry path L10\) .*test "example" at L11/);
+            assert.match(compact, /L13 .*working directory L4.*test "other".*skipped test, one command alternative/);
+            assert.match(compact, /test\/a\.js:14 .*conditional test.*\n .*cli\.js → via\.js → lib\.js/);
+            assert.match(compact, /test\/a\.js:15 /);
+            assert.match(compact, /test\/b\.js:2 .*individual scenario unknown/);
+            const full = formatPublicText('tests', result, { name: 'work', all: true }, { surface });
+            assert.equal((compact.match(/import path:/g) || []).length, 4);
+            assert.equal((full.match(/import path:/g) || []).length, 5);
+            assert.match(full, /test\/a\.js:13 /);
+        }
+        assert.deepEqual(JSON.parse(formatPublicJson('tests', result)).meta.integrationCandidates, rows);
+    });
+});
+
 describe('fix #532: reuse launch sites across test queries', () => {
     it('reuses syntax across targets and invalidates it when a launcher changes', () => {
         const script = file => `
