@@ -48,7 +48,12 @@ function casesForPart(filename) {
 }
 
 function registerPart(filename) {
-    if (path.basename(filename) === PARTS[0]) require('./register-git');
+    const first = path.basename(filename) === PARTS[0];
+    // The top-level manifest counts this indirect suite once. Verify the
+    // worker has actually loaded it, including on a standalone shard run.
+    assert.strictEqual(Boolean(require.cache[require.resolve('../check-change-kinds.test')]), first,
+        'only matrix part 1 must load check-change-kinds.test.js');
+    if (first) require('./register-git');
     describe('check: one change each, and whether it breaks code the change did not touch', () => {
         registerCases(casesForPart(filename));
     });

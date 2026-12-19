@@ -418,6 +418,16 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         'weekly timing precedes the independent correctness arms');
     });
 
+    it('fix #696: npm test includes every top-level .test.js suite once', () => {
+        const files = require('../package.json').scripts.test.split(/\s+/).map(file => path.resolve(ROOT, file));
+        const scheduled = files.filter(file => path.dirname(file) === __dirname && file.endsWith('.test.js'))
+            .map(file => path.basename(file));
+        // Matrix part 1 also loads the change-kind tests in its process.
+        scheduled.push('check-change-kinds.test.js');
+        const suites = fs.readdirSync(__dirname).filter(name => name.endsWith('.test.js'));
+        assert.deepStrictEqual(scheduled.sort(), suites.sort());
+    });
+
     it('fix #565: npm test schedules every check case once across its four matrix files', () => {
         const { PARTS, casesForPart } = require('./check-matrix/register');
         const { CASES } = require('../eval/check-matrix-cases');
