@@ -287,6 +287,11 @@ function factoryBinding(ctx, statement) {
     if (!Number.isInteger(arity)) return;
     const id = statement.descendantsOfType('identifier')[0];
     if (!id || id.text === '_' || id.text === factory.name) return;
+    if (ctx.syntax === 'typescript' && !require('./typed-call-edit').validBinding(id)) return;
+    if (ctx.syntax === 'python' && id.text === '__debug__') return;
+    // A unit struct is a value pattern. A function declaration may be
+    // shadowed by a local callable.
+    if (ctx.syntax === 'rust' && ctx.top.some(node => node.type !== 'function_item' && nameOf(node) === id.text)) return;
     const type = factory.result.text;
     const [left, right] = statement.namedChildren;
     const valid = {
@@ -482,8 +487,9 @@ function settledCallEdit(index, definition, change, language, issues) {
     if (syntax === 'rust' && scope.top.some(n => ['i32', 'bool', 'usize', 'f64'].includes(nameOf(n)))) return false;
     if (syntax === 'python' && scope.top.some(n => nameOf(n) === 'int')) return false;
     const ctx = { ...scope, form, syntax, root, caller, index };
-    return sameReceiver(ctx, prior, next) || repeatedReceiver(ctx, prior, next) ||
+    const fits = sameReceiver(ctx, prior, next) || repeatedReceiver(ctx, prior, next) ||
         integerEdit(ctx, prior, next) || leadingGuard(ctx, prior, next) || tupleResult(ctx, prior, next);
+    return fits && (syntax !== 'typescript' || require('./typed-call-edit').closedModules(index));
 }
 
 module.exports = { settledCallEdit };

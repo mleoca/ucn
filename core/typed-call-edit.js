@@ -167,6 +167,12 @@ function argumentType(node, params) {
     return literal(node);
 }
 
+// A declaration can be illegal in strict mode even if it parsed.
+function validBinding(token) {
+    return id(token) && !['eval', 'arguments', 'await', 'yield', 'let', 'implements', 'interface', 'package',
+        'private', 'protected', 'public', 'static', 'enum'].includes(token.text);
+}
+
 // Only a newly introduced local tuple immediately returned via the
 // invocation. Both the tuple annotation and every initializer are checked.
 function spreadTypes(before, after, prior, call, params) {
@@ -181,8 +187,7 @@ function spreadTypes(before, after, prior, call, params) {
         ret.type !== 'return_statement' || !sameNode(only(ret), call) || !plain(decl, 'const', variable, ';') ||
         !id(binding) || !plain(variable, binding, field(variable, 'type'), '=', array) ||
         binding.text === field(call, 'function')?.text || params.has(binding.text) ||
-        ['eval', 'arguments', 'await', 'yield', 'let', 'implements', 'interface', 'package',
-            'private', 'protected', 'public', 'static', 'enum'].includes(binding.text) ||
+        !validBinding(binding) ||
         spread?.type !== 'spread_element' || only(spread)?.text !== binding.text ||
         tuple?.type !== 'tuple_type' || array?.type !== 'array') return null;
     const kinds = tuple.namedChildren.map(primitive);
@@ -269,4 +274,4 @@ function typedCallEdit(index, definition, change) {
     return !!kinds && selected(family, kinds) === priorType && closedModules(index);
 }
 
-module.exports = { typedCallEdit };
+module.exports = { typedCallEdit, validBinding, closedModules };

@@ -2202,4 +2202,19 @@ rejectedVariant('callshape-cpp-functional-cast-to-alias', 'cpp-macro-hides-type'
     text => text.replace('double far()', 'void setup() {\n#define Meters(v) "bad"\n}\ndouble far()'),
     'far:modified=review(outgoing-call-unverified)');
 
+// A valid expression does not suffice if the local name cannot bind.
+rejectedVariant('callshape-ts-local-callee-from-call', 'ts-strict-factory-binding',
+    text => text.replace('const run = render()', 'const arguments = render()').replace('return run(1, 2)', 'return arguments(1, 2)'),
+    'show:modified=review(outgoing-call-unverified)');
+rejectedVariant('callshape-rs-local-callee-from-call', 'rs-factory-unit-pattern',
+    text => 'pub struct Reply;\n' + text.replace('let run = render()', 'let Reply = render()').replace('run(1, 2)', 'Reply(1, 2)'),
+    'show:modified=review(outgoing-call-unverified)');
+{
+    const original = CASES.find(row => row.id === 'callshape-ts-local-callee-from-call');
+    const augmentation = L('import "./lib";', 'declare module "./lib" {',
+        '    function render(): ((a: number, b: number) => number) | null;', '}');
+    CASES.push({ ...original, id: 'ts-augmented-factory', base: { ...original.base, 'extra.ts': augmentation },
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'show:modified=review(outgoing-call-unverified)' });
+}
+
 module.exports = { CASES };
