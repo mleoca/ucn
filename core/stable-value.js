@@ -113,6 +113,7 @@ function java(a, b) {
 
 const proofs = {
     go, typescript, java,
+    rust: (a, b, index) => require('./rust-method-attributes').rust(a, b, index),
     python: (a, b, index, file) => require('./python-stable-value').python(a, b, index, file, { key, sameAround }),
 };
 

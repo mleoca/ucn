@@ -465,3 +465,58 @@ describe('fix #731: duplicate Rust inherent method bodies', () => {
         assert.deepStrictEqual(groups('struct B<T>(T); impl B<u8> { fn read() {} } impl B<i8> { fn read() {} }'), []);
     });
 });
+
+describe('fix #738: Rust method metadata on an unchanged declaration', () => {
+    const { stableValues } = require('../core/stable-value');
+    const base = 'pub trait T {\n    fn foo(&self) -> u8 { 1 }\n}\nimpl T for u8 {}\npub fn f() -> u8 { 1u8.foo() }\n';
+    const deprecate = '#[deprecated(note = "use bar instead", since = "0.2.0")]';
+    const edit = (src, attr = deprecate) => src.replace('    fn foo', '    ' + attr + '\n    fn foo');
+    function proof(before, after, sibling = '', universe = { opaque: [], textOnly: [] }) {
+        const index = {
+            root: __dirname,
+            files: new Map([['lib.rs', { language: 'rust' }], ['consumer.rs', { language: 'rust' }]]),
+            _sourceUniverse: universe,
+            _readFile: name => name === 'lib.rs' ? after : sibling,
+            _getParsedTree: (_, text) => parseRevision(text, 'rust').tree,
+        };
+        return stableValues(index, 'lib.rs', before);
+    }
+
+    it('matches the exact owner and accepts a single simple attribute line', () => {
+        for (const attr of [deprecate, '#[deprecated(since="1",note="try .other()")]', '#[doc(alias("bar"))]', '#[inline]']) {
+            assert.deepStrictEqual(proof(base, edit(base, attr)), new Set(['T\0' + 1]));
+        }
+        const impl = 'struct S<T>(T);\nimpl<T> S<T> {\n    fn foo(&self) {}\n}\n';
+        assert.deepStrictEqual(proof(impl, edit(impl, '#[inline]')), new Set(['S\0' + 2]));
+        assert.ok(!proof(impl, edit(impl)));
+        const flags = '#![doc(test(attr(deny(warnings), allow(deprecated))))]\n';
+        assert.ok(proof(flags + base, flags + edit(base)));
+        assert.ok(proof(base, edit(base), 'macro_rules! x { () => { #[deny(unused)] fn f() {} }; }'));
+    });
+
+    it('keeps strict, conditional, generated and unavailable consumers in review', () => {
+        for (const flags of ['#![deny(deprecated)]', '#![r#forbid(r#warnings)]',
+            '#![cfg_attr(all(), cfg_attr(all(), forbid(deprecated)))]', '#![expect(deprecated)]',
+            '#![doc(test(attr(deny(warnings))))]', 'macro_rules! x { () => { #[deny(warnings)] fn f() {} }; }',
+            'macro_rules! x { ($i:ident) => { #[deny($i)] fn f() {} }; }',
+            'const DATA: &[u8] = include_bytes!("lib.rs");']) {
+            assert.ok(!proof(base, edit(base), flags), flags);
+        }
+        assert.ok(!proof(base, edit(base), '', { opaque: [{}], textOnly: [] }));
+        assert.ok(!proof(base, edit(base), '', { opaque: [], textOnly: [{ relativePath: 'another.rs' }] }));
+    });
+
+    it('holds changes to the body, stacked attributes, invalid metadata and source positions', () => {
+        assert.ok(!proof(base, edit(base).replace('{ 1 }', '{ false }')));
+        assert.ok(!proof(base, edit(base).replace('1u8.foo()', '1u8.bar()')));
+        for (const attr of ['#[cfg(any())]', '#[deprecated(note="a",note="b")]',
+            '#[doc(alias("foo"))]', '#[doc(alias("bar\\""))]', '#[deprecated(since = 3, note = "wrong")]']) {
+            assert.ok(!proof(base, edit(base, attr)), attr);
+        }
+        for (const src of [edit(base), edit(base, '#[cfg(all())]\n    // gap'),
+            base + 'const CHECK: [(); 6] = [(); std::panic::Location::caller().line() as usize];\n',
+            '#[attr]\n// gap\n' + base, base + 'const CHECK:[(); 6] = [(); line /* gap */ !() as usize];\n']) {
+            assert.ok(!proof(src, edit(src)), src);
+        }
+    });
+});
