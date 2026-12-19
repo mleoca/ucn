@@ -515,3 +515,33 @@ describe('fix #623: the check matrix builds only the two trees it checks', () =>
         }
     });
 });
+
+describe('fix #630: Python operator peers use a single site lookup table', () => {
+    it('matches each operand by exact span without scanning every other call', () => {
+        const dir = repository({ 'lib.py': 'def pair(x, y): return x + y\n', 'use.py': 'import lib\n' });
+        try {
+            const pairs = 40;
+            fs.appendFileSync(path.join(dir, 'use.py'), 'def fresh():\n    return (\n' +
+                '        lib.pair(1, 2) + lib.pair("a", "b"),\n'.repeat(pairs) + '    )\n');
+            const index = idx(dir);
+            let reads = 0;
+            const findCallees = index.findCallees.bind(index);
+            index.findCallees = (...args) => {
+                const rows = findCallees(...args);
+                for (const row of rows) {
+                    if (row.name !== 'pair') continue;
+                    row.siteProvenance = row.siteProvenance.map(site => ({
+                        ...site, get start() { reads++; return site.start; },
+                    }));
+                }
+                return rows;
+            };
+            const response = execute(index, 'check', {});
+            assert.ok(response.ok);
+            const review = response.result.changed.find(item => item.name === 'fresh').outgoingReview;
+            assert.strictEqual(review.length, pairs * 2);
+            assert.ok(review.every(row => row.reach === 'operator-type-conflict'));
+            assert.ok(reads > 0 && reads <= 20 * review.length, `${reads} position reads for ${review.length} calls`);
+        } finally { rm(dir); }
+    });
+});

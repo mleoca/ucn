@@ -248,6 +248,26 @@ function resultFamily(index, call, def) {
     return op === '+' && left === right && ['str', 'bytes'].includes(left) ? left : null;
 }
 
+// Pair operands by the exact name span once per callee list (fix #630).
+// Multiple rows at the same position leave the operand ambiguous.
+function peerTarget(index, callees, name) {
+    if (!name || !callees) return null;
+    const memo = index._opMemo?.('pythonCallPeers', () => new WeakMap());
+    let bySpan = memo?.get(callees);
+    if (!bySpan) {
+        bySpan = new Map();
+        for (const row of callees) {
+            for (const { start, end } of row.siteProvenance || []) {
+                const key = `${start}:${end}`;
+                const other = bySpan.get(key);
+                bySpan.set(key, other === undefined || other === row ? row : null);
+            }
+        }
+        memo?.set(callees, bySpan);
+    }
+    return target(index, bySpan.get(`${name.startIndex}:${name.endIndex}`));
+}
+
 function operatorRisk({ index, call, callees }, def, value) {
     const op = value.parent;
     if (op?.type !== 'binary_operator' || op.childForFieldName('operator')?.type !== '+') return null;
@@ -256,10 +276,7 @@ function operatorRisk({ index, call, callees }, def, value) {
     if (peer?.type === 'call') {
         const callee = peer.childForFieldName('function');
         const name = callee?.childForFieldName('attribute') || callee;
-        const hits = callees?.filter(row => row.siteProvenance?.some(site =>
-            site.start === name?.startIndex && site.end === name?.endIndex));
-        if (hits?.length !== 1) return null;
-        other = resultFamily(index, peer, target(index, hits[0]));
+        other = resultFamily(index, peer, peerTarget(index, callees, name));
     }
     if (!other) return null;
     const own = resultFamily(index, call, def);
