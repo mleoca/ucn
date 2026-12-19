@@ -7,6 +7,7 @@ const local = {
     'borrow-use-changed': ['ownership and borrow lifetime', 'this use may follow a move or conflicting write'],
     'capture-context-changed': ['which names the closure can capture', 'a retained reference may be unavailable'],
     'guard-changed': ['which values reach the retained line', 'the old narrowing may no longer hold'],
+    'conditional-compilation-changed': ['which code each build includes', 'a declaration may disappear or conflict with another binding'],
     'path-end-changed': ['which paths still terminate', 'control may now reach code with incompatible inputs'],
     'field-initialization-removed': ['initialization on every path', 'the field may be read before assignment'],
     'try-call-removed': ['which exceptions can still be thrown', 'the handler may be unreachable'],

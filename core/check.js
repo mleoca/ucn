@@ -77,6 +77,7 @@ const BODY_TEXT = Object.freeze({
     'local-call-type-conflict': 'compare the argument type with the local function parameter',
     'local-callee-rebound': 'a local binding changed for an existing call',
     'restricted-line-break': 'check for a changed line break at this token, including inside comments',
+    'conditional-compilation-changed': 'check which declarations and uses compile together in each supported configuration',
     'local-use-removed': 'check the local declaration after its last apparent use was removed',
     'try-call-removed': 'check whether the catch can still receive this exception',
     'field-initialization-removed': 'check that the constructor still initializes the field on every path',
@@ -1276,6 +1277,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 ].filter(site => !written?.has(site.line))
                     // These hazards can occur on the inserted line itself.
                     .concat(change.lineBreaks || [])
+                    .concat(change.guardChanges || [])
                     .concat((change.localCallRisks || []).filter(risk => !risk.typeNames.some(packageBinding)))
                     .sort((a, b) => a.line - b.line || (a.column ?? 0) - (b.column ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
                 if (!change.pathEndsMoved && !change.returnedCallableChanged && !effects.length) return settled;
@@ -1652,6 +1654,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 const sites = (it.bodyReview || []).filter(site => site.reason === code);
                 const first = sites[0];
                 const detail = first ? `${first.name} at ${siteLocation(first, it.file)}` +
+                    (first.revision === 'base' ? ' (base)' : '') +
                     (sites.length > 1 ? ` +${sites.length - 1} more` : '') : moved;
                 const action = {
                     severity: 'warn', kind: 'body_change',

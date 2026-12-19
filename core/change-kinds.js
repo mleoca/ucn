@@ -80,6 +80,18 @@ const LEADING_NODES = new Set([
     'decorator', 'attribute_item', 'annotation', 'marker_annotation', 'attribute_list',
 ]);
 
+// A line comment or a doc comment between an attribute and its target
+// does not detach it. Stop at the first other declaration or statement.
+function leadingNodes(declaration) {
+    const leading = [];
+    for (let node = declaration.previousNamedSibling; node; node = node.previousNamedSibling) {
+        if (COMMENT_NODES.has(node.type)) continue;
+        if (!LEADING_NODES.has(node.type)) break;
+        leading.push(node);
+    }
+    return leading.reverse();
+}
+
 // Nodes that bind a name, and the field that holds what they bind. Only the
 // languages whose return contract is read expression by expression need a
 // row; the others compare the whole body.
@@ -126,6 +138,68 @@ function tokensOf(node, skip, out = []) {
     }
     for (const child of node.children) tokensOf(child, skip, out);
     return out;
+}
+
+// A local declaration can disappear without changing its name or any
+// of its uses. Compare the guarded region without evaluating the build
+// configuration. Include its position among statements so moving an
+// intact declaration across a use or into a different block also counts.
+function compilationGuards(body, style) {
+    if (!body || (style !== 'attribute' && style !== 'preprocessor')) return null;
+    const attributes = style === 'attribute';
+    const nodes = body.descendantsOfType(attributes
+        ? ['attribute_item', 'inner_attribute_item'] : ['preproc_if', 'preproc_ifdef']);
+    if (!nodes.length) return null;
+    const ordinals = new Map();
+    const guards = [];
+    let coveredUntil = -1;
+    for (const node of nodes) {
+        if (node.startIndex < coveredUntil) continue;
+        let name = node.firstChild.text;
+        if (attributes) {
+            const attr = node.namedChildren.find(child => child.type === 'attribute');
+            const id = attr?.namedChildren.find(child => !COMMENT_NODES.has(child.type));
+            if (id?.type !== 'identifier' || !['cfg', 'r#cfg', 'cfg_attr', 'r#cfg_attr'].includes(id.text)) continue;
+            name = id.text;
+        }
+        const path = [];
+        for (let child = node; child && !sameNode(child, body); child = child.parent) {
+            if (!ordinals.has(child.id)) {
+                let i = 0;
+                for (const sibling of child.parent.namedChildren) {
+                    if (!COMMENT_NODES.has(sibling.type)) ordinals.set(sibling.id, i++);
+                }
+            }
+            path.push(child.type, ordinals.get(child.id));
+        }
+        // Preprocessor branches include their bodies. Rust outer
+        // attributes and the item they govern are adjacent siblings.
+        const tokens = tokensOf(node);
+        let end = node;
+        if (node.type === 'attribute_item') {
+            for (let target = node.nextNamedSibling; target; target = target.nextNamedSibling) {
+                if (COMMENT_NODES.has(target.type)) continue;
+                tokensOf(target, null, tokens);
+                end = target;
+                if (target.type !== 'attribute_item') break;
+            }
+        }
+        coveredUntil = end.endIndex;
+        const { row, column } = node.startPosition;
+        guards.push({ key: JSON.stringify([path, tokens]), name, line: row + 1, column });
+    }
+    return guards;
+}
+
+function changedCompilationGuards(before, after) {
+    const oldKeys = new Set(before.map(g => g.key));
+    const newKeys = new Set(after.map(g => g.key));
+    const changed = after.filter(g => !oldKeys.has(g.key));
+    const sites = changed.length ? changed : before.filter(g => !newKeys.has(g.key));
+    return sites.map(({ name, line, column }) => ({
+        name, line, column, reason: 'conditional-compilation-changed',
+        ...(!changed.length && { revision: 'base' }),
+    }));
 }
 
 // Only for explaining a changed header. Separate decorators, annotations
@@ -489,7 +563,7 @@ function declaresNever(root, symbol, neverTypes, imported) {
     if (!node || node.hasError) return false;
     for (let up = node; up && !CONTAINER_NODES.has(up.type); up = up.parent) {
         if (up.type === 'decorated_definition' || up.namedChildren.some(child => child.type === 'decorator')) return false;
-        if (up.previousNamedSibling && LEADING_NODES.has(up.previousNamedSibling.type)) return false;
+        if (leadingNodes(up).length) return false;
         if (!sameNode(up, node) && up.childForFieldName('type')) return false;
     }
     const written = node.childForFieldName('return_type');
@@ -524,7 +598,7 @@ function declaresPlainReturn(root, symbol, neverTypes, aliases = true) {
     // value alone, without the variable it is assigned to).
     for (let up = node; up && !CONTAINER_NODES.has(up.type); up = up.parent) {
         if (up.type === 'decorated_definition' || up.namedChildren.some(child => child.type === 'decorator')) return false;
-        if (up.previousNamedSibling && LEADING_NODES.has(up.previousNamedSibling.type)) return false;
+        if (leadingNodes(up).length) return false;
         if (!sameNode(up, node) && up.childForFieldName('type')) return false;
     }
     const written = node.childForFieldName('return_type');
@@ -1457,9 +1531,7 @@ function callableContract(root, language, symbol, context = null) {
     const declaration = declarationOf(node, range);
     const header = [];
     // Decorators and attributes written before the declaration.
-    const leading = [];
-    for (let sibling = declaration.previousNamedSibling; sibling && LEADING_NODES.has(sibling.type);
-        sibling = sibling.previousNamedSibling) leading.unshift(sibling);
+    const leading = leadingNodes(declaration);
     for (const item of leading) tokensOf(item, null, header);
     tokensOf(declaration, body, header);
 
@@ -1722,6 +1794,7 @@ function callableContract(root, language, symbol, context = null) {
         arrowResult: { value: traits.bindingCallInterface && context?.bindingDeclaration
             ? () => stableArrowResult(node, context, !!returnedCallable) : null },
         restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
+        compilationGuards: { value: compilationGuards(body, traits.conditionalDefinitions) },
         effects: { value: bodyEffects(body, traits) },
         initializedFields: { value: fieldInitializers(node, traits) },
         localFlow: { value: localFlow(body, traits) },
@@ -1848,6 +1921,11 @@ function classifyChange(before, after, language) {
     if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
         value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),
     });
+    if (before.compilationGuards?.length || after.compilationGuards?.length) {
+        Object.defineProperty(change, 'guardChanges', {
+            value: changedCompilationGuards(before.compilationGuards || [], after.compilationGuards || []),
+        });
+    }
     if (traits.localCallRisks || traits.scalarParameters) Object.defineProperty(change, 'localCallRisks', {
         value: changedCalls.map(call => call.localRisk).filter(Boolean),
     });

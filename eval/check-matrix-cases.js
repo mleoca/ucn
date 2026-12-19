@@ -2259,4 +2259,28 @@ for (const [suffix, from, to, detail] of [
         after: { ...original.after, [file]: original.after[file].replace(from, to) }, detail });
 }
 
+// Local declarations and their uses must still compile together. These
+// cases are appended beyond the frozen review denominator (#797).
+for (const [id, body, from, to] of [
+    ['function', ['    #[cfg(all())]', '    /// Local helper.', '    fn read() -> i32 { 3 }', '    read()'], 'all()', 'any()'],
+    ['binding', ['    #[cfg_attr(any(), cfg(any()))]', '    let value = 2;', '    value'], 'cfg_attr(any', 'cfg_attr(all'],
+    ['removed', ['    let value = 2;', '    #[cfg(any())]', '    let value = false;', '    value'], '    #[cfg(any())]\n', ''],
+]) {
+    const text = L('pub fn read_value() -> i32 {', ...body, '}');
+    CASES.push({ id: 'local-cfg-rs-' + id, lang: 'rs', expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'read_value:modified=review(conditional-compilation-changed)',
+        base: { 'lib.rs': text }, after: { 'lib.rs': text.replace(from, to) } });
+}
+for (const lang of ['cpp', 'cs']) {
+    const cs = lang === 'cs';
+    const file = 'source.' + lang;
+    const text = L(cs ? 'class A { public static int read_value() {' : 'int read_value() {',
+        cs ? '#if true' : '#if 1', '    int value = 1;', '#endif', '    return value;', '}',
+        cs ? '}' : 'int main() { return read_value(); }');
+    CASES.push({ id: 'local-cfg-' + lang, lang, expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'read_value:modified=review(conditional-compilation-changed)',
+        base: { ...(cs && { 'm.csproj': CSPROJ }), [file]: text },
+        after: { [file]: cs ? text.replace('#if true', '#if false') : text.replace('#if 1', '#if 0') } });
+}
+
 module.exports = { CASES };

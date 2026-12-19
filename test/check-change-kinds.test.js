@@ -2280,6 +2280,76 @@ describe('fix #585: check body review locations', () => {
     });
 });
 
+describe('fix #797: local conditional compilation', () => {
+    const { answersFor, materialize } = require('../eval/run-check-matrix');
+
+    it('keeps an outer attribute attached past comments when comparing signatures and return evidence', () => {
+        const { declaresNever, declaresPlainReturn } = require('../core/change-kinds');
+        const symbol = { name: 'read', startLine: 3, endLine: 3 };
+        for (const gap of ['// note', '/// note', '/* note */']) {
+            const read = (condition, result) => parseRevision(
+                ['#[cfg(' + condition + ')]', gap, 'fn read()' + result + ' { panic!() }'].join('\n'), 'rust');
+            const contract = condition => callableContract(read(condition, ''), 'rust', symbol);
+            const change = classifyChange(contract('all()'), contract('any()'), 'rust');
+            assert.deepStrictEqual(change.reasons, ['header']);
+            assert.strictEqual(change.metadataChange().line, 1);
+            assert.strictEqual(declaresPlainReturn(read('all()', ''), symbol, ['!']), false);
+            assert.strictEqual(declaresNever(read('all()', ' -> !'), symbol, ['!']), false);
+        }
+    });
+
+    function compare(file, before, after, guard, line = 2, base = false) {
+        const input = { base: { [file]: before }, after: { [file]: after } };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.deepStrictEqual(worktree.changed, staged.changed);
+            const item = worktree.changed.find(part => part.name === 'read');
+            if (!guard) {
+                assert.strictEqual(worktree.trust.status, 'READY_FOR_TOOLCHAIN');
+                return;
+            }
+            assert.strictEqual(worktree.trust.status, 'REVIEW_REQUIRED');
+            assert.strictEqual(item.reviewGuide.reason, 'conditional-compilation-changed');
+            assert.strictEqual(item.reviewGuide.line, line);
+            assert.strictEqual(item.reviewGuide.revision === 'base', base);
+            assert.strictEqual(item.bodyReview[0].name, guard);
+            const message = worktree.actions.find(action => action.kind === 'body_change').message;
+            assert.ok(message.includes(guard + ' at ' + file + ':' + line + ':'));
+            assert.strictEqual(message.includes('(base)'), base);
+        } finally { rm(dir); }
+    }
+
+    it('tracks added, removed, stacked and moved attributes, ignoring trivia and literal text', () => {
+        const body = lines => ['pub fn read() -> i32 {', ...lines, '    x', '}', ''].join('\n');
+        const attr = '    #[cfg(any())]';
+        const binding = '    let x = 1;';
+        const guarded = body([attr, '    // local', '    #[allow(unused)]', '    let y = 1;', binding]);
+        compare('lib.rs', guarded, guarded.replace('any()', 'all()'), 'cfg');
+        compare('lib.rs', guarded, guarded.replace('local', 'cfg(all())'));
+        compare('lib.rs', body([binding]), body([attr, binding]), 'cfg');
+        compare('lib.rs', body([binding, attr, '    let x = false;']), body([binding, '    let x = false;']), 'cfg', 3, true);
+        compare('lib.rs', body([attr, '    let y = 1;', binding]), body(['    let y = 1;', attr, binding]), 'cfg', 3);
+        compare('lib.rs', body(['    #![cfg(all())]', binding]), body(['    #![cfg(any())]', binding]), 'cfg');
+        compare('lib.rs', guarded.replace('cfg', 'r#cfg'), guarded.replace('cfg(any', 'r#cfg(all'), 'r#cfg');
+        const literal = body(['    let _doc = "#[cfg(any())]";', binding]);
+        compare('lib.rs', literal, literal.replace('any()', 'all()'));
+    });
+
+    for (const ext of ['c', 'cpp', 'cs']) {
+        it('tracks attached branches and nested directives in .' + ext + ', ignoring comments and whitespace', () => {
+            const cs = ext === 'cs';
+            const name = 'lib.' + ext;
+            const source = [cs ? 'class A { int read() {' : 'int read() {', '#if ON', '#if DISABLE',
+                '    int y = 1;', '#elif OTHER', '    int x = 2;', '#endif', '#endif', '    return x;', cs ? '}}' : '}', ''].join('\n');
+            compare(name, source, source.replace('ON', 'OFF'), '#if');
+            compare(name, source, source.replace('OTHER', 'DISABLE'), '#if');
+            compare(name, source, source.replace('#if ON', '#if  ON').replace('int y', '// changed\n    int y'));
+            if (!cs) compare(name, source.replace('#if ON', '#ifdef ON'), source.replace('#if ON', '#ifndef ON'), '#ifndef');
+        });
+    }
+});
+
 describe('fix #798: verify aliases against their own arguments', () => {
     it('pins the same failing call in the worktree and a staged snapshot when a default disappears', () => {
         const base = [
