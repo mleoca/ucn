@@ -499,6 +499,7 @@ describe('fix #738: Rust method metadata on an unchanged declaration', () => {
             '#![cfg_attr(all(), cfg_attr(all(), forbid(deprecated)))]', '#![expect(deprecated)]',
             '#![doc(test(attr(deny(warnings))))]', 'macro_rules! x { () => { #[deny(warnings)] fn f() {} }; }',
             'macro_rules! x { ($i:ident) => { #[deny($i)] fn f() {} }; }',
+            '#[path="read.txt"] mod read;', '#[cfg_attr(all(),path="read.txt")] mod read;',
             'const DATA: &[u8] = include_bytes!("lib.rs");']) {
             assert.ok(!proof(base, edit(base), flags), flags);
         }
@@ -507,6 +508,8 @@ describe('fix #738: Rust method metadata on an unchanged declaration', () => {
     });
 
     it('holds changes to the body, stacked attributes, invalid metadata and source positions', () => {
+        const nested = base.replace('{ 1 }', '{ #![deprecated] 1 }');
+        assert.ok(!proof(nested, edit(nested)));
         assert.ok(!proof(base, edit(base).replace('{ 1 }', '{ false }')));
         assert.ok(!proof(base, edit(base).replace('1u8.foo()', '1u8.bar()')));
         for (const attr of ['#[cfg(any())]', '#[deprecated(note="a",note="b")]',
@@ -560,5 +563,7 @@ describe('fix #739: preserve an Option guard and the path it exits together', ()
             c.replace('        self.key.take()', '        self.key.take(2)')]) check(b, after, false);
         const line = 'const LINE: usize = line!() as usize;\n';
         check(b + line, c + line, false);
+        const generated = 'macro_rules! hide { () => {} } hide!();\n';
+        check(generated + b, generated + c, false);
     });
 });

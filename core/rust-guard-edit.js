@@ -80,10 +80,15 @@ function sameGuards(before, after) {
             options.add(field(f, 'name').text);
         }
     }
-    if (!options.size || root.descendantsOfType(['use_wildcard', 'use_as_clause']).length ||
+    // A module-level macro can define its own Option or Some, including
+    // an irrefutable tuple struct. Imports can supply a shadow via a path.
+    if (!options.size || root.namedChildren.some(n =>
+        ['macro_definition', 'macro_invocation', 'expression_statement'].includes(n.type)) ||
+        root.descendantsOfType(['use_wildcard', 'use_as_clause']).length ||
         root.descendantsOfType(['identifier', 'type_identifier']).some(n =>
             ['Option', 'Some', 'None'].includes(n.text.startsWith('r#') ? n.text.slice(2) : n.text) &&
             (n.parent.type === 'use_declaration' || n.parent.type === 'use_list' ||
+            n.parent.type === 'scoped_identifier' ||
             sameNode(n, field(n.parent, 'name'))))) return false;
     let budget = 2048, proved = false;
     function compare(a, b, method, depth = 0) {

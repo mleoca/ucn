@@ -61,6 +61,8 @@ function sensitive(root) {
 function sourceDependent(root) {
     for (const id of root.descendantsOfType('identifier')) {
         const name = canonical(id.text);
+        // A path attribute can load Rust from a file with any extension.
+        if (name === 'path' && ['attribute', 'token_tree'].includes(id.parent.type)) return true;
         if (!['line', 'column', 'caller', 'include', 'include_str', 'include_bytes'].includes(name)) continue;
         if ((name === 'line' || name === 'column') && (id.nextSibling?.text === '.' ||
             !['macro_invocation', 'scoped_identifier', 'token_tree', 'use_as_clause'].includes(id.parent.type))) continue;
@@ -92,7 +94,7 @@ function projectProof(index) {
             if (text == null || (remaining -= text.length) < 0) return false;
             const lints = ['deny', 'forbid', 'expect'].some(name => text.includes(name));
             // The common #[inline] need not cause a parse.
-            const source = text.includes('include') || text.includes('column') || text.includes('caller') ||
+            const source = text.includes('path') || text.includes('include') || text.includes('column') || text.includes('caller') ||
                 text.replaceAll('inline', '').includes('line');
             if (!lints && !source) continue;
             const root = index._getParsedTree(file, text, entry.language)?.rootNode;
@@ -147,6 +149,7 @@ function rust(a, b, index) {
     const i = right.findIndex((n, j) => n.text !== left[j]?.text);
     const attr = right[i], method = right[i + 1];
     if (attr?.type !== 'attribute_item' || attributed(attr) || method?.type !== 'function_item' ||
+        method.descendantsOfType('inner_attribute_item').length ||
         method.text !== left[i]?.text || attr.startPosition.row !== attr.endPosition.row ||
         attr.endPosition.row + 1 !== method.startPosition.row) return;
     const source = b.tree.rootNode.text;
