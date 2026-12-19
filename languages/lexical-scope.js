@@ -405,7 +405,9 @@ function jsPatternNames(pattern, out) {
         case 'identifier': case 'shorthand_property_identifier_pattern':
             out.push(pattern);
             return;
-        case 'assignment_pattern':
+        // Both { key: local = value } and { local = value } bind local.
+        // The default initializer is an expression in the surrounding scope.
+        case 'assignment_pattern': case 'object_assignment_pattern':
             jsPatternNames(pattern.childForFieldName('left'), out);
             return;
         case 'pair_pattern':

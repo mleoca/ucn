@@ -14301,3 +14301,59 @@ describe('fix #669: TypeScript positional minimum with omitted void parameters',
         }
     });
 });
+
+describe('fix #802: defaulted object shorthand binds only the target', () => {
+    const source = [
+        'function compute(x) { return x+1; }',
+        'function value({compute=()=>9}) { return compute; }',
+        'function cb(opts) { const {compute=()=>8}=opts; return [1].map(compute); }',
+        'function nested({opts:{compute=()=>7}}) { return ()=>compute; }',
+        'function call({compute=()=>6}) { return compute(1); }',
+        'function init({fallback=compute}) { return fallback; }',
+        'function keep() { return compute(1); }',
+        'function loop(rows) { for(const {compute=()=>5} of rows) return compute; }',
+        'function err() { try { throw {}; } catch({compute=()=>4}) { return compute; } }',
+        'function alias({key:compute=()=>3}) { return compute; }',
+    ];
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        const offset = ext === 'html' ? 1 : 0;
+        function fixture(lines) {
+            const code = lines.join('\n');
+            return tmp({ ['app.' + ext]: offset ? '<script>\n' + code + '\n</script>' : code });
+        }
+        it(ext + ' keeps local values and callbacks, and follows a default initializer', () => {
+            const dir = fixture(source);
+            try {
+                const index = idx(dir);
+                const result = execute(index, 'plan', { name: 'compute', renameTo: 'calculate' });
+                assert.ok(result.ok, result.error);
+                const changes = result.result.changes;
+                assert.deepStrictEqual(changes.map(c => c.line - offset).sort((a, b) => a - b), [1, 6, 7]);
+                assert.strictEqual(changes.find(c => c.line === 6 + offset).newExpression,
+                    'function init({fallback=calculate}) { return fallback; }');
+                const context = execute(index, 'context', { name: 'compute' }).result;
+                assert.deepStrictEqual(context.callers.map(site => site.line), [7 + offset]);
+                const impact = index.impact('compute');
+                assert.deepStrictEqual(impact.byFile.flatMap(group => group.sites.map(s => s.line)), [7 + offset]);
+                assert.strictEqual(impact.account.conserved, true);
+                assert.strictEqual(impact.account.excluded.byReason['local-shadow'].count, 2);
+            } finally { rm(dir); }
+        });
+        it(ext + ' checks a defaulted local at renamed calls and leaves independent scopes alone', () => {
+            for (const [body, conflict] of [['return compute(1)', true], ['return run(1)', false]]) {
+                const dir = fixture([source[0], 'function wrap({run=()=>2}) { ' + body + '; }', source[6]]);
+                try {
+                    const result = execute(idx(dir), 'plan', { name: 'compute', renameTo: 'run' });
+                    assert.ok(result.ok, result.error);
+                    const changes = result.result.changes;
+                    assert.strictEqual(changes.length, conflict ? 3 : 2);
+                    if (conflict) {
+                        assert.ok(changes.every(c => c.reviewReason === 'rename-target-capture' && !c.newExpression));
+                    } else {
+                        assert.ok(changes.every(c => c.newExpression && !c.needsReview));
+                    }
+                } finally { rm(dir); }
+            }
+        });
+    }
+});

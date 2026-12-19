@@ -303,11 +303,13 @@ function findExportsInCode(code, parser) {
     return result.jsModule.findExportsInCode(result.virtualJS, result.jsParser);
 }
 
-function findUsagesInCode(code, name, parser) {
+// Script positions are mapped by extractJS. Keep arity 3 so the project
+// does not pre-parse the HTML as a reusable JavaScript tree.
+function findUsagesInCode(code, name, parser, _tree = null, options = {}) {
     const jsUsages = (() => {
         const result = extractJS(code, parser);
         if (!result) return [];
-        return result.jsModule.findUsagesInCode(result.virtualJS, name, result.jsParser);
+        return result.jsModule.findUsagesInCode(result.virtualJS, name, result.jsParser, null, options);
     })();
     // Also check event handler attributes (onclick="foo()", onload="bar()")
     const handlerCalls = extractEventHandlerCalls(code, parser);

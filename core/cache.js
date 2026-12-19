@@ -1014,7 +1014,9 @@ function clearAllCaches() {
 // v353 (fix #799): distinguish dynamic expressions from module specifiers
 // in cached import details, dependency edges and receiver bindings.
 // v354 (fix #800): include exact expression spans on indirect calls.
-const CACHE_FORMAT_VERSION = 354;
+// v355 (fix #802): object shorthand with a default introduces a local,
+// including in embedded scripts. Refresh persisted usage evidence.
+const CACHE_FORMAT_VERSION = 355;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
