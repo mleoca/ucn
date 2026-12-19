@@ -307,6 +307,22 @@ describe('fix #714: only complete substitutions preserve Go outgoing calls and l
         pair(hidden, hidden.replace('t.name()', 't.Name()').replace('T) name', 'T) Name'), false);
     });
 
+    it('fix #730: a method rename cannot change the active build', () => {
+        for (const tag of ['//go:build not_foo', '// +build not_foo']) {
+            const input = {
+                lang: 'go',
+                base: { 'go.mod': 'module example.com/rename\n\ngo 1.22\n', 'main.go': 'package p\n' + method },
+                after: { 'main.go': tag + '\n\npackage p\n' + renamed },
+            };
+            const dir = materialize(input);
+            try {
+                const { worktree, staged } = answersFor(input, dir);
+                assert.strictEqual(detailOf(worktree), detailOf(staged));
+                assert.strictEqual(worktree.changed.find(item => item.name === 'run').verdict, 'review');
+            } finally { rm(dir); }
+        }
+    });
+
     it('preserves implicit obligations, method values and promotion conflicts in another file', () => {
         const src = method.replace(' sink(v)', ' sink(v)\n consume(t)');
         pair(src, src.replaceAll('name', 'Name'), false, 'func consume(v interface{ name() string }) {}');

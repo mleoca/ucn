@@ -274,7 +274,9 @@ function settledGoEdit(index, definition, before, after, issues) {
         .flatMap(n => n.descendantsOfType('import_spec')).map(s => s.text);
     const prior = specs(before.parent), current = specs(after.parent);
     const sameImports = JSON.stringify(prior) === JSON.stringify(current);
-    if (sameImports && issues.every(i => (ordinary.has(i.reason) ||
+    const conditional = root => root.namedChildren.some(n => n.type === 'comment' &&
+        (n.text.startsWith('//go:build') || n.text.startsWith('// +build') || n.text.startsWith('//+build')));
+    if (sameImports && !conditional(before.parent) && !conditional(after.parent) && issues.every(i => (ordinary.has(i.reason) ||
         (i.reason === 'single-owner' && i.reach === 'unwritten-line')) &&
         ['unwritten-line', 'lines-replaced'].includes(i.reach)) &&
         require('./go-local-edit').localEdit(index, definition.file, before, after)) return true;
