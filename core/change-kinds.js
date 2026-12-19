@@ -33,6 +33,7 @@
 
 const { getParser, safeParse, langTraits } = require('../languages');
 const { CALLABLE_NODES, COMMENT_NODES } = require('./ast-analysis');
+const { bodyEffects, changedBodyEffects } = require('./body-effects');
 
 // Statements that end the callable with a value.
 const RESULT_NODES = new Set(['return_statement', 'return_expression']);
@@ -1386,6 +1387,7 @@ function callableContract(root, language, symbol, context = null) {
         contextText: { value: contextText },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
+        effects: { value: bodyEffects(body, traits) },
     });
     return contract;
 }
@@ -1458,6 +1460,7 @@ function classifyChange(before, after, language) {
     });
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
     Object.defineProperty(change, 'shadowedCalls', { value: reboundCallees(before, after) });
+    Object.defineProperty(change, 'bodyEffects', { value: changedBodyEffects(before.effects, after.effects) });
     // Not a change of what callers rely on: the callable's own body is
     // what a toolchain holds to where its paths end.
     Object.defineProperty(change, 'pathEndsMoved', { value: pathEndsMoved(before, after, traits) });

@@ -55,10 +55,6 @@ const BLOCKED = 'BLOCKED';
  * local in Go, the call a Java `catch` expected).
  */
 const KNOWN_FALSE_READY = Object.freeze([
-    Object.freeze({ id: 'written-go-call-removed-leaves-a-local-unused',
-        evidence: 'go vet: a.go:6 declared and not used: y' }),
-    Object.freeze({ id: 'written-java-throwing-call-removed-from-try',
-        evidence: 'javac: Lib.java:13 exception IOException is never thrown in body of corresponding try statement' }),
     Object.freeze({ id: 'written-ts-property-assignment-replaced-by-a-method-call',
         evidence: "tsc: lib.ts(2) TS2564, Property 'size' has no initializer and is not definitely assigned in the constructor" }),
     Object.freeze({ id: 'written-py-assert-condition-changed',

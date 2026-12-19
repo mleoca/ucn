@@ -1953,3 +1953,48 @@ describe('fix #509: a callable held by a typed binding is held to the type it re
         } finally { rm(dir); }
     });
 });
+
+describe('fix #582: a deleted call can affect a retained local or catch', () => {
+    const { bodyEffects, changedBodyEffects } = require('../core/body-effects');
+    const { langTraits } = require('../languages');
+    const facts = (language, source) => {
+        const root = parseRevision(source, language);
+        assert.ok(root && !root.hasError, source);
+        const fn = root.descendantsOfType(['function_declaration', 'method_declaration']).at(-1);
+        return bodyEffects(fn.childForFieldName('body'), langTraits(language));
+    };
+
+    it('reports the retained local lines, ignoring comments, strings and blank identifiers', () => {
+        const go = (...body) => facts('go', ['package m', 'func f(a int) {', '\tx, _ := a, a',
+            '\tvar (', '\t\ty = a', '\t)', ...body, '\tprintln("x") // y', '}', ''].join('\n'));
+        const before = go('\tprintln(x, y)');
+        assert.deepStrictEqual(changedBodyEffects(before, go()), [
+            { reason: 'local-use-removed', name: 'x', line: 3 },
+            { reason: 'local-use-removed', name: 'y', line: 5 },
+        ]);
+        assert.deepStrictEqual(changedBodyEffects(before, go('\t_ = func() { println(x, y) }')), []);
+    });
+
+    it('keeps Go receivers, parameters and named results exempt on short redeclaration', () => {
+        const method = use => facts('go', ['package m', 'type R int', 'func (r R) f(a int) (out int) {',
+            '\tr, a, out, z := R(0), 1, 2, 3', use, '\t_ = z', '\treturn', '}', ''].join('\n'));
+        assert.deepStrictEqual(changedBodyEffects(method('\tprintln(r, a, out)'), method('')), []);
+    });
+
+    it('requires a matching declared exception and a retained catch with no remaining source', () => {
+        const handler = (body, caught = 'InterruptedException', thrown = caught) => facts('java', [
+            'class Lib {', `    void pause() throws ${thrown} {}`, '    void run() {',
+            `        try { ${body} } catch (${caught} ex) {}`, '    }', '}',
+        ].join('\n'));
+        const before = handler('pause();');
+        assert.deepStrictEqual(changedBodyEffects(before, handler('')), [
+            { reason: 'try-call-removed', name: 'InterruptedException', line: 4 },
+        ]);
+        assert.deepStrictEqual(changedBodyEffects(before, handler('throw new InterruptedException();')), []);
+        assert.deepStrictEqual(changedBodyEffects(handler('pause(); pause();'), handler('pause();')), []);
+        assert.deepStrictEqual(changedBodyEffects(before, handler('', 'RuntimeException')), []);
+        assert.deepStrictEqual(changedBodyEffects(handler('pause();', 'Exception'), handler('', 'Exception')), []);
+        assert.deepStrictEqual(changedBodyEffects(handler('pause();', 'RuntimeException'), handler('', 'RuntimeException')), []);
+        assert.deepStrictEqual(changedBodyEffects(handler('pause();', 'InterruptedException', 'RuntimeException'), handler('')), []);
+    });
+});

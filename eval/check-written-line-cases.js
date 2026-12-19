@@ -621,8 +621,8 @@ module.exports = [
             "Lib.java": "import java.io.IOException;\n\npublic class Lib {\n    static void risky() throws IOException {\n    }\n\n    static void safe() {\n    }\n\n    static int run() {\n        try {\n            return 1;\n        } catch (IOException e) {\n            return 0;\n        }\n    }\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "run:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "run:modified=review(try-call-removed)"
     },
     {
         "id": "written-java-throwing-call-replaced-with-its-handler",
@@ -716,7 +716,7 @@ module.exports = [
         },
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "f:modified=review(outgoing-call-unverified)"
+        "detail": "f:modified=review(local-use-removed,outgoing-call-unverified)"
     },
     {
         "id": "written-go-call-removed-leaves-a-local-unused",
@@ -729,8 +729,8 @@ module.exports = [
             "a.go": "package m\n\nfunc g(x int) int { return x }\n\nfunc f(a int) int {\n\ty := a + 1\n\treturn a\n}\n"
         },
         "expect": "break",
-        "answer": "READY_FOR_TOOLCHAIN",
-        "detail": "f:modified=ready"
+        "answer": "REVIEW_REQUIRED",
+        "detail": "f:modified=review(local-use-removed)"
     },
     {
         "id": "written-go-call-changed-leaves-an-import-unused",

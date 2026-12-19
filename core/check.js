@@ -71,6 +71,8 @@ const OUTGOING_REASONS = new Set(['outgoing-signature-mismatch', 'outgoing-call-
 // see and the toolchain can: the item is reviewed whoever depends on it.
 const BODY_TEXT = Object.freeze({
     'local-callee-rebound': 'a local binding changed for an existing call',
+    'local-use-removed': 'check the local declaration after its last apparent use was removed',
+    'try-call-removed': 'check whether the catch can still receive this exception',
     'returned-callable-changed': 'check the returned function against the declared result type',
     'path-end-changed': 'where a path through its body ends changed (a return, a raise or throw, a break, an assertion, a call that may not return): ' +
         'the code after it, and every path that reaches the end of the body, is held to the types written there',
@@ -1061,8 +1063,13 @@ function checkTarget(index, options, repoRoot) {
             };
             // These checks hold inside the body, even with no callers.
             const withBodyChecks = settled => {
-                const rebound = change.shadowedCalls?.filter(site => !addedLinesByFile.get(filePath)?.has(site.line));
-                if (!change.pathEndsMoved && !change.returnedCallableChanged && !rebound?.length) return settled;
+                const written = addedLinesByFile.get(filePath);
+                const effects = [
+                    ...(change.bodyEffects || []),
+                    ...(change.shadowedCalls || []).map(site => ({ ...site, reason: 'local-callee-rebound' })),
+                ].filter(site => !written?.has(site.line))
+                    .sort((a, b) => a.line - b.line || (a.column ?? 0) - (b.column ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+                if (!change.pathEndsMoved && !change.returnedCallableChanged && !effects.length) return settled;
                 if (settled.verdict === 'ready') {
                     settled.verdict = 'review';
                     delete settled.noDependents;
@@ -1072,9 +1079,9 @@ function checkTarget(index, options, repoRoot) {
                     settled.pathEnds = change.pathEndsMoved;
                 }
                 if (change.returnedCallableChanged) settled.reasons.push('returned-callable-changed');
-                if (rebound?.length) {
-                    settled.reasons.push('local-callee-rebound');
-                    settled.shadowedCalls = rebound;
+                if (effects.length) {
+                    settled.reasons.push(...new Set(effects.map(site => site.reason)));
+                    settled.bodyReview = effects;
                 }
                 return settled;
             };
@@ -1394,9 +1401,11 @@ function checkTarget(index, options, repoRoot) {
                     it.pathEnds.removed.length ? `removed or replaced: ${listed(it.pathEnds.removed)}` : null,
                     it.pathEnds.added.length ? `added: ${listed(it.pathEnds.added)}` : null,
                 ].filter(Boolean).join('; ') : '';
-                const rebound = code === 'local-callee-rebound' ? it.shadowedCalls : null;
-                const detail = rebound ? `${rebound[0].name} at ${it.file}:${rebound[0].line}` +
-                    (rebound.length > 1 ? ` +${rebound.length - 1} more` : '') : moved;
+                const sites = (it.bodyReview || []).filter(site => site.reason === code);
+                const first = sites[0];
+                const detail = first ? `${first.name} at ${it.file}:${first.line}` +
+                    (first.column != null ? `:${first.column + 1}` : '') +
+                    (sites.length > 1 ? ` +${sites.length - 1} more` : '') : moved;
                 actions.push({
                     severity: 'warn', kind: 'body_change',
                     message: `${it.name}: ${BODY_TEXT[code]}${detail ? ` (${detail})` : ''}`,

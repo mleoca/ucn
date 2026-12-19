@@ -520,6 +520,9 @@ const STRUCTURAL_TRAITS = {
     //   neverModules        the modules a never type that is a name (not a
     //                       keyword) is imported from.
     pathEnds: null,
+    // Effects a retained line depends on in a changed body (core/body-effects.js).
+    unusedLocalCheck: false,
+    checkedCatchCheck: null,
     // What a call-shaped expression is when its callee names a declaration
     // that has no parameter list of its own, or null when the language
     // gives such a name no call form (core/verify.js `calledDeclarationShape`):
@@ -920,6 +923,8 @@ const NOMINAL_TRAITS = {
     neverReturnTypes: null,
     // See STRUCTURAL_TRAITS.
     pathEnds: null,
+    unusedLocalCheck: false,
+    checkedCatchCheck: null,
     calledDeclarations: null,
     bindingCallInterface: null,
     moduleObjectNames: null,
@@ -1447,6 +1452,7 @@ const LANGUAGES = {
             // the end of a function with a result is still a missing
             // return), and `go vet` rejects unreachable code.
             pathEnds: { calls: 'named', neverCallables: ['panic'], unitTypes: [], unitWhenUnwritten: true, unreachableRejected: true },
+            unusedLocalCheck: true,
             // `T(x)` converts a value to a named type, an alias included.
             calledDeclarations: { conversions: { type: [1, 1], struct: [1, 1], interface: [1, 1] } },
             checkLiteralArguments: { smallInteger: ['int', 'int8', 'int16', 'int32', 'int64', 'uint', 'uint8', 'uint16', 'uint32', 'uint64', 'uintptr', 'float32', 'float64'], string: ['string'], boolean: ['bool'] },
@@ -1597,6 +1603,7 @@ const LANGUAGES = {
             // of an `int` method is still a missing return); a statement
             // that cannot be reached is an error.
             pathEnds: { calls: null, unitTypes: ['void'], unreachableRejected: true },
+            checkedCatchCheck: { uncheckedRoots: ['Throwable', 'Exception', 'RuntimeException', 'Error'] },
             testUnits: (fileEntry, helpers) => require('./java').testUnits(fileEntry, helpers),
             testCodeGate: (fileEntry, projectDeclaresType) => require('./java').testCodeGate(fileEntry, projectDeclaresType),
             testRunnerFamily: 'java',

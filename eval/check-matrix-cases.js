@@ -1908,5 +1908,6 @@ CASES.push(...require('./check-call-shape-cases'));
 CASES.push(...require('./check-binding-return-cases'));
 CASES.push(...require('./check-receiver-parameter-cases'));
 CASES.push(...require('./check-written-line-cases'));
+CASES.push(...require('./check-body-effect-cases'));
 
 module.exports = { CASES };
