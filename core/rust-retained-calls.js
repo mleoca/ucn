@@ -265,4 +265,13 @@ function duplicateImplementations({ index, file, before }) {
     }));
 }
 
-module.exports = { settledRustEdit, settledRustAddition, duplicateImplementations };
+function preservedGuard(index, nodes, issues) {
+    const [before, after] = nodes;
+    if (!issues.every(i => (ordinary.has(i.reason) || i.reason === 'uncertain-receiver') &&
+        ['unwritten-line', 'lines-replaced'].includes(i.reach) && i.span?.start >= after.startIndex &&
+        i.span.end <= after.endIndex)) return false;
+    return require('./rust-guard-edit').sameGuards(before, after) && hasPrelude(index) &&
+        require('./rust-method-attributes').projectAllowsEdit(index);
+}
+
+module.exports = { settledRustEdit, settledRustAddition, duplicateImplementations, preservedGuard };

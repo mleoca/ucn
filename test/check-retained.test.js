@@ -520,3 +520,45 @@ describe('fix #738: Rust method metadata on an unchanged declaration', () => {
         }
     });
 });
+
+describe('fix #739: preserve an Option guard and the path it exits together', () => {
+    const { materialize, answersFor, detailOf } = require('../eval/run-check-matrix');
+    const { rm } = require('./helpers');
+    const source = guard => 'pub struct Bag<K> { key: Option<K> }\nimpl<K: PartialEq> Bag<K> {\n' +
+        '    pub fn insert(&mut self, next: K) -> Option<K> {\n        loop {\n            ' + guard +
+        '\n            self.key = Some(next);\n            return None;\n        }\n        self.key.take()\n    }\n}\n';
+    const exit = 'self.key = Some(next); break;';
+    const nested = 'if old != next { ' + exit + ' }';
+    const a = source('match self.key.take() { None => {} Some(old) => { ' + nested + ' } }');
+    const b = source('match self.key.take() { Some(old) if old != next => { ' + exit + ' } _ => {} }');
+    const c = source('if let Some(old) = self.key.take() { ' + nested + ' }');
+    function check(before, after, ready) {
+        const edit = { base: { 'lib.rs': before }, after: { 'lib.rs': after } };
+        const dir = materialize(edit);
+        try {
+            const { worktree, staged } = answersFor(edit, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            for (const result of [worktree, staged]) {
+                assert.strictEqual(result.trust.status, ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED', detailOf(result));
+            }
+        } finally { rm(dir); }
+    }
+
+    it('checks both exit forms and a non-Copy binding', () => {
+        for (const [before, after] of [[a, b], [b, c], [c, b]]) {
+            check(before, after, true);
+            const returns = s => s.replace('break;', 'return None;').replace('        self.key.take()', '');
+            check(returns(before), returns(after), true);
+        }
+    });
+    it('holds a move into a guard, a different comparison, body or exit, and independent edits', () => {
+        const moves = s => s.replace('old != next', 'Some(old).is_none()');
+        check(moves(a), moves(b), false);
+        check(b, a, false); // introduces a potentially shadowed None
+        for (const after of [c.replace('old != next', 'old != None'), c.replace('Some(next)', 'Some(0)'),
+            c.replace('break;', 'return Some(next);'), c.replace('take()', 'take(0)'),
+            c.replace('        self.key.take()', '        self.key.take(2)')]) check(b, after, false);
+        const line = 'const LINE: usize = line!() as usize;\n';
+        check(b + line, c + line, false);
+    });
+});

@@ -1118,6 +1118,18 @@ function checkTarget(index, options, repoRoot, inventory) {
             ? !!definition && carriesUnwrittenNames(index, definition, addedLinesByFile.get(definition.relativePath) || new Set())
             : (fn.deletedLines || []).length > 0;
         const result = outgoing(definition, fn.change, fn._kind === 'added', { replaced });
+        // A guarded match can keep both its calls and its exit while
+        // changing their syntactic holders. Settle the two together only
+        // after checking the whole rewrite and every independent mismatch.
+        if (item.reasons?.length === 1 && item.reasons[0] === 'path-end-changed' &&
+            fn.change?.callExpressionNodes && !result.mismatches.length &&
+            langTraits(index.files.get(fn.filePath)?.language)?.callExpressionSyntax === 'rust' &&
+            require('./rust-retained-calls').preservedGuard(index, fn.change.callExpressionNodes, result.unsettled)) {
+            item.reasons = [];
+            item.verdict = 'ready';
+            delete item.pathEnds;
+            return item;
+        }
         if (!result.mismatches.length && !result.unsettled.length) return item;
         const blocking = result.mismatches.filter(row => !row.unchecked).length;
         item.signatureMismatches += blocking;
