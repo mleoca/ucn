@@ -2058,7 +2058,7 @@ function directivePositions(root, traits) {
 }
 
 /** Checker comments carry semantics even when no declaration changed. */
-function checkingContext(root, traits) {
+function checkingContext(root, traits, scopeIds) {
     if (!root || !traits.checkDirectiveComment) return null;
     const all = root.descendantsOfType([...COMMENT_NODES]);
     const comments = all.filter(node => traits.checkDirectiveComment(node.text));
@@ -2068,7 +2068,7 @@ function checkingContext(root, traits) {
     const spans = new Set(all.map(node => `${node.startIndex}:${node.endIndex}`));
     const code = [];
     const scopeCounts = new Map();
-    const walk = (node, scope = []) => {
+    const walk = (node, scope = 0) => {
         if (spans.has(`${node.startIndex}:${node.endIndex}`)) return;
         if (CALLABLE_NODES.has(node.type) || ['class', 'class_declaration', 'class_definition'].includes(node.type)) {
             const body = node.childForFieldName('body');
@@ -2077,7 +2077,13 @@ function checkingContext(root, traits) {
                 const key = JSON.stringify([scope, node.type, header]);
                 const ordinal = scopeCounts.get(key) || 0;
                 scopeCounts.set(key, ordinal + 1);
-                scope = [...scope, [node.type, header, ordinal]];
+                // Each revision counts identical siblings independently.
+                // Intern the entire ancestry (via the parent ID), header
+                // and ordinal across the pair. A line with N tokens no
+                // longer serializes N copies of an enclosing declaration.
+                const identity = key + ':' + ordinal;
+                if (!scopeIds.has(identity)) scopeIds.set(identity, scopeIds.size + 1);
+                scope = scopeIds.get(identity);
             }
         }
         if (node.childCount === 0) code.push({ node, scope });
@@ -2185,9 +2191,12 @@ function moduleChange(before, after, traits) {
         .filter(detail => detail && detail.name && detail.name !== '*')
         .map(detail => (detail.type === 'default' ? 'default' : detail.alias || detail.name)));
     const exported = explicit(before.fileEntry);
+    // Traversal order can differ between revisions. IDs are meaningful
+    // only within this comparison and must be shared by both walks.
+    const scopeIds = new Map();
     return {
         removedNames,
-        checkingChanged: checkingContext(before.root, traits) !== checkingContext(after.root, traits) &&
+        checkingChanged: checkingContext(before.root, traits, scopeIds) !== checkingContext(after.root, traits, scopeIds) &&
             !(traits.callExpressionSyntax === 'python' && require('./python-body-proof').typeComment(before.root, after.root)),
         removedExports: removedNames.filter(name => exported.has(name)),
         // The module passed on everything another module exports, and no

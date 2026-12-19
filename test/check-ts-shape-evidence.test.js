@@ -715,3 +715,40 @@ describe('fix #763: a settled outgoing call cannot validate a new guard', () => 
         ]) compare({ before, after: before.replace('arg === "exit"', condition), ready });
     });
 });
+
+describe('fix #795: checker directives identify the enclosing declaration across revisions', () => {
+    const { parseRevision, moduleChange } = require('../core/change-kinds');
+    const { langTraits } = require('../languages');
+    const changed = (a, b, language = 'typescript') => {
+        const read = text => ({ root: parseRevision(text, language) });
+        return moduleChange(read(a), read(b), langTraits(language)).checkingChanged;
+    };
+    const ts = (name, marked) => [
+        'function ' + name + '() {', '  function nested() {',
+        ...(marked ? ['    // @ts-ignore'] : []),
+        '    use(value);', '  }', '}',
+    ].join('\n') + '\n';
+
+    it('does not renumber the target when unrelated scopes are inserted or reordered', () => {
+        const target = ts('target', true);
+        assert.strictEqual(changed(target, ts('other', false) + target), false);
+        assert.strictEqual(changed(ts('other', false) + target, target + ts('other', false)), false);
+        assert.strictEqual(changed(target, ts('renamed', true)), true);
+    });
+
+    it('separates identical siblings and nested scopes in different parents', () => {
+        for (const second of ['first', 'second']) {
+            const before = ts('first', true) + ts(second, false);
+            const after = ts('first', false) + ts(second, true);
+            assert.strictEqual(changed(before, after), true);
+            assert.strictEqual(changed(after, before), true);
+        }
+    });
+
+    it('keeps the complete header, even when the last parameter changes in a long signature', () => {
+        const parameters = Array.from({ length: 256 }, (_, i) => 'input' + i).join(', ');
+        const code = 'def f(' + parameters + '):\n' + '    use(input0)  # type: ignore\n'.repeat(2);
+        assert.strictEqual(changed(code, code.replace('input255', 'other'), 'python'), true);
+        assert.strictEqual(changed(code, 'def other(): pass\n' + code, 'python'), false);
+    });
+});
