@@ -1158,7 +1158,7 @@ function localCallees(calls, declarations, language) {
         let callee = call.node.childForFieldName('function');
         // Grouping alone does not change a local binding. Unwrap one
         // expression at a time, never a tuple, member or sequence.
-        while (callee?.type === 'parenthesized_expression') {
+        while (callee?.type === 'parenthesized_expression' || callee?.type === 'non_null_expression') {
             const values = callee.namedChildren.filter(child => !COMMENT_NODES.has(child.type));
             callee = values.length === 1 ? values[0] : null;
         }
@@ -1209,6 +1209,40 @@ function localCallees(calls, declarations, language) {
     }
 }
 
+// Bindings introduced by a range, receive or pattern are scoped to a
+// branch. Do not treat the matching name inside it as the outer parameter.
+// The expression producing the pattern's value still reads the outer scope.
+function parameterRebound(owner, call, guard) {
+    const name = call.bare.name;
+    for (let child = call.node; child?.parent && !sameNode(child, owner); child = child.parent) {
+        const scope = child.parent;
+        let binding;
+        if (scope.type === 'match_arm') {
+            // A guard reads names. Only the pattern before it binds them.
+            const pattern = scope.childForFieldName('pattern');
+            const condition = pattern?.childForFieldName('condition');
+            if (condition && call.start < condition.startIndex) continue;
+            if (pattern?.descendantsOfType('identifier').some(id => id.text === name &&
+                (!condition || id.endIndex <= condition.startIndex))) return true;
+        } else if (scope.type === 'communication_case' || scope.type === 'for_statement' || scope.type === 'for_expression') {
+            const clause = scope.type === 'communication_case' ? scope.childForFieldName('communication') : scope.firstNamedChild;
+            if (clause && clause.endIndex <= call.start && ['range_clause', 'receive_statement'].includes(clause.type) &&
+                clause.children.some(token => token.type === ':=')) binding = clause.childForFieldName('left');
+            else if (sameNode(child, scope.childForFieldName('body'))) binding = scope.childForFieldName('pattern');
+        } else if (sameNode(child, scope.childForFieldName('consequence')) ||
+            (scope.type === 'while_expression' && sameNode(child, scope.childForFieldName('body')))) {
+            const condition = scope.childForFieldName('condition');
+            if (condition?.type === 'let_condition') binding = condition.childForFieldName('pattern');
+            if (guard && condition?.type === 'call' && condition.childForFieldName('function')?.text === guard) {
+                const args = condition.childForFieldName('arguments');
+                if (args?.namedChildCount === 1 && args.firstNamedChild.text === name) return true;
+            }
+        }
+        if (binding && (binding.text === name || binding.descendantsOfType('identifier').some(id => id.text === name))) return true;
+    }
+    return false;
+}
+
 // A bare call through a parameter can have no project edge at all.
 // Preserve that evidence before the temporary syntax nodes are released.
 // An intervening declaration can bind a different, callable value.
@@ -1219,7 +1253,7 @@ function parameterCallRisks(node, calls, rule) {
     if (!list) return;
     const scalars = new Map();
     for (const param of list.namedChildren) {
-        if (param.type !== rule.kind) continue;
+        if (!rule.kinds.includes(param.type)) continue;
         const annotation = param.childForFieldName('type');
         const type = annotation?.type === 'type_annotation' ? annotation.firstNamedChild : annotation;
         if (!type || !rule.types.includes(type.text)) continue;
@@ -1228,7 +1262,7 @@ function parameterCallRisks(node, calls, rule) {
     }
     for (const call of calls) {
         const type = scalars.get(call.bare?.name);
-        if (!type || call.localBinding || call.localRisk) continue;
+        if (!type || call.localBinding || call.localRisk || parameterRebound(node, call, rule.callableGuard)) continue;
         const risk = { ...call.bare, reason: 'non-callable-parameter' };
         Object.defineProperty(risk, 'typeNames', { value: rule.shadowable ? [type] : [] });
         call.localRisk = risk;

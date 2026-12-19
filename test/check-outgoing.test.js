@@ -1188,24 +1188,44 @@ describe('fix #661: direct calls to scalar parameters', () => {
         ['lib.go', 'package sample\nfunc test(f func() int) int {\nreturn 1\n}\n', false],
         ['lib.rs', 'pub fn test(f: bool) -> i32 {\nlet f = || 2;\nreturn 1;\n}\n', false],
         ['lib.cpp', 'int test(int (*f)()) {\nreturn 1;\n}\n', false],
+        ['lib.ts', 'export function test(f?: boolean): number { return 1; }', true, 'return f!()'],
+        ['lib.py', 'def test(f: bool = True) -> int:\n    return 1\n'],
+        ['lib.cpp', 'int test(int f = 1) { return 1; }'],
+        ['lib.go', 'package sample\nfunc test(f bool) bool { return f }', false,
+            'for _, f := range []func() bool{} { return f() }; return f', 'return f'],
+        ['lib.go', 'package sample\nfunc test(f bool) bool { return f }', true,
+            'for _, f := range f() { return f() }; return f', 'return f'],
+        ['lib.go', 'package sample\nfunc test(f bool) bool { return f }', false,
+            'var ch chan func() bool; select { case f := <- ch: return f(); default: return f }', 'return f'],
+        ['lib.rs', 'pub fn test(f: bool) -> bool { f }', false,
+            '{ if let Some(f) = Some(||true) { f() } else { false } }', '{ f }'],
+        ['lib.rs', 'pub fn test(f: bool) -> bool { f }', false,
+            '{ match Some(||true) { Some(f) => f(), None => false } }', '{ f }'],
+        ['lib.rs', 'pub fn test(f: bool) -> bool { match true { _ if f => f, _ => false } }',
+            true, '=> f(),', '=> f,'],
+        ['lib.rs', 'pub fn test(f: bool) -> bool { f }',
+            false, '{ for f in [||true] { return f(); } f }', '{ f }'],
+        ['lib.py', 'def test(f: int) -> int:\n    return 1\n', false, 'if callable(f): return f()\n    return 1'],
     ];
-    for (const [file, source, conflict = true] of cases) it(file + ' ' + source.split('\n')[0], () => {
-        const dir = tmp({ [file]: source });
-        try {
-            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
-            write(dir, { [file]: source.replace('return 1', 'return f()') });
-            const live = check(dir);
-            git(dir, 'add', '-A');
-            write(dir, { [file]: source });
-            const staged = check(dir, { staged: true, forceStagedSnapshot: true });
-            for (const result of [live, staged]) {
-                const item = result.changed.find(row => row.name === 'test');
-                assert.strictEqual(item.reasons.includes('non-callable-parameter'), conflict, JSON.stringify(item));
-                if (conflict) {
-                    assert.notStrictEqual(item.verdict, 'ready');
-                    assert.strictEqual(item.bodyReview.find(site => site.reason === 'non-callable-parameter').name, 'f');
+    for (const [i, [file, source, conflict = true, replacement = 'return f()', original = 'return 1']] of cases.entries()) {
+        it(file + ' case ' + (i + 1), () => {
+            const dir = tmp({ [file]: source });
+            try {
+                git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+                write(dir, { [file]: source.replace(original, replacement) });
+                const live = check(dir);
+                git(dir, 'add', '-A');
+                write(dir, { [file]: source });
+                const staged = check(dir, { staged: true, forceStagedSnapshot: true });
+                for (const result of [live, staged]) {
+                    const item = result.changed.find(row => row.name === 'test');
+                    assert.strictEqual(item.reasons.includes('non-callable-parameter'), conflict, JSON.stringify(item));
+                    if (conflict) {
+                        assert.notStrictEqual(item.verdict, 'ready');
+                        assert.strictEqual(item.bodyReview.find(site => site.reason === 'non-callable-parameter').name, 'f');
+                    }
                 }
-            }
-        } finally { rm(dir); }
-    });
+            } finally { rm(dir); }
+        });
+    }
 });

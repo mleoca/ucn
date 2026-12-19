@@ -1217,7 +1217,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').typescript,
         traits: {
             ...STRUCTURAL_TRAITS,
-            scalarParameters: { kind: 'required_parameter', name: 'pattern', shadowable: false,
+            scalarParameters: { kinds: ['required_parameter', 'optional_parameter'], name: 'pattern', shadowable: false,
                 types: ['boolean', 'number', 'string', 'bigint', 'symbol'] },
             callExpressionSyntax: 'typescript',
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
@@ -1268,7 +1268,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').tsx,
         traits: {
             ...STRUCTURAL_TRAITS,
-            scalarParameters: { kind: 'required_parameter', name: 'pattern', shadowable: false,
+            scalarParameters: { kinds: ['required_parameter', 'optional_parameter'], name: 'pattern', shadowable: false,
                 types: ['boolean', 'number', 'string', 'bigint', 'symbol'] },
             callExpressionSyntax: 'typescript',
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
@@ -1319,7 +1319,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-python'),
         traits: {
             ...STRUCTURAL_TRAITS,
-            scalarParameters: { kind: 'typed_parameter', name: null, shadowable: true,
+            scalarParameters: { kinds: ['typed_parameter', 'typed_default_parameter'], name: null, callableGuard: 'callable', shadowable: true,
                 types: ['bool', 'int', 'float', 'str', 'bytes', 'complex'] },
             callExpressionSyntax: 'python',
             writtenCallRisk: context => require('../core/python-call-risk').writtenCallRisk(context),
@@ -1479,7 +1479,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-go'),
         traits: {
             ...NOMINAL_TRAITS,
-            scalarParameters: { kind: 'parameter_declaration', name: 'name', shadowable: true,
+            scalarParameters: { kinds: ['parameter_declaration'], name: 'name', shadowable: true,
                 types: ['bool', 'string', 'int', 'int8', 'int16', 'int32', 'int64', 'uint', 'uint8', 'uint16', 'uint32', 'uint64', 'uintptr', 'byte', 'rune', 'float32', 'float64', 'complex64', 'complex128'] },
             callExpressionSyntax: 'go',
             // The compiler ends a path at `panic` alone (`os.Exit` before
@@ -1531,7 +1531,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-rust'),
         traits: {
             ...NOMINAL_TRAITS,
-            scalarParameters: { kind: 'parameter', name: 'pattern', shadowable: true,
+            scalarParameters: { kinds: ['parameter'], name: 'pattern', shadowable: true,
                 types: ['bool', 'char', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'f32', 'f64'] },
             callExpressionSyntax: 'rust',
             checkLiteralArguments: { smallInteger: ['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize'], string: ['&str'], boolean: ['bool'] },
@@ -1769,7 +1769,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-c'),
         traits: {
             ...NOMINAL_TRAITS,
-            scalarParameters: { kind: 'parameter_declaration', name: 'declarator', shadowable: false,
+            scalarParameters: { kinds: ['parameter_declaration'], name: 'declarator', shadowable: false,
                 types: ['_Bool', 'char', 'short', 'int', 'long', 'float', 'double'] },
             checkLiteralArguments: { smallInteger: ['int', 'short', 'long', 'long long', 'unsigned', 'unsigned int', 'unsigned short', 'unsigned long', 'unsigned long long', 'float', 'double'] },
             selfParam: null,
@@ -1802,7 +1802,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-cpp'),
         traits: {
             ...NOMINAL_TRAITS,
-            scalarParameters: { kind: 'parameter_declaration', name: 'declarator', shadowable: false,
+            scalarParameters: { kinds: ['parameter_declaration', 'optional_parameter_declaration'], name: 'declarator', shadowable: false,
                 types: ['bool', 'char', 'short', 'int', 'long', 'float', 'double'] },
             callExpressionSyntax: 'cpp',
             compatibleHeader: (index, before, after) => require('./cpp-call').defaultedMember(index, before, after),
@@ -1883,7 +1883,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-c-sharp'),
         traits: {
             ...NOMINAL_TRAITS,
-            scalarParameters: { kind: 'parameter', name: 'name', shadowable: false,
+            scalarParameters: { kinds: ['parameter'], name: 'name', shadowable: false,
                 types: ['bool', 'char', 'string', 'int', 'sbyte', 'byte', 'short', 'ushort', 'uint', 'long', 'ulong', 'float', 'double', 'decimal'] },
             callExpressionSyntax: 'csharp',
             // `M(out var x)` declares `x` in the block that holds the call.
