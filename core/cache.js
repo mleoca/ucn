@@ -1007,7 +1007,9 @@ function clearAllCaches() {
 // depend on whether tree-sitter reused node wrappers.
 // v350 (fix #772): file identity and ctime in source, failure, manifest
 // and call metadata. Restoring an mtime can no longer hide a replacement.
-const CACHE_FORMAT_VERSION = 350;
+// v351 (fix #783): rebuild Java graph edges that previously resolved a
+// qualified type to an unrelated class of the same name in this package.
+const CACHE_FORMAT_VERSION = 351;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

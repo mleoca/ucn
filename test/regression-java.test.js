@@ -4017,6 +4017,113 @@ describe('fix #238 (Java): constructor delegation and enum constants record call
     });
 });
 
+describe('fix #783: Java dependency edges follow the named package and outer type', () => {
+    const widget = 'package app; public class Widget { public Use ref; public static void call() {} }';
+    const other = 'package lib.tools; public class Widget { public static void call() {} }';
+
+    function imports(index, file) {
+        const answer = execute(index, 'deps', { file, direction: 'imports', depth: 1 });
+        assert.ok(answer.ok, answer.error);
+        return answer.result.graph.nodes.filter(n => n.depth === 1).map(n => n.relativePath).sort();
+    }
+
+    for (const [label, source] of [
+        ['a single-type import', 'import lib.tools.Widget; public class Use { Widget f; void run() { Widget.call(); } }'],
+        ['a qualified type', 'public class Use { lib.tools.Widget field; }'],
+        ['a qualified static call', 'public class Use { void run() { lib.tools.Widget.call(); } }'],
+    ]) {
+        it(label + ' does not create a cycle through the same-package namesake', () => {
+            const dir = tmp({
+                'app/Widget.java': widget,
+                'lib/tools/Widget.java': other,
+                'app/Use.java': 'package app; ' + source,
+            });
+            try {
+                const index = idx(dir);
+                assert.deepStrictEqual(imports(index, 'app/Use.java'), ['lib/tools/Widget.java']);
+                assert.deepStrictEqual(imports(index, 'app/Widget.java'), ['app/Use.java']);
+                assert.deepStrictEqual(index.circularDeps().cycles, []);
+                const reverse = index.graph('lib/tools/Widget.java', { direction: 'importers', maxDepth: 1 });
+                assert.deepStrictEqual(reverse.nodes.map(n => n.relativePath), ['lib/tools/Widget.java', 'app/Use.java']);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not rebind an external single-type import to a neighboring declaration', () => {
+        const dir = tmp({
+            'app/File.java': 'package app; class File { Use ref; }',
+            'app/Use.java': 'package app; import java.io.File; class Use { File field; }',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(imports(index, 'app/Use.java'), []);
+            assert.deepStrictEqual(index.circularDeps().cycles, []);
+        } finally { rm(dir); }
+    });
+
+    it('retains the local type behind a qualification, wildcard or static method import', () => {
+        const dir = tmp({
+            'app/Widget.java': widget,
+            'lib/tools/Widget.java': other,
+            'lib/tools/Util.java': 'package lib.tools; public class Util { public static void Widget() {} }',
+            'app/Use.java': 'package app; import lib.tools.Widget; public class Use { Widget f; app.Widget g; }',
+            'app/Wild.java': 'package app; import lib.tools.*; class Wild { Widget field; }',
+            'app/Call.java': 'package app; import static lib.tools.Util.Widget; class Call { Widget f; void use() { Widget(); } }',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(imports(index, 'app/Use.java'), ['app/Widget.java', 'lib/tools/Widget.java']);
+            assert.deepStrictEqual(imports(index, 'app/Wild.java'), ['app/Widget.java', 'lib/tools/Util.java', 'lib/tools/Widget.java']);
+            assert.deepStrictEqual(imports(index, 'app/Call.java'), ['app/Widget.java', 'lib/tools/Util.java']);
+            assert.deepStrictEqual(index.circularDeps().cycles.map(c => c.files), [['app/Use.java', 'app/Widget.java']]);
+        } finally { rm(dir); }
+    });
+
+    it('resolves a nested type through its owner and visits type arguments separately', () => {
+        const dir = tmp({
+            'app/Outer.java': 'package app; class Outer { static class Entry<T> {} }',
+            'app/Entry.java': 'package app; class Entry {}',
+            'app/Item.java': 'package app; class Item {}',
+            'app/Local.java': 'package app; class Local { void run() { class Item {} } }',
+            'app/Use.java': 'package app; class Use { Outer.Entry<Item> field; }',
+            'app/Simple.java': 'package app; class Simple { Entry field; }',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(imports(index, 'app/Use.java'), ['app/Item.java', 'app/Outer.java']);
+            assert.deepStrictEqual(imports(index, 'app/Simple.java'), ['app/Entry.java']);
+        } finally { rm(dir); }
+    });
+
+    it('reuses source names but resolves them afresh when a different file changes', () => {
+        const dir = tmp({
+            'app/Use.java': 'package app; class Use { lib.tools.Widget field; }',
+            'app/Item.java': 'package app; class Item {}',
+            'lib/tools/Widget.java': other,
+        });
+        try {
+            const index = idx(dir);
+            const use = 'app/Use.java', target = 'lib/tools/Widget.java';
+            const read = index._readFile.bind(index);
+            let reads = 0;
+            index._readFile = file => { if (file === path.join(dir, use)) reads++; return read(file); };
+            const rebuild = () => index.build(null, { quiet: true });
+            assert.deepStrictEqual(imports(index, use), [target]);
+            fs.unlinkSync(path.join(dir, target));
+            rebuild();
+            assert.deepStrictEqual(imports(index, use), []);
+            fs.writeFileSync(path.join(dir, target), other);
+            rebuild();
+            assert.deepStrictEqual(imports(index, use), [target]);
+            assert.strictEqual(reads, 0, 'unchanged Java source should not be read again for the graph');
+            fs.writeFileSync(path.join(dir, use), 'package app; class Use { Item field; }');
+            rebuild();
+            assert.deepStrictEqual(imports(index, use), ['app/Item.java']);
+            assert.deepStrictEqual(imports(index, use), imports(idx(dir), use));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #240 (Java): wildcard package imports link every package file, non-recursively', () => {
     it('links ALL files of the package, and exporters reports the import line for each', () => {
         const dir = tmp({

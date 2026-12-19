@@ -30,7 +30,9 @@ function _javaPackageTypes(index) {
     for (const [filePath, fileEntry] of index.files) {
         if (fileEntry.language !== 'java') continue;
         for (const symbol of fileEntry.symbols || []) {
-            if (!symbol.namespace || !['class', 'interface', 'record', 'enum'].includes(symbol.type)) continue;
+            // A member or local type never supplies a package-level name.
+            if (!symbol.namespace || symbol.enclosingType || symbol.isNested || symbol.lexicalScopeStartLine ||
+                !['class', 'interface', 'record', 'enum'].includes(symbol.type)) continue;
             let names = packages.get(symbol.namespace);
             if (!names) { names = new Map(); packages.set(symbol.namespace, names); }
             let files = names.get(symbol.name);
@@ -41,36 +43,100 @@ function _javaPackageTypes(index) {
     return packages;
 }
 
-/** Collect same-package Java type references from AST roles that denote types. */
-function _javaSamePackageDependencies(index, filePath, fileEntry, packageTypes) {
-    const packageName = (fileEntry.symbols || []).find(symbol => symbol.namespace)?.namespace;
-    const candidates = packageTypes.get(packageName);
-    if (!packageName || !candidates || candidates.size === 0) return [];
+// A type or a possible static qualifier. Follow only the name spine:
+// type arguments and annotations are independent references in the walk.
+function _javaNameParts(node) {
+    const tail = [];
+    while (node) {
+        switch (node.type) {
+            case 'identifier':
+            case 'type_identifier':
+                tail.push(node.text);
+                return tail.reverse();
+            case 'field_access': {
+                const field = node.childForFieldName('field');
+                if (field?.type !== 'identifier') return null;
+                tail.push(field.text);
+                node = node.childForFieldName('object');
+                break;
+            }
+            case 'scoped_type_identifier': {
+                const parts = node.namedChildren.filter(child => child.type === 'type_identifier' ||
+                    child.type === 'scoped_type_identifier' || child.type === 'generic_type');
+                if (parts.length !== 2) return null;
+                tail.push(parts[1].text);
+                node = parts[0];
+                break;
+            }
+            case 'generic_type':
+                node = node.namedChildren.find(child => child.type === 'type_identifier' ||
+                    child.type === 'scoped_type_identifier');
+                break;
+            default: return null;
+        }
+    }
+    return null;
+}
+
+// An edit replaces the file entry. Retain only distinct source names
+// for its lifetime, never a syntax tree or the files they resolve to:
+// adding a type in another file can give an unchanged name a new target.
+const javaReferenceNames = new WeakMap();
+
+function _javaReferences(index, filePath, fileEntry) {
+    const cached = javaReferenceNames.get(fileEntry);
+    if (cached) return cached;
     let tree;
     try {
         tree = safeParse(getParser('java'), index._readFile(filePath));
     } catch (_) {
         return [];
     }
-    const referenced = new Set();
-    const walk = node => {
-        if (node.type === 'type_identifier' && candidates.has(node.text)) {
-            referenced.add(node.text);
-        } else if (node.type === 'identifier' && candidates.has(node.text)) {
-            const parent = node.parent;
-            if (parent && ((parent.type === 'method_invocation' &&
-                parent.childForFieldName('object')?.id === node.id) ||
-                (parent.type === 'field_access' &&
-                parent.childForFieldName('object')?.id === node.id))) {
-                referenced.add(node.text);
+    const names = new Set();
+    const reference = node => {
+        const parts = _javaNameParts(node);
+        if (parts) names.add(parts.join('.'));
+    };
+    const walk = (node, parentType) => {
+        const type = node.type;
+        if (type === 'type_identifier' || type === 'scoped_type_identifier') {
+            if (parentType !== 'scoped_type_identifier' && parentType !== 'type_parameter') reference(node);
+        } else if (type === 'method_invocation' || type === 'field_access') {
+            if (type === 'method_invocation' || (parentType !== 'field_access' && parentType !== 'method_invocation')) {
+                reference(node.childForFieldName('object'));
             }
         }
-        for (let i = 0; i < node.namedChildCount; i++) walk(node.namedChild(i));
+        for (const child of node.namedChildren) walk(child, type);
     };
     walk(tree.rootNode);
+    const references = [...names];
+    javaReferenceNames.set(fileEntry, references);
+    return references;
+}
+
+/** Java can use another type in its package or a qualified type with no import. */
+function _javaTypeDependencies(index, filePath, fileEntry, packageTypes) {
+    if (packageTypes.size === 0) return [];
+    const packageName = (fileEntry.symbols || []).find(symbol => symbol.namespace)?.namespace;
+    const candidates = packageTypes.get(packageName);
+    // A single-type import shadows a type in another compilation unit
+    // of this package. Neither on-demand imports nor imported methods do.
+    const imports = new Map((fileEntry.importBindings || [])
+        .filter(binding => binding.kind === 'import').map(binding => [binding.name, binding.module]));
     const out = new Set();
-    for (const name of referenced) {
-        for (const target of candidates.get(name) || []) {
+    for (const name of _javaReferences(index, filePath, fileEntry)) {
+        const parts = name.split('.');
+        const first = parts[0];
+        if (imports.has(first) && imports.get(first) !== packageName + '.' + first) continue;
+        // In Outer.Inner the dependency belongs to Outer. If no type
+        // binds the head, try package prefixes, never the bare suffix.
+        let files = candidates?.get(first);
+        let prefix = first;
+        for (let i = 1; !files && i < parts.length; i++) {
+            files = packageTypes.get(prefix)?.get(parts[i]);
+            prefix += '.' + parts[i];
+        }
+        for (const target of files || []) {
             if (target !== filePath) out.add(target);
         }
     }
@@ -496,10 +562,9 @@ function buildImportGraph(index) {
             }
         }
 
-        // Java same-package visibility needs no import declaration. Add only
-        // AST-proven type/static-qualifier references, not a package clique.
+        // Same-package and fully qualified Java types need no import.
         if (fileEntry.language === 'java') {
-            for (const linkedFile of _javaSamePackageDependencies(
+            for (const linkedFile of _javaTypeDependencies(
                 index, filePath, fileEntry, javaPackageTypes)) {
                 importedFiles.add(linkedFile);
                 if (!index.exportGraph.has(linkedFile)) {
