@@ -1459,7 +1459,7 @@ function finishBaseRead(handle, timeoutMs = 15000) {
  * declaration of the same name and owner, or [] (no git, untracked, file
  * unchanged, parameters unchanged, or a new overload).
  */
-function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null) {
+function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null, baseDeclarations = null) {
     assertGitBaseRef(base);
     const language = index.files.get(def.file)?.language;
     let members = [def];
@@ -1473,11 +1473,12 @@ function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null
         if (!byFile.has(member.file)) byFile.set(member.file, []);
         byFile.get(member.file).push(member);
     }
-    const { extractCallableSymbols } = require('./analysis');
-    const changes = [];
-    for (const [file, defs] of [...byFile].sort(([a], [b]) => codeUnitCompare(a, b))) {
+    // Direct verify and C/C++ declarations outside the diff still
+    // need the ordinary lookup. Never share results across operations.
+    const readSymbols = (file, entry) => {
+        if (baseDeclarations?.has(file)) return baseDeclarations.get(file);
         let baseContent = baseRead && !baseRead.done && baseRead.file === file ? finishBaseRead(baseRead) : undefined;
-        if (baseContent === null) continue;
+        if (baseContent === null) return null;
         if (baseContent === undefined) {
             try {
                 // The repository's copy of the file (a snapshot exported
@@ -1488,25 +1489,30 @@ function baseDeclarationChanges(index, name, def, base = 'HEAD', baseRead = null
                     stdio: ['ignore', 'pipe', 'ignore'],
                 });
             } catch {
-                continue;
+                return null;
             }
         }
         // Unchanged since base: the index's content hash of the file says so
         // without reading it again.
         const indexedHash = index.files.get(file)?.hash;
-        if (indexedHash && require('crypto').createHash('md5').update(baseContent).digest('hex') === indexedHash) continue;
+        if (indexedHash && require('crypto').createHash('md5').update(baseContent).digest('hex') === indexedHash) return null;
         if (!indexedHash) {
             let current;
-            try { current = index._readFile(file); } catch { continue; }
-            if (baseContent === current) continue;
+            try { current = index._readFile(file); } catch { return null; }
+            if (baseContent === current) return null;
         }
-        const entry = index.files.get(file);
-        let baseSymbols;
         try {
-            baseSymbols = extractCallableSymbols(require('./parser').parse(baseContent, entry.language));
+            const { extractCallableSymbols } = require('./analysis');
+            return extractCallableSymbols(require('./parser').parse(baseContent, entry.language));
         } catch {
-            continue;
+            return null;
         }
+    };
+    const changes = [];
+    for (const [file, defs] of [...byFile].sort(([a], [b]) => codeUnitCompare(a, b))) {
+        const entry = index.files.get(file);
+        const baseSymbols = readSymbols(file, entry);
+        if (!baseSymbols) continue;
         for (const d of defs) {
             const before = baseCounterpartOf(entry.symbols, baseSymbols, d);
             if (before) changes.push({ def: d, before });
@@ -2541,13 +2547,14 @@ function verify(index, name, options = {}, direct = null) {
     // (the target-less check already resolved its base through the diff).
     const repoFile = index.repoPathOf ? index.repoPathOf(def.file) : def.file;
     if (options.base && options.checkBaseRef) assertGitCommit(repoFile, baseRef);
-    const baseRead = direct ? null : startBaseRead(def.file, baseRef, repoFile);
+    const baseDeclarations = options._baseDeclarations;
+    const baseRead = direct || baseDeclarations?.has(def.file) ? null : startBaseRead(def.file, baseRef, repoFile);
     let sweep;
     try {
         sweep = direct ? { confirmed: direct.sites, unverified: [], account: null, rebound: [], baseChanges: [] }
             : contractedCallerSweep(index, name, def, {
             separateReferences: true,
-            baseChanges: () => baseDeclarationChanges(index, name, def, baseRef, baseRead),
+            baseChanges: () => baseDeclarationChanges(index, name, def, baseRef, baseRead, baseDeclarations),
         });
     } finally {
         if (baseRead && !baseRead.done) finishBaseRead(baseRead);

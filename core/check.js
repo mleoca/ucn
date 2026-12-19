@@ -858,10 +858,13 @@ function check(live, options = {}) {
 function checkTarget(index, options, repoRoot) {
     // What this check reads about each site: nothing outlives it.
     const judge = siteReader(index);
+    // This map belongs to exactly one diff, including its base and snapshot.
+    const baseDeclarations = new Map();
     let dr;
     try {
         dr = diffImpact(index, {
             command: 'check',
+            _baseDeclarations: baseDeclarations,
             base: options.base || 'HEAD',
             staged: !!options.staged,
             file: options.file,
@@ -1142,6 +1145,7 @@ function checkTarget(index, options, repoRoot) {
             // declaration bound before (fix #394). An exception inside verify
             // is an internal error, never a silently skipped check.
             const verifyResult = index.verify(fn.name, {
+                _baseDeclarations: baseDeclarations,
                 file: filePath, line: fn.startLine, className: fn.className, _ownerless: fn.className === '',
                 base: options.staged ? 'HEAD' : (options.base || 'HEAD'),
             });

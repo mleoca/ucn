@@ -395,6 +395,41 @@ describe('fix #595: batch base blobs for changed source files', () => {
         } finally { rm(dir); }
     });
 
+    it('fix #598: shares base declarations across verifications only within this diff', () => {
+        const signatures = suffix => Array.from({ length: 8 }, (_, i) =>
+            `def operation_${i}(x${suffix}):\n    return x\n`).join('\n');
+        const callers = Array.from({ length: 8 }, (_, i) =>
+            `from lib import operation_${i}\nvalue_${i} = operation_${i}(2)\n`).join('');
+        const dir = repository({ 'lib.py': signatures(''), 'use.py': callers });
+        const git = (...args) => execFileSync('git', args, { cwd: dir });
+        try {
+            fs.writeFileSync(path.join(dir, 'lib.py'), signatures(', y'));
+            const index = idx(dir);
+            let result;
+            const calls = catFileCalls(dir, () => { result = check(index, false); });
+            assert.deepStrictEqual(calls, ['--batch']);
+            assert.strictEqual(result.trust.status, 'BLOCKED');
+            assert.strictEqual(result.changed.length, 8);
+            for (const item of result.changed) assert.strictEqual(item.signatureMismatches, 1);
+            // Compare against the standalone base lookup for every target.
+            const verify = index.verify;
+            index.verify = function(name, options) {
+                return verify.call(this, name, { ...options, _baseDeclarations: undefined });
+            };
+            assert.deepStrictEqual(check(index, false), result);
+            index.verify = verify;
+            git('add', 'lib.py');
+            fs.writeFileSync(path.join(dir, 'lib.py'), signatures(''));
+            const staged = execute(idx(dir), 'check', { staged: true }).result;
+            assert.deepStrictEqual(staged.changed, result.changed);
+            git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-qm', 'next');
+            fs.writeFileSync(path.join(dir, 'lib.py'), signatures(', y'));
+            assert.strictEqual(check(index, false).empty, true, 'unchanged index content now matches HEAD');
+            const prior = execute(index, 'check', { base: 'HEAD~1' }).result;
+            assert.deepStrictEqual(prior.changed, result.changed, 'a different revision on the same live index');
+        } finally { rm(dir); }
+    });
+
     it('frames empty and multibyte SHA-256 blobs by bytes, reads a duplicate object only once and ignores path syntax', t => {
         const dir = tmp({ 'nested/empty.py': '' });
         try {

@@ -2596,6 +2596,9 @@ function diffImpact(index, options = {}) {
             oldText = oldContent;
             oldLines = oldContent.split('\n');
             oldCallables = extractCallableSymbols(oldParsed);
+            // check verifies each changed signature individually. Let it
+            // use these declarations from the very same base blob.
+            options._baseDeclarations?.set(change.filePath, oldCallables);
             oldSymbolIdentities = new Set(oldCallables.map(fn => `${fn.name}\0${fn.className || ''}`));
         }
 
