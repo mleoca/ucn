@@ -2913,3 +2913,94 @@ describe('fix #665: merged call signatures can narrow the required arrow result'
         } finally { rm(dir); }
     });
 });
+
+describe('fix #785: review the changed declaration metadata', () => {
+    const cases = [
+        ['python', '@decorate(id="OLD")\ndef f(x): return x\n', 'decorator'],
+        ['javascript', 'class Box { @memo("OLD") f(x) { return x } }', 'decorator'],
+        ['typescript', 'class Box { @memo("OLD") f(x: number) { return x } }', 'decorator'],
+        ['java', 'class Box { @Label("OLD") int f(int x) { return x; } }', 'annotation'],
+        ['rust', '#[doc = "OLD"]\nfn f(x:i32) -> i32 { x }\n', 'attribute', 2],
+        ['csharp', 'class Box { [Label("OLD")] int f(int x) { return x; } }', 'attribute'],
+        ['cpp', '[[deprecated("OLD")]] int f(int x) { return x; }', 'attribute'],
+        ['c', '__attribute__((deprecated("OLD"))) int f(int x) { return x; }', 'attribute'],
+    ];
+    for (const [language, code, kind, startLine = 1] of cases) {
+        it(language + ' distinguishes metadata edits from parameter changes', () => {
+            const read = text => callableContract(parseRevision(text, language), language,
+                { name: 'f', startLine, endLine: text.trim().split('\n').length });
+            const change = classifyChange(read(code), read(code.replace('OLD', 'NEW')), language);
+            assert.deepStrictEqual(change.reasons, ['header']);
+            assert.deepStrictEqual(change.metadataChange(), {
+                kind, line: 1, column: code.indexOf('OLD'),
+                ...(language === 'python' && { argument: 'id' }),
+            });
+            const mixed = classifyChange(read(code), read(code.replace('OLD', 'NEW').replaceAll('x', 'y')), language);
+            assert.strictEqual(mixed.metadataChange(), null);
+        });
+    }
+
+    it('passes over separators and unchanged decorators, including base-only edits', () => {
+        const read = attrs => {
+            const text = attrs + '\ndef f(): pass';
+            return callableContract(parseRevision(text, 'python'), 'python',
+                { name: 'f', startLine: 1, endLine: text.split('\n').length });
+        };
+        const site = (a, b) => classifyChange(read(a), read(b), 'python').metadataChange();
+        const previous = '@tag(\n  kind="a"\n)';
+        const next = '@tag(\n  kind="a",\n  id="b"\n)';
+        const added = { kind: 'decorator', line: 3, column: 2, argument: 'id' };
+        assert.deepStrictEqual(site(previous, next), added);
+        assert.deepStrictEqual(site(next, previous), { ...added, revision: 'base' });
+        assert.strictEqual(site('@a\n@b\n@c', '@b\n@d').line, 2);
+        assert.strictEqual(site('@a\n@b', '@b\n@a').line, 1);
+        assert.strictEqual(site('@tag(id="""same\nold""")', '@tag(id="""same\nnew""")').line, 2);
+    });
+
+    it('guides both Git views to the changed decorator argument without exposing its contents', () => {
+        const name = 'tests/test_api.py';
+        const dir = repo({ [name]: [
+            'import pytest',
+            '@pytest.mark.parametrize("value", [',
+            '    pytest.param(1, id="first"),',
+            '    pytest.param(2, id="second"),',
+            '])',
+            'def test_value(value): assert value',
+            '',
+        ].join('\n') });
+        try {
+            edit(dir, name, 'second', 'updated');
+            const result = checked(dir);
+            const item = result.changed.find(x => x.name === 'test_value');
+            assert.strictEqual(item.verdict, 'review');
+            assert.deepStrictEqual(item.metadataSite, { kind: 'decorator', line: 4, column: 24, argument: 'id' });
+            assert.strictEqual(item.reviewGuide.line, 4);
+            assert.match(item.reviewGuide.nextStep, /selectors/);
+            const formatted = output.formatCheck(result);
+            assert.match(formatted, /id argument in the decorator at tests\/test_api.py:4:25/);
+            assert.doesNotMatch(JSON.stringify(item.reviewGuide), /second|updated/);
+            git(dir, 'add', '-A');
+            write(dir, name, 'def staged_alternative(): pass\n');
+            const staged = checked(dir, { staged: true });
+            assert.deepStrictEqual(staged.changed.find(x => x.name === 'test_value').reviewGuide, item.reviewGuide);
+        } finally { rm(dir); }
+    });
+
+    it('points to the base revision for removed attributes and avoids guessing an overload pair', () => {
+        const dir = repo({
+            'mod.py': '@register("production")\ndef run(): return 42\n\nrun()\n',
+            'Box.java': 'class Box {\n @First int f(int x) { return x; }\n int f() { return f(1); }\n}\n',
+        });
+        try {
+            edit(dir, 'mod.py', '@register("production")\n', '');
+            edit(dir, 'Box.java', '@First', '@Second');
+            const result = checked(dir);
+            const removed = result.changed.find(item => item.name === 'run');
+            assert.strictEqual(removed.reviewGuide.revision, 'base');
+            assert.match(output.formatCheck(result), /decorator at mod.py:1:1 \(base\)/);
+            const overload = result.changed.find(item => item.name === 'f');
+            assert.ok(overload);
+            assert.strictEqual(overload.metadataSite, undefined);
+        } finally { rm(dir); }
+    });
+});

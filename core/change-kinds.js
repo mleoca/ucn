@@ -128,6 +128,83 @@ function tokensOf(node, skip, out = []) {
     return out;
 }
 
+// Only for explaining a changed header. Separate decorators, annotations
+// and attributes from the signature they modify. Preserve token positions
+// so a reviewer lands on the changed argument, even in a long parameter list.
+function headerParts(leading, declaration, body) {
+    const plain = [];
+    const metadata = [];
+    const visit = (node, group, argument) => {
+        if (COMMENT_NODES.has(node.type) || sameNode(node, body)) return;
+        if (!group && (LEADING_NODES.has(node.type) ||
+            node.type === 'attribute_declaration' || node.type === 'attribute_specifier')) {
+            const kind = node.type === 'decorator' ? 'decorator' :
+                ['annotation', 'marker_annotation'].includes(node.type) ? 'annotation' : 'attribute';
+            group = { kind, position: plain.length, tokens: [] };
+            metadata.push(group);
+        }
+        if (group && node.type === 'keyword_argument') argument = node.childForFieldName('name')?.text;
+        if (!node.childCount) {
+            if (group) group.tokens.push({ node, argument });
+            else plain.push([node.type, node.text]);
+            return;
+        }
+        for (const child of node.children) visit(child, group, argument);
+    };
+    for (const prefix of leading) visit(prefix);
+    visit(declaration);
+    return { plain: JSON.stringify(plain), metadata };
+}
+
+function metadataChange(before, after) {
+    const a = before.headerParts(), b = after.headerParts();
+    if (a.plain !== b.plain) return null;
+    // Ignore intact decorators shifted by an insertion or deletion. For a
+    // reorder alone, use the first group that changed position.
+    const key = group => JSON.stringify([group.position, group.kind, group.tokens.map(({ node }) => [node.type, node.text])]);
+    const oldKeys = a.metadata.map(key), newKeys = b.metadata.map(key);
+    const changed = (groups, keys, other) => {
+        const missing = removedFrom(keys, other);
+        return missing.length ? groups[keys.lastIndexOf(missing[0])] : null;
+    };
+    const oldGroup = changed(a.metadata, oldKeys, newKeys);
+    let newGroup = changed(b.metadata, newKeys, oldKeys);
+    if (!oldGroup && !newGroup) {
+        const moved = newKeys.findIndex((value, i) => value !== oldKeys[i]);
+        if (moved < 0) return null;
+        newGroup = b.metadata[moved];
+    }
+    const left = oldGroup?.tokens || [], right = newGroup?.tokens || [];
+    const matches = (x, y) => x.node.type === y.node.type && x.node.text === y.node.text;
+    let start = 0;
+    while (start < left.length && start < right.length && matches(left[start], right[start])) start++;
+    let oldEnd = left.length, newEnd = right.length;
+    while (oldEnd > start && newEnd > start && matches(left[oldEnd - 1], right[newEnd - 1])) {
+        oldEnd--;
+        newEnd--;
+    }
+    const removed = start === newEnd;
+    if (removed && start === oldEnd) return null;
+    const group = removed ? oldGroup : newGroup;
+    const end = removed ? oldEnd : newEnd;
+    while (start + 1 < end && group.tokens[start].node.type === ',') start++;
+    const { node, argument } = group.tokens[start];
+    let { row, column } = node.startPosition;
+    // A changed physical line may be inside one multiline literal token.
+    if (!removed && left[start]?.node.type === node.type && node.endPosition.row > row) {
+        const prior = left[start].node.text.split('\n'), next = node.text.split('\n');
+        let offset = 0;
+        while (offset + 1 < next.length && prior[offset] === next[offset]) offset++;
+        row += offset;
+        if (offset) column = 0;
+    }
+    return {
+        kind: group.kind, line: row + 1, column,
+        ...(removed && { revision: 'base' }),
+        ...(argument && { argument }),
+    };
+}
+
 // A baseline invocation is reused only when the whole callable still has
 // the same written context, apart from direct primitive call arguments.
 // This is a preservation premise, not a proof that an arbitrary new call
@@ -1635,6 +1712,7 @@ function callableContract(root, language, symbol, context = null) {
     }
     const contract = { header: JSON.stringify(header), generator, returnForm, inferred, derivation, memberBindings };
     Object.defineProperties(contract, {
+        headerParts: { value: () => headerParts(leading, declaration, body) },
         outgoingCalls: { value: outgoingCalls }, invocationContext: { value: invocationContext },
         contextText: { value: contextText },
         callContextNode: { value: traits.equivalentCallContext || traits.callExpressionSyntax ? node : null },
@@ -1694,6 +1772,9 @@ function classifyChange(before, after, language) {
     }
     if ((before.memberBindings || null) !== (after.memberBindings || null) && !proves('typedIncrement')) reasons.push('inferred-member-type');
     const change = { kind: reasons.length > 0 ? 'contract' : 'inert', reasons };
+    if (reasons.includes('header') && before.headerParts && after.headerParts) {
+        Object.defineProperty(change, 'metadataChange', { value: () => metadataChange(before, after) });
+    }
     // Moving or formatting a call does not make it a new call. Repeated
     // calls are counted, so an extra occurrence is still checked.
     // A call is its own key and the statements it depends on (`selection`),

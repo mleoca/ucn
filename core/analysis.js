@@ -2751,6 +2751,8 @@ function diffImpact(index, options = {}) {
                     const before = index.formatSignature(base);
                     const after = index.formatSignature(symbol);
                     if (before !== after) contract.signatureChange = { before, after };
+                    const metadata = contract.metadataChange?.();
+                    if (metadata) contract.metadataSite = metadata;
                 }
             }
             return contract;

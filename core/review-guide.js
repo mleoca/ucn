@@ -29,7 +29,7 @@ function guideFor(item, call, advice, bodyText) {
             file: point.file || item.file, line: point.line > 0 ? point.line : 1,
             ...(point.column != null && { column: point.column }),
             ...(point.line > 0 ? {} : { scope: 'file' }),
-            ...(point === item && item.kind === 'deleted' && { revision: 'base' }),
+            ...((point.revision === 'base' || point === item && item.kind === 'deleted') && { revision: 'base' }),
             reason, missingEvidence, effect, nextStep,
         };
     };
@@ -87,6 +87,14 @@ function guideFor(item, call, advice, bodyText) {
                 'compare the arguments with the selected parameters and run the type checker'));
     }
     const code = reasons[0] || 'unverified-dependency';
+    if (code === 'header' && item.metadataSite) {
+        const { kind, argument } = item.metadataSite;
+        const subject = argument ? `the ${argument} argument in the ${kind}` : `the effect of the changed ${kind}`;
+        return at(item.metadataSite, code, subject,
+            `the ${kind} may change how this callable is registered or invoked`,
+            argument === 'id' ? 'compare generated identifiers and update any selectors that depend on them' :
+                `compare the ${kind} inputs and check consumers of the annotated declaration`);
+    }
     if (item.kind === 'module') {
         if (code === 'checking-context-changed') return at(site, code, 'which diagnostics the directives suppress',
             'previously unchecked lines may fail', 'compare the directives and run the project checker');

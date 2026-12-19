@@ -1259,6 +1259,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 kind: 'modified',
                 change: change.kind,
                 ...(change.signatureChange && { signatureChange: change.signatureChange }),
+                ...(change.metadataSite && { metadataSite: change.metadataSite }),
                 callerCount: callers.length,
                 ...(fn.callableReferences?.length && { callableReferenceCount: fn.callableReferences.length }),
                 unverifiedCallerCount: unverifiedCallers.length,
