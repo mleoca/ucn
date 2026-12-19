@@ -2226,4 +2226,37 @@ for (const lang of ['go', 'rs']) {
         name + ':modified=review(non-callable-parameter)');
 }
 
+// Paired native counterexamples for the new call proofs (#672). Each
+// change differs from the accepted edit by only one substituted fragment.
+for (const [suffix, from, to, detail] of [
+    ['go-conversion-to-named-type', 'sort.Sort(byName(out))', 'sort.Sort(byName(4))',
+        'Sorted:modified=review(outgoing-call-unverified)'],
+    ['go-conversion-to-alias', 'Label("b")', 'Label(true)',
+        'Labels:modified=review(outgoing-call-unverified)'],
+    ['go-local-callee-of-method-result', 'fn(c.out, c)', 'fn(c, c)',
+        'Show:modified=review(outgoing-call-unverified)'],
+    ['rs-builder-chain', 'require_git(false)', 'require_git(4)',
+        'configured:modified=review(outgoing-call-unverified)'],
+    ['rs-self-tuple-constructor-chain', '.with(2.0)', '.with(true)',
+        'far:modified=review(outgoing-call-unverified)'],
+    ['go-function-typed-field', 'handler(1)', 'handler(false)',
+        'Run:modified=review(outgoing-call-unverified)'],
+    ['ts-function-typed-field', 'handler(1)', 'handler(false)',
+        'run:modified=review(outgoing-call-unverified)'],
+    ['go-same-name-twice-in-a-chain', '.With(2)', '.With(false)',
+        'Boxes:modified=review(outgoing-call-unverified)'],
+    ['ts-same-name-twice-in-a-chain', '.with(2)', '.with(false)',
+        'boxes:modified=review(outgoing-call-unverified)'],
+    ['java-anonymous-interface', 'public int area()', 'public int circumference()',
+        'size:modified=review(outgoing-call-unverified)'],
+    ['cs-delegate-construction', 'return op(1);', 'return op(true);',
+        'Run:modified=review(outgoing-call-unverified)'],
+]) {
+    const original = CASES.find(row => row.id === 'callshape-' + suffix);
+    const file = Object.keys(original.after)[0];
+    if (!original.after[file].includes(from)) throw new Error('Missing call evidence fragment in ' + suffix);
+    CASES.push({ ...original, id: 'call-evidence-' + suffix, expect: 'break', answer: 'REVIEW_REQUIRED',
+        after: { ...original.after, [file]: original.after[file].replace(from, to) }, detail });
+}
+
 module.exports = { CASES };

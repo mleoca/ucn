@@ -74,8 +74,8 @@ module.exports = [
         },
         "name": "Sorted",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Sorted:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Sorted:modified=ready"
     },
     {
         "id": "callshape-go-conversion-two-values",
@@ -104,8 +104,8 @@ module.exports = [
         },
         "name": "Labels",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Labels:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Labels:modified=ready"
     },
     {
         "id": "callshape-go-function-beside-alias-wrong-count",
@@ -134,8 +134,8 @@ module.exports = [
         },
         "name": "Show",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Show:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Show:modified=ready"
     },
     {
         "id": "callshape-go-package-function-wrong-count",
@@ -247,8 +247,8 @@ module.exports = [
         },
         "name": "configured",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "configured:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "configured:modified=ready"
     },
     {
         "id": "callshape-rs-builder-chain-wrong-count",
@@ -677,8 +677,8 @@ module.exports = [
         },
         "name": "size",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "size:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "size:modified=ready"
     },
     {
         "id": "callshape-cs-delegate-construction",
@@ -693,8 +693,8 @@ module.exports = [
         },
         "name": "Run",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Run:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Run:modified=ready"
     },
     {
         "id": "callshape-py-alias-of-class",
@@ -736,8 +736,8 @@ module.exports = [
         },
         "name": "Run",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Run:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Run:modified=ready"
     },
     {
         "id": "callshape-rs-function-typed-field",
@@ -764,8 +764,8 @@ module.exports = [
         },
         "name": "run",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "run:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
     },
     {
         "id": "callshape-go-local-callee-from-call",
@@ -1012,8 +1012,8 @@ module.exports = [
         },
         "name": "Boxes",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "Boxes:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "Boxes:modified=ready"
     },
     {
         "id": "callshape-go-same-name-twice-in-a-chain-second-wrong-count",
@@ -1069,8 +1069,8 @@ module.exports = [
         },
         "name": "far",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "far:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "far:modified=ready"
     },
     {
         "id": "callshape-ts-two-calls-of-a-name-on-a-line",
@@ -1111,8 +1111,8 @@ module.exports = [
         },
         "name": "boxes",
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "boxes:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "boxes:modified=ready"
     },
     {
         "id": "callshape-ts-same-name-twice-in-a-chain-second-wrong-count",

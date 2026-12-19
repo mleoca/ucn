@@ -468,6 +468,8 @@ function settledCallEdit(index, definition, change, language, issues) {
         require('./python-preserved-call').pythonCallEdit(index, definition, change)) return true;
     if (syntax === 'typescript' && (ordinary || issues.every(issue => issue.reason === 'argument-count-not-static')) &&
         require('./typed-call-edit').typedCallEdit(index, definition, change)) return true;
+    if ((ordinary || (syntax === 'go' && issues.every(issue => issue.reason === 'provenance-incomplete'))) &&
+        require('./call-chain').settledChain(index, syntax, caller, prior, next, ordinary)) return true;
     if (!ordinary) return false;
     if (syntax === 'cpp') {
         const { preprocessed, scalarConversion } = require('../languages/cpp-call');
