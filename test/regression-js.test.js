@@ -18,6 +18,51 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #569: receiver factory hints require a visible declaration', () => {
+    function checkHint(file, source, inspect) {
+        const dir = tmp({
+            'mod.js': 'exports.target = function target() {}',
+            'real.js': 'export function lazy() { return fromImport; }',
+            [file]: source,
+        });
+        try {
+            const index = idx(dir);
+            for (const command of ['show', 'impact']) {
+                const result = execute(index, command, { name: 'mod.js:1:target' }).result;
+                const answer = result.context || result;
+                const account = answer.meta?.account || answer.account;
+                assert.deepStrictEqual(answer.unverifiedReceivers,
+                    [{ expression: 'lazy()', count: 1, ...(inspect && { inspect }) }], command);
+                assert.strictEqual(account.unverified, 1);
+                assert.strictEqual(account.confirmed, 0);
+                assert.ok(account.conserved);
+            }
+        } finally { rm(dir); }
+    }
+
+    for (const [label, file, declaration] of [
+        ['a block-local arrow', 'use.js', 'if (config) { const lazy = () => other; }'],
+        ['an object property', 'use.js', 'const obj = { lazy: () => other };'],
+        ['a member assignment', 'use.js', 'exports.lazy = () => other;'],
+        ['a namespace member', 'use.ts', 'namespace Hidden { export function lazy() { return other; } }'],
+    ]) it('ignores ' + label + ' when the call uses an imported namesake', () => {
+        checkHint(file, ['import { lazy } from "./real";', declaration,
+            'function visit() { lazy().target(); }'].join('\n'));
+    });
+
+    it('keeps the handle for a module binding with a wrapped initializer', () => {
+        checkHint('use.ts', 'export const lazy = (() => loaded);\nfunction visit() { lazy().target(); }',
+            'use.ts:1:lazy');
+    });
+
+    it('distinguishes inline module scripts in one file', () => {
+        const declaration = '<script type="module">function lazy() { return loaded; }';
+        const call = 'function visit() { lazy().target(); }</script>';
+        checkHint('use.html', declaration + '</script>\n<script type="module">' + call);
+        checkHint('use.html', declaration + '\n' + call, 'use.html:1:lazy');
+    });
+});
+
 describe('fix #561: unverified receivers point to a shared factory for inspection', () => {
     const files = {
         'mod.js': 'exports.target = function target() {}',

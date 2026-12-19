@@ -18,6 +18,24 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #569: receiver hints through module declaration wrappers', () => {
+    for (const [file, lines] of [
+        ['use.py', ['def target(): pass', 'def wrap(f): return f', '@wrap', 'def lazy(): return obj',
+            'def visit(): lazy().target()']],
+        ['use.c', ['void target(void) {}', 'struct Foo { void (*target)(void); };',
+            'struct Foo lazy(void) { return (struct Foo){target}; }', 'void visit(void) { lazy().target(); }']],
+    ]) it(file, () => {
+        const dir = tmp({ [file]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const query = { name: file + ':1:target' };
+            const groups = [{ expression: 'lazy()', count: 1, inspect: file + ':3:lazy' }];
+            assert.deepStrictEqual(execute(index, 'show', query).result.context.unverifiedReceivers, groups);
+            assert.deepStrictEqual(execute(index, 'impact', query).result.unverifiedReceivers, groups);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #484: implicit conversion owners belong to an index build', () => {
     it('shares owner sets across operations and refreshes after edits and cache loads', () => {
         const source = [

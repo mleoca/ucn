@@ -1154,6 +1154,51 @@ function unverifiedDetail(entry) {
     };
 }
 
+// A file symbol alone can be a member or a block-local function (#569).
+// Require its exact declaration, following only transparent wrappers out
+// to the module. Never borrow a declaration from the same source line.
+function moduleFactory(root, def) {
+    const { sameNode } = require('../languages/utils');
+    const span = def.sourceSpan;
+    if (!root || !Number.isInteger(span?.start) || !Number.isInteger(span.end) ||
+        span.start < 0 || span.end <= span.start || span.end > root.endIndex) return false;
+    let node = root.descendantForIndex(span.start, span.end - 1);
+    if (node?.startIndex !== span.start || node.endIndex !== span.end) return false;
+    let name;
+    if (node.type === 'decorated_definition') {
+        name = node.childForFieldName('definition')?.childForFieldName('name');
+    } else if (['arrow_function', 'function_expression', 'generator_function'].includes(node.type)) {
+        while (node.parent?.type === 'parenthesized_expression') node = node.parent;
+        const binding = node.parent;
+        if (binding?.type !== 'variable_declarator' || !sameNode(binding.childForFieldName('value'), node)) return false;
+        name = binding.childForFieldName('name');
+        node = binding.parent;
+        if (!['lexical_declaration', 'variable_declaration'].includes(node?.type)) return false;
+    } else {
+        name = node.childForFieldName('name') || node.childForFieldName('declarator');
+        while (name && name.type !== 'identifier') name = name.childForFieldName('declarator');
+    }
+    if (node.parent?.type === 'export_statement') node = node.parent;
+    return name?.type === 'identifier' && name.text === def.name && sameNode(node.parent, root);
+}
+
+// Inline scripts share a syntax tree. Only classic scripts share names.
+function sameScriptScope(index, file, def, fn, memo) {
+    const language = index.files.get(file)?.language;
+    const readScopes = langTraits(language)?.valueScopes;
+    if (!readScopes) return true;
+    if (!memo.has('scripts')) {
+        try { memo.set('scripts', readScopes(index._readFile(file), getParser(language))); }
+        catch { memo.set('scripts', []); }
+    }
+    const scope = (row, column) => memo.get('scripts').find(s =>
+        (row > s.startRow || row === s.startRow && column >= s.startCol) &&
+        (row < s.endRow || row === s.endRow && column < s.endCol));
+    const declared = scope(def.sourceSpan.startLine - 1, def.sourceSpan.startColumn);
+    const used = scope(fn.startPosition.row, fn.startPosition.column);
+    return declared && used && (declared === used || !declared.module && !used.module);
+}
+
 // A navigation hint only. The declaration may be rebound and says
 // nothing about the identity or type of the object returned by the call.
 function receiverFactoryHint(index, node, file, language, memo) {
@@ -1163,7 +1208,10 @@ function receiverFactoryHint(index, node, file, language, memo) {
     if (defs.length !== 1 || defs[0].type !== 'function' ||
         defs[0].className || defs[0].receiver || defs[0].lexicalScopeStartLine) return null;
     const { referenceScope } = require('../languages/lexical-scope');
-    return referenceScope(fn, language, memo) === 'module' ? formatSymbolHandle(defs[0]) : null;
+    const def = defs[0];
+    if (referenceScope(fn, language, memo) !== 'module') return null;
+    if (!memo.has(def)) memo.set(def, moduleFactory(fn.tree?.rootNode, def));
+    return memo.get(def) && sameScriptScope(index, file, def, fn, memo) ? formatSymbolHandle(def) : null;
 }
 
 // The heading counts spellings, never objects. Read each site's exact AST
