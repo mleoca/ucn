@@ -392,6 +392,15 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         }
     });
 
+    it('fix #647: npm test schedules deletion checks and native witnesses once each', () => {
+        const entries = require('../package.json').scripts.test.split(/\s+/).map(file => path.resolve(ROOT, file));
+        for (const name of ['deletion-engine.js', 'deletion-native.test.js']) {
+            assert.strictEqual(entries.filter(file => file === path.join(__dirname, name)).length, 1, name);
+        }
+        assert.ok(!entries.includes(path.join(__dirname, 'deletion.test.js')),
+            'the standalone entry already includes both groups');
+    });
+
     it('release and weekly workflows execute semantic, deadcode, consistency, and performance gates', () => {
         const pkg = require('../package.json');
         assert.match(pkg.scripts['trust:gate'], /trust:gate:semantic/);
