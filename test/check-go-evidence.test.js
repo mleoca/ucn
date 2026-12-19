@@ -606,3 +606,98 @@ describe('fix #724: a newly exported Go method can violate a standard signature'
         } finally { rm(dir); }
     });
 });
+
+describe('fix #756: Go slice concatenation and repeated test calls', () => {
+    const { materialize, answersFor, answerOf, detailOf } = require('../eval/run-check-matrix');
+    function check(before, after, ready, file = 'a_test.go', version = '1.22') {
+        const input = {
+            lang: 'go',
+            base: { 'go.mod': 'module example.com/fixture\n\ngo ' + version + '\n', [file]: before },
+            after: { [file]: after },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(answerOf(worktree), answerOf(staged));
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            assert.strictEqual(answerOf(worktree) === 'READY_FOR_TOOLCHAIN', ready, detailOf(worktree));
+        } finally { rm(dir); }
+    }
+
+    it('checks the module version and every use of a possibly named Concat result', () => {
+        const before = [
+            'package proof', 'import (', '    "fmt"', ')',
+            'type items []int', 'type other []int', 'type list struct{}',
+            'func (x list) Values() items { return nil }',
+            'func use(args ...int) { fmt.Print(args) }',
+            'func combine(x list, src ...int) {',
+            '    values := make([]int, len(src))',
+            '    copy(values, src)',
+            '    values = append(values, x.Values()...)',
+            '    use(values...)', '}', '',
+        ].join('\n');
+        const after = before.replace('"fmt"', '"fmt"\n    "slices"').replace(
+            'make([]int, len(src))\n    copy(values, src)\n    values = append(values, x.Values()...)',
+            'slices.Concat(src, x.Values())');
+        check(before, after, true, 'a.go');
+        check(before, after, false, 'a.go', '1.21');
+        check(before, after.replace('src, x.', 'x, x.'), false, 'a.go');
+        check(before, after.replace('x.Values()', 'x.Values(1)'), false, 'a.go');
+        const assign = text => text.replace('use(values...)', 'var v other = values; use(v...)');
+        check(assign(before), assign(after), false, 'a.go');
+        const bytes = text => text.replaceAll('[]int', '[]byte').replaceAll('...int', '...byte')
+            .replace('Values() items { return nil }', 'Values() string { return "" }');
+        check(bytes(before), bytes(after), false, 'a.go');
+    });
+
+    it('checks repeated subtest callbacks against a sibling in the same scope', () => {
+        const start = [
+            'package proof', 'import "testing"', 'type item struct{}',
+            'func (x item) Set(s string) {}', 'func decide(callback func(x item)) string { return "" }',
+            'func TestTable(t *testing.T) {', '',
+        ].join('\n');
+        const witness = [
+            '    t.Run("case", func(t *testing.T) {',
+            '        got := decide(func(x item) {',
+            '            x.Set("a")', '            x.Set("b")', '        })',
+            '        if got != "old" {', '            t.Errorf("got %q", got)', '        }', '    })', '',
+        ].join('\n');
+        const added = witness.replace('case', 'second').replace('            x.Set("b")\n', '')
+            .replace('old', 'new').replace('got %q', 'unexpected %q');
+        const compare = (s, ready) => check(start + witness + '}\n', start + witness + s + '}\n', ready);
+        compare(added, true);
+        compare(added.replace('x.Set("a")', 'x.Set(1)'), false);
+        compare(added.replace('got != "new"', 'got != 2'), false);
+        compare(added.replace('%q', '%d'), false);
+        compare(added.replace('second', 'invalid\nlabel'), false);
+    });
+
+    it('requires fresh string and error results for a repeated call and an appended assertion', () => {
+        const start = [
+            'package proof', 'import (', '    "strings"', '    "testing"', ')',
+            'type item struct{}', 'func (x item) Set(s string) {}',
+            'func helper(x item, key string) (output string, err error) { return key, nil }',
+            'func TestRepeated(t *testing.T) {', '    obj := item{}', '    obj.Set("first")',
+            '    got, err := helper(obj, "begin")', '    if err != nil { t.Errorf("error %v", err) }',
+            '    if !strings.Contains(got, "a") { t.Errorf("unexpected %q", got) }', '',
+        ].join('\n');
+        const added = [
+            '    obj.Set("")', '    got, err = helper(obj, "begin")',
+            '    if err != nil { t.Errorf("error %v", err) }',
+            '    if !strings.Contains(got, "second") { t.Errorf("want %q got %q", "second", got) }', '',
+        ].join('\n');
+        const compare = (s, ready, prefix = start) => check(prefix + '}\n', prefix + s + '}\n', ready);
+        compare(added, true);
+        compare(added.replace('obj.Set("")', 'obj.Set(1)'), false);
+        compare(added.replace('want %q', 'want %d'), false);
+        compare(added.replace('got, err =', 'got, err :='), false);
+        const shadow = s => s.replace('error %v", err', 'error %v %d", err, code');
+        compare(shadow(added), false, shadow(start).replace('type item', 'var code int\ntype item')
+            .replace('    if !strings', '    code := "bad"\n    _ = code\n    if !strings'));
+        for (const binding of ['nil := 1', 'const nil = false']) {
+            compare(added, false, start.replace('    if !strings', '    ' + binding + '\n    _ = nil\n    if !strings'));
+        }
+        compare(added, false, start.replace('obj.Set("first")', 'var got any\n    obj.Set("first")')
+            .replace('Contains(got', 'Contains(got.(string)'));
+    });
+});

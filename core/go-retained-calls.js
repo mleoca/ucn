@@ -470,7 +470,8 @@ function tableEdit(a, b) {
 // Such a binding in the unchanged header must have a qualified use.
 function builtins(index, file, fn, ids) {
     if (!index?.files?.has(file) || goFileConstraint(index, file) ||
-        ids.some(id => index.symbols.get(id)?.some(d => d.file &&
+        // A method's name belongs to its receiver, never the package.
+        ids.some(id => index.symbols.get(id)?.some(d => d.file && !(d.type === 'function' && d.className) &&
             (goSamePackage(index, file, d.file) || goSamePackage(index, d.file, file))))) return false;
     const source = require('./source-universe').universe(index);
     if (source.opaque.length || source.textOnly.length) return false;
@@ -500,6 +501,65 @@ function addedLibrary(index, file, a, b, pkg) {
     const rest = fn => fn.parent.namedChildren.filter(n => n.type !== 'comment' && !sameNode(n, fn))
         .map(n => sameNode(fn, b) && sameNode(n, group) ? text.slice(0, start) + text.slice(end + 1) : n.text);
     return JSON.stringify(rest(a)) === JSON.stringify(rest(b));
+}
+
+// Concat may infer a *named* slice from its second operand. A later
+// assignment to another named slice can then fail, even though append
+// accepted the operands. Keep uses to spreads and self-appends.
+function spreadResult(fn, id, first) {
+    const spread = node => node.parent.type === 'variadic_argument' && node.parent.parent.type === 'argument_list';
+    const append = node => {
+        if (name(node) !== id) return false;
+        const args = node.parent, invoke = args.parent;
+        if (args.type !== 'argument_list' || !sameNode(node, args.firstNamedChild) ||
+            invoke.type !== 'call_expression' || name(field(invoke, 'function')) !== 'append') return false;
+        if (spread(invoke)) return true;
+        const stmt = invoke.parent.parent;
+        return stmt.type === 'assignment_statement' && operator(stmt) === '=' &&
+            name(only(field(stmt, 'left'))) === id && sameNode(invoke, only(field(stmt, 'right')));
+    };
+    for (const n of fn.descendantsOfType('identifier')) {
+        if (n.text !== id || sameNode(n, first) || spread(n) || append(n)) continue;
+        const stmt = n.parent.parent;
+        if (stmt.type !== 'assignment_statement' || !sameNode(n, only(field(stmt, 'left'))) ||
+            !append(field(only(field(stmt, 'right')), 'arguments')?.firstNamedChild)) return false;
+    }
+    return true;
+}
+
+function concat(index, file, a, b) {
+    const params = field(b, 'parameters'), last = params?.lastNamedChild;
+    if (b.type !== 'function_declaration' || field(b, 'type_parameters') ||
+        last?.type !== 'variadic_parameter_declaration' || !imports(b, 'slices')) return false;
+    const type = field(last, 'type'), source = name(field(last, 'name'));
+    // append([]byte, string...) is legal, Concat([]byte, string) isn't.
+    const basic = ['string', 'int', 'bool', 'float64'].includes(type?.text);
+    if (!source || (!basic && type?.type !== 'function_type')) return false;
+    const calls = b.descendantsOfType('call_expression').filter(n => call(n, 'slices', 'Concat'));
+    if (calls.length !== 1) return false;
+    const invoke = calls[0], args = field(invoke, 'arguments'), tail = args.lastNamedChild;
+    const decl = invoke.parent.parent, first = only(field(decl, 'left')), id = name(first);
+    if (decl.type !== 'short_var_declaration' || decl.parent.type !== 'block' || !id ||
+        args.namedChildCount !== 2 || name(args.firstNamedChild) !== source ||
+        tail.type !== 'call_expression' || field(tail, 'arguments')?.text !== '()' ||
+        !name(field(field(tail, 'function'), 'operand')) || contains(tail, id) ||
+        decl.text !== id + ' := slices.Concat(' + source + ', ' + tail.text + ')' ||
+        !validLayout(decl, true)) return false;
+    const old = a.descendantsOfType('short_var_declaration').find(n =>
+        n.startIndex - a.startIndex === decl.startIndex - b.startIndex);
+    const copy = old?.nextNamedSibling, push = copy?.nextNamedSibling;
+    if (old?.text !== id + ' := make([]' + type.text + ', len(' + source + '))' ||
+        copy?.text !== 'copy(' + id + ', ' + source + ')' ||
+        push?.text !== id + ' = append(' + id + ', ' + tail.text + '...)' ||
+        !sameAround(a, b, push, decl, old) || !spreadResult(b, id, first)) return false;
+    const fixed = ['append', 'copy', 'len', 'make'];
+    if (basic) fixed.push(type.text);
+    for (const n of a.descendantsOfType(['identifier', 'type_identifier'])) {
+        if (n.text === source && n.startIndex < old.startIndex && n.startIndex >= body(a).startIndex) return false;
+        if (fixed.includes(n.text) && n.type !== 'type_identifier' && !sameNode(n, field(n.parent, 'function'))) return false;
+    }
+    return declaredMinor(index, file) >= 22 && builtins(index, file, a, fixed) &&
+        addedLibrary(index, file, a, b, 'slices');
 }
 
 // Standard library signatures for an inserted parse-and-return fast path.
@@ -731,6 +791,12 @@ function settledGoEdit(index, definition, before, after, issues) {
     const sameImports = JSON.stringify(prior) === JSON.stringify(current);
     const stableHeader = sameImports && !left.conditional && !right.conditional;
     const unwritten = issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason));
+    if (!sameImports && !left.conditional && !right.conditional && issues.every(i => ordinary.has(i.reason) &&
+        ['unwritten-line', 'lines-replaced'].includes(i.reach)) && concat(index, definition.file, before, after)) return true;
+    if (stableHeader && definition.file?.endsWith('_test.go') && issues.every(i => ordinary.has(i.reason) &&
+        (!i.reach || ['unwritten-line', 'binding-facts-unread'].includes(i.reach))) &&
+        require('./go-test-extension').testExtension(index, definition.file, before, after,
+            { builtins, imports, validLayout, plainString, call, substitute })) return true;
     if (stableHeader && unwritten && tableSize(index, definition.file, before, after)) return true;
     if (stableHeader && issues.every(i => (ordinary.has(i.reason) && ['unwritten-line', 'lines-replaced'].includes(i.reach)) ||
             (i.reach === 'unwritten-line' && ['single-owner', 'uncertain-receiver'].includes(i.reason))) &&
