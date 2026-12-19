@@ -1885,7 +1885,7 @@ function sharedParsedTree(index, file, content, language) {
     return index._getParsedTree(file, content, language);
 }
 
-function analyzeCallSite(index, call, funcName, occurrence = 0) {
+function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded = false) {
     if ((call.constructorSyntax || call.provenance?.facts?.constructorCall?.call?.syntax) === 'implicit') {
         return { args: [], argCount: 0, isMethodCall: false, implicitConstruction: true };
     }
@@ -2068,12 +2068,17 @@ function analyzeCallSite(index, call, funcName, occurrence = 0) {
             }
         }
 
+        // Verify counts supplied values. Edit plans still need the list
+        // of written expressions and its original offsets.
+        const forwarded = countForwarded && args.length === 1 && langTraits(language)?.callExpressionSyntax === 'go' &&
+            ['call_expression', 'parenthesized_expression'].includes(argumentFacts[0]?.nodeType)
+            ? require('./go-local-call').forwardedResultCount(argsNode) : undefined;
         return Object.defineProperties({
             // Where the call is in the source: the same node, whoever reads
             // the file next (an alias, the second call on a line).
             span: { start: callNode.startIndex, end: callNode.endIndex },
             args,
-            argCount: args.length,
+            argCount: forwarded ?? args.length,
             hasSpread: args.some(a => a.startsWith('...')) || unpackingArgs > 0,
             ...(unpackingArgs > 0 && { unpackingSpread: true }),
             ...(language === 'python' && { positionalCount: pyPositional, keywordArgNames }),
@@ -2654,7 +2659,7 @@ function verify(index, name, options = {}, direct = null) {
         const siteKey = `${call.file}:${call.line}:${call.calledAs || name}`;
         const occurrence = verifyLineSeen.get(siteKey) || 0;
         verifyLineSeen.set(siteKey, occurrence + 1);
-        const analysis = analyzeCallSite(index, call, name, occurrence);
+        const analysis = analyzeCallSite(index, call, name, occurrence, true);
         if (direct) (direct.callShapes ||= []).push(analysis);
 
         // Carry callerFile/callerStartLine so tagInTestCase can resolve the

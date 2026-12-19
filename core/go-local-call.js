@@ -95,6 +95,33 @@ function bindings(block, owner) {
 const OTHER_SCOPES = new Set(['if_statement', 'for_statement', 'expression_switch_statement',
     'type_switch_statement', 'select_statement', 'func_literal']);
 
+// A sole call argument supplies all of its results (fix #680). Count only
+// a literal or a visible local with a written function signature. Stop at
+// the first binding even when its type is unknown: it can hide a closure.
+function forwardedResultCount(list) {
+    const call = ungroup(single(list));
+    if (call?.type !== 'call_expression' || call.hasError) return;
+    let target = ungroup(call.childForFieldName('function'));
+    if (target?.type === 'identifier') {
+        for (let node = call.parent; node; node = node.parent) {
+            if (OTHER_SCOPES.has(node.type)) return;
+            if (node.type !== 'block') continue;
+            const binding = bindings(node, node.parent).get(target.text);
+            if (!binding || binding.start > call.startIndex) continue;
+            target = ungroup(binding.type);
+            break;
+        }
+    }
+    if (!['func_literal', 'function_type'].includes(target?.type) || target.hasError) return;
+    const result = target.childForFieldName('result');
+    if (result?.type !== 'parameter_list') return;
+    let count = 0;
+    for (const slot of result.namedChildren) {
+        if (slot.type === 'parameter_declaration') count += Math.max(1, slot.childrenForFieldName('name').length);
+    }
+    if (count > 1) return count;
+}
+
 function risk(call, reason, names = []) {
     const site = { ...call.bare, reason };
     // check resolves possible namesakes in sibling files. Argument counts
@@ -158,4 +185,4 @@ function localCallRisks(body, calls) {
     }
 }
 
-module.exports = { localCallRisks };
+module.exports = { localCallRisks, forwardedResultCount };

@@ -607,7 +607,10 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
         assert.deepStrictEqual(chain.item.outgoingReview.map(row => at(chain.fixture, row)),
             ['node.root()', 'node.root().walk(args)']);
         assert.strictEqual(chain.item.outgoingCalls.unverified, 2);
-        const repeated = answerOf('ts-same-name-twice-in-a-chain');
+        // The direct Box return now settles the chain. Keep both review
+        // sites visible by returning a projection, as in the case above.
+        const repeated = answerOf('ts-same-name-twice-in-a-chain', text =>
+            text.replace('with(n: number): Box', 'with(n: number): Pick<Box, "with" | "n">'));
         const methods = repeated.item.outgoingReview.filter(row => row.name === 'with');
         assert.deepStrictEqual(methods.map(row => at(repeated.fixture, row)),
             ['new Box().with(1)', 'new Box().with(1).with(2)']);
@@ -1132,6 +1135,45 @@ describe('fix #636: Go calls through local function values', () => {
         assert.deepStrictEqual(calls.map(call => call.localRisk?.reason), [undefined, undefined, 'local-call-arity-conflict']);
         assert.deepStrictEqual(calls[2].localRisk.typeNames, []);
         assert.deepStrictEqual(Object.keys(calls[2].localRisk), ['name', 'reason']);
+    });
+});
+
+describe('fix #680: Go sole arguments forward local function results', () => {
+    it('counts declared results at the lexical call site in the worktree and staged snapshot', () => {
+        const pair = 'next := func() (int, int) { return 1, 2 }';
+        const rows = [
+            ['edited', 'next := func() (int, int) { return 2, 3 }', 'next()'],
+            ['grouped', 'var next = func() (x, y int) { return 2, 3 }', '/* pair */ ((next()))'],
+            ['typed', 'var next func() (int, int) = func() (int, int) { return 2, 3 }', 'next()'],
+            ['immediate', '', 'func() (int, int) { return 2, 3 }()'],
+            ['triple', 'next := func() (a, b int, c bool) { return 1, 2, true }', 'next()', 3],
+            ['single', 'next := func() int { return 1 }', 'next()', 1],
+            ['shadow', pair + '; _ = next; { next := func() int { return 1 }', 'next()', 1, '}'],
+            ['ordinary', 'next := 1', 'next', 1],
+            ['mixed', pair, '1, next(), 2', 3],
+        ];
+        const source = changed => 'package m\nfunc add(a, b int) int { return a + b }\n' +
+            rows.map(([name, decl, args, , end = '']) =>
+                `func ${name}() int {\n ${changed ? decl : pair}\n return add(${changed ? args : 'next()'})\n${changed ? end : ''}}\n`).join('');
+        const base = { 'lib.go': source(false) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'lib.go': source(true) });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            const staged = check(dir, { staged: true, forceStagedSnapshot: true });
+            for (const result of [live, staged]) {
+                for (const [name, , , count] of rows) {
+                    const item = result.changed.find(entry => entry.name === name);
+                    assert.ok(item, name);
+                    assert.strictEqual(item.verdict === 'blocked', !!count, name);
+                    assert.deepStrictEqual((item.mismatches || []).map(m => [m.target, m.actual]),
+                        count ? [['add', count]] : [], name);
+                }
+            }
+        } finally { rm(dir); }
     });
 });
 
