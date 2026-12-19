@@ -2359,7 +2359,9 @@ function diffImpact(index, options = {}) {
     // Build git diff command (use execFileSync to avoid shell expansion)
     // The parser expects repo-relative a/ and b/ headers even when
     // Git's user-facing diff is configured for other prefixes or color.
-    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0',
+    // A rename-only patch has no hunks. Ask for the old and new paths
+    // separately so callers still importing the old module are checked.
+    const diffArgs = ['diff', ...SOURCE_DIFF_FLAGS, '--unified=0', '--no-renames',
         '--no-color', '--no-relative', '--src-prefix=a/', '--dst-prefix=b/'];
     if (staged) {
         diffArgs.push('--staged');
@@ -2516,7 +2518,7 @@ function diffImpact(index, options = {}) {
         let oldParsed = null;
         let oldLines = null;
         let oldText = null;
-        if (change.deletedLines.length > 0 || change.addedLines.length > 0) {
+        if (!change.isNew && !change.untracked && (change.deletedLines.length > 0 || change.addedLines.length > 0)) {
             const ref = staged ? 'HEAD' : base;
             try {
                 const oldContent = execFileSync(

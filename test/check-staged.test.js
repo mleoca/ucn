@@ -611,3 +611,26 @@ describe('fix #591: one tracked inventory per staged comparison or export', () =
         } finally { rm(dir); }
     });
 });
+
+describe('fix #592: an unchanged file can move away from its importers', () => {
+    it('checks both paths with Git rename detection enabled, including a divergent worktree', () => {
+        const dir = repo({ 'lib.ts': 'export function widened(a: number) { return a; }\n',
+            'use.ts': 'import { widened } from "./lib";\nexport const amount = widened(2);\n' });
+        try {
+            git(dir, 'config', 'diff.renames', 'true');
+            git(dir, 'mv', 'lib.ts', 'moved.ts');
+            for (const staged of [false, true]) {
+                if (staged) write(dir, 'use.ts', 'import { widened } from "./moved";\nexport const amount = widened(2);\n');
+                const index = idx(dir);
+                const result = execute(index, 'check', { staged }).result;
+                assert.strictEqual(result.trust.status, 'BLOCKED');
+                const deleted = result.changed.find(it => it.kind === 'module' && it.file === 'lib.ts');
+                assert.deepStrictEqual(deleted.sites, [{ file: 'use.ts', line: 1, kind: 'import' }]);
+                const impact = execute(index, 'impact', { staged }).result;
+                assert.deepStrictEqual(impact.deletedFiles, ['lib.ts']);
+                assert.deepStrictEqual(impact.addedFiles, ['moved.ts']);
+            }
+            assert.strictEqual(check(idx(dir), {}).trust.status, 'REVIEW_REQUIRED');
+        } finally { rm(dir); }
+    });
+});

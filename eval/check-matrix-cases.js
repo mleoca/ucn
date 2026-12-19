@@ -1910,4 +1910,26 @@ CASES.push(...require('./check-receiver-parameter-cases'));
 CASES.push(...require('./check-written-line-cases'));
 CASES.push(...require('./check-body-effect-cases'));
 
+// A pure Git move has no hunks when rename detection is enabled. Both
+// the unstaged delete/add pair and the staged move must check the old path.
+for (const [lang, definition, consumer] of [
+    ['ts', L('export function quote(cents: number) { return cents; }'),
+        L('import { quote } from "./pricing";', 'export const x = quote(1);')],
+    ['py', L('def quote(cents: int) -> int:', '    return cents'),
+        L('from pricing import quote', 'x = quote(1)')],
+]) {
+    const base = { [`pricing.${lang}`]: definition, [`main.${lang}`]: consumer };
+    const moved = { [`pricing.${lang}`]: null, [`cost.${lang}`]: definition };
+    CASES.push({
+        id: `move-${lang}-stale-import`, lang, base, after: moved, expect: 'break',
+        answer: lang === 'ts' ? 'BLOCKED' : 'REVIEW_REQUIRED',
+        detail: 'quote:added=ready quote:deleted=review(unresolved-use) (module):module=' +
+            (lang === 'ts' ? 'blocked(deleted-still-imported)' : 'review(deleted-name-still-imported)'),
+    }, {
+        id: `move-${lang}-updated-import`, lang, base, expect: 'clean', answer: 'REVIEW_REQUIRED',
+        after: { ...moved, [`main.${lang}`]: consumer.replace('pricing', 'cost') },
+        detail: 'quote:added=review(name-in-use) quote:deleted=review(unresolved-use) (module):module=review(import-rebound)',
+    });
+}
+
 module.exports = { CASES };
