@@ -4919,3 +4919,94 @@ describe('fix #538: member writes are collected once per JavaScript scope', () =
         });
     }
 });
+
+describe('fix #611: reuse reference syntax without sharing ownership decisions', () => {
+    it('reuses grammatical roles on a repeated type query and recomputes them on a fresh tree', () => {
+        const dir = tmp({ 'lib.rs': 'pub struct Token;\nfn echo(item: Token) -> Token {item}\n' });
+        const { SyntaxNode } = require('tree-sitter');
+        const original = SyntaxNode.prototype.fieldNameForChild;
+        try {
+            const index = idx(dir);
+            let reads = 0;
+            SyntaxNode.prototype.fieldNameForChild = function (...args) {
+                reads++;
+                return original.apply(this, args);
+            };
+            const query = () => execute(index, 'impact', { name: 'lib.rs:1:Token' });
+            const first = query();
+            assert.strictEqual(first.result.typeReferences.confirmedCount, 2);
+            assert.ok(reads > 0);
+            reads = 0;
+            assert.deepStrictEqual(query(), first);
+            assert.strictEqual(reads, 0);
+            fs.appendFileSync(path.join(dir, 'lib.rs'), 'pub fn another(item: Token) {}\n');
+            index.build(null, { quiet: true });
+            reads = 0;
+            assert.strictEqual(query().result.typeReferences.confirmedCount, 3);
+            assert.ok(reads > 0);
+        } finally {
+            SyntaxNode.prototype.fieldNameForChild = original;
+            rm(dir);
+        }
+    });
+
+    it('Rust keeps template, attribute, invocation and import roles distinct', () => {
+        const { getParser, safeParse } = require('../languages');
+        const { referenceRole } = require('../core/type-references');
+        const code = [
+            'pub struct Token;',
+            'use package::Token;',
+            '#[derive(Token)]',
+            'struct Holder(Token);',
+            'macro_rules! wrap { () => { other!(Token) } }',
+            'fn apply() { invoke!(Token); }',
+        ].join('\n');
+        const tree = safeParse(getParser('rust'), code);
+        const roles = tree.rootNode.descendantsOfType(['type_identifier', 'identifier'])
+            .filter(node => node.text === 'Token')
+            .map(node => {
+                const { role, why } = referenceRole(node, 'rust');
+                return why || role;
+            });
+        assert.deepStrictEqual(roles, ['decl', 'import', 'attribute-token', 'type', 'template', 'macro']);
+    });
+
+    it('C++ shares one using inventory between different pins, then discards it on edit', () => {
+        const source = namespace => [
+            'namespace a { int count; }',
+            'namespace b { int count; }',
+            `int read() { using ${namespace}::count; return count; }`,
+            '',
+        ].join('\n');
+        const dir = tmp({ 'counts.cpp': source('a') });
+        const { SyntaxNode } = require('tree-sitter');
+        const original = SyntaxNode.prototype.descendantsOfType;
+        try {
+            const index = idx(dir);
+            let scans = 0;
+            SyntaxNode.prototype.descendantsOfType = function (type, ...args) {
+                if (type === 'using_declaration') scans++;
+                return original.call(this, type, ...args);
+            };
+            const query = line => execute(index, 'impact', { name: `counts.cpp:${line}:count` });
+            const a = query(1);
+            assert.strictEqual(a.result.valueAccesses.confirmedCount, 2);
+            assert.strictEqual(scans, 1);
+            assert.strictEqual(query(2).result.valueAccesses.confirmedCount, 0);
+            assert.deepStrictEqual(query(1), a);
+            assert.strictEqual(scans, 1);
+            const file = path.join(dir, 'counts.cpp');
+            fs.writeFileSync(file, source('b'));
+            const next = new Date(Date.now() + 2000);
+            fs.utimesSync(file, next, next);
+            index.build(null, { quiet: true });
+            scans = 0;
+            assert.strictEqual(query(2).result.valueAccesses.confirmedCount, 2);
+            assert.strictEqual(query(1).result.valueAccesses.confirmedCount, 0);
+            assert.strictEqual(scans, 1);
+        } finally {
+            SyntaxNode.prototype.descendantsOfType = original;
+            rm(dir);
+        }
+    });
+});

@@ -98,8 +98,7 @@ function isTypeRenamePin(def) {
 
 // ── AST helpers ──────────────────────────────────────────────────────────
 
-function fieldOf(node) {
-    const parent = node.parent;
+function fieldOf(node, parent = node.parent) {
     if (!parent) return null;
     for (let i = 0; i < parent.childCount; i++) {
         const child = parent.child(i);
@@ -635,16 +634,23 @@ function classifyGo(node) {
 
 const RUST_TYPE_DECLS = new Set(['struct_item', 'enum_item', 'union_item', 'trait_item', 'type_item']);
 
-function classifyRust(node) {
-    const parent = node.parent;
-    const field = fieldOf(node);
+function classifyRust(node, parent) {
+    const field = fieldOf(node, parent);
     if (RUST_TYPE_DECLS.has(parent.type) && field === 'name') return { role: 'decl', declNode: parent };
-    if (ancestor(node, new Set(['macro_definition']))) return { role: 'template' };
-    if (parent.type === 'token_tree' || ancestor(node, new Set(['token_tree']), new Set(['macro_invocation', 'source_file']))) {
-        if (ancestor(node, new Set(['attribute_item', 'inner_attribute_item']))) return { role: 'unknown', why: 'attribute-token' };
-        return { role: 'macro' };
+    // One native parent walk. A macro definition takes priority even over
+    // an invocation in its template. Only the token-tree search stops at
+    // the nearest invocation, so its name never inherits an outer tree.
+    let inUse = false, inAttribute = false, inTokenTree = false, pastInvocation = false;
+    for (let current = parent; current; current = current.parent) {
+        switch (current.type) {
+            case 'macro_definition': return { role: 'template' };
+            case 'macro_invocation': case 'source_file': pastInvocation = true; break;
+            case 'token_tree': if (!pastInvocation) inTokenTree = true; break;
+            case 'attribute_item': case 'inner_attribute_item': inAttribute = true; break;
+            case 'use_declaration': inUse = true; break;
+        }
     }
-    const inUse = !!ancestor(node, new Set(['use_declaration']));
+    if (inTokenTree) return inAttribute ? { role: 'unknown', why: 'attribute-token' } : { role: 'macro' };
     switch (parent.type) {
         case 'scoped_type_identifier':
             if (field === 'name') return { role: 'type', qualifier: parent.childForFieldName('path') };
@@ -864,7 +870,8 @@ function classifyC(node, language) {
 }
 
 function classify(node, language) {
-    if (node.parent?.type === 'ERROR' || node.parent?.type === 'MISSING') {
+    const parent = node.parent;
+    if (parent?.type === 'ERROR' || parent?.type === 'MISSING') {
         return { role: 'unknown', why: 'parse-error' };
     }
     switch (familyOf(language)) {
@@ -873,10 +880,24 @@ function classify(node, language) {
         case 'js': return classifyJs(node);
         case 'python': return classifyPython(node);
         case 'go': return classifyGo(node);
-        case 'rust': return classifyRust(node);
+        case 'rust': return classifyRust(node, parent);
         case 'c': return classifyC(node, language);
         default: return { role: 'unknown', why: `language:${language}` };
     }
+}
+
+// A token's grammatical role depends only on the language and immutable
+// parse tree. Cache it before the pin-specific adjustments in scanFile.
+// Ownership, lookup and all evidence decisions still run for every query.
+const rolesByTree = new WeakMap();
+function tokenRole(node, language) {
+    let rows = rolesByTree.get(node.tree);
+    if (!rows) rolesByTree.set(node.tree, rows = new Map());
+    const saved = rows.get(node.id);
+    if (saved && saved.language === language && saved.type === node.type) return saved.role;
+    const role = classify(node, language);
+    if (rows.size < 512) rows.set(node.id, { language, type: node.type, role });
+    return role;
 }
 
 // ── Scopes (bindings and type parameters that shadow the name) ───────────
@@ -2604,8 +2625,7 @@ function scanFile(index, resolver, file, entry, language, lineNumbers) {
         // The blank ranges the index persisted for this content rebuild the
         // recovered tree with one parse (fix #387); stale or missing ones
         // replay the recovery.
-        const blanks = Array.isArray(entry.recoveryBlanks) && entry.hash &&
-            require('crypto').createHash('md5').update(content).digest('hex') === entry.hash
+        const blanks = Array.isArray(entry.recoveryBlanks) && indexedContent(index, file, entry, content)
             ? entry.recoveryBlanks : null;
         const recoveredTree = typeof module?.recoveredTree === 'function'
             ? module.recoveredTree(content, parser, blanks) : null;
@@ -2640,7 +2660,7 @@ function scanFile(index, resolver, file, entry, language, lineNumbers) {
     const pinLines = new Set([...resolver.group].filter(d => d.file === file && d.type === 'type')
         .map(d => (d.nameLine || d.startLine) - 1));
     const classified = tokens.map(node => {
-        let role = node.type !== 'string_content' ? classify(node, language)
+        let role = node.type !== 'string_content' ? tokenRole(node, language)
             : pythonDunderAllEntry(node, name) ? { role: 'dunder-all' } : { role: 'string-annotation' };
         if (role.role === 'skip' && (role.why === 'assignment' || role.why === 'variable') &&
             (resolver.family === 'python' || resolver.family === 'js') && pinLines.has(node.startPosition.row)) {

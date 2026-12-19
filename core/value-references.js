@@ -142,8 +142,8 @@ function declarationTrees(index, file, content, language) {
     let recovered = null;
     if (langTraits(language)?.textualIncludes &&
         (literal?.rootNode.hasError || entry?.recoveryBlanks?.length)) {
-        const blanks = Array.isArray(entry?.recoveryBlanks) && entry.hash &&
-            require('crypto').createHash('md5').update(content).digest('hex') === entry.hash
+        const blanks = Array.isArray(entry?.recoveryBlanks) &&
+            require('./source-memo').indexedContent(index, file, entry, content)
             ? entry.recoveryBlanks : null;
         const module = LANGUAGES[language]?.module();
         if (module?.recoveredTree) recovered = module.recoveredTree(content, parser, blanks);
@@ -363,6 +363,7 @@ function enumValueBindingInfo(index, definition) {
 // Tree -> Map(`${language}\0${name}` -> the name's tokens with their roles
 // and binding scopes); entries die with their trees.
 const SYNTAX_NODES_BY_TREE = new WeakMap();
+const USING_DECLARATIONS_BY_TREE = new WeakMap();
 
 class ValueReferenceResolver extends TypeReferenceResolver {
     constructor(index, def, name) {
@@ -2064,10 +2065,14 @@ class ValueReferenceResolver extends TypeReferenceResolver {
     }
 
     localUsingAt(file, node) {
-        if (!this._usingMemo) this._usingMemo = new Map();
-        const key = `${file}\0${node.tree.rootNode.id}`;
-        if (!this._usingMemo.has(key)) this._usingMemo.set(key, node.tree.rootNode.descendantsOfType('using_declaration'));
-        const visible = this._usingMemo.get(key).filter(declaration => declaration.startIndex < node.startIndex)
+        // The list is syntax alone. The declaration's visibility and the
+        // owner of any imported name still depend on this use.
+        let declarations = USING_DECLARATIONS_BY_TREE.get(node.tree);
+        if (!declarations) {
+            declarations = node.tree.rootNode.descendantsOfType('using_declaration');
+            USING_DECLARATIONS_BY_TREE.set(node.tree, declarations);
+        }
+        const visible = declarations.filter(declaration => declaration.startIndex < node.startIndex)
             .map(declaration => ({ declaration, scope: referenceBindingScope(declaration,
                 this.index.files.get(file)?.language, { role: 'import' }) }))
             .filter(({ scope }) => scope && !ROOTS.has(scope.type) &&
