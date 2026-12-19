@@ -71,6 +71,7 @@ const OUTGOING_REASONS = new Set(['outgoing-signature-mismatch', 'outgoing-call-
 // What a change did inside a callable's own body that its callers cannot
 // see and the toolchain can: the item is reviewed whoever depends on it.
 const BODY_TEXT = Object.freeze({
+    'local-call-type-conflict': 'compare the argument type with the local function parameter',
     'local-callee-rebound': 'a local binding changed for an existing call',
     'local-use-removed': 'check the local declaration after its last apparent use was removed',
     'try-call-removed': 'check whether the catch can still receive this exception',
@@ -1123,10 +1124,16 @@ function checkTarget(index, options, repoRoot, inventory) {
             // These checks hold inside the body, even with no callers.
             const withBodyChecks = settled => {
                 const written = addedLinesByFile.get(filePath);
+                // A package declaration can shadow a predeclared type in
+                // a sibling file. A declaration local to another function cannot.
+                const packageBinding = name => (index.symbols.get(name) || []).some(symbol =>
+                    !symbol.lexicalScopeStartLine && path.dirname(symbol.relativePath) === path.dirname(filePath));
                 const effects = [
                     ...(change.bodyEffects || []),
                     ...(change.shadowedCalls || []).map(site => ({ ...site, reason: 'local-callee-rebound' })),
                 ].filter(site => !written?.has(site.line))
+                    // A local argument conflict can occur on the inserted line itself.
+                    .concat((change.localCallRisks || []).filter(risk => !risk.typeNames.some(packageBinding)))
                     .sort((a, b) => a.line - b.line || (a.column ?? 0) - (b.column ?? 0) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
                 if (!change.pathEndsMoved && !change.returnedCallableChanged && !effects.length) return settled;
                 if (settled.verdict === 'ready') {

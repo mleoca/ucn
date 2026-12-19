@@ -1352,6 +1352,9 @@ function callableContract(root, language, symbol, context = null) {
     };
     if (body) { visit(body); walkOwn(body, visit); }
     localCallees(outgoingCalls, declarations, language);
+    // A call through a local function value can have no project callee.
+    // Read its argument evidence while the AST is still available.
+    if (body && outgoingCalls.length) traits.localCallRisks?.(body, outgoingCalls);
     const parameters = node.childForFieldName('parameters') || node.childForFieldName('parameter');
     // A discard occupies syntax but introduces no binding. Its spelling
     // must not connect otherwise independent statements (Go `_ = 0`).
@@ -1543,6 +1546,9 @@ function classifyChange(before, after, language) {
         return true;
     });
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
+    if (traits.localCallRisks) Object.defineProperty(change, 'localCallRisks', {
+        value: changedCalls.map(call => call.localRisk).filter(Boolean),
+    });
     Object.defineProperty(change, 'shadowedCalls', { value: reboundCallees(before, after) });
     Object.defineProperty(change, 'bodyEffects', { value: [
         ...changedBodyEffects(before.effects, after.effects),

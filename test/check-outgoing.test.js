@@ -869,3 +869,57 @@ describe('fix #629: defined defaults are initial evidence for primitive unions',
         ['validLiteral', initial, 'const v: undefined | string = "ok"; audit(v);'],
     ]);
 });
+
+describe('fix #636: Go calls through local function values', () => {
+    const reason = 'local-call-type-conflict';
+    const header = 'package m\nfunc g(n int) int { return n }\nfunc h(n int) int { return n }\n';
+    const local = 'h := func(s string) {}; _ = h';
+    const cases = [
+        ['forwarded', 'a int', local, 'h(a)', true],
+        ['declared', 'a int', 'var h func(int); _ = h', 'h("text")', true],
+        ['grouped', 'a int', 'var h = func(x, y string) {}; _ = h', 'h("ok", /* next */ a)', true],
+        ['parameter', 'a int, h func(string)', '', 'h(3)', true],
+        ['boolean', 'a int, h func(int)', '', 'h(false)', true],
+        ['nested', 'a int', '{ ' + local, 'h(a)', true, '}'],
+        ['compatible', 'a int', local, 'h("ok")'],
+        ['variadic', 'a int, h func(string, ...int)', '', 'h("ok", a, 2)'],
+        ['spread', 'a int, h func(...int)', '', 'h([]int{a}...)'],
+        ['runeValue', 'a int, h func(rune)', '', "h('x')"],
+        ['shadowArgument', 'a int', local + '; { a := "ok"; _ = a', 'h(a)', false, '}'],
+        ['shadowFunction', 'a int', local + '; { h := func(int) {}; _ = h', 'h(a)', false, '}'],
+        ['shadowBool', 'a int, h func(int)', 'false := 1; _ = false', 'h(false)'],
+        ['shadowType', 'a int', 'type string = int; ' + local, 'h(a)'],
+        ['branch', 'a int', local + '; if a := "ok"; a != "" {', 'h(a)', false, '}'],
+    ];
+
+    function exercise(rows, extra = {}) {
+        const source = changed => header + rows.map(([name, parameters, body, replacement, , end = '']) =>
+            `func ${name}(${parameters}) int {\n ${body}\n ${changed ? replacement : 'g(1)'}\n ${end}\n return a\n}\n`).join('');
+        const base = { 'lib.go': source(false), ...extra };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'lib.go': source(true) });
+            const worktree = check(dir);
+            for (const [name, , , , conflict] of rows) {
+                const item = worktree.changed.find(entry => entry.name === name);
+                assert.ok(item, name);
+                assert.deepStrictEqual(item.reasons, conflict ? [reason] : [], name);
+                assert.strictEqual(item.verdict, conflict ? 'review' : 'ready', name);
+                if (conflict) {
+                    const line = source(true).split('\n').findIndex(s => s.startsWith('func ' + name + '(')) + 3;
+                    assert.deepStrictEqual(item.bodyReview, [{ name: 'h', line, column: 1, reason }], name);
+                }
+            }
+            git(dir, 'add', '-A');
+            write(dir, base);
+            const summary = result => result.changed.map(item => [item.name, item.verdict, item.reasons, item.bodyReview]);
+            assert.deepStrictEqual(summary(check(dir, { staged: true })), summary(worktree));
+        } finally { rm(dir); }
+    }
+
+    it('reviews disjoint builtin families and respects lexical shadows', () => exercise(cases));
+    it('does not assume a predeclared type when a sibling defines an alias', () => {
+        exercise([['alias', 'a int', local, 'h(a)']], { 'alias.go': 'package m\ntype string = int\n' });
+    });
+});

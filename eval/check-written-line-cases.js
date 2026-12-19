@@ -21,6 +21,24 @@
 'use strict';
 
 module.exports = [
+    // The local callback hides the package function with the same name.
+    // Its call does not always have a project callee record (#636).
+    ...[
+        ['forwarded', 'h(a)', 'break'],
+        ['literal', 'h("ok")', 'clean'],
+    ].map(([id, call, expect]) => {
+        const source = use => [
+            'package m', 'func g(n int) int { return n }', 'func h(n int) int { return n }',
+            'func f(a int) int {', '  h := func(s string) {}', '  _ = h', '  ' + use, '  return a', '}', '',
+        ].join('\n');
+        return {
+            id: 'written-go-local-callback-' + id, lang: 'go', expect,
+            base: { 'go.mod': 'module example.com/m\n\ngo 1.21\n', 'a.go': source('g(a)') },
+            after: { 'a.go': source(call) },
+            answer: expect === 'break' ? 'REVIEW_REQUIRED' : 'READY_FOR_TOOLCHAIN',
+            detail: expect === 'break' ? 'f:modified=review(local-call-type-conflict)' : 'f:modified=ready',
+        };
+    }),
     {
         "id": "written-py-binding-before-return",
         "lang": "py",
