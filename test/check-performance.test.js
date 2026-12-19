@@ -486,3 +486,32 @@ describe('fix #595: batch base blobs for changed source files', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #623: the check matrix builds only the two trees it checks', () => {
+    it('uses a live worktree and a separate, forced Git export even for identical source', () => {
+        const { ProjectIndex } = require('../core/project');
+        const { materialize, answersFor, answerOf } = require('../eval/run-check-matrix');
+        const fixture = {
+            base: { 'lib.py': 'def save(text): pass\ndef run(): pass\n' },
+            after: { 'lib.py': 'def save(text): pass\ndef run(): save()\n' },
+        };
+        const root = materialize(fixture);
+        const roots = [];
+        const build = ProjectIndex.prototype.build;
+        try {
+            ProjectIndex.prototype.build = function(...args) {
+                roots.push(this.root);
+                return build.apply(this, args);
+            };
+            const { worktree, staged } = answersFor(fixture, root);
+            assert.deepStrictEqual([answerOf(worktree), answerOf(staged)], ['BLOCKED', 'BLOCKED']);
+            assert.strictEqual(roots.length, 2);
+            assert.strictEqual(roots[0], root);
+            assert.notStrictEqual(roots[1], root);
+            assert.ok(!fs.existsSync(roots[1]), 'temporary snapshot was disposed');
+        } finally {
+            ProjectIndex.prototype.build = build;
+            rm(root);
+        }
+    });
+});

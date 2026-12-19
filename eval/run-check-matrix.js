@@ -6,9 +6,9 @@
  * For every case in eval/check-matrix-cases.js:
  *   1. the base project is committed and its toolchain must accept it;
  *   2. the change is applied to the worktree and `check` answers;
- *   3. the toolchain judges the changed project;
- *   4. the change is staged and `check --staged` answers from an exported
- *      snapshot of the git index.
+ *   3. the change is staged and `check --staged` answers from an exported
+ *      snapshot of the git index;
+ *   4. the toolchain judges the changed project.
  *
  * The toolchain's exit status is its verdict on the whole change (`expect`).
  * Its errors are read with their locations (eval/check-scoring.js), so each
@@ -141,9 +141,12 @@ function materialize(testCase) {
 /** The check's answers for one case: worktree, then staged from a snapshot. */
 function answersFor(testCase, root) {
     writeFiles(root, testCase.after);
-    const worktree = check(buildIndex(root), {});
+    const live = buildIndex(root);
+    const worktree = check(live, {});
     git(root, 'add', '-A');
-    const staged = check(buildIndex(root), { staged: true, forceStagedSnapshot: true });
+    // Staging leaves the worktree alone. The forced snapshot builds its
+    // own fresh index from Git, so a second live build is wasted (#623).
+    const staged = check(live, { staged: true, forceStagedSnapshot: true });
     return { worktree, staged };
 }
 
