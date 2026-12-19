@@ -249,6 +249,9 @@ describe('fix #697: preserving the source of a retained read', () => {
         const code = 'fn same(s: &str) -> bool {\n let k = s.trim();\n k == "hi"\n}';
         const from = 'let k = s.trim();', next = 'let temp = s.to_uppercase();\n let k = temp.trim();';
         pair('rust', code, from, next, 'let k = s.to_uppercase().trim();');
+        for (const word of ['abstract', 'typeof', 'gen', 'None', 'Err', 'r#self']) {
+            assert.ok(probe('rust', code, from, next.replaceAll('temp', word)).length, word);
+        }
         assert.ok(probe('rust', code.replace('bool', '&str').replace('k == "hi"', 'k'), from, next).length);
     });
 });

@@ -11,8 +11,11 @@ const decimal = (n, max) => n && n.text.length <= 10 && [...n.text].every(c => '
     (n.text.length === 1 || n.text[0] !== '0') && Number(n.text) <= max;
 const plainString = n => n?.type === 'string' && ['"', "'"].includes(n.firstNamedChild?.text) &&
     n.namedChildren.every(c => ['string_start', 'string_end', 'string_content'].includes(c.type));
-const pythonReserved = new Set(('False None True and as assert async await break class continue def del elif else except ' +
-    'finally for from global if import in is lambda nonlocal not or pass raise return try while with yield __debug__').split(' '));
+// A valid identifier node is not necessarily a legal new binding.
+// Include Rust's future keywords and the standard prelude variants
+// which resolve as patterns instead of binding a fresh local.
+const rustPatterns = new Set(('abstract become box do final gen macro override priv try typeof unsized virtual ' +
+    'yield None Some Ok Err _').split(' '));
 
 // Compare bytes around complete AST nodes, never text inside a token.
 function around(a, b, x, y, last = y) {
@@ -55,7 +58,8 @@ function python(a, b, owner, name) {
     if (key.type !== 'slice' || key.text !== ':' || now.type !== 'list_comprehension' ||
         now.namedChildCount !== 3 || !parameter(owner, source, 'list[int]')) return false;
     const [item, loop, guard] = now.namedChildren, test = only(guard);
-    return id(item) && !pythonReserved.has(item.text.normalize('NFKC')) &&
+    return id(item) && item.text.normalize('NFKC') !== '__debug__' &&
+        !require('./verify').isReservedWord('python', item.text.normalize('NFKC')) &&
         loop.type === 'for_in_clause' && loop.firstChild.text === 'for' &&
         id(field(loop, 'left')) === item.text && id(field(loop, 'right')) === source && guard.type === 'if_clause' &&
         test?.type === 'comparison_operator' && test.childCount === 3 && id(test.firstChild) === item.text &&
@@ -226,7 +230,8 @@ function namedString(a, b, c, owner, name) {
         !test.namedChildren.every(n => n.type === 'string_literal' || (id(n) && (n.text === name || parameter(owner, n.text, '&str'))))) return false;
     if (![a, b, c].every(n => n.type === 'let_declaration' && n.namedChildCount === 2)) return false;
     const local = id(field(b, 'pattern')), input = field(a, 'value'), transform = field(b, 'value'), result = field(c, 'value');
-    if (!local || local === name || ids(owner, local).length !== 2 || id(field(a, 'pattern')) !== name ||
+    if (!local || local === name || local.includes('#') || rustPatterns.has(local) ||
+        require('./verify').isReservedWord('rust', local) || ids(owner, local).length !== 2 || id(field(a, 'pattern')) !== name ||
         ![input, transform, result].every(n => n?.type === 'call_expression' && field(n, 'arguments')?.text === '()' &&
             field(n, 'function')?.type === 'field_expression')) return false;
     const receiver = n => field(field(n, 'function'), 'value');
