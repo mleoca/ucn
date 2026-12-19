@@ -9,7 +9,7 @@
 
 const path = require('path');
 const { codeUnitCompare } = require('./shared');
-const { extractImports, resolveImport, rustModDeclarationFiles } = require('./imports');
+const { extractImports, resolveImport, rustModDeclarationFiles, isUnresolvedExpression } = require('./imports');
 const { langTraits } = require('../languages');
 const { isTestFile } = require('./discovery');
 
@@ -47,15 +47,7 @@ function importKey(index, detail) {
 }
 
 function rawImportDetails(index, file, entry) {
-    // The per-import dynamic flag is not persisted. Consult the parser
-    // where an expression might masquerade as a module name.
-    return entry.dynamicImports === 0 && entry.importDetails
-        ? entry.importDetails : extractImports(index._readFile(file), entry.language).imports;
-}
-
-function isUnresolvedExpression(imp) {
-    // Side-effect imports, dot imports and glob uses have real paths.
-    return imp.dynamic && (imp.type === 'require' || imp.type === 'dynamic');
+    return entry.importDetails || extractImports(index._readFile(file), entry.language).imports;
 }
 
 /**

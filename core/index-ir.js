@@ -102,6 +102,7 @@ function createFileEntryFromIR({
             module: item.module,
             names: [...(item.names || [])],
             ...(item.type && { type: item.type }),
+            ...(item.dynamic && { dynamic: true }),
             ...(item.line != null && { line: item.line }),
             ...(item.deferred && { deferred: true }),
             ...(item.deferredReason && { deferredReason: item.deferredReason }),

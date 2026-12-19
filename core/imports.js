@@ -10,6 +10,14 @@ const { fileStamp } = require('./source-memo');
 const path = require('path');
 const { getParser, getLanguageAdapter } = require('../languages');
 
+// A parser can mark a record dynamic even when it names a real module
+// (Go blank and dot imports, Rust globs). Only nonliteral require/import
+// arguments carry expression text in place of a module specifier.
+function isUnresolvedExpression(item) {
+    const type = item.type || item.kind; // declaration or import binding
+    return !!item.dynamic && (type === 'require' || type === 'dynamic');
+}
+
 /**
  * Extract imports from file content using AST
  *
@@ -1656,6 +1664,7 @@ function rustModuleDeclarationsResolved(index, filePath, fileEntry) {
 module.exports = {
     resolutionSnapshot, changedResolutionInputs, resetResolutionCaches,
     extractImports,
+    isUnresolvedExpression,
     jsWorkspacePackages,
     rustModuleDeclarationsResolved,
     rustModDeclarationFiles,

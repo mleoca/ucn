@@ -6,7 +6,8 @@
  */
 
 const path = require('path');
-const { resolveImport, resolveRustModuleFile, rustModDeclarationFiles, jsWorkspacePackages } = require('./imports');
+const { resolveImport, resolveRustModuleFile, rustModDeclarationFiles, jsWorkspacePackages,
+    isUnresolvedExpression } = require('./imports');
 
 const JS_WORKSPACE_LANGUAGES = new Set(['javascript', 'typescript', 'tsx']);
 
@@ -517,6 +518,21 @@ function buildImportGraph(index) {
         // names is not evidence about THIS name's module).
         const moduleResolved = {};
         const includeFallback = {};
+
+        // Expression text is not a module name. In require(name), even a
+        // literal require('name') elsewhere in this file cannot place the
+        // first binding. Use an empty, unresolvable specifier for both the
+        // graph and its binding readers. Keep the written expressions in
+        // importDetails for display. Detached revisions compared by
+        // moduleChange retain their original strings as well.
+        if (fileEntry.dynamicImports) {
+            for (const [i, detail] of (fileEntry.importDetails || []).entries()) {
+                if (isUnresolvedExpression(detail)) fileEntry.imports[i] = '';
+            }
+            for (const binding of fileEntry.importBindings || []) {
+                if (isUnresolvedExpression(binding)) binding.module = '';
+            }
+        }
 
         // C# using directives name what C# resolves them to from the
         // namespace each is written in (fix #395): `using Internal;` inside

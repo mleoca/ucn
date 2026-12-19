@@ -242,7 +242,9 @@ function getStats(index, options = {}) {
             if (modules.size > 0) {
                 verdict = true;
                 for (const mod of modules) {
-                    if (fileEntry.moduleResolved?.[mod] || _unresolvedModuleIsGap(index, mod)) {
+                    // A nonliteral load has no static module specifier.
+                    // Its receiver can still name a project declaration.
+                    if (!mod || fileEntry.moduleResolved?.[mod] || _unresolvedModuleIsGap(index, mod)) {
                         verdict = false;
                         break;
                     }

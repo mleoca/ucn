@@ -1011,7 +1011,9 @@ function clearAllCaches() {
 // qualified type to an unrelated class of the same name in this package.
 // v352 (fix #784): refresh Java edges with lexical shadowing, unnamed
 // packages, annotation types and method references.
-const CACHE_FORMAT_VERSION = 352;
+// v353 (fix #799): distinguish dynamic expressions from module specifiers
+// in cached import details, dependency edges and receiver bindings.
+const CACHE_FORMAT_VERSION = 353;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

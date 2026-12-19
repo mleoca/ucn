@@ -16,6 +16,154 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #799: an expression in a load is not a module specifier', () => {
+    const ts = {
+        'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"name":["src/api.ts"]}}}',
+        'src/api.ts': "import './app';\nexport function probe(){return 1;}",
+        'src/real.ts': 'export function probe(){return 2;}',
+    };
+
+    it('keeps graph, callers, warnings and HOT in sync across build histories', () => {
+        const source = "const name='./real';\nconst plug=require(name);\nplug.probe();\nplug.probe();\nplug.probe();\n";
+        const dir = tmp({ ...ts, 'src/app.ts': source });
+        const { doctor } = require('../core/reporting');
+        const { assessDeletion } = require('../core/deletion');
+        const { clearProjectCache } = require('../core/cache');
+        const check = (index, literal) => {
+            const selected = literal ? 'src/api.ts' : 'src/real.ts';
+            const other = literal ? 'src/real.ts' : 'src/api.ts';
+            const [load] = index.imports('src/app.ts');
+            assert.deepStrictEqual([load.module, load.resolved, load.isDynamic, load.isExternal],
+                ['name', literal ? 'src/api.ts' : null, !literal, false]);
+            assert.strictEqual(doctor(index).blindSpots.dynamicImports.count, literal ? 0 : 1);
+            assert.deepStrictEqual(index.exporters('src/api.ts'), literal
+                ? [{ file: 'src/app.ts', module: 'name', importLine: 2 }] : []);
+            assert.strictEqual(index.circularDeps().cycles.length, literal ? 1 : 0);
+            const callers = file => index.context('probe', { file }).callers.map(site => site.line);
+            assert.deepStrictEqual(callers(selected), [3, 4, 5]);
+            assert.deepStrictEqual(callers(other), []);
+            const def = index.symbols.get('probe').find(s => s.relativePath === selected);
+            assert.strictEqual(assessDeletion(index, def, { includeExported: true }).verdict, 'has-static-dependents');
+            const hot = index.getStats({ hot: true, top: 1 }).hot;
+            assert.deepStrictEqual(hot.items.map(item => [item.name, item.callCount, item.file]),
+                [['probe', 3, selected]]);
+        };
+        try {
+            const fresh = new ProjectIndex(dir), parallel = new ProjectIndex(dir);
+            fresh.build(null, { quiet: true, workers: 0 });
+            parallel.build(null, { quiet: true, workers: 2 });
+            assert.ok(parallel.lastBuildWorkerCount >= 2);
+            check(fresh, false);
+            check(parallel, false);
+            parallel.saveCache();
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache());
+            check(loaded, false);
+            for (const literal of [true, false]) {
+                fs.writeFileSync(path.join(dir, 'src/app.ts'), literal ? source.replace('(name)', "('name')") : source);
+                loaded.build(null, { quiet: true, workers: 0 });
+                check(loaded, literal);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('a workspace side-effect import cannot take a same-spelled dynamic binding', () => {
+        const dir = tmp({
+            'package.json': '{"name":"app","workspaces":["packages/*"]}',
+            'packages/name/package.json': '{"name":"name","main":"index.js"}',
+            'packages/name/index.js': 'function probe(){return 1;}\nmodule.exports={probe};',
+            'real.js': 'function probe(){return 2;}\nmodule.exports={probe};',
+            'app.js': "const name='./real';\nconst plug=require(name);\nplug.probe();\nrequire('name');\n",
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.context('probe', { file: 'real.js' }).callers.map(c => c.line), [3]);
+            assert.deepStrictEqual(index.context('probe', { file: 'packages/name/index.js' }).callers, []);
+            assert.deepStrictEqual(index.exporters('packages/name/index.js'),
+                [{ file: 'app.js', importLine: 4, module: 'name' }]);
+        } finally { rm(dir); }
+    });
+
+    it('keeps unknown TS loads unverified while resolving literal import() and composed paths', () => {
+        const dir = tmp({ ...ts,
+            'src/app.ts': 'export function run(name:string){\nconst plug=require(name);\nreturn plug.probe();\n}\n' +
+                'const load = name => import(name);\n',
+            'src/literal.ts': "import('name');\nrequire(`${__dirname}/real`);\n",
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['src/api.ts', 'src/real.ts']) {
+                const ctx = index.context('probe', { file });
+                assert.deepStrictEqual(ctx.callers, []);
+                assert.ok(ctx.unverifiedCallers.some(c => c.line === 3));
+            }
+            assert.deepStrictEqual(index.imports('src/app.ts').map(i => i.resolved), [null, null]);
+            assert.deepStrictEqual(index.exporters('src/api.ts').map(i => i.file), ['src/literal.ts']);
+            assert.deepStrictEqual(index.imports('src/literal.ts').map(i => [i.resolved, i.isDynamic]),
+                [['src/api.ts', true], ['src/real.ts', false]]);
+            assert.deepStrictEqual(index.circularDeps().cycles, []);
+        } finally { rm(dir); }
+    });
+
+    it('does not resolve Python __import__ or import_module variables to a file of that name', () => {
+        const dir = tmp({
+            'name.py': 'import app\n',
+            'app.py': 'import importlib\ndef load(name):\n    return __import__(name), importlib.import_module(name)\n',
+            'literal.py': "import importlib\nimportlib.import_module('name')\n",
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.exporters('name.py'), [{ file: 'literal.py', importLine: 2, module: 'name' }]);
+            assert.deepStrictEqual(index.circularDeps().cycles, []);
+        } finally { rm(dir); }
+    });
+
+    it('does not infer a framework entry point from the name of a Python load argument', () => {
+        const dir = tmp({
+            'plugin.py': "celery='another'\napp=__import__(celery)\n@app.task\ndef local(): return 1\n",
+            'tasks.py': "app=__import__('celery')\n@app.task\ndef worker(): return 2\n",
+        });
+        try {
+            const entries = require('../core/entrypoints').detectEntrypoints(idx(dir));
+            assert.deepStrictEqual(entries.filter(e => e.framework === 'celery').map(e => e.name), ['worker']);
+        } finally { rm(dir); }
+    });
+
+    it('preserves Go side-effect and dot imports and Rust glob paths', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/fixture\n\ngo 1.21\n',
+            'main.go': 'package main\nimport _ "example.com/fixture/lib"\nimport . "example.com/fixture/aux"\nfunc main(){Run()}\n',
+            'lib/side.go': 'package lib\nfunc init(){}',
+            'aux/auxiliary.go': 'package aux\nfunc Run(){}',
+            'Cargo.toml': '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n',
+            'src/lib.rs': 'mod api;\nmod app;\n',
+            'src/app.rs': 'use crate::api::*;\npub fn run(){read()}\n',
+            'src/api.rs': 'pub fn read(){}\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.imports('main.go').map(i => i.resolved), ['lib/side.go', 'aux/auxiliary.go']);
+            assert.deepStrictEqual(index.imports('src/app.rs').map(i => i.resolved), ['src/api.rs']);
+        } finally { rm(dir); }
+    });
+
+    it('retains the written expressions when comparing revisions of a module', () => {
+        const dir = tmp({ 'app.js': 'const plug=require(first);\nrequire(init);\n' });
+        try {
+            const index = idx(dir);
+            const { moduleChange, parseRevision } = require('../core/change-kinds');
+            const side = text => ({
+                fileEntry: index.fileEntryForContent(path.join(dir, 'app.js'), text),
+                root: parseRevision(text, 'javascript'),
+            });
+            const change = moduleChange(side('const plug=require(first);\nrequire(init);\n'),
+                side('const plug=require(second);\nrequire(other);\n'), require('../languages').langTraits('javascript'));
+            assert.deepStrictEqual(change.reboundBindings, ['plug']);
+            assert.deepStrictEqual(change.removedBareImports, ['init']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #792: reverse dependencies and cycles report the declarations for each edge', () => {
     function check(files, from, expected) {
         const dir = tmp(files);
