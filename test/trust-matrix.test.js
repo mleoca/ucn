@@ -711,3 +711,73 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         }
     });
 });
+
+describe('fix #781: independent test runners share the matrix without sharing case state', () => {
+    const { judgeCases } = require('../eval/run-test-unit-matrix');
+    const tick = () => new Promise(resolve => setImmediate(resolve));
+    const cases = ['node-test', 'maven', 'pytest', 'maven', 'cargo-test', 'cargo-test']
+        .map((runner, id) => ({ runner, id }));
+
+    for (const cpus of [1, 3, 4, 12]) {
+        it(`keeps input order and caps concurrency with ${cpus} available CPUs`, async () => {
+            const active = new Set();
+            const started = [];
+            let peak = 0;
+            const rows = await judgeCases(cases, async ({ runner, id }) => {
+                assert.ok(!active.has(runner));
+                active.add(runner);
+                peak = Math.max(peak, active.size);
+                started.push(id);
+                await tick();
+                if (runner === 'maven') await tick();
+                active.delete(runner);
+                return id;
+            }, cpus);
+            assert.deepStrictEqual(rows, [0, 1, 2, 3, 4, 5]);
+            assert.deepStrictEqual(started.filter(i => cases[i].runner === 'maven'), [1, 3]);
+            assert.deepStrictEqual(started.filter(i => cases[i].runner !== 'maven'), [0, 2, 4, 5]);
+            assert.strictEqual(peak, cpus >= 4 ? 2 : 1);
+            if (peak === 1) assert.deepStrictEqual(started, rows);
+        });
+    }
+
+    it('drains the other runner on infrastructure failure and never reports partial results', async () => {
+        for (const failing of [0, 1]) {
+            const finished = [];
+            const failure = new Error('test command unavailable');
+            await assert.rejects(judgeCases(cases, async ({ id }) => {
+                if (id === failing) throw failure;
+                await tick();
+                finished.push(id);
+            }, 4), error => error === failure);
+            assert.deepStrictEqual(finished, [1 - failing]);
+        }
+    });
+});
+
+describe('fix #781: runner infrastructure failures cannot be hidden by test marks', { skip: process.platform === 'win32' }, () => {
+    const { runCommand } = require('../eval/run-test-unit-matrix');
+    it('passes through ordinary outcomes and refuses unavailable or interrupted commands', async () => {
+        const run = script => runCommand(script, ROOT, process.env, 10000);
+        const listeners = ['SIGINT', 'SIGTERM'].map(signal => process.listenerCount(signal));
+        assert.deepStrictEqual(await run('printf output; printf message >&2; exit 1'), { status: 1, output: 'outputmessage' });
+        await assert.rejects(run('printf mark; exit 126'), /failed \(126\)/);
+        await assert.rejects(run('printf mark; exit 127'), /failed \(127\)/);
+        await assert.rejects(run('printf mark; exit 143'), /failed \(143\)/);
+        await assert.rejects(run('kill -TERM $$'), /failed \(SIGTERM\)/);
+        assert.deepStrictEqual(['SIGINT', 'SIGTERM'].map(signal => process.listenerCount(signal)), listeners);
+    });
+
+    it('kills the whole runner group on timeout, including descendants ignoring TERM', async () => {
+        const dir = tmp({});
+        try {
+            const late = "(trap '' TERM; sleep 0.3; echo stale > late)";
+            await Promise.all([
+                assert.rejects(runCommand(late + ' & wait', dir, process.env, 75), /timed out/),
+                assert.rejects(runCommand(late + ' >/dev/null 2>&1 & kill -TERM $$', dir, process.env, 10000), /failed \(SIGTERM\)/),
+            ]);
+            await new Promise(resolve => setTimeout(resolve, 400));
+            assert.ok(!fs.existsSync(path.join(dir, 'late')));
+        } finally { rm(dir); }
+    });
+});

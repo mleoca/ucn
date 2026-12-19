@@ -70,7 +70,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawnSync } = require('child_process');
+const { spawn, spawnSync } = require('child_process');
 
 const { ProjectIndex } = require('../core/project');
 const { createTestModel, selectorText, unitLabel, commandsFor, linkFile, standsForSeveral } = require('../core/test-units');
@@ -260,13 +260,74 @@ function answerOf(dir) {
     }
 }
 
-function runRecorded(commandLine, cwd, env) {
+// A recorded mark proves a body started. It cannot turn a missing
+// executable, a signal or a killed runner into a successful measurement.
+// Each POSIX shell owns its process group so a timeout stops its children
+// before we remove the project and any shared build products.
+function runCommand(commandLine, cwd, env, timeout) {
+    return new Promise((resolve, reject) => {
+        const grouped = process.platform !== 'win32';
+        const child = spawn('sh', ['-c', commandLine], {
+            cwd, env, detached: grouped, stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let failure;
+        function stop(error) {
+            if (failure) return;
+            failure = error;
+            if (!child.pid) return;
+            try {
+                if (grouped) process.kill(-child.pid, 'SIGKILL');
+                else child.kill('SIGKILL');
+            } catch (problem) {
+                if (problem.code !== 'ESRCH') child.kill('SIGKILL');
+            }
+        }
+        const interrupt = signal => stop(new Error(`Interrupted by ${signal}`));
+        const timer = setTimeout(() => stop(new Error(`Command timed out: ${commandLine}`)), timeout);
+        process.once('SIGINT', interrupt);
+        process.once('SIGTERM', interrupt);
+        child.once('error', stop);
+        const capture = stream => {
+            const chunks = [];
+            let bytes = 0;
+            stream.on('error', stop);
+            stream.on('data', chunk => {
+                if (failure) return;
+                bytes += chunk.length;
+                if (bytes > 1024 * 1024) stop(new Error(`Command output exceeded 1 MiB: ${commandLine}`));
+                else chunks.push(chunk);
+            });
+            return chunks;
+        };
+        const stdout = capture(child.stdout);
+        const stderr = capture(child.stderr);
+        // A shell may exit before a descendant that has redirected its
+        // pipes. Stop that group at exit, before waiting for stream closure.
+        child.once('exit', (status, signal) => {
+            if (signal || status == null || status >= 126) {
+                // 126/127 mean unavailable. A signal in a child of the
+                // shell is conventionally encoded as 128 + signal.
+                stop(new Error(`Command failed (${signal || status}): ${commandLine}`));
+            }
+        });
+        child.once('close', status => {
+            clearTimeout(timer);
+            process.off('SIGINT', interrupt);
+            process.off('SIGTERM', interrupt);
+            const output = Buffer.concat(stdout).toString() + Buffer.concat(stderr).toString();
+            if (failure) {
+                if (output) failure.message += '\n' + output.slice(-800);
+                return reject(failure);
+            }
+            resolve({ status, output });
+        });
+    });
+}
+
+async function runRecorded(commandLine, cwd, env) {
     const record = path.join(cwd, '.ucn-ran');
     fs.rmSync(record, { force: true });
-    const result = spawnSync('sh', ['-c', commandLine], {
-        cwd, env: { ...env, UCN_RAN: record }, stdio: 'pipe', timeout: TIMEOUT_MS,
-    });
-    if (result.error) throw result.error;
+    const result = await runCommand(commandLine, cwd, { ...env, UCN_RAN: record }, TIMEOUT_MS);
     let ran;
     try {
         ran = fs.readFileSync(record, 'utf8').split('\n').filter(Boolean);
@@ -279,7 +340,7 @@ function runRecorded(commandLine, cwd, env) {
         ran: [...new Set(ran)].sort(),
         counts,
         status: result.status,
-        output: `${result.stdout || ''}${result.stderr || ''}`,
+        output: result.output,
     };
 }
 
@@ -419,7 +480,29 @@ function judgeJoined(own, joined) {
     return problems;
 }
 
-function main() {
+// Maven alone accounts for over half the wall time. Its cases and
+// the other runners use independent projects and build caches. Never
+// overlap two invocations of the same runner, or commands within a case.
+async function judgeCases(cases, judge, cpus = os.availableParallelism()) {
+    const groups = cpus >= 4 ? [[], []] : [[]];
+    const rows = new Array(cases.length);
+    for (const [i, testCase] of cases.entries()) {
+        groups[groups.length > 1 && testCase.runner === 'maven' ? 1 : 0].push(i);
+    }
+    let failure;
+    await Promise.all(groups.map(async group => {
+        for (const i of group) {
+            if (failure) return;
+            try { rows[i] = await judge(cases[i]); }
+            catch (error) { failure ||= { error }; }
+        }
+    }));
+    // Drain in-flight work before the caller removes shared build products.
+    if (failure) throw failure.error;
+    return rows;
+}
+
+async function main() {
     const argv = process.argv.slice(2);
     const allowMissing = argv.includes('--allow-missing');
     const pin = argv.includes('--pin');
@@ -427,14 +510,11 @@ function main() {
     const pinned = fs.existsSync(ANSWERS_FILE) ? JSON.parse(fs.readFileSync(ANSWERS_FILE, 'utf8')) : {};
     const nextPins = only ? { ...pinned } : {};
     const present = new Map();
-    const failures = [];
     const missing = new Set();
     const totals = { cases: 0, judged: 0, units: 0, selectors: 0, fileCommands: 0, undeclared: 0, withheld: 0 };
-    const rows = [];
     const cargoTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-units-cargo-'));
 
-    for (const testCase of CASES) {
-        if (only && !testCase.id.includes(only)) continue;
+    async function judge(testCase) {
         totals.cases++;
         const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-units-')));
         try {
@@ -442,21 +522,19 @@ function main() {
             const answer = answerOf(dir);
             nextPins[testCase.id] = answer.lines;
             const row = { id: testCase.id, runner: testCase.runner, problems: [] };
-            rows.push(row);
             const fail = (kind, detail) => {
                 row.problems.push({ kind, detail });
-                failures.push(`${kind} ${testCase.id}: ${detail}`);
             };
             if (!pin && JSON.stringify(pinned[testCase.id] || null) !== JSON.stringify(answer.lines)) {
                 fail('ANSWER-CHANGED', `engine answer differs from the pin:\n    ${answer.lines.join('\n    ')}`);
             }
             totals.withheld += answer.units.filter(unit => !unit.selector).length;
-            if (testCase.judge === false) continue;
+            if (testCase.judge === false) return row;
 
             if (!present.has(testCase.runner)) present.set(testCase.runner, runnerVersion(testCase.runner));
             if (present.get(testCase.runner) === null) {
                 missing.add(testCase.runner);
-                continue;
+                return row;
             }
             const spec = RUNNERS[testCase.runner];
             if (spec.modules) {
@@ -468,13 +546,13 @@ function main() {
             // the same flags, and executes nothing: every run here must run.
             const env = runnerEnv({ CARGO_TARGET_DIR: cargoTarget, NO_COLOR: '1', GOFLAGS: '-count=1' });
             const cwd = path.join(dir, testCase.cwd || '');
-            const full = runRecorded(testCase.full || spec.full, cwd, env);
+            const full = await runRecorded(testCase.full || spec.full, cwd, env);
             const label = labelOf;
             totals.judged++;
             totals.units += answer.units.length;
             if (full.ran.length === 0 && answer.units.some(unit => !unit.conditional && !unit.skipped)) {
                 fail('RUNNER-RAN-NOTHING', `${testCase.full || spec.full} (exit ${full.status})\n${full.output.slice(-1500)}`);
-                continue;
+                return row;
             }
             const named = namedIdentities(testCase);
             const whole = judgeWholeRun(named, answer, full.ran, full.counts);
@@ -490,7 +568,7 @@ function main() {
                 // What the file's own tests executed in the whole run.
                 const mine = full.ran.filter(id => answer.units.some(unit => unit.file === file.file && owns(unit, id)));
                 totals.fileCommands++;
-                const got = runRecorded(file.run, dir, env);
+                const got = await runRecorded(file.run, dir, env);
                 for (const id of got.ran) ownRan.add(id);
                 if (got.ran.length === 0) empty.push(file.file);
                 const lost = mine.filter(id => !got.ran.includes(id)).filter(id => {
@@ -531,7 +609,7 @@ function main() {
             if (answer.commands.length > 0) {
                 totals.joined = (totals.joined || 0) + answer.commands.length;
                 const ran = new Set();
-                for (const line of answer.commands) for (const id of runRecorded(line, dir, env).ran) ran.add(id);
+                for (const line of answer.commands) for (const id of (await runRecorded(line, dir, env)).ran) ran.add(id);
                 for (const problem of judgeJoined([...ownRan], [...ran])) {
                     fail(problem.kind, `${problem.detail} [${answer.commands.join(' ; ')}]`);
                 }
@@ -545,7 +623,7 @@ function main() {
             for (const unit of answer.units) {
                 if (!unit.selector) continue;
                 totals.selectors++;
-                const got = runRecorded(unit.selector, dir, env);
+                const got = await runRecorded(unit.selector, dir, env);
                 const foreign = got.ran.filter(id => !owns(unit, id));
                 // A unit that may not execute (named by its case) may run nothing.
                 const nothing = got.ran.length === 0 && !unit.skipped && !unit.conditional;
@@ -553,11 +631,20 @@ function main() {
                     fail('WRONG-SELECTOR', `${unit.selector} ran [${got.ran.join(', ')}], expected only ${label(unit)} (exit ${got.status})\n${got.output.slice(-800)}`);
                 }
             }
+            return row;
         } finally {
             fs.rmSync(dir, { recursive: true, force: true });
         }
     }
-    fs.rmSync(cargoTarget, { recursive: true, force: true });
+    const cases = CASES.filter(testCase => !only || testCase.id.includes(only));
+    let rows;
+    try {
+        rows = await judgeCases(cases, judge);
+    } finally {
+        fs.rmSync(cargoTarget, { recursive: true, force: true });
+    }
+    const failures = rows.flatMap(row =>
+        row.problems.map(({ kind, detail }) => `${kind} ${row.id}: ${detail}`));
 
     if (pin) {
         const ordered = {};
@@ -593,6 +680,9 @@ function main() {
     process.exit(failures.length === 0 ? 0 : 1);
 }
 
-if (require.main === module) main();
+if (require.main === module) main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});
 
-module.exports = { answerOf, materialize, judgeWholeRun, judgeJoined, namedIdentities, sharedBodyOnly, runnerEnv, RUNNERS };
+module.exports = { judgeCases, runCommand, answerOf, materialize, judgeWholeRun, judgeJoined, namedIdentities, sharedBodyOnly, runnerEnv, RUNNERS };
