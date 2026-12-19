@@ -710,6 +710,39 @@ module.exports = [
         after: { 'lib.ts': 'export function f(): number {\n  return [1].map(() => {return /*\n*/ 1;})[0];\n}\n' },
         answer: 'REVIEW_REQUIRED', detail: 'f:modified=review(restricted-line-break)',
     },
+    ...[
+        ['plain', 'return\n  1;'],
+        ['comment', 'return // value\n  1;'],
+        ['unbraced-loop', 'while (yes) return\n  1;\n  return 0;'],
+        ['conditional', 'if (yes) return\n  1;\n  return 0;'],
+    ].map(([id, statement]) => {
+        const source = body => ({
+            'lib.ts': 'export function h(yes: boolean): number {\n  ' + body + '\n}\n',
+        });
+        return {
+            id: 'bindret-ts-detached-' + id, lang: 'ts', expect: 'break',
+            base: source(statement.replace('return // value\n  ', 'return ').replace('return\n  ', 'return ')),
+            after: source(statement), answer: 'REVIEW_REQUIRED', detail: 'h:modified=review(restricted-line-break)',
+        };
+    }),
+    {
+        id: 'bindret-ts-detached-added-guard', lang: 'ts', expect: 'clean',
+        base: { 'lib.ts': 'export function h(p: boolean): number | undefined {\n  p = true;\n  return 1;\n}\n' },
+        after: { 'lib.ts': 'export function h(p: boolean): number | undefined {\n  if (!p) return\n  p = true;\n  return 1;\n}\n' },
+        answer: 'READY_FOR_TOOLCHAIN', detail: 'h:modified=ready',
+    },
+    {
+        id: 'bindret-ts-detached-after-added-return', lang: 'ts', expect: 'break',
+        base: { 'lib.ts': 'export function h(p: boolean): number {\n  return 1;\n}\n' },
+        after: { 'lib.ts': 'export function h(p: boolean): number {\n  if (p) return 2;\n  return\n  1;\n}\n' },
+        answer: 'REVIEW_REQUIRED', detail: 'h:modified=review(restricted-line-break)',
+    },
+    {
+        id: 'bindret-ts-detached-moved-guard', lang: 'ts', expect: 'clean',
+        base: { 'lib.ts': 'export function h(p: boolean, q: boolean): number | undefined {\n  if (!p) return\n  p = true;\n  if (q) return 1;\n  return 2;\n}\n' },
+        after: { 'lib.ts': 'export function h(p: boolean, q: boolean): number | undefined {\n  if (q) return 1;\n  if (!p) return\n  p = true;\n  return 2;\n}\n' },
+        answer: 'READY_FOR_TOOLCHAIN', detail: 'h:modified=ready',
+    },
     ...fixedResultBindings.flatMap(([id, head, tail]) => [
         checkedResult(`${id}-number`, head, tail, '42', 'clean', true),
         checkedResult(`${id}-string`, head, tail, '"bad"', 'break'),

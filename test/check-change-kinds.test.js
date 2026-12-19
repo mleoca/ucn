@@ -2632,3 +2632,38 @@ describe('fix #641: new line breaks at restricted JavaScript token boundaries', 
         });
     }
 });
+
+describe('fix #644: a parser-inserted semicolon can detach a return value', () => {
+    for (const language of ['javascript', 'typescript', 'tsx']) {
+        const read = text => callableContract(parseRevision('function f(x) {\n' + text + '\n}', language), language,
+            { startLine: 1, endLine: text.split('\n').length + 2 });
+        const risks = (before, after) => classifyChange(read(before), read(after), language).lineBreaks || [];
+
+        it(language + ': catches detached and restored operands, including after an unbraced if', () => {
+            for (const gap of ['\n', '\r\n', ' // note\n', '\n/* note */ ', ' /*\n*/ ']) {
+                for (const before of ['return 1;', 'if (x) return 1;\nreturn 2;', 'return { x: 1 };',
+                    'while (x) return 1;', 'if (x) if (x) return 1;', 'for (;x;) return 1;']) {
+                    const after = before.replace('return ', 'return' + gap);
+                    for (const sites of [risks(before, after), risks(after, before)]) {
+                        assert.deepStrictEqual(sites.map(site => [site.name, site.line]), [['return', 2]], after);
+                    }
+                }
+            }
+        });
+        it(language + ': does not infer a detached value after a semicolon or a newly added guard', () => {
+            for (const after of ['if (x) return\n1; return 2;', 'if (x) return 2; return\n1;']) {
+                assert.strictEqual(risks('return 1;', after).length, 1, after);
+            }
+            assert.deepStrictEqual(risks('x = true; return 1;', 'if (!x) return\nx = true; if (x) return 1; return 1;'), []);
+            assert.deepStrictEqual(risks('return x;', 'return;\nx;'), []);
+            const guard = 'if (!x) return\nx = true;\n';
+            assert.deepStrictEqual(risks(guard + 'if (y) return 1;\nreturn 2;',
+                'if (y) return 1;\n' + guard + 'return 2;'), []);
+            const guarded = 'if (!x) return\nsend(x);\nreturn 1;';
+            assert.deepStrictEqual(risks('send(x);\nreturn 1;', guarded), []);
+            assert.deepStrictEqual(risks(guarded, 'send(x);\nreturn 1;'), []);
+            assert.deepStrictEqual(risks('send(x);', 'if (!x) return\nsend(x);'), []);
+            assert.deepStrictEqual(risks('if (!x) return\nsend(x);', 'if (!x) return\nsend(2);'), []);
+        });
+    }
+});

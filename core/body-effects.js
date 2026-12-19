@@ -76,6 +76,30 @@ function checkedHandler(body, rules) {
     return null;
 }
 
+// When the parser already inserted a semicolon, the operand may be
+// the following statement. Follow unbraced control structures out to
+// the statement list containing them, never across block boundaries.
+const UNBRACED = new Set(['if_statement', 'else_clause', 'for_statement',
+    'for_in_statement', 'while_statement', 'labeled_statement']);
+function detachedOperand(statement) {
+    if (statement.lastChild?.type === ';') return null;
+    for (let node = statement; node; node = node.parent) {
+        let sibling = node.nextNamedSibling;
+        while (sibling?.type === 'comment') sibling = sibling.nextNamedSibling;
+        if (sibling?.type === 'expression_statement') return sibling.firstNamedChild?.text ?? null;
+        if (sibling) {
+            return ['statement_block', 'class_declaration', 'function_declaration'].includes(sibling.type) ? sibling.text : null;
+        }
+        if (!UNBRACED.has(node.parent?.type)) break;
+    }
+    return null;
+}
+
+function gapSite(token) {
+    const { row, column } = token.startPosition;
+    return { name: token.type, line: row + 1, column, reason: 'restricted-line-break' };
+}
+
 // JavaScript's restricted productions disallow a line terminator at
 // certain token boundaries. Tree-sitter can still join the tokens across
 // a multiline comment. Inspect the gap alone, never the operand's text.
@@ -84,6 +108,10 @@ function restrictedGap(node) {
     if (node.type === 'return_statement' || node.type === 'throw_statement') {
         left = token = node.firstChild;
         right = node.namedChildren.find(child => child.type !== 'comment');
+        if (!right && node.type === 'return_statement') {
+            const value = detachedOperand(node);
+            return { site: gapSite(token), bare: true, broken: value !== null, value };
+        }
     } else if (node.type === 'update_expression') {
         left = node.childForFieldName('argument');
         right = token = node.childForFieldName('operator');
@@ -97,8 +125,7 @@ function restrictedGap(node) {
     const gap = node.text.slice(left.endIndex - node.startIndex, right.startIndex - node.startIndex);
     const broken = gap.includes('\n') || gap.includes('\r') || gap.includes('\u2028') || gap.includes('\u2029');
     if (!broken && token.type !== 'return') return null;
-    const { row, column } = token.startPosition;
-    return { broken, site: { name: token.type, line: row + 1, column, reason: 'restricted-line-break' } };
+    return { broken, site: gapSite(token), value: token.type === 'return' ? right.text : null };
 }
 
 // The native query includes the root itself and anonymous callbacks
@@ -112,12 +139,33 @@ function restrictedGaps(node) {
 // one can restore it. Moving a comment between two returns preserves
 // the number of breaks while changing both paths. Pair returns in order.
 function changedGaps(before, after) {
-    const returns = before.filter(gap => gap.site.name === 'return');
+    const isReturn = gap => gap.site.name === 'return';
+    const returns = before.filter(isReturn);
+    const current = after.filter(isReturn);
+    if (!returns.some(gap => gap.broken) && !after.some(gap => gap.broken)) return [];
+    // An inserted guard can leave all old return values in place. If
+    // positions shifted, only connect a separate expression to a return
+    // when an attached occurrence of that expression disappeared.
+    const detached = new Set(returns.filter(gap => gap.bare && gap.broken).map(gap => gap.value));
+    const shifted = returns.length !== current.length || current.some((gap, i) =>
+        gap.bare && detached.has(gap.value) && !returns[i].bare);
+    const lost = new Map();
+    if (shifted) {
+        for (const { bare, value } of returns) if (!bare) lost.set(value, (lost.get(value) || 0) + 1);
+        for (const { bare, value } of current) if (!bare) lost.set(value, (lost.get(value) || 0) - 1);
+    }
+    const aligned = shifted ? returns.filter(gap => !gap.bare) : returns;
     let position = 0;
     const sites = [];
-    for (const { broken, site } of after) {
-        const previous = site.name === 'return' && returns[position++]?.broken;
-        if (broken !== !!previous) sites.push(site);
+    for (const { bare, broken, site, value } of after) {
+        if (shifted && bare) {
+            if (broken && lost.get(value) > 0) sites.push(site);
+            continue;
+        }
+        const previous = site.name === 'return' && aligned[position++];
+        if (bare && (previous?.bare || !broken)) continue;
+        const restored = shifted && !broken && detached.has(value) && lost.get(value) < 0;
+        if (restored || broken !== !!previous?.broken) sites.push(site);
     }
     return sites;
 }
