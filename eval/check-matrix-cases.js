@@ -1268,9 +1268,10 @@ const CASES = [
         base: { 'gone.py': L('def setup() -> None:', '    print("setup")'), 'keep.py': L('ONE = 1'),
             'use.py': L('import gone', 'from keep import ONE', '', 'n: int = ONE') },
         after: { 'gone.py': null } },
-    // A directory is a package without its package file.
-    { id: 'py-delete-package-file-namespace-package', lang: 'py', expect: 'clean', answer: 'NO-CHANGES',
-        detail: '',
+    // A directory can remain a namespace package. Its empty package file
+    // still disappeared and existing imports need review.
+    { id: 'py-delete-package-file-namespace-package', lang: 'py', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: '(module):module=review(deleted-name-still-imported)',
         base: { 'pkg/__init__.py': '',
             'pkg/inner.py': L('ONE = 1'),
             'use.py': L('from pkg import inner', 'import pkg.inner', '', 'n: int = inner.ONE', 'print(pkg.inner.ONE)') },
@@ -2022,6 +2023,25 @@ for (const [file, expect] of [['outside/util.rs', 'clean'], ['util/mod.rs', 'bre
         after: { [file]: L('pub fn fresh() {}') },
         answer: expect === 'clean' ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
         detail: 'fresh:added=ready' + (expect === 'clean' ? '' : ' (module):module=review(module-name-in-use)'),
+    });
+}
+
+// Matched clean controls for replaced calls on a shared declaration line.
+// The check cannot settle these overloads, even when the new call compiles.
+for (const [id, from, to] of [
+    ['outgoing-review2-cs-byte-range', 'compute(300)', 'compute(128)'],
+    ['outgoing-review2-cs-ref-modifier-removed', 'int value = 1; compute(1)', 'int other = 1; compute(ref other)'],
+    ['outgoing-review3-cs-overload-ref-target', 'compute(1)', 'compute(false)'],
+    ['outgoing-review3-cs-overload-obsolete-target', 'compute(1)', 'compute(false)'],
+    ['outgoing-review3-java-overload-checked-throws', 'compute(1)', 'compute(false)'],
+    ['outgoing-review3-java-overload-generic-throws', 'compute(1)', 'compute(false)'],
+]) {
+    const { lang, base, after } = CASES.find(row => row.id === id);
+    const [file, source] = Object.entries(after)[0];
+    if (!source.includes(from)) throw new Error('Missing call in ' + id);
+    CASES.push({
+        id: id + '-valid', lang, base, after: { [file]: source.replace(from, to) },
+        expect: 'clean', answer: 'REVIEW_REQUIRED', detail: 'changed:modified=review(outgoing-call-unverified)',
     });
 }
 

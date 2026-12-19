@@ -56,12 +56,6 @@ const KNOWN_FALSE_READY = Object.freeze([]);
  * reports where its own scoring disagrees with it.
  */
 const READY_LOCAL_BREAKS = Object.freeze([
-    'outgoing-review2-cs-byte-range',
-    'outgoing-review2-cs-ref-modifier-removed',
-    'outgoing-review3-cs-overload-obsolete-target',
-    'outgoing-review3-cs-overload-ref-target',
-    'outgoing-review3-java-overload-checked-throws',
-    'outgoing-review3-java-overload-generic-throws',
     'settled-py-derived-owner-inherits-parameter-type',
     'settled-py-new-discarded-coroutine',
     'settled-py-own-parameter-of-another-type',
