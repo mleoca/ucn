@@ -7,6 +7,7 @@
 
 const field = (node, key) => node?.childForFieldName(key);
 const mutable = node => node.namedChildren.some(child => child.type === 'mutable_specifier');
+const MAX_DEPTH = 256;
 const mutators = new Set([
     'push', 'push_str', 'pop', 'insert', 'remove', 'clear', 'append', 'extend',
     'retain', 'truncate', 'resize', 'reserve', 'drain', 'swap_remove', 'iter_mut',
@@ -45,13 +46,55 @@ function sharedItems(value) {
 
 function facts(owner) {
     const reads = new Set(), risks = [];
-    let bindings = new Map();
+    let bindings = new Map(), deepLine;
     const lookup = node => bindings.get(place(node)?.text);
     function bind(pattern, state) {
         if (pattern?.type === 'identifier') bindings.set(pattern.text, state);
     }
-    function visit(node) {
-        if (!node || node.type === 'function_item' || node.type === 'closure_expression') return;
+    function branches(arms, depth) {
+        // A borrow points to a binding's state object, so restore those objects
+        // in place before each sibling. A missing else is an unchanged path.
+        const states = [...bindings.values()].map(value => ({
+            value, initial: { write: value.write, moved: value.moved, source: value.source, at: value.at },
+            joined: { write: value.write, moved: false, source: null },
+        }));
+        for (const arm of arms) {
+            visit(arm, depth);
+            if (deepLine) return;
+            // Check each borrow against its source on the SAME path before
+            // restoring either one. A write in an arm that rebinds the reference
+            // cannot invalidate a reference kept only by the other arm.
+            for (const state of states) {
+                const { value, initial, joined } = state;
+                joined.moved ||= value.moved;
+                joined.source ||= value.source;
+                if (value.write !== initial.write) joined.write = value.write;
+                if (value.source && value.source.write !== value.at) state.invalid = true;
+            }
+            for (const { value, initial } of states) Object.assign(value, initial);
+        }
+        for (const { value, joined } of states) Object.assign(value, joined);
+        for (const { value, invalid } of states) {
+            if (value.source) value.at = invalid ? -1 : value.source.write;
+        }
+    }
+    function visit(node, depth = 0) {
+        if (deepLine || !node || node.type === 'function_item' || node.type === 'closure_expression') return;
+        if (depth >= MAX_DEPTH) {
+            deepLine = node.startPosition.row + 1;
+            return;
+        }
+        if (node.type === 'if_expression') {
+            visit(field(node, 'condition'), depth + 1);
+            branches([field(node, 'consequence'), field(node, 'alternative')], depth + 1);
+            return;
+        }
+        if (node.type === 'match_expression') {
+            visit(field(node, 'value'), depth + 1);
+            const arms = field(node, 'body')?.namedChildren.filter(child => child.type === 'match_arm');
+            if (arms?.length) branches(arms, depth + 1);
+            return;
+        }
         if (node.type === 'identifier') {
             const value = bindings.get(node.text);
             if (!value) return;
@@ -68,18 +111,18 @@ function facts(owner) {
             bindings = new Map(outer);
             if (node.type === 'for_expression') {
                 const value = field(node, 'value');
-                visit(value);
+                visit(value, depth + 1);
                 bind(field(node, 'pattern'), { shared: sharedItems(value) });
-                visit(field(node, 'body'));
+                visit(field(node, 'body'), depth + 1);
             } else {
-                for (const child of node.namedChildren) visit(child);
+                for (const child of node.namedChildren) visit(child, depth + 1);
             }
             bindings = outer;
             return;
         }
         if (node.type === 'let_declaration') {
             const value = field(node, 'value');
-            visit(value);
+            visit(value, depth + 1);
             const reference = value?.type === 'reference_expression';
             const source = reference && lookup(field(value, 'value'));
             bind(field(node, 'pattern'), { source, at: source?.write, borrowed: reference && !mutable(value) });
@@ -88,7 +131,7 @@ function facts(owner) {
         const assignment = node.type === 'assignment_expression' || node.type === 'compound_assignment_expr';
         const left = assignment && field(node, 'left');
         if (node.type === 'assignment_expression' && left?.type === 'identifier') {
-            visit(field(node, 'right'));
+            visit(field(node, 'right'), depth + 1);
             const target = bindings.get(left.text);
             if (target) {
                 target.write = node.endIndex;
@@ -99,7 +142,7 @@ function facts(owner) {
         }
         // Arguments are evaluated before a mutating call takes effect. A
         // borrow last used inside the arguments can end before the mutation.
-        for (const child of node.namedChildren) visit(child);
+        for (const child of node.namedChildren) visit(child, depth + 1);
         if (assignment) {
             const target = lookup(left);
             if (target?.shared && left.type !== 'identifier') risks.push({ kind: 'shared', node: place(left) });
@@ -120,16 +163,19 @@ function facts(owner) {
         bind(field(parameter, 'pattern'), { borrowed: type?.type === 'reference_type' && !mutable(type) });
     }
     visit(field(owner, 'body'));
-    return { reads, risks };
+    return { reads, risks, deepLine };
 }
 
 function borrowChanges(before, after) {
-    const prior = facts(before);
+    const prior = facts(before), current = facts(after);
+    if (current.deepLine || prior.deepLine) {
+        return [{ reason: 'borrow-use-changed', name: 'nested expression', line: current.deepLine || prior.deepLine }];
+    }
     const key = risk => risk.kind + ':' + risk.node.text;
     const counts = new Map();
     for (const risk of prior.risks) counts.set(key(risk), (counts.get(key(risk)) || 0) + 1);
     const changes = [];
-    for (const risk of facts(after).risks) {
+    for (const risk of current.risks) {
         const name = risk.node.text;
         const count = counts.get(key(risk));
         if (count) counts.set(key(risk), count - 1);

@@ -71,6 +71,69 @@ describe('fix #681: Rust ownership changes reach retained uses', () => {
     });
 });
 
+describe('fix #682: Rust borrow state across alternatives and deep expressions', () => {
+    const { parseRevision } = require('../core/change-kinds');
+    const { borrowChanges } = require('../core/rust-borrow-change');
+    const owner = source => parseRevision(source, 'rust').firstNamedChild;
+    const changes = (before, after) => borrowChanges(owner(before), owner(after));
+    const risk = (name, line) => [{ reason: 'borrow-use-changed', name, line }];
+
+    it('isolates sibling arms but keeps a possible move at a later read', () => {
+        const edit = (branch, result) => `fn count(xs: Vec<u8>, b: bool) -> usize {
+            let n = ${branch};
+            ${result}
+        }`;
+        for (const branch of [
+            'if b { xs.into_iter().count() } else { xs.len() }',
+            'match b { true => xs.into_iter().count(), false => xs.len() }',
+        ]) {
+            const base = branch.replace('into_iter', 'iter');
+            assert.deepStrictEqual(changes(edit(base, 'n'), edit(branch, 'n')), []);
+            assert.deepStrictEqual(changes(edit(base, 'n + xs.len()'), edit(branch, 'n + xs.len()')), risk('xs', 3));
+        }
+    });
+
+    it('keeps mutable effects on the path where the reference is still live', () => {
+        const edit = (write, result) => `fn value(v: &mut Vec<u8>, b: bool) -> u8 {
+            let item = &v[0];
+            let n = if b { ${write} 0 } else { *item };
+            ${result}
+        }`;
+        for (const write of ['v.push(0);', 'let _slot = &mut v[0];']) {
+            assert.deepStrictEqual(changes(edit('', 'n'), edit(write, 'n')), []);
+            assert.deepStrictEqual(changes(edit('', 'n + *item'), edit(write, 'n + *item')), risk('item', 4));
+        }
+    });
+
+    it('retains the untouched path without an else and clears a move repaired in both arms', () => {
+        const edit = (read, alternative) => `fn count(mut xs: Vec<u8>, b: bool) -> usize {
+            let n = xs.${read}().count();
+            if b { xs = vec![]; } ${alternative}
+            n + xs.len()
+        }`;
+        const compare = alternative => changes(edit('iter', alternative), edit('into_iter', alternative));
+        assert.deepStrictEqual(compare(''), risk('xs', 4));
+        assert.deepStrictEqual(compare('else { xs = vec![1]; }'), []);
+    });
+
+    it('does not combine an old borrow with a write after rebinding on the other path', () => {
+        const edit = write => `fn pick(v: &mut Vec<u8>, b: bool) -> u8 {
+            let mut item = &v[0];
+            if b { item = &1; ${write} }
+            *item
+        }`;
+        assert.deepStrictEqual(changes(edit(''), edit('v.push(2);')), []);
+    });
+
+    it('reviews a deeply nested expression in either revision without exhausting the stack', () => {
+        const edit = n => `fn sum(a: i32) -> i32 {
+            ${Array(n).fill('a').join(' + ')}
+        }`;
+        assert.deepStrictEqual(changes(edit(2), edit(3500)), risk('nested expression', 2));
+        assert.deepStrictEqual(changes(edit(3500), edit(2)), risk('nested expression', 2));
+    });
+});
+
 describe('fix #414: primitive receiver identity survives declared return flow', () => {
     const cases = [
         {
