@@ -395,6 +395,55 @@ describe('fix: MCP stale cache after file edit', () => {
     });
 });
 
+describe('fix #775: Rust resolution after another MCP server refreshes the cache', () => {
+    it('moves callers and callees to the new Cargo dependency in both live sessions', async () => {
+        const pkg = name => `[package]\nname="${name}"\nversion="0.1.0"\nedition="2021"\n`;
+        const app = name => pkg('app') + `[dependencies]\nlocal = { package = "${name}", path = "../${name}" }\n`;
+        const dir = tmp({
+            'Cargo.toml': '[workspace]\nmembers=["one","two","app"]\nresolver="2"\n',
+            'one/Cargo.toml': pkg('one'),
+            'two/Cargo.toml': pkg('two'),
+            'app/Cargo.toml': app('one'),
+            'one/src/lib.rs': 'pub fn alpha() -> i32 { 1 }\n',
+            'two/src/lib.rs': 'pub fn alpha() -> i32 { 2 }\n',
+            'app/src/main.rs': 'use local::alpha;\nfn main() { alpha(); }\n',
+        });
+        const manifest = path.join(dir, 'app/Cargo.toml');
+        const stamp = 1644400000;
+        const clients = [new McpClient(), new McpClient()];
+        const query = async (client, command, options) => {
+            const result = await client.callTool({ project_dir: dir, command, ...options });
+            assert.strictEqual(result.isError, false, result.text);
+            return result.text;
+        };
+        const check = async (client, target, other) => {
+            const callers = name => query(client, 'show', { name: 'alpha', file: name + '/src/lib.rs', sections: 'callers' });
+            assert.match(await callers(target), /CONFIRMED \(1\)[\s\S]*app\/src\/main\.rs:2/);
+            assert.match(await callers(other), /CONFIRMED \(0\)/);
+            const trace = await query(client, 'trace', { name: 'main' });
+            assert.ok(trace.includes(`alpha (${target}/src/lib.rs:1)`), trace);
+            assert.ok(!trace.includes(`alpha (${other}/src/lib.rs:1)`), trace);
+        };
+        try {
+            fs.utimesSync(manifest, stamp, stamp);
+            for (const client of clients) {
+                await client.start();
+                await client.initialize();
+                await check(client, 'one', 'two');
+            }
+            fs.writeFileSync(manifest, app('two'));
+            fs.utimesSync(manifest, stamp, stamp);
+            // The first session rebuilds. The second loads the new shared index
+            // with the old app/src resolution still in its process-local cache.
+            for (const client of clients) await check(client, 'two', 'one');
+        } finally {
+            for (const client of clients) client.stop();
+            clearProjectCache(dir);
+            rm(dir);
+        }
+    });
+});
+
 describe('fix: MCP max_files parameter honored', () => {
     it('MCP max_files limits indexed files', async () => {
         const { McpClient } = require('./helpers');

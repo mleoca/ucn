@@ -515,6 +515,10 @@ function snapshotWorkspaceManifests(projectRoot) {
  */
 function seedWorkspaceManifests(projectRoot, manifests) {
     if (!Array.isArray(manifests)) return;
+    // findCargoRoot also caches by the directory of the importing file.
+    // Installing a newer snapshot at manifest roots alone would leave
+    // their subdirectories bound to the previous dependency map.
+    resetCargoCaches(projectRoot);
     const dirs = [];
     for (const m of manifests) {
         const dir = path.join(projectRoot, m.dir);
@@ -556,7 +560,7 @@ function workspaceManifestsCurrent(projectRoot, manifests, discovered = null, se
 /** Drop in-process manifest facts below a project root (a manifest changed). */
 function resetCargoCaches(projectRoot) {
     workspaceCrateCache.delete(projectRoot);
-    rustImportMemo.clear();
+    resetRustResolveMemo();
     const prefix = projectRoot.endsWith(path.sep) ? projectRoot : projectRoot + path.sep;
     for (const key of [...cargoCache.keys()]) {
         if (key === projectRoot || key.startsWith(prefix)) cargoCache.delete(key);
