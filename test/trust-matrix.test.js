@@ -428,6 +428,9 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         assert.ok(!files.includes(path.join(__dirname, 'check-change-kinds.test.js')),
             'part 1 already runs the other change-kind suites');
         assert.deepStrictEqual(selected.flatMap(casesForPart).map(c => c.id), CASES.map(c => c.id));
+        const [first, ...others] = selected.map(file => casesForPart(file).length);
+        assert.ok(first < Math.min(...others), 'leave capacity for the change-kind suites in part 1');
+        assert.ok(Math.max(...others) - Math.min(...others) <= 1, 'balance the remaining workers');
     });
 
     it('parallel evaluation covers the pinned board once and rejects unassigned repositories', () => {

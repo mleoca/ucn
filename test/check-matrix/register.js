@@ -32,7 +32,11 @@ function registerCases(cases) {
 function casesForPart(filename) {
     const index = PARTS.indexOf(path.basename(filename));
     assert.ok(index >= 0, 'unknown matrix part');
-    const boundary = n => Math.floor(n * CASES.length / PARTS.length);
+    // Part 1 also runs the change-kind suites. In two full runs those
+    // cost about a quarter of a matrix shard (30–33s of 121–128s).
+    // Give that worker three shares of cases and every other worker four.
+    const shares = n => n === 0 ? 0 : 3 + 4 * (n - 1);
+    const boundary = n => Math.floor(shares(n) * CASES.length / shares(PARTS.length));
     return CASES.slice(boundary(index), boundary(index + 1));
 }
 
