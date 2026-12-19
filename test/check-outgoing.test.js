@@ -478,10 +478,15 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
     const shapes = require('../eval/check-call-shape-cases');
     const answers = new Map();
     // The changed symbol's item for one judged case, with its rows as text.
-    function answerOf(id) {
-        if (answers.has(id)) return answers.get(id);
-        const fixture = shapes.find(testCase => testCase.id === `callshape-${id}`);
+    function answerOf(id, transform) {
+        if (!transform && answers.has(id)) return answers.get(id);
+        const fixture = structuredClone(shapes.find(testCase => testCase.id === `callshape-${id}`));
         assert.ok(fixture, id);
+        if (transform) {
+            const [file] = Object.keys(fixture.after);
+            fixture.base[file] = transform(fixture.base[file]);
+            fixture.after[file] = transform(fixture.after[file]);
+        }
         const dir = tmp(fixture.base);
         try {
             git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
@@ -492,7 +497,7 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
             const answer = { fixture, item, status: result.trust.status,
                 mismatches: (item.mismatches || []).map(row => `${row.target}: expected ${row.expected}, got ${row.actual}`),
                 rows: (item.outgoingReview || []).map(row => `${row.name}: ${row.reason}`) };
-            answers.set(id, answer);
+            if (!transform) answers.set(id, answer);
             return answer;
         } finally { rm(dir); }
     }
@@ -511,8 +516,11 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
         for (const lang of ['go', 'ts', 'py', 'java', 'cs', 'cpp']) clean(`${lang}-chain-receiver-call`);
         clean('rs-builder-chain');
         clean('rs-function-path-argument-in-chain');
-        // Every call of the chain is a row of its own.
-        assert.deepStrictEqual(answerOf('go-chain-receiver-call').rows.filter(row => /^(Root|Traverse):/.test(row)),
+        // Every call of a chain needing review is a row of its own.
+        // The extra alias puts this outside exact receiver identity.
+        const chain = answerOf('go-chain-receiver-call', text => text.replace(
+            'func (c *Command) Root() *Command', 'type Parent = Command\n\nfunc (c *Command) Root() *Parent'));
+        assert.deepStrictEqual(chain.rows.filter(row => /^(Root|Traverse):/.test(row)),
             ['Root: call-interface-unverified', 'Root: call-interface-unverified', 'Traverse: call-interface-unverified']);
         broken('go-chain-receiver-call-wrong-count', ['Traverse: expected 1 arg(s), got 0']);
         broken('go-chain-inner-wrong-count', ['Root: expected 0 arg(s), got 1']);
@@ -525,7 +533,7 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
 
     it('fix #576: outgoing reviews distinguish calls sharing a start, even with repeated names', () => {
         const at = (fixture, row) => fixture.after[row.file].slice(row.span.start, row.span.end);
-        const chain = answerOf('ts-chain-receiver-call');
+        const chain = answerOf('ts-chain-receiver-call', text => text.replace('root(): Node', 'root(): Pick<Node, "walk">'));
         assert.deepStrictEqual(chain.item.outgoingReview.map(row => at(chain.fixture, row)),
             ['node.root()', 'node.root().walk(args)']);
         assert.strictEqual(chain.item.outgoingCalls.unverified, 2);
@@ -664,6 +672,71 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
             assert.strictEqual(row.code, 'call-arguments-unread');
             assert.ok(!Object.keys(row).includes('code'), 'the code is not part of what verify prints');
         } finally { rm(dir); }
+    });
+
+    describe('fix #652: whole expressions with a closed local contract', () => {
+        it('checks every receiver, argument and result before removing the review', () => {
+            const settled = [
+                ...['go', 'ts', 'py', 'java', 'cs', 'cpp'].map(lang => lang + '-chain-receiver-call'),
+                ...['go', 'ts', 'py', 'rs', 'cs', 'cpp'].map(lang => lang + '-local-callee-from-call'),
+                ...['go', 'ts', 'rs'].map(lang => lang + '-two-calls-of-a-name-on-a-line'),
+                ...['go', 'rs'].map(lang => lang + '-function-beside-namesake-methods'),
+                'go-local-callee-declared', 'java-local-lambda-beside-method',
+                'java-record-construction', 'cs-record-construction',
+                'rs-tuple-variant-construction', 'rs-tuple-variant-pair', 'rs-tuple-struct-construction',
+            ];
+            for (const id of settled) {
+                const { item, status, rows } = answerOf(id);
+                assert.strictEqual(status, 'READY_FOR_TOOLCHAIN', id);
+                assert.strictEqual(item.verdict, 'ready', id);
+                assert.deepStrictEqual(rows, [], id);
+            }
+        });
+
+        const held = (id, transform) => {
+            const { status, item } = answerOf(id, transform);
+            assert.notStrictEqual(status, 'READY_FOR_TOOLCHAIN', id);
+            assert.notStrictEqual(item.verdict, 'ready', id);
+        };
+        it('holds a new hop that changes access, effect, addressability or arguments', () => {
+            held('ts-chain-receiver-call', s => s.replace('root(): Node', 'private root(): Node'));
+            held('py-chain-receiver-call', s => s.replace('def root(', 'async def root(')
+                .replace('return self.parent.root()', 'return await self.parent.root()'));
+            held('java-chain-receiver-call', s => s.replace('Node root()', 'Node root() throws Exception'));
+            held('cs-chain-receiver-call', s => s.replace('public Node Root()', 'private Node Root()'));
+            held('cpp-chain-receiver-call', s => s.replace('int complete(Node& node', 'int complete(const Node& node')
+                .replace('int walk(int args) {', 'int walk(int args) const {'));
+            held('go-chain-receiver-call', s => s.replace('Root().Traverse(args)', 'Root().Traverse(1)'));
+        });
+
+        it('uses the callable returned by the factory, including its argument and return types', () => {
+            held('go-local-callee-from-call', s => s.replaceAll('a int, b int', 'a int, b string')
+                .replace('a + b', 'a + len(b)'));
+            held('ts-local-callee-from-call', s => s.replace('b: number', 'b: string').replace('a + b', 'a + b.length'));
+            held('py-local-callee-from-call', s => s.replace('Callable[[int, int], int]', 'Callable[[int, str], int]')
+                .replace('b: int', 'b: str').replace('a + b', 'a + len(b)'));
+            held('rs-local-callee-from-call', s => s.replace('fn(i32, i32) -> i32', 'fn(i32, i32) -> bool')
+                .replace('b: i32) -> i32', 'b: i32) -> bool').replace('a + b', 'a == b'));
+            held('cs-local-callee-from-call', s => s.replace('Func<int, int, int>', 'Func<int, int, bool>')
+                .replace('a + b', 'a == b'));
+            held('cpp-local-callee-from-call', s => s.replace('int (*adder)(int, int)', 'int (*adder)(int, int*)')
+                .replace('int b) { return a + b;', 'int* b) { return a + *b;'));
+            held('java-local-lambda-beside-method', s => s.replace('render() {', 'render() throws Exception {'));
+        });
+
+        it('rejects a bad argument at any depth, a non-fitting projection or an invalid guard', () => {
+            for (const lang of ['go', 'rs', 'ts']) {
+                held(lang + '-two-calls-of-a-name-on-a-line', s => s.replace('one(2)', 'one("x")'));
+            }
+            for (const lang of ['go', 'rs']) {
+                held(lang + '-function-beside-namesake-methods', s => s.replace('!isatty(0)', '!isatty(false)'));
+            }
+            held('rs-two-calls-of-a-name-on-a-line', s => s.replace('one(2)', 'one(2147483647 + 1)'));
+            held('rs-tuple-variant-pair', s => s.replace('Pair(text, 1)', 'Pair(1, text)'));
+            held('rs-tuple-struct-construction', s => s.replace('Meters(1.0).0', 'Meters(1.0).1'));
+            held('java-record-construction', s => s.replace('Point(1, 2).x()', 'Point(1, 2).z()'));
+            held('cs-record-construction', s => s.replace('Point(1, 2).X', 'Point(1, 2).Z'));
+        });
     });
 });
 
