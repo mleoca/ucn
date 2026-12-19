@@ -1398,12 +1398,23 @@ function lookedFor(runnerId, relativePath) {
     return DEFAULT_TEST_FILES[runnerId].some(pattern => pattern.test(relativePath));
 }
 
-function fullTitle(unit) {
-    return [...unit.suite, unit.name].join(' ');
+// Commands and text labels must survive a single line of terminal output
+// and the UTF-8 round trip to the runner. A surrogate pair is a scalar
+// value under /u, so this rejects only unpaired surrogates.
+const UNSAFE_TITLE = /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u;
+
+function unselectableTitle(name) {
+    return name === '' || UNSAFE_TITLE.test(name);
 }
 
-function titlePattern(unit) {
-    return `^${regexLiteral(fullTitle(unit))}$`;
+function selectorTitle(unit, runner) {
+    if (!unit.suite.length) return unit.name;
+    const full = [...unit.suite, unit.name].join(' ');
+    return runner === 'node-test' ? full.trim() : full;
+}
+
+function titlePattern(unit, runner) {
+    return `^${regexLiteral(selectorTitle(unit, runner))}$`;
 }
 
 // Jest passes the pattern to RegExp with 'i' but without 'u'. Such a
@@ -1420,19 +1431,30 @@ function titleKey(title, runner) {
 }
 
 // A literal title "cart adds" and describe("cart") > it("adds") match
-// the same pattern. Node also tries a unit's own name, and matching a
-// suite runs all its children. The other runners match only test titles.
+// the same pattern. Node tries both the bare name exactly and the entire
+// ancestor path trimmed at its ends (not each component). A match on any
+// ancestor, including the implicit root suite, selects its descendants.
 function titleClashes(units, runner) {
     const seen = new Set(), clashes = new Set();
     const add = key => {
         if (seen.has(key)) clashes.add(key);
         else seen.add(key);
     };
+    const node = runner === 'node-test';
+    if (node) add('<root>');
+    // Parent indexes refer to declaration order. Preserve whitespace
+    // while extending the path. Node replaces an empty title with the
+    // callback's name, including for a suite with named children.
+    const paths = [];
     for (const unit of units) {
-        if (unit.name == null || (runner !== 'node-test' && unit.kind !== 'test')) continue;
-        const full = fullTitle(unit);
+        const name = node && unit.name === '' ? unit.callbackName || '<anonymous>' : unit.name ?? unit.callbackName;
+        const prefix = unit.parent >= 0 ? paths[unit.parent] + ' ' : '';
+        const joined = prefix + (name ?? '');
+        paths.push(joined);
+        if (name == null || (!node && unit.kind !== 'test')) continue;
+        const full = node ? joined.trim() : joined;
         add(titleKey(full, runner));
-        if (runner === 'node-test' && unit.name !== full) add(unit.name);
+        if (node && name !== full) add(name);
     }
     return clashes;
 }
@@ -1459,7 +1481,7 @@ const SELECTORS = {
         // A typed file runs only with what the project's own command loads.
         if (typed && (!options || options.length === 0)) return withheld('loader-unknown');
         const words = ['node', '--test', ...(options || []).map(shellWord)];
-        if (unit) words.push(`--test-name-pattern=${shellWord(titlePattern(unit))}`);
+        if (unit) words.push(`--test-name-pattern=${shellWord(titlePattern(unit, runner.id))}`);
         words.push(shellWord(file));
         return command(runner, words);
     },
@@ -1476,7 +1498,7 @@ const SELECTORS = {
         }
         // A bare path is a pattern jest tries on every test file's path.
         const words = ['npx', 'jest', '--runTestsByPath', shellWord(file)];
-        if (unit) words.push('-t', shellWord(titlePattern(unit)));
+        if (unit) words.push('-t', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
     'vitest'(model, runner, fileEntry, unit, filePath) {
@@ -1494,7 +1516,7 @@ const SELECTORS = {
         // allow it (measured).
         const focus = model.declared(filePath)?.focus ? ['--allowOnly'] : [];
         const words = ['npx', 'vitest', 'run', ...focus, shellWord(file)];
-        if (unit) words.push('-t', shellWord(titlePattern(unit)));
+        if (unit) words.push('-t', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
     'mocha'(model, runner, fileEntry, unit) {
@@ -1510,7 +1532,7 @@ const SELECTORS = {
         const registers = loading.length > 0 || ['require', 'loader', 'import', 'node-option'].some(key => config.keys && config.keys.has(key));
         if (/\.[cm]?tsx?$/.test(file) && !registers) return withheld('loader-unknown');
         const words = ['npx', 'mocha', ...loading.map(shellWord), shellWord(file)];
-        if (unit) words.push('--grep', shellWord(titlePattern(unit)));
+        if (unit) words.push('--grep', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
     'go-test'(model, runner, fileEntry, unit) {
@@ -3387,10 +3409,13 @@ function createTestModel(index, options = {}) {
         if (unit && unit.name == null) return withheld('name-not-literal');
         if (unit && unit.dynamic) return withheld(unit.dynamic);
         if (unit && MODELED_JS.has(runner.id)) {
+            if (unselectableTitle(unit.name) || unit.suite.some(unselectableTitle)) return withheld('name-not-selectable');
+            const title = selectorTitle(unit, runner.id);
+            if (!title) return withheld('name-not-selectable');
             if (!clashesByFile.has(filePath)) {
-                clashesByFile.set(filePath, titleClashes(model.unitsOf(filePath).units, runner.id));
+                clashesByFile.set(filePath, titleClashes(model.declared(filePath).units, runner.id));
             }
-            if (clashesByFile.get(filePath).has(titleKey(fullTitle(unit), runner.id))) return withheld('name-not-unique');
+            if (clashesByFile.get(filePath).has(titleKey(title, runner.id))) return withheld('name-not-unique');
         } else if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
             other.name === unit.name && other.suite.length === unit.suite.length &&
             other.suite.every((name, i) => name === unit.suite[i]) &&
@@ -3741,7 +3766,13 @@ function testCountText(count, more, conditional) {
 
 /** A unit's name as people write it: `suite > suite > name`. */
 function unitLabel(unit) {
-    return [...(unit.suite || []), unit.name == null ? '(computed name)' : unit.name].join(' > ');
+    const own = unit.name == null ? '(computed name)' : unit.name === '' ? '""' : unit.name;
+    return [...(unit.suite || []), own]
+        .map(name => UNSAFE_TITLE.test(name)
+            ? JSON.stringify(name).replace(/[\p{Cc}\p{Bidi_Control}\u2028\u2029]/gu,
+                ch => '\\u{' + ch.codePointAt(0).toString(16) + '}')
+            : name)
+        .join(' > ');
 }
 
 module.exports = {

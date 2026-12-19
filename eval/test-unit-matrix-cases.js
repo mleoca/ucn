@@ -604,6 +604,25 @@ it('SHIP', () => { mark('test/orders.test.js::SHIP'); });
 
     // --------------------------------------------------------------- node:test
     {
+        id: 'node-test-whitespace-titles', runner: 'node-test',
+        // A bare padded name can select a test on its own. Its trimmed
+        // ancestor path may also select a different test, or a suite.
+        files: {
+            'package.json': '{ "scripts": { "test": "node --test" } }\n',
+            'test/text.test.js': `${CJS}const { describe, it } = require('node:test');
+it('total', () => { mark('test/text.test.js::total'); });
+it('total ', () => { mark('test/text.test.js::total '); });
+it('cart', () => { mark('test/text.test.js::cart'); });
+describe(' cart', () => {
+    it('adds ', () => { mark('test/text.test.js:: cart > adds '); });
+    it(' saves', () => { mark('test/text.test.js:: cart >  saves'); });
+});
+it('cart saves', () => { mark('test/text.test.js::cart saves'); });
+it('<root>', () => { mark('test/text.test.js::<root>'); });
+`,
+        },
+    },
+    {
         id: 'node-test-script', runner: 'node-test',
         // Counts given as lower bounds.
         atLeast: ['test/helpers.js'],

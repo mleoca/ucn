@@ -1920,6 +1920,18 @@
     "test/d.test.ts [tests] node-test  run: (withheld: loader-unknown)",
     "  T typed => (withheld: loader-unknown)"
   ],
+  "node-test-whitespace-titles": [
+    "test/text.test.js [tests] node-test  run: node --test test/text.test.js",
+    "  T total => (withheld: name-not-unique)",
+    "  T total  => node --test --test-name-pattern='^total $' test/text.test.js",
+    "  T cart => (withheld: name-not-unique)",
+    "  S  cart",
+    "  T  cart > adds  => node --test --test-name-pattern='^cart adds$' test/text.test.js",
+    "  T  cart >  saves => node --test --test-name-pattern='^cart  saves$' test/text.test.js",
+    "  T cart saves => node --test --test-name-pattern='^cart saves$' test/text.test.js",
+    "  T <root> => (withheld: name-not-unique)",
+    "all: node --test test/text.test.js"
+  ],
   "pytest-a-later-write-decides": [
     "tests/__init__.py [support] pytest",
     "tests/test_class_and_function.py [tests] pytest  run: pytest tests/test_class_and_function.py",

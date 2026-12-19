@@ -693,6 +693,74 @@ describe('fix #771: unique selectors use each runner’s view of a title', () =>
     });
 });
 
+describe('fix #779: runner title whitespace and terminal-safe labels', () => {
+    it('trims Node paths only at their outer edges and keeps bare names exact', () => {
+        const { units } = answerFor({
+            'test/items.test.js': [
+                "const { describe, it } = require('node:test');",
+                "it('buy', () => {});",
+                "it('\u00a0buy', () => {});",
+                "describe(' cart ', () => {",
+                "    it(' id ', () => {});",
+                "    it('save ', () => {});",
+                '});',
+                "it('cart  save', () => {});",
+                "describe(' ', () => { it(' ', () => {}); });",
+            ].join('\n'),
+        }, 'test/items.test.js');
+        const tests = units.filter(u => u.kind === 'test');
+        assert.deepStrictEqual(tests.map(u => u.selectorWithheld || 'command'), [
+            'name-not-unique', 'command', 'command', 'name-not-unique', 'name-not-unique', 'name-not-selectable',
+        ]);
+        assert.ok(tests[1].selector.command.includes("^\u00a0buy$"));
+        assert.ok(tests[2].selector.command.includes('^cart   id$'));
+    });
+
+    for (const script of ['jest', 'vitest run', 'mocha']) {
+        it(script + ' keeps the outer whitespace of a nested title', () => {
+            const { units } = answerFor({
+                'package.json': JSON.stringify({ scripts: { test: script } }),
+                'test/order.test.js': "it('cart adds', () => {});\ndescribe(' cart', () => { it('adds ', () => {}); });\n",
+            }, 'test/order.test.js');
+            const tests = units.filter(u => u.kind === 'test');
+            assert.strictEqual(tests.length, 2);
+            assert.ok(tests[0].selector.command.includes('^cart adds$'));
+            assert.ok(tests[1].selector.command.includes('^ cart adds $'));
+        });
+    }
+
+    it('checks decoded titles against siblings even when their own selector cannot be printed safely', () => {
+        const names = ['total', 'total\t', 'line\nbreak', '\x1b[0m', '\x9b', '\u2028', '\u2029', '\u202e', '\ud800', '', '😀'];
+        const dir = tmp({
+            'test/labels.test.js': "const { test } = require('node:test');\n" +
+                names.map((value, i) => "test('case " + i + "', () => {});").join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            index._beginOp();
+            try {
+                const model = createTestModel(index), file = path.join(index.root, 'test/labels.test.js');
+                // Feed the decoded names directly to the selector and
+                // label code, independently of parser escape support.
+                const { units } = model.declared(file);
+                units.forEach((unit, i) => { unit.name = names[i]; });
+                const rows = units.map(unit => model.describe(file, unit));
+                assert.strictEqual(rows[0].selectorWithheld, 'name-not-unique');
+                for (const row of rows.slice(1, -1)) {
+                    assert.strictEqual(row.selectorWithheld, 'name-not-selectable');
+                    assert.doesNotMatch(unitLabel(row), /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u);
+                }
+                assert.strictEqual(unitLabel(rows[2]), '"line\\nbreak"');
+                assert.strictEqual(unitLabel(rows.at(-1)), '😀');
+                assert.ok(rows.at(-1).selector.command.includes('😀'));
+                const nested = { ...units.at(-1), suite: ['break\nhere'] };
+                assert.strictEqual(model.selectorOf(file, nested).reason, 'name-not-selectable');
+                assert.strictEqual(unitLabel(nested), '"break\\nhere" > 😀');
+            } finally { index._endOp(); }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #774: Vitest filters paths inside its configured test directory', () => {
     const manifest = '{"name":"example","scripts":{"test":"vitest run"}}\n';
     const code = "import { test } from 'vitest';\ntest('adds', () => {});\ntest('edits', () => {});\n";

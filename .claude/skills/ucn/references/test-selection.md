@@ -36,10 +36,12 @@ UCN reads data such as pytest options and naming rules, Jest roots and path patt
 | Cause | Reasons |
 |---|---|
 | Runner identity or environment | `no-runner-evidence`, `runner-not-modeled`, `ambiguous-runner`, `runner-config-not-read`, `runner-options-not-read`, `outside-runner-config`, `deselected-by-options`, `loader-unknown` |
-| Unit identity | `name-not-literal`, `name-not-unique`, `generated-cases`, `declared-indirectly`, `defined-conditionally`, `path-not-unique` |
+| Unit identity | `name-not-literal`, `name-not-selectable`, `name-not-unique`, `generated-cases`, `declared-indirectly`, `defined-conditionally`, `path-not-unique` |
 | Builds and switches | `build-constraint`, `conditional-compilation`, `collection-switch`, `custom-targets`, `target-unknown` |
 | Inheritance and lookup | `constructor-not-read`, `base-not-resolved`, `signature-not-resolved`, `reported-again` (MSTest can report a hidden inherited test twice), `declared-in-a-base-class` (Maven's filter misses inherited TestNG tests) |
 | File commands | `collection-switched-off`, `conditional-tests`, `no-test-class` (Maven), `outside-runner-root`, `no-package-manifest` (Cargo), `selector-failed` |
+
+For JavaScript tests, `name-not-unique` means the same filter can run a second test or a whole suite. Node checks both a bare name and a trimmed path through ancestor suites. Jest compares names without regard to case. Empty names and titles with control characters can produce unusable command lines, so UCN marks them `name-not-selectable`. A file command can still run the suite. Verify the file path first if Vitest reports `path-not-unique`. Its substring filter can also match another file below its configured test directory.
 
 Commands are joined only where selection is preserved. Mocha files with focus run separately. A pytest hook affecting a whole run keeps files beneath that conftest separate from those outside it.
 
