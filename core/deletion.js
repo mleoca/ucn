@@ -412,7 +412,9 @@ function definiteDependentsOf(index, declaration, baseEntry = null) {
     const moduleStillProvides = !!formerModule && (
         stillDeclared.some(symbol => symbol.file === declaration.file) ||
         (formerModule.exports || []).includes(name) ||
-        (formerModule.exportDetails || []).some(detail => detail && (detail.name === '*' || detail.type === 'star')));
+        // A public alias can survive a rename of the local declaration.
+        (formerModule.exportDetails || []).some(detail => detail &&
+            (detail.name === '*' || detail.type === 'star' || detail.alias === name)));
     if (!moduleStillProvides && !sharesExportedName(declaration, baseEntry)) {
         for (const entry of index.files.values()) {
             const resolved = entry.moduleResolved || {};

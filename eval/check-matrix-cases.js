@@ -1996,4 +1996,22 @@ for (const [lang, definition, consumer] of [
     }
 }
 
+// A local declaration is gone but its public name survives.
+{
+    const base = {
+        'lib.ts': L('export function run(x: number) { return x; }'),
+        'main.ts': L('import { run } from "./lib";', 'run(1);'),
+    };
+    const renamed = 'function go(x: number) { return x; }';
+    CASES.push({
+        id: 'ts-preserve-export-as-alias', lang: 'ts', base,
+        after: { 'lib.ts': L(renamed, 'export { go as run };') },
+        expect: 'clean', answer: 'REVIEW_REQUIRED', detail: 'go:added=ready run:deleted=review(name-still-used)',
+    }, {
+        id: 'ts-preserve-export-as-reexport', lang: 'ts', base: { ...base, 'other.ts': L('export ' + renamed) },
+        after: { 'lib.ts': L('export { go as run } from "./other";') },
+        expect: 'clean', answer: 'REVIEW_REQUIRED', detail: 'run:deleted=review(name-still-used)',
+    });
+}
+
 module.exports = { CASES };
