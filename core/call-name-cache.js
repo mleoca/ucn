@@ -3,7 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const { calleeNames, codeUnitCompare } = require('./shared');
-const { fileMtime } = require('./source-memo');
+const { fileVersion } = require('./source-memo');
 const { version } = require('../package.json');
 
 // Call-record names only. Binding, dispatch, aliases and type queries still
@@ -125,10 +125,13 @@ function absent(index, file, name) {
     const item = index._callNameCache?.files.get(file);
     if (!item || index.files.get(file) !== item.entry || item.entry.hash !== item.hash ||
         item.entry.rustMacroExpansion || item.names.has(name)) return false;
-    // Match the raw record cache's mtime rule. Changed source must reach
+    // Match the raw record cache's freshness rule. Changed source must reach
     // its normal read/hash/reparse path even if its previous names lacked
     // this query. No negative binding or ownership verdict is cached.
-    try { return fileMtime(index, file) === item.mtime; } catch (_) { return false; }
+    try {
+        const { mtime, stamp } = fileVersion(index, file);
+        return mtime === item.mtime && stamp === item.entry.stamp;
+    } catch (_) { return false; }
 }
 
 module.exports = { capture, remember, save, load, restore, absent };

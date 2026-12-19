@@ -361,13 +361,12 @@ function _getCachedCallsRaw(index, filePath, options = {}) {
         }
         const cached = index.callsCache.get(filePath);
 
-        // Fast path: check mtime first (stat is much faster than read+hash).
+        // Fast path: check the whole file stamp first (stat is much faster than read+hash).
         // One stat per file per operation (fix #365): stats --hot and repo
         // visit the same callee files for hundreds of definitions.
-        const mtime = lazySourceMemoModule().fileMtime(index, filePath);
+        const { mtime, stamp } = lazySourceMemoModule().fileVersion(index, filePath);
 
-        if (cached && cached.mtime === mtime) {
-            // mtime matches - cache is likely valid
+        if (cached && cached.stamp === stamp) {
             if (options.includeContent) {
                 // Need content, read if not cached
                 const content = cached.content || index._readFile(filePath);
@@ -376,14 +375,15 @@ function _getCachedCallsRaw(index, filePath, options = {}) {
             return cached.calls;
         }
 
-        // mtime changed or no cache - need to read and possibly reparse
+        // File metadata changed or no cache - need to read and possibly reparse
         const content = index._readFile(filePath);
         const hash = crypto.createHash('md5').update(content).digest('hex');
 
         // Check if content actually changed (mtime can change without content change)
         if (cached && cached.hash === hash) {
-            // Content unchanged, just update mtime
+            // Content unchanged, just update metadata
             cached.mtime = mtime;
+            cached.stamp = stamp;
             cached.content = options.includeContent ? content : undefined;
             index.callsCacheDirty = true;
             if (options.includeContent) {
@@ -417,7 +417,7 @@ function _getCachedCallsRaw(index, filePath, options = {}) {
         if (cached) index._removeFromCalleeIndex(filePath, withMacroExpansion(index, filePath, cached.calls,
             { materialize: false }));
         index.callsCache.set(filePath, {
-            mtime,
+            mtime, stamp,
             hash,
             calls,
             content: options.includeContent ? content : undefined

@@ -33,6 +33,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const path = require('path');
 const { version: UCN_VERSION } = require('../package.json');
 
@@ -84,8 +85,8 @@ function engineStamp() {
 }
 
 /**
- * Whether every indexed file still is what the index recorded: same size
- * and modification time, or the same content when only the time moved (the
+ * Whether every indexed file still is what the index recorded: matching
+ * file stamp, or the same content when only metadata changed (the
  * rule the staleness check applies).
  */
 function sourceMatchesIndex(index) {
@@ -93,7 +94,7 @@ function sourceMatchesIndex(index) {
         try {
             const stat = fs.statSync(filePath);
             if (entry.size !== undefined && stat.size !== entry.size) return false;
-            if (entry.mtime && stat.mtimeMs === entry.mtime) continue;
+            if (entry.stamp === fileStamp(stat)) continue;
             const content = fs.readFileSync(filePath, 'utf-8');
             if (crypto.createHash('md5').update(content).digest('hex') !== entry.hash) return false;
         } catch (_) { return false; }

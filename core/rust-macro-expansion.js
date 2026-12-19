@@ -1754,7 +1754,7 @@ function installComposedCalls(index, filePath, calls, original) {
         cached.calls = calls;
         if (index.calleeIndex) index._addToCalleeIndex(filePath, calls);
     } else {
-        index.callsCache.set(filePath, { mtime: fileEntry.mtime, hash: fileEntry.hash, calls });
+        index.callsCache.set(filePath, { mtime: fileEntry.mtime, stamp: fileEntry.stamp, hash: fileEntry.hash, calls });
     }
     index.callsCacheDirty = true;
 }

@@ -31,6 +31,7 @@
 'use strict';
 
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const path = require('path');
 const { StringDecoder } = require('string_decoder');
 const { codeUnitCompare, literalNameRegex } = require('./shared');
@@ -134,7 +135,7 @@ function universe(index) {
         const stat = readableStat(path.join(index.root, entry.relativePath));
         candidateStats.push({
             relativePath: entry.relativePath, reason: entry.reason,
-            size: stat.size, mtimeMs: stat.mtimeMs, readable: stat.readable,
+            size: stat.size, mtimeMs: stat.mtimeMs, stamp: stat.stamp, readable: stat.readable,
         });
         if (stat.readable) {
             sized.push({ ...entry, size: stat.size, mtimeMs: stat.mtimeMs });
@@ -181,7 +182,7 @@ function readableStat(absolutePath) {
             return { readable: false, size: null, mtimeMs: null, detail: 'not a regular file' };
         }
         fs.accessSync(absolutePath, fs.constants.R_OK);
-        return { readable: true, size: stat.size, mtimeMs: stat.mtimeMs };
+        return { readable: true, size: stat.size, mtimeMs: stat.mtimeMs, stamp: fileStamp(stat) };
     } catch (error) {
         return { readable: false, size: null, mtimeMs: null, detail: error.message };
     }
@@ -215,6 +216,7 @@ function demoteToOpaque(index, entry, error) {
         candidate.readable = false;
         candidate.size = null;
         candidate.mtimeMs = null;
+        candidate.stamp = null;
     }
     // Scans made while it still counted as searchable are not reusable.
     index._groundSetCache = new Map();
@@ -659,7 +661,7 @@ function refreshTextOnly(index, { maxFileSize } = {}) {
             if (entry.readable) changed = true;
             continue;
         }
-        if (entry.readable && stat.size === entry.size && stat.mtimeMs === entry.mtimeMs) continue;
+        if (entry.readable && stat.stamp === entry.stamp) continue;
         if (entry.reason === 'max-file-size' && maxFileSize != null && stat.size <= maxFileSize) {
             return 'reindex';
         }

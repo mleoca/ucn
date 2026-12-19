@@ -6,6 +6,7 @@
  */
 
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const path = require('path');
 const { getParser, getLanguageAdapter } = require('../languages');
 
@@ -61,7 +62,7 @@ function resolutionStamp(file) {
         const stat = fs.statSync(file, { throwIfNoEntry: false });
         if (!stat) return null;
         if (stat.isDirectory()) return 'directory';
-        return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(':');
+        return fileStamp(stat);
     } catch { return 'unreadable'; }
 }
 
@@ -495,7 +496,7 @@ function snapshotWorkspaceManifests(projectRoot) {
         const info = findCargoRoot(dir);
         if (!info || info.root !== dir) continue;
         out.push({
-            dir: rel(dir), mtime: stat.mtimeMs, size: stat.size,
+            dir: rel(dir), mtime: stat.mtimeMs, size: stat.size, stamp: fileStamp(stat),
             packageName: info.packageName,
             srcDir: rel(info.srcDir),
             targetDirs: info.targetDirs.map(rel),
@@ -533,7 +534,7 @@ function seedWorkspaceManifests(projectRoot, manifests) {
 
 /**
  * Whether a persisted manifest snapshot still describes the tree: every
- * manifest keeps its size and mtime, and (when discovery results are given)
+ * manifest keeps its file stamp, and (when discovery results are given)
  * discovery reports the same set of Cargo.toml paths as when it was taken.
  * @param {string} projectRoot
  * @param {Array} manifests - persisted snapshot
@@ -545,7 +546,7 @@ function workspaceManifestsCurrent(projectRoot, manifests, discovered = null, se
     for (const m of manifests) {
         let stat;
         try { stat = fs.statSync(path.join(projectRoot, m.dir, 'Cargo.toml')); } catch { return false; }
-        if (stat.size !== m.size || stat.mtimeMs !== m.mtime) return false;
+        if (fileStamp(stat) !== m.stamp) return false;
     }
     if (discovered && seenFingerprint &&
         manifestSetFingerprint(discovered) !== seenFingerprint) return false;

@@ -25,6 +25,111 @@ const {
 } = require('../core/cache');
 const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #772: metadata-preserving edits', () => {
+    const time = 1600000000;
+    const old = 'function alpha() { first(); }';
+    const updated = 'function bravo() { other(); }';
+    function replace(file, content) {
+        const fresh = file + '.replacement';
+        fs.writeFileSync(fresh, content);
+        fs.utimesSync(fresh, time, time);
+        fs.renameSync(fresh, file);
+    }
+
+    for (const workers of [1, 2]) it(`reindexes equal-size replacements on disk and in memory with ${workers} worker(s)`, () => {
+        const dir = tmp({ 'app.js': old, 'helper.js': 'function extra() {}' });
+        const file = path.join(dir, 'app.js');
+        try {
+            fs.utimesSync(file, time, time);
+            const live = new ProjectIndex(dir);
+            const build = index => index.build(null, { quiet: true, workers });
+            build(live);
+            assert.strictEqual(live.lastBuildWorkerCount, workers);
+            live.saveCache();
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache());
+            for (const index of [live, loaded]) assert.strictEqual(index.isCacheStale(), false);
+            replace(file, updated);
+            for (const index of [live, loaded]) {
+                assert.strictEqual(index.isCacheStale(), true);
+                assert.deepStrictEqual(index.getCachedCalls(file).map(c => c.name), ['other']);
+                build(index);
+                assert.ok(index.symbols.has('bravo') && !index.symbols.has('alpha'));
+                assert.strictEqual(index.isCacheStale(), false);
+                assert.deepStrictEqual(index.getCachedCalls(file).map(c => c.name), ['other']);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('also detects in-place rewrites when the modification time is restored', () => {
+        const dir = tmp({ 'lib.js': old });
+        const file = path.join(dir, 'lib.js');
+        try {
+            fs.utimesSync(file, time, time);
+            const index = idx(dir);
+            const original = fs.statSync(file);
+            fs.writeFileSync(file, updated);
+            fs.utimesSync(file, time, time);
+            const stat = fs.statSync(file);
+            assert.strictEqual(stat.mtimeMs, original.mtimeMs);
+            assert.strictEqual(stat.ino, original.ino);
+            // Model a filesystem with an observable metadata change even
+            // on a coarse clock that gave both writes the same ctime.
+            if (stat.ctimeMs === original.ctimeMs) {
+                const { fileStamp } = require('../core/source-memo');
+                const previous = fileStamp({ ...original, ctimeMs: original.ctimeMs - 1000 });
+                index.files.get(file).stamp = index.callsCache.get(file).stamp = previous;
+            }
+            assert.strictEqual(index.isCacheStale(), true);
+            assert.deepStrictEqual(index.getCachedCalls(file).map(c => c.name), ['other']);
+        } finally { rm(dir); }
+    });
+
+    it('does not trust a cached absence when a replacement introduces a new call', () => {
+        const { getCachedCallsBearing } = require('../core/callers');
+        const dir = tmp({ 'lib.js': old });
+        const file = path.join(dir, 'lib.js');
+        try {
+            fs.utimesSync(file, time, time);
+            idx(dir).saveCache();
+            const index = new ProjectIndex(dir);
+            assert.ok(index.loadCache());
+            assert.deepStrictEqual(getCachedCallsBearing(index, file, 'other'), []);
+            assert.strictEqual(index.callsCache.size, 0, 'negative lookup skipped loading the shard');
+            replace(file, updated);
+            assert.deepStrictEqual(getCachedCallsBearing(index, file, 'other').map(c => c.name), ['other']);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('refreshes text-only evidence even with a restored timestamp', () => {
+        const dir = tmp({ 'lib.js': 'function target() {}', 'vendor.min.js': 'absent();' });
+        const file = path.join(dir, 'vendor.min.js');
+        try {
+            fs.utimesSync(file, time, time);
+            const index = idx(dir);
+            const scan = () => require('../core/source-universe').scanTextOnly(index, 'target');
+            assert.strictEqual(scan().lines, 0);
+            replace(file, 'target();');
+            assert.strictEqual(index.isCacheStale(), false);
+            assert.strictEqual(scan().lines, 1);
+        } finally { rm(dir); }
+    });
+
+    it('refreshes Cargo workspace names when a manifest is replaced', () => {
+        const dir = tmp({ 'Cargo.toml': '[package]\nname = "first"\n', 'src/lib.rs': 'fn entry() {}' });
+        const file = path.join(dir, 'Cargo.toml');
+        try {
+            fs.utimesSync(file, time, time);
+            const index = idx(dir);
+            assert.strictEqual(index.isCacheStale(), false);
+            replace(file, '[package]\nname = "other"\n');
+            assert.strictEqual(index.isCacheStale(), true);
+            index.build(null, { quiet: true });
+            assert.ok(index.cargoManifests.some(m => m.packageName === 'other'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #529: discovery changes between cached requests', () => {
     it('does not reuse a complete account for broken config or a degraded account after repair', () => {
         const dir = tmp({ 'package.json': '{}', 'app.js': 'export function local() {}' });

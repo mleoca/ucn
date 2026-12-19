@@ -29,6 +29,7 @@
 
 const crypto = require('crypto');
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const path = require('path');
 const { langTraits, getParser, safeParse, PARSE_OPTIONS } = require('../languages');
 const { lexPP, splitArguments, pastePatterns } = require('../languages/c-preprocessor');
@@ -938,13 +939,13 @@ function persistRecord(fileEntry, fileState) {
     };
 }
 
-/** Version token of an include target: indexed content hash, else size+mtime. */
+/** Version token of an include target: indexed content hash, else file stamp. */
 function targetVersion(index, target) {
     const entry = index.files.get(target);
     if (entry) return `h:${entry.hash}`;
     try {
         const stat = fs.statSync(target);
-        return `s:${stat.size}:${stat.mtimeMs}`;
+        return `s:${fileStamp(stat)}`;
     } catch {
         return 'missing';
     }

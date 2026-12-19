@@ -77,6 +77,7 @@ function createFileEntryFromIR({
     relativePath,
     hash,
     mtime,
+    stamp,
     size,
     lineCount,
     isBundled = false,
@@ -91,6 +92,7 @@ function createFileEntryFromIR({
         lines: lineCount,
         hash,
         mtime,
+        stamp,
         size,
         imports: imports.map(item => item.module),
         // Per-import detail records (fix #307, Python-only then; un-gated in

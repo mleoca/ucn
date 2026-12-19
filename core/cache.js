@@ -14,7 +14,7 @@ const {
     classifyUnsupportedSourceFile, projectDiscoveryOptions, readProjectFile,
 } = require('./discovery');
 const { codeUnitCompare } = require('./shared');
-const { syntaxWeightKind } = require('./source-memo');
+const { syntaxWeightKind, fileStamp } = require('./source-memo');
 
 // Read UCN version for cache invalidation
 const UCN_VERSION = require('../package.json').version;
@@ -1005,7 +1005,9 @@ function clearAllCaches() {
 // v348 (fix #706): optional verified C-family recovery replay keys.
 // v349 (fix #768): discard signatures and C++ call evidence that could
 // depend on whether tree-sitter reused node wrappers.
-const CACHE_FORMAT_VERSION = 349;
+// v350 (fix #772): file identity and ctime in source, failure, manifest
+// and call metadata. Restoring an mtime can no longer hide a replacement.
+const CACHE_FORMAT_VERSION = 350;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
@@ -1573,7 +1575,7 @@ function loadCache(index, cachePath = null) {
             );
         }
         index._failedFileStats = new Map(Object.entries(cacheData.failedFileStats || {})
-            .map(([relative, stat]) => [toAbs(relative), { size: stat[0], mtimeMs: stat[1] }]));
+            .map(([relative, stat]) => [toAbs(relative), { size: stat[0], mtimeMs: stat[1], stamp: stat[2] }]));
         index.unsupportedFiles = Array.isArray(cacheData.unsupportedFiles)
             ? cacheData.unsupportedFiles
             : [];
@@ -1685,7 +1687,7 @@ function failedFileStats(index, root) {
     // describe a file that was repaired since.
     for (const failedPath of index.failedFiles || []) {
         const known = index._failedFileStats && index._failedFileStats.get(failedPath);
-        if (known) stats[path.relative(root, failedPath)] = [known.size, known.mtimeMs];
+        if (known) stats[path.relative(root, failedPath)] = [known.size, known.mtimeMs, known.stamp];
     }
     return stats;
 }
@@ -1733,12 +1735,12 @@ function isCacheStale(index) {
                 return true;
             }
 
-            // If mtime matches, file hasn't changed
-            if (fileEntry.mtime && stat.mtimeMs === fileEntry.mtime) {
+            // Restoring an mtime alone does not establish freshness.
+            if (fileEntry.stamp === fileStamp(stat)) {
                 continue;
             }
 
-            // mtime changed or not stored - verify with hash
+            // Verify a changed stamp by content.
             const content = readProjectFile(index.root, filePath);
             const hash = crypto.createHash('md5').update(content).digest('hex');
             if (hash !== fileEntry.hash) {
@@ -1762,7 +1764,7 @@ function isCacheStale(index) {
             // shows the file is unchanged, so it is tried again: reading the
             // stat here instead would call a repaired file "unchanged".
             const known = index._failedFileStats && index._failedFileStats.get(failedPath);
-            if (!known || known.size !== stat.size || known.mtimeMs !== stat.mtimeMs) return true;
+            if (!known || known.stamp !== fileStamp(stat)) return true;
         }
     }
 
@@ -1880,7 +1882,7 @@ function isCacheStale(index) {
 }
 
 function directoryTime(dir) {
-    try { return fs.statSync(dir).mtimeMs; } catch (_) { return null; }
+    try { return fileStamp(fs.statSync(dir)); } catch (_) { return null; }
 }
 
 /**
@@ -2055,7 +2057,7 @@ const CALL_OBJECT_TABLES = [
 function serializeCallsEntry(relPath, entry) {
     const calls = entry.calls;
     const out = {
-        mtime: entry.mtime,
+        mtime: entry.mtime, stamp: entry.stamp,
         hash: entry.hash,
         calls,
         // content is not persisted - will be read on demand

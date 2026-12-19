@@ -6,6 +6,7 @@
  */
 
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
@@ -602,7 +603,7 @@ class ProjectIndex {
         if (!this._failedFileStats) this._failedFileStats = new Map();
         try {
             const stat = fs.statSync(filePath);
-            this._failedFileStats.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs });
+            this._failedFileStats.set(filePath, { size: stat.size, mtimeMs: stat.mtimeMs, stamp: fileStamp(stat) });
         } catch (_) {
             this._failedFileStats.delete(filePath);
         }
@@ -885,7 +886,7 @@ class ProjectIndex {
                 try { stat = fs.statSync(filePath); } catch (_) { continue; }
                 workSizes.set(filePath, stat.size);
                 const existing = this.files.get(filePath);
-                if (existing && existing.mtime === stat.mtimeMs && existing.size === stat.size) continue;
+                if (existing && existing.stamp === fileStamp(stat)) continue;
                 workBytes += stat.size;
                 workFiles++;
             }
@@ -1098,8 +1099,8 @@ class ProjectIndex {
         // macro-expanded file whose macro definitions changed).
         const force = options.force === true;
 
-        // Fast path: skip read entirely when mtime+size both match
-        if (!force && existing && existing.mtime === stat.mtimeMs && existing.size === stat.size) {
+        // Fast path: skip read entirely when the file stamp matches
+        if (!force && existing && existing.stamp === fileStamp(stat)) {
             return false;
         }
 
@@ -1108,6 +1109,7 @@ class ProjectIndex {
 
         // Content-based skip: mtime changed but content didn't (touch, git checkout)
         if (!force && existing && existing.hash === hash) {
+            existing.stamp = fileStamp(stat);
             existing.mtime = stat.mtimeMs;
             existing.size = stat.size;
             return false;
@@ -1194,7 +1196,7 @@ class ProjectIndex {
             filePath,
             relativePath: path.relative(this.root, filePath),
             hash,
-            mtime: stat.mtimeMs,
+            mtime: stat.mtimeMs, stamp: fileStamp(stat),
             size: stat.size,
             lineCount,
             isBundled,
@@ -1204,7 +1206,7 @@ class ProjectIndex {
 
         this.files.set(filePath, fileEntry);
         this.callsCache.set(filePath, {
-            mtime: stat.mtimeMs,
+            mtime: stat.mtimeMs, stamp: fileStamp(stat),
             hash,
             calls: ir.calls,
         });

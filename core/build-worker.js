@@ -15,6 +15,7 @@ try { require('module').enableCompileCache?.(); } catch (_) { /* optional */ }
 
 const { workerData, receiveMessageOnPort } = require('worker_threads');
 const fs = require('fs');
+const { fileStamp } = require('./source-memo');
 const path = require('path');
 const crypto = require('crypto');
 const { detectLanguage, getParser, getLanguageAdapter } = require('../languages');
@@ -64,8 +65,8 @@ function processFile(filePath) {
     const stat = fs.statSync(filePath);
     const existing = existingHashes[filePath];
 
-    // Fast path: skip when mtime+size both match
-    if (existing && existing.mtime === stat.mtimeMs && existing.size === stat.size) {
+    // Fast path: skip when the file stamp matches
+    if (existing && existing.stamp === fileStamp(stat)) {
         return { filePath, skipped: true };
     }
 
@@ -74,7 +75,7 @@ function processFile(filePath) {
 
     // Content-based skip: mtime changed but content didn't (touch, git checkout)
     if (existing && existing.hash === hash) {
-        return { filePath, skipped: true, mtimeUpdate: stat.mtimeMs, sizeUpdate: stat.size };
+        return { filePath, skipped: true, mtimeUpdate: stat.mtimeMs, stampUpdate: fileStamp(stat), sizeUpdate: stat.size };
     }
 
     const language = detectLanguage(filePath, rootDir);
@@ -125,7 +126,7 @@ function processFile(filePath) {
         filePath,
         relativePath,
         hash,
-        mtime: stat.mtimeMs,
+        mtime: stat.mtimeMs, stamp: fileStamp(stat),
         size: stat.size,
         lineCount,
         isBundled,

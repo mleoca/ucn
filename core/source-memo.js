@@ -104,21 +104,30 @@ function parsedSource(language, source) {
     return tree;
 }
 
+// A checkout, an editor or a copy can preserve the modification time
+// across a same-size edit. Include the inode (replacement) and change
+// time (in-place edit). A mismatch only invalidates a fast path. Where
+// a content hash exists it still decides whether we need to parse.
+function fileStamp(stat) {
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+}
+
 // One stat per file per operation (fix #365), for every reader of the
 // operation (fix #418: the call-name cache stated a file per query).
-const OPERATION_STATS = new WeakMap(); // operation content cache -> Map<file, mtimeMs>
+const OPERATION_STATS = new WeakMap(); // operation content cache -> Map<file, { mtime, stamp }>
 
-/** The file's mtime, read once per operation; throws as statSync does. */
-function fileMtime(index, file) {
+/** The file's metadata, read once per operation; throws as statSync does. */
+function fileVersion(index, file) {
     const scope = index._opContentCache;
     let memo = scope ? OPERATION_STATS.get(scope) : null;
     if (scope && !memo) OPERATION_STATS.set(scope, memo = new Map());
-    let mtime = memo?.get(file);
-    if (mtime === undefined) {
-        mtime = fs.statSync(file).mtimeMs;
-        memo?.set(file, mtime);
+    let version = memo?.get(file);
+    if (version === undefined) {
+        const stat = fs.statSync(file);
+        version = { mtime: stat.mtimeMs, stamp: fileStamp(stat) };
+        memo?.set(file, version);
     }
-    return mtime;
+    return version;
 }
 
 /** The SHA-256 of the JSON of `parts`: a view or option identity. */
@@ -198,5 +207,5 @@ function syntaxWeightKind(mode) {
     return null;
 }
 
-module.exports = { BoundedMap, SourceMemo, parsedSource, fileMtime, digestOf, indexedContent, typeNamesCanonical, parseViewParts,
+module.exports = { BoundedMap, SourceMemo, parsedSource, fileStamp, fileVersion, digestOf, indexedContent, typeNamesCanonical, parseViewParts,
     SYNTAX_FAMILIES, syntaxMode, syntaxWeightKind };

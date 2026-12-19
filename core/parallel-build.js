@@ -101,7 +101,7 @@ function parallelBuild(index, files, options = {}) {
     for (const fp of scheduledFiles) {
         const entry = index.files.get(fp);
         if (entry) {
-            workerHashes[fp] = { mtime: entry.mtime, size: entry.size, hash: entry.hash };
+            workerHashes[fp] = { stamp: entry.stamp, hash: entry.hash };
         }
     }
 
@@ -233,6 +233,7 @@ function parallelBuild(index, files, options = {}) {
                     const existing = index.files.get(result.filePath);
                     if (existing) {
                         existing.mtime = result.mtimeUpdate;
+                        existing.stamp = result.stampUpdate;
                         existing.size = result.sizeUpdate;
                     }
                 }
@@ -260,7 +261,7 @@ function parallelBuild(index, files, options = {}) {
             // Populate callsCache (avoids re-parsing in buildCalleeIndex)
             if (result.calls) {
                 index.callsCache.set(result.filePath, {
-                    mtime: result.callsMtime,
+                    mtime: result.callsMtime, stamp: fe.stamp,
                     hash: result.callsHash,
                     calls: result.calls,
                 });
