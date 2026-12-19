@@ -1359,3 +1359,90 @@ describe('fix #667: the arity of a locally declared closure belongs to its bindi
         assertCalls(rows, false);
     });
 });
+
+describe('fix #668: Go format checks across repeated operands and fixed string sums', () => {
+    const header = 'package m\nimport "fmt"\nfunc keep(s string, rest []any) {}\n';
+    const show = (name, args) => [
+        'func ' + name + '(s string, n int, rest ...any) string {', '  keep(s, rest)',
+        '  return fmt.Sprintf(' + args + ')', '}', '',
+    ].join('\n');
+
+    const examples = [
+        ['repeat', '`%-8[1]s %[2]d`, s, n', '`%-8[1]s %% %[2]d %-8[1]s`, s, n', 'ready'],
+        ['wording', '`old %s` + ("\\n" + `line`), s', '`new %s` + ("\\n" + `other`), s', 'ready'],
+        ['changedVerb', '"%[1]s %[2]d", s, n', '"%[1]s %[2]d %[1]d", s, n', 'review'],
+        ['mixedIndex', '"%[1]s %[2]d" + " %s", s, n, s',
+            '"%[1]s %[2]d %[1]s" + " %s", s, n, s', 'review'],
+        ['split', '"%" + "s", s', '"%" + "d", s', 'review'],
+        ['concealed', '"\\x25" + "s", s', '"\\x25" + "d", s', 'review'],
+        ['spread', '"ok" + " %%", rest...', '"ok" + " now", rest...', 'review'],
+    ];
+    it('checks compatible edits and vet failures in both snapshots', () => {
+        const source = side => header + examples.map(row => show(row[0], row[side])).join('');
+        const base = { 'go.mod': 'module example.com/m\n\ngo 1.21\n', 'm.go': source(1) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'm.go': source(2) });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                for (const [name, , , verdict] of examples) {
+                    const item = result.changed.find(c => c.name === name);
+                    assert.strictEqual(item?.verdict, verdict, name);
+                    if (verdict === 'review') assert.ok(item.reasons.includes('outgoing-call-unverified'), name);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('checks every literal, the operand sequence and the source outside the format', () => {
+        const { equivalentCallContext } = require('../core/go-call-context');
+        const { parseRevision } = require('../core/change-kinds');
+        const read = text => parseRevision(text, 'go').descendantsOfType('function_declaration')[1];
+        const same = (a, b) => equivalentCallContext(read(a), read(b));
+        const source = args => header + show('render', args);
+        const original = source('"hi %s" + "!", s');
+        const changed = original.replace('hi', 'bye');
+        assert.ok(same(original, changed));
+        for (const [from, to] of [
+            ['"!"', 's'], ['"!"', '"%[1]"'],
+            ['"!"', 'string("!")'], ['keep(s, rest)', 'fmt := printer'],
+        ]) {
+            assert.ok(!same(original.replace(from, to), changed.replace(from, to)), to);
+        }
+        assert.ok(!same(original, changed.replace('+', '+ /* changed */')));
+        for (const [a, b] of [
+            ['%s', '%s %s'], ['%[1]s', '%[1]s %4[1]s'], ['%[1]s %[2]d', '%[1]s'],
+            ['%[1]s', '%[1]s %[3]s'], ['%[1]s', '%[1]s %*[1]s'],
+        ]) assert.ok(!same(source('"' + a + '", s, n'), source('"' + b + '", s, n')), b);
+        for (const port of ['%d', '%s']) {
+            const address = '"%s" + ":' + port + '", s, n';
+            assert.ok(!same(source(address.replace(port, port + '!')), source(address)));
+            assert.ok(!same(source('"%s:' + port + '!", s, n'), source('"%s:' + port + '", s, n')));
+        }
+        const wrap = source('"%[1]w", err').replace('Sprintf', 'Errorf');
+        assert.ok(!same(wrap, wrap.replace('%[1]w', '%[1]w %[1]w')));
+    });
+
+    it('retains the unchanged hostport diagnostic site of a split format', () => {
+        const code = [
+            'package m', 'import ("fmt"; "net")', 'func keep(s string, n int) {}',
+            'func Dial(host string, port int) (net.Conn, error) {', '    keep(host, port)',
+            '    return net.Dial("tcp", fmt.Sprintf("%s" +', '        ":%d!", host, port))', '}', '',
+        ].join('\n');
+        const dir = tmp({ 'm.go': code });
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'm.go': code.replace(':%d!', ':%d') });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, { 'm.go': code });
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                assert.strictEqual(result.trust.status, 'REVIEW_REQUIRED');
+                assert.ok(result.changed.find(item => item.name === 'Dial')?.reasons.includes('outgoing-call-unverified'));
+            }
+        } finally { rm(dir); }
+    });
+});

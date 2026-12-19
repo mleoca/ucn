@@ -2658,7 +2658,7 @@ describe('fix #638: edits to constant Go formats', () => {
             [original, 'hi \\u0025d'], [original, 'hi \\U00000025d'], [original, 'hi %s\ufffd'],
             [original, 'hi %[2]s'], [original, 'hi %s %s'], [original, 'hi %'],
             [original, 'hi %s!', 'fmt := printer; '],
-            ['fmt.Printf("hi %s" + "!", s); return nil', 'typo %s'],
+            ['fmt.Printf("hi %s" + s, s); return nil', 'typo %s'],
             ['fmt.Printf("hi %s", "hi %s"); return nil', 'bye %s'],
             ['fmt.Println("hi %s", s); return nil', 'bye %s'],
             ['return convert("hi %s", s)', 'hey %s'],

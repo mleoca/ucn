@@ -8,16 +8,16 @@ const FORMAT = new Map([['Sprintf', 0], ['Errorf', 0], ['Printf', 0], ['Fprintf'
 // Compare a small subset of fmt directives, including indexed arguments.
 // Literal %% consumes nothing. An unfamiliar directive or an escape that
 // could encode '%' defeats the proof. Only read an AST string literal.
-function directives(literal) {
+function addDirectives(literal, format) {
     const text = literal.text;
     const raw = literal.type === 'raw_string_literal';
-    const verbs = [];
     for (let i = 1; i < text.length - 1; i++) {
         const c = text[i];
-        if (c === '\0' || c === '\ufeff' || c === '\ufffd' || c === '\r') return null;
+        if (c === '\0' || c === '\ufeff' || c === '\ufffd' || c === '\r') return false;
         if (!raw && c === '\\') {
-            if (!'abfnrtv"\\'.includes(text[++i])) return null;
+            if (!'abfnrtv"\\'.includes(text[++i])) return false;
         } else if (c === '%') {
+            format.percent = true;
             const start = i;
             if (text[++i] === '%') continue;
             // Fixed flags and widths consume no arguments. A dynamic
@@ -26,28 +26,57 @@ function directives(literal) {
             while (text[i] >= '0' && text[i] <= '9') i++;
             if (text[i] === '[') {
                 i++;
-                if (!(text[i] >= '1' && text[i] <= '9')) return null;
+                if (!(text[i] >= '1' && text[i] <= '9')) return false;
                 while (text[i] >= '0' && text[i] <= '9') i++;
-                if (text[i++] !== ']') return null;
-            }
-            if (!'vTtbcdoOxXUeEfFgGsqwp'.includes(text[i])) return null;
-            verbs.push(text.slice(start, i + 1));
+                if (text[i++] !== ']') return false;
+            } else format.indexed = false;
+            if (!'vTtbcdoOxXUeEfFgGsqwp'.includes(text[i])) return false;
+            if (text[i] === 'w') format.indexed = false;
+            format.verbs.push(text.slice(start, i + 1));
         }
     }
-    // Vet rejects an argument spread when the final '%' disappears,
-    // even if the old format only used literal %% and consumed no args.
-    return (text.includes('%') ? '%' : '') + verbs.join('');
+    return true;
 }
 
-// Require a direct format argument. A constant conversion, a map key,
-// Println and concatenated strings all have different checking rules.
+// The entire argument must be a fixed sum of string literals. Parse each
+// piece independently so a split directive or concealed percent, even in
+// an unchanged piece, prevents a proof. Check the combined argument once.
 function formatArgument(literal) {
-    const args = literal.parent;
-    if (args.type !== 'argument_list' || args.parent?.type !== 'call_expression') return false;
+    let expr = literal;
+    while (expr.parent?.type === 'binary_expression' || expr.parent?.type === 'parenthesized_expression') {
+        expr = expr.parent;
+    }
+    const args = expr.parent;
+    if (args.type !== 'argument_list' || args.parent?.type !== 'call_expression') return null;
     const selector = args.parent.childForFieldName('function');
-    if (selector?.type !== 'selector_expression' || selector.childForFieldName('operand')?.text !== 'fmt') return false;
-    const position = FORMAT.get(selector.childForFieldName('field')?.text);
-    return position !== undefined && sameNode(args.namedChildren.filter(n => n.type !== 'comment')[position], literal);
+    if (selector?.type !== 'selector_expression' || selector.childForFieldName('operand')?.text !== 'fmt') return null;
+    const operation = selector.childForFieldName('field')?.text;
+    const position = FORMAT.get(operation);
+    if (position === undefined || !sameNode(args.namedChildren.filter(n => n.type !== 'comment')[position], expr)) return null;
+
+    const format = { verbs: [], indexed: true, percent: false };
+    const pending = [expr];
+    let spelling = '';
+    while (pending.length) {
+        const node = pending.pop();
+        if (STRINGS.includes(node.type)) {
+            if (!addDirectives(node, format)) return null;
+            if (operation === 'Sprintf' && spelling.length <= 5) spelling += node.text.slice(1, -1);
+        } else if (node.type === 'binary_expression' && node.childForFieldName('operator')?.text === '+') {
+            pending.push(node.childForFieldName('right'), node.childForFieldName('left'));
+        } else if (node.type === 'parenthesized_expression' && node.namedChildCount === 1) {
+            pending.push(node.firstNamedChild);
+        } else return null;
+    }
+    // Vet's hostport check depends on the entire address spelling, even
+    // through an intervening variable. None of the escapes admitted above
+    // can encode a character in these formats.
+    if (spelling === '%s:%d' || spelling === '%s:%s') return null;
+    // A repeat checks the same operand only when every verb explicitly
+    // selects one. An implicit verb in any piece can use the prior cursor.
+    // Keep wrapping (%w) exact. Vet also cares if a spread loses its last %.
+    const verbs = format.indexed ? [...new Set(format.verbs)] : format.verbs;
+    return { end: expr.endIndex, key: (format.percent ? '%' : '') + verbs.join('') };
 }
 
 function importsOf(node) {
@@ -73,15 +102,18 @@ function equivalentCallContext(before, after) {
     const right = after.descendantsOfType(STRINGS);
     if (left.length !== right.length) return false;
     const was = before.text, now = after.text;
-    let a = 0, b = 0;
+    let a = 0, b = 0, endX = 0, endY = 0;
     for (let i = 0; i < left.length; i++) {
         const x = left[i], y = right[i];
         if (x.type !== y.type) return false;
         if (x.text === y.text) continue;
         if (was.slice(a, x.startIndex - before.startIndex) !== now.slice(b, y.startIndex - after.startIndex)) return false;
-        if (!formatArgument(x) || !formatArgument(y)) return false;
-        const verbs = directives(x);
-        if (verbs === null || verbs !== directives(y)) return false;
+        if (x.startIndex >= endX || y.startIndex >= endY) {
+            const from = formatArgument(x), to = formatArgument(y);
+            if (!from || !to || from.key !== to.key) return false;
+            endX = from.end;
+            endY = to.end;
+        }
         a = x.endIndex - before.startIndex;
         b = y.endIndex - after.startIndex;
     }
