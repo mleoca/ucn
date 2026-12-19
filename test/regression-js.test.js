@@ -18,6 +18,76 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #561: unverified receivers point to a shared factory for inspection', () => {
+    const files = {
+        'mod.js': 'exports.target = function target() {}',
+        'use.js': [
+            'let loaded;',
+            'const lazy = () => loaded || (loaded = require("./mod"));',
+            'function first() { lazy().target(); }',
+            'function second() { lazy().target(); }',
+        ].join('\n'),
+    };
+    const args = { name: 'mod.js:1:target' };
+
+    it('agrees across show, impact and JSON and keeps both callers unresolved', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const show = execute(index, 'show', args).result;
+            const impact = execute(index, 'impact', args).result;
+            const groups = [{ expression: 'lazy()', count: 2, inspect: 'use.js:2:lazy' }];
+            assert.deepStrictEqual(impact.unverifiedReceivers, groups);
+            assert.deepStrictEqual(show.context.unverifiedReceivers, groups);
+            assert.deepStrictEqual(JSON.parse(output.formatPublicJson('show', show)).data.context.unverifiedReceivers, groups);
+            assert.strictEqual(show.context.meta.account.unverified, 2);
+            assert.strictEqual(show.context.meta.account.confirmed, 0);
+            assert.ok(show.context.meta.account.conserved);
+            assert.deepStrictEqual(show.context.unverifiedCallers.map(u => u.receiverExpression), ['lazy()', 'lazy()']);
+            const compact = output.formatPublicText('show', show);
+            assert.ok(compact.includes('"lazy()" (2) → inspect use.js:2:lazy'));
+            assert.match(compact, /use\.js:3 \[first\].*method-ambiguous/);
+            assert.match(compact, /use\.js:4 \[second\].*method-ambiguous/);
+            assert.doesNotMatch(compact, /lazy\(\)\.target\(\)/);
+            for (const extra of [{ compact: false }, { all: true }]) {
+                const answer = execute(index, 'show', { ...args, ...extra }).result;
+                assert.match(output.formatPublicText('show', answer, extra), /lazy\(\)\.target\(\)/);
+            }
+            assert.ok(output.formatImpact(impact).includes('inspect use.js:2:lazy'));
+            assert.ok(execute(index, 'source', { name: groups[0].inspect }).ok);
+            assert.ok(!execute(index, 'show', { ...args, lines: true }).result.context.unverifiedReceivers);
+            assert.ok(!index.context('target').unverifiedCallers.some(u => u.receiverExpression));
+        } finally { rm(dir); }
+    });
+
+    for (const [label, extra] of [
+        ['a parameter', 'function third(lazy) { lazy().target(); }'],
+        ['another factory', 'const lazy = () => get(); function third() { lazy().target(); }'],
+    ]) it('withholds a common source for the same spelling from ' + label, () => {
+        const dir = tmp({ ...files, 'extra.js': extra });
+        try {
+            const index = idx(dir);
+            const answer = execute(index, 'show', args).result.context;
+            assert.deepStrictEqual(answer.unverifiedReceivers, [{ expression: 'lazy()', count: 3 }]);
+            const scoped = execute(index, 'show', { ...args, exclude: ['extra.js'] }).result.context;
+            assert.strictEqual(scoped.unverifiedReceivers[0].inspect, 'use.js:2:lazy');
+            assert.ok(scoped.meta.account.conserved);
+        } finally { rm(dir); }
+    });
+
+    it('checks local shadowing and qualified calls even when the file has a namesake', () => {
+        const dir = tmp({ ...files, 'use.js': files['use.js'] +
+            '\nfunction shadow(lazy, obj) { lazy().target(); obj.lazy().target(); }' });
+        try {
+            const index = idx(dir);
+            const result = execute(index, 'show', args).result.context;
+            assert.deepStrictEqual(result.unverifiedReceivers, [
+                { expression: 'lazy()', count: 3 }, { expression: 'obj.lazy()', count: 1 },
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #521: unverified impact sites by written receiver', () => {
     it('preserves same-line sites, field aliases, bracket calls, filters and the caller account', () => {
         const dir = tmp({

@@ -4,7 +4,7 @@
 const fs = require('fs');
 const path = require('path');
 const { langTraits } = require('../../languages');
-const { dynamicImportsNote, formatGitLine, unverifiedReasonLabel, referenceEdgeSuffix } = require('./shared');
+const { dynamicImportsNote, formatScopePath, formatGitLine, unverifiedReasonLabel, referenceEdgeSuffix } = require('./shared');
 const { formatSymbolHandle } = require('../shared');
 const { paramFact } = require('../registry');
 const { provenanceReplacer } = require('./provenance');
@@ -227,6 +227,21 @@ function formatAccountLines(account, { shared = true } = {}) {
 function unverifiedRowCap(options) {
     if (options?.all) return Infinity;
     return Number.isInteger(options?.top) && options.top > 0 ? options.top : paramFact('top', 'unverifiedRows');
+}
+
+// A count is of matching spellings, including across different scopes.
+// Only an agreed inspection handle can guide a whole group to one source.
+function receiverLines(groups, options, allHint, standalone = false) {
+    if (!groups?.length) return [];
+    const shown = groups.slice(0, options?.all ? Infinity : Math.min(6, unverifiedRowCap(options)));
+    const labels = shown.map(({ expression, count, inspect }) => {
+        const label = !options?.all && expression.length > 60 ? expression.slice(0, 59) + '…' : expression;
+        const hint = inspect ? ` → inspect ${formatScopePath(inspect)}` : '';
+        return `${formatScopePath(label, true)} (${count})${hint}`;
+    });
+    if (shown.length < groups.length) labels.push(`+${groups.length - shown.length} more (${allHint})`);
+    const title = standalone ? 'UNVERIFIED RECEIVERS by spelling' : '  by receiver spelling (binding unverified)';
+    return [`${title}: ${labels.join(', ')}`];
 }
 
 /**
@@ -542,6 +557,7 @@ function formatContext(ctx, options = {}) {
         const typeUnverified = ctx.unverifiedCallers || [];
         if (typeUnverified.length > 0) {
             lines.push(`\nCALLERS — UNVERIFIED (${typeUnverified.length}) — call or callable-reference syntax, no binding/receiver evidence:`);
+            lines.push(...receiverLines(ctx.unverifiedReceivers, ctx.meta, allHint));
             formatAmbiguityCandidates(lines, ctx.ambiguityCandidates);
             const typeReasons = reasonSummaryLine(typeUnverified, options.evidenceBands);
             if (typeReasons) lines.push(typeReasons);
@@ -585,6 +601,7 @@ function formatContext(ctx, options = {}) {
 
     // Standard function/method context
     const compact = !!options.compact;
+    const concise = compact && !ctx.meta?.all;
     if (compact) {
         lines.push(`Context: ${ctx.function}`);
     } else {
@@ -668,6 +685,10 @@ function formatContext(ctx, options = {}) {
     // This separates unavoidable language semantics from ambiguity the agent
     // can investigate.
     const unverified = ctx.unverifiedCallers || [];
+    const receiverGroups = ctx.unverifiedReceivers || [];
+    if (receiverGroups.some(group => group.count > 1 || group.inspect) || ctx.meta?.all) {
+        lines.push(...receiverLines(receiverGroups, ctx.meta, allHint, true));
+    }
     // One classification for the text, the JSON and the review counts
     // (core/review-items.js).
     const {
@@ -775,11 +796,15 @@ function formatContext(ctx, options = {}) {
         if (reasons) lines.push(reasons);
         const cap = unverifiedRowCap(ctx.meta);
         let shown = 0;
+        // A shared factory is already shown above. Keep every anchor and
+        // reason, with the original call text available in the full view.
+        const sharedFactory = concise && receiverGroups.length === 1 &&
+            receiverGroups[0].count > 1 && receiverGroups[0].inspect;
         for (const u of actionableUnverified) {
             if (shown >= cap) break;
             const callerName = u.callerName ? ` [${u.callerName}]` : '';
             const reason = u.reason ? ` (${unverifiedReasonLabel(u)})` : '';
-            const expr = u.content ? `: ${u.content.trim().replace(/\s+/g, ' ').slice(0, 100)}` : '';
+            const expr = u.content && !(sharedFactory && u.receiverExpression) ? `: ${u.content.trim().replace(/\s+/g, ' ').slice(0, 100)}` : '';
             lines.push(`  [${itemNum}] ${u.relativePath}:${u.line}${callerName}${expr}${reason}`);
             expandable.push({
                 num: itemNum++,
@@ -813,7 +838,7 @@ function formatContext(ctx, options = {}) {
         const sideEffects = (c.sideEffects && c.sideEffects.length) ? ` {${c.sideEffects.join(',')}}` : '';
         const unreachableMark = (calleeReach.perLine && c.reachable === false) ? ' [unreachable]' : '';
         if (compact) {
-            const snip = c.docstring ? calleeDocstringSnippet(c.docstring) : '';
+            const snip = !concise && c.docstring ? calleeDocstringSnippet(c.docstring) : '';
             const docPart = snip ? `: ${snip}` : '';
             lines.push(`  [${itemNum}] ${c.name}${returnSuffix}${sideEffects} - ${handle}${constructsSuffix(c)}${referenceEdgeSuffix(c, c.callCount)}${docPart}${unreachableMark}`);
         } else {
@@ -843,7 +868,8 @@ function formatContext(ctx, options = {}) {
     // Conservation contract lines: non-call summary + ACCOUNT/WARNING/FILTERED
     const account = ctx.meta && ctx.meta.account;
     if (account) {
-        const nonCallLine = formatNonCallLine(account, ctx.function, options.usagesHint);
+        // ACCOUNT already gives the same non-call breakdown.
+        const nonCallLine = !concise && formatNonCallLine(account, ctx.function, options.usagesHint);
         if (nonCallLine) lines.push(`${compact ? '' : '\n'}${nonCallLine}`);
         const accountLines = formatAccountLines(account);
         if (accountLines.length > 0) {
@@ -1072,16 +1098,7 @@ function formatImpact(impact, options = {}) {
         const reasons = reasonSummaryLine(impactUnverified, options.evidenceBands);
         if (reasons) lines.push(reasons);
         const cap = unverifiedCap;
-        if (impact.unverifiedReceivers?.length) {
-            const groups = impact.unverifiedReceivers;
-            const shown = groups.slice(0, options.all ? Infinity : Math.min(6, cap));
-            const labels = shown.map(({ expression, count }) => {
-                const label = !options.all && expression.length > 60 ? expression.slice(0, 59) + '…' : expression;
-                return `${JSON.stringify(label)} (${count})`;
-            });
-            if (shown.length < groups.length) labels.push(`+${groups.length - shown.length} more (${allHint})`);
-            lines.push(`  by receiver spelling (binding unverified): ${labels.join(', ')}`);
-        }
+        lines.push(...receiverLines(impact.unverifiedReceivers, options, allHint));
         for (const site of impactUnverified.slice(0, cap)) {
             const caller = site.callerName ? ` [${site.callerName}]` : '';
             const reason = site.reason ? ` (${unverifiedReasonLabel(site)})` : '';

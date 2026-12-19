@@ -925,7 +925,7 @@ const HANDLERS = {
         if (pinErr) return pinErr;
         const result = index.context(p.name, {
             ...buildCallerOptions(p), separateReferences: p.separateReferences,
-            relationshipSections: p.relationshipSections,
+            relationshipSections: p.relationshipSections, receiverHints: !!p.relationshipSections && !p.lines,
             maxCallers: num(p.top, undefined),
             maxCallees: num(p.top, undefined),
             unreachableOnly: !!p.unreachableOnly,

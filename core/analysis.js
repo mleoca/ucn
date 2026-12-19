@@ -32,7 +32,7 @@ function relationshipReachability(index, options) {
 const symbolKey = (file, line) => entrypoints().symbolKey(file, line);
 const { getLanguageAdapter } = require('../languages');
 const { parseOpenCallShape } = require('../languages/rust-value-flow');
-const { projectComputedDispatch, declarationSnapshots, writtenCallReceiver } = require('./ast-analysis');
+const { projectComputedDispatch, declarationSnapshots, writtenReceiverNode, receiverFactory } = require('./ast-analysis');
 const { callableContract, classifyChange, baseCounterpart, parseRevision, moduleChange, declaresPlainReturn, declaresNever } = require('./change-kinds');
 const { findAccessorReferences } = require('./accessors');
 
@@ -458,6 +458,7 @@ function context(index, name, options = {}) {
                 ...(options.maxCallers > 0 && { top: options.maxCallers }) }
         };
 
+        showReceivers(index, name, result, options);
         if (warnings.length > 0) {
             result.warnings = warnings;
         }
@@ -632,6 +633,7 @@ function context(index, name, options = {}) {
         }
     };
 
+    showReceivers(index, name, result, options);
     // A constructor handle lists the constructions that select it (fix
     // #417). Only a constructor whose declaring class is unresolved cannot
     // receive them; its class handle still has the sites (fix #421).
@@ -1152,19 +1154,32 @@ function unverifiedDetail(entry) {
     };
 }
 
+// A navigation hint only. The declaration may be rebound and says
+// nothing about the identity or type of the object returned by the call.
+function receiverFactoryHint(index, node, file, language, memo) {
+    const fn = receiverFactory(node);
+    if (!fn) return null;
+    const defs = (index.symbols.get(fn.text) || []).filter(d => d.file === file);
+    if (defs.length !== 1 || defs[0].type !== 'function' ||
+        defs[0].className || defs[0].receiver || defs[0].lexicalScopeStartLine) return null;
+    const { referenceScope } = require('../languages/lexical-scope');
+    return referenceScope(fn, language, memo) === 'module' ? formatSymbolHandle(defs[0]) : null;
+}
+
 // The heading counts spellings, never objects. Read each site's exact AST
 // span: lookup may already have replaced a local alias by its field path.
 function groupUnverifiedReceivers(index, name, sites) {
-    const counts = new Map();
-    let previousFile, root;
+    const groups = new Map();
+    let previousFile, root, file, language, memo;
     for (const site of sites) {
         const span = site.provenance?.facts?.site;
         if (!span || (span.start == null && span.column == null)) continue;
         if (previousFile !== site.file) {
             previousFile = site.file;
             root = null;
-            const file = path.resolve(index.root, site.file);
-            const language = index.files.get(file)?.language;
+            file = path.resolve(index.root, site.file);
+            language = index.files.get(file)?.language;
+            memo = new Map();
             if (!language) continue;
             try {
                 const source = index._readFile(file);
@@ -1172,15 +1187,37 @@ function groupUnverifiedReceivers(index, name, sites) {
                 root = embedded ? require('./source-memo').parsedSource(embedded.language,
                     embedded.source(source, getParser(language)))?.rootNode :
                     index._getParsedTree(file, source, language)?.rootNode;
+                if (embedded) language = embedded.language;
             } catch { continue; }
         }
-        const expression = writtenCallReceiver(root, span, name);
-        if (!expression) continue;
+        const receiver = writtenReceiverNode(root, span, name);
+        if (!receiver) continue;
+        const expression = receiver.text;
         site.receiverExpression = expression;
-        counts.set(expression, (counts.get(expression) || 0) + 1);
+        const group = groups.get(expression);
+        if (!group) {
+            const inspect = receiverFactoryHint(index, receiver, file, language, memo);
+            groups.set(expression, { expression, count: 1, ...(inspect && { inspect }) });
+        } else {
+            group.count++;
+            // One shadowed occurrence or a different declaration makes a
+            // common source hint misleading. Keep the spelling count alone.
+            if (group.inspect && group.inspect !== receiverFactoryHint(index, receiver, file, language, memo)) {
+                delete group.inspect;
+            }
+        }
     }
-    return [...counts].map(([expression, count]) => ({ expression, count }))
+    return [...groups.values()]
         .sort((a, b) => b.count - a.count || codeUnitCompare(a.expression, b.expression));
+}
+
+// Enrich only the public show answer. Do not write presentation
+// fields onto cached caller entries shared by other queries.
+function showReceivers(index, name, result, options) {
+    if (!options.receiverHints || !result.unverifiedCallers?.length) return;
+    result.unverifiedCallers = result.unverifiedCallers.map(site => ({ ...site }));
+    const groups = groupUnverifiedReceivers(index, name, result.unverifiedCallers);
+    if (groups.length) result.unverifiedReceivers = groups;
 }
 
 function callableReferenceSites(index, accountRaw, options = {}, hidden) {

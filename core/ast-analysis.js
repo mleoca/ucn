@@ -285,6 +285,10 @@ function computedReceiver(callee) {
 
 /** The receiver as written at this exact call, before aliases and field hops are resolved. */
 function writtenCallReceiver(root, span, name) {
+    return writtenReceiverNode(root, span, name)?.text ?? null;
+}
+
+function writtenReceiverNode(root, span, name) {
     if (!root || !span) return null;
     let origin;
     if (Number.isInteger(span.start) && Number.isInteger(span.end)) {
@@ -327,7 +331,15 @@ function writtenCallReceiver(root, span, name) {
         node.endIndex === origin.endIndex);
     if (!anchored) return null;
     const key = property.type === 'string' ? require('../languages/static-js').jsString(property) : property.text;
-    return key === name ? receiver.text : null;
+    return key === name ? receiver : null;
+}
+
+// A call on a call result, e.g. factory().read(). Qualified factories
+// need their own receiver resolution, so do not suggest a bare namesake.
+function receiverFactory(receiver) {
+    if (!CALL_NODE_TYPES.has(receiver.type)) return null;
+    const fn = receiver.childForFieldName('function');
+    return fn?.type === 'identifier' ? fn : null;
 }
 
 /**
@@ -488,7 +500,7 @@ module.exports = {
     COMMENT_NODES,
     declarationSnapshots,
     computeAstComplexity,
-    writtenCallReceiver,
+    writtenCallReceiver, writtenReceiverNode, receiverFactory,
     computedDispatchSites,
     projectComputedDispatch,
     projectReflectionSites,
