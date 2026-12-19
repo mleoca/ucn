@@ -276,6 +276,6 @@ describe('check review budget on the original 1,044 cases (fix #649)', () => {
         assert.strictEqual(accepted.length, 453);
         const goal = Math.floor(accepted.length * 0.35);
         t.diagnostic(`${reviews}/453 need review, ${225 - reviews} fewer than 3f45eb0, goal at most ${goal}`);
-        assert.ok(reviews <= 225);
+        assert.ok(reviews <= goal, `${reviews} clean reviews exceed the 35% budget (${goal})`);
     });
 });
