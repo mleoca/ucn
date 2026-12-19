@@ -2080,4 +2080,39 @@ validWrittenCall('settled-py-new-discarded-coroutine', '    notify("x")', '    p
 validWrittenCall('settled-py-own-parameter-of-another-type', 'audit(k)', 'audit(str(k))');
 validWrittenCall('settled-py-derived-owner-inherits-parameter-type', 'self.note(1)', 'self.note("ok")');
 
+// The declaration and every line except the one inserted stay identical.
+// A change must survive the native judge and the forced staged snapshot.
+function writtenPair(id, lang, prefix, bad, good) {
+    const file = 'lib.' + lang;
+    const source = line => ({ [file]: prefix + (line ? line + '\n' : '') +
+        (lang === 'py' ? '    return 1\n' : '  return 1;\n}\n') });
+    const base = source('');
+    CASES.push({
+        id, lang, base, after: source(bad), expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'pick:modified=review(outgoing-call-unverified)',
+    }, {
+        id: id + '-valid', lang, base, after: source(good), expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'pick:modified=ready',
+    });
+}
+const auditString = L('function audit(k: string): void {}', 'export function pick(flag: boolean, k?: string): number {');
+writtenPair('written-ts-conditional-reset', 'ts', auditString,
+    '  if (!k) return 1; if (flag) k = undefined; audit(k);',
+    '  if (!k) return 1; if (flag) k = "ok"; audit(k);');
+writtenPair('written-ts-switch-constant', 'ts', auditString.replace('k?:', 'k:'),
+    '  switch (flag) { case true: const k: number = 1; audit(k); break; }',
+    '  switch (flag) { case true: const k: string = "v"; audit(k); break; }');
+writtenPair('written-py-unrelated-method', 'py',
+    L('class Box:', '    def str(self): pass', 'def audit(text: str): pass', 'def pick(n: int):'),
+    '    audit(n)', '    audit(str(n))');
+writtenPair('written-py-nested-namesake', 'py',
+    L('async def send(): pass', 'def other():', '    def send(): pass', 'async def pick():'),
+    '    send()', '    await send()');
+writtenPair('written-py-signed-literal', 'py', L('def audit(text: str): pass', 'def pick():'),
+    '    audit(-1)', '    audit("-1")');
+writtenPair('written-py-formatted-string', 'py', L('def count(n: int): pass', 'def pick(n: int):'),
+    '    count(f"{n}")', '    count(n)');
+writtenPair('written-py-bytes', 'py', L('def audit(text: str): pass', 'def pick():'),
+    '    audit(br"ok")', '    audit(r"ok")');
+
 module.exports = { CASES };
