@@ -220,6 +220,9 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
 // callee declarations separately for every changed function.
 function proveRoute(index, file, pair, edit, revision) {
     const [a, b] = pair.map(n => n.tree.rootNode);
+    // A triple-slash directive can change the module environment before
+    // the first import. Even moving it below a statement changes its effect.
+    if ([a, b].some(root => root.namedChildren.some(n => n.type === 'comment' && n.text.startsWith('///')))) return false;
     const [direct, indirect] = edit.adding ? [b, a] : [a, b];
     const leafImport = unique(imports(direct).filter(n => route(n, 'namespace_import', edit.leaf)));
     const barrelImport = unique(imports(indirect).filter(n => route(n, 'namespace_import', edit.root)));
