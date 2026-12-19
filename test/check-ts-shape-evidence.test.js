@@ -474,6 +474,13 @@ describe('fix #740: standalone TypeScript record arrays', () => {
             compare({ before: code('\n' + c + ' '), after: code(' ' + c + '\n'), ready: false });
         }
     });
+    it('fix #743: a block directive beside code still affects the next line', () => {
+        for (const directive of ['@ts-ignore', '@ts-expect-error']) {
+            const prefix = '/* ' + directive + ' */ export const data = [\n';
+            const suffix = a + ']; const n: number = data[0].name;\n';
+            compare({ before: prefix + suffix, after: prefix + b + ',\n' + suffix, ready: false });
+        }
+    });
     it('retains tuple literals, contextual restrictions and mixed rows', () => {
         for (const code of [local, exported]) {
             for (const edit of [s => s.replace('];', '] as const;'), s => s.replace('];',

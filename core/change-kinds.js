@@ -2031,12 +2031,23 @@ function checkingContext(root, traits) {
         const at = [anchor(code[low - 1]), anchor(code[low]),
             rowOf(code[low - 1]?.node, true) === rowOf(node),
             rowOf(code[low]?.node) === rowOf(node, true)];
-        return { at, nextRow: rowOf(code[low]?.node), next: code[low]?.node };
+        // A block directive can have trailing code on its own line.
+        // The compiler still suppresses errors on the following line.
+        if (at[3] && traits.checkDirectiveTarget === 'next-line') {
+            const end = rowOf(node, true);
+            high = code.length;
+            while (low < high) {
+                const mid = (low + high) >>> 1;
+                if (code[mid].line.row <= end) low = mid + 1;
+                else high = mid;
+            }
+        }
+        return { at, target: code[low] };
     };
     return JSON.stringify([
         comments.map((node, i) => {
             const mode = traits.checkFileDirectiveComment?.(node.text) || 'local';
-            const { at, nextRow, next } = position(node);
+            const { at, target } = position(node);
             let attachment;
             if (mode === 'column-zero-file') attachment = node.startPosition.column === 0;
             else if (mode === 'local' || mode === 'leading-or-local' && at[0] !== null) {
@@ -2045,9 +2056,10 @@ function checkingContext(root, traits) {
                     // not its target; a block comment matters only if it
                     // occupies a line between the directive and its code.
                     const blocked = barriers.some(barrier =>
-                        rowOf(barrier) < nextRow &&
+                        rowOf(barrier) < target?.line.row &&
                         rowOf(barrier, true) > rowOf(node, true));
-                    attachment = [at[1], at[2], at[3], blocked, gap(node, next, comments[i + 1])];
+                    attachment = [at[1], at[2], at[3], blocked, gap(node, target?.node, comments[i + 1]),
+                        at[3] ? anchor(target) : null];
                 } else attachment = at;
             } else attachment = mode === 'file' || at[0] === null;
             return [node.text, mode, attachment];
