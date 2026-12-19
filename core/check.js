@@ -1065,6 +1065,7 @@ function checkTarget(index, options, repoRoot, inventory) {
     const newMembers = new Set(allChanged.filter(fn => fn._kind === 'added' && fn.className).map(fn => fn.filePath));
     const changedShapes = new Set(allChanged.filter(fn => fn._nonCallable && fn._kind === 'modified').map(fn => fn.filePath));
     const memberProofs = new Map();
+    const valueProofs = new Map();
     const withOutgoing = (item, fn) => {
         const result = settleCalls(item, fn);
         if (result.verdict === 'ready' && fn._kind === 'modified' && fn.change?.retainedUses) {
@@ -1183,8 +1184,12 @@ function checkTarget(index, options, repoRoot, inventory) {
                     item.sites = [...definite.checked, ...definite.unchecked];
                 }
             } else {
-                item.verdict = 'review';
-                item.reasons = [valueDeclaration ? 'value-change' : 'declaration-change'];
+                const sourceFile = fn.filePath;
+                if (!valueProofs.has(sourceFile)) valueProofs.set(sourceFile,
+                    require('./stable-value').stableValues(index, sourceFile, baseSources.get(sourceFile)));
+                const stable = valueProofs.get(sourceFile)?.has(item.name + '\0' + item.line);
+                item.verdict = stable ? 'ready' : 'review';
+                item.reasons = stable ? [] : [valueDeclaration ? 'value-change' : 'declaration-change'];
             }
             items.push(withOutgoing(item, fn));
             continue;

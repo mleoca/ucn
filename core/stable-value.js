@@ -1,0 +1,131 @@
+'use strict';
+
+// The type checker can observe a literal even through another module.
+// Only settle a value when the language erases that distinction, or when
+// the exact value and its type are unchanged. Compare the rest of the
+// source as well so no second edit can ride on the same proof.
+const { langTraits } = require('../languages');
+const { parseRevision } = require('./change-kinds');
+const field = (node, key) => node?.childForFieldName(key);
+const only = n => n?.namedChildCount === 1 ? n.firstNamedChild : null;
+const key = node => node.text + '\0' + (node.startPosition.row + 1);
+const sameAround = (a, b) => {
+    const parts = n => {
+        const root = n.tree.rootNode;
+        return [root.text.slice(0, n.startIndex - root.startIndex), root.text.slice(n.endIndex - root.startIndex)];
+    };
+    const [left, right] = parts(a), [start, end] = parts(b);
+    return left === start && right === end;
+};
+const decimal = node => node && node.text.length <= 9 && Number.isInteger(Number(node.text)) &&
+    String(Number(node.text)) === node.text;
+
+// Untyped Go integer constants participate in array lengths, generic
+// constraints and assignment checks. Stay inside the required precision
+// of every compiler, with truncation toward zero for integer division.
+function integer(n, depth = 0) {
+    if (!n || depth > 12) return;
+    if (n.type === 'int_literal' && decimal(n)) return BigInt(n.text);
+    if (n.type === 'parenthesized_expression') return integer(only(n), depth + 1);
+    if (n.type !== 'binary_expression') return;
+    const a = integer(field(n, 'left'), depth + 1), b = integer(field(n, 'right'), depth + 1);
+    if (a == null || b == null) return;
+    let value;
+    switch (field(n, 'operator')?.text) {
+        case '+': value = a + b; break;
+        case '-': value = a - b; break;
+        case '*': value = a * b; break;
+        case '/': if (b) value = a / b; break;
+        case '%': if (b) value = a % b; break;
+    }
+    if (value != null && BigInt.asIntN(128, value) === value) return value;
+}
+
+function strings(node) {
+    if (node?.type !== 'composite_literal' || field(node, 'type')?.text !== '[]string') return false;
+    return field(node, 'body').namedChildren.every(element => {
+        const literal = only(element);
+        return element.type === 'literal_element' && literal?.type === 'interpreted_string_literal' &&
+            !literal.text.includes('\\');
+    });
+}
+
+function go(a, b, index) {
+    if (b.type !== a.type || !['const_declaration', 'var_declaration'].includes(b.type)) return;
+    const old = only(a), current = only(b);
+    const name = field(current, 'name');
+    const before = only(field(old, 'value')), after = only(field(current, 'value'));
+    if (!name || !before || !after || current.childrenForFieldName('name').length !== 1 || !sameAround(before, after)) return;
+    if (b.type === 'const_declaration') {
+        const value = integer(before);
+        if (value != null && integer(after) === value) return [key(name)];
+    } else if (strings(before) && strings(after) && !index.symbols.has('string') &&
+        !b.tree.rootNode.descendantsOfType('import_spec').some(s => ['.', 'string'].includes(field(s, 'name')?.text))) {
+        return [key(name)];
+    }
+}
+
+function typescript(a, b) {
+    const variable = stmt => {
+        const decl = stmt.type === 'export_statement' ? field(stmt, 'declaration') : stmt;
+        return decl?.type === 'lexical_declaration' && decl.firstChild.text === 'const' ? only(decl) : null;
+    };
+    const current = variable(b), name = field(current, 'name'), previous = variable(a);
+    if (name?.type !== 'identifier' || !previous) return;
+    // Only an explicit primitive assertion widens a literal inside an
+    // object marked as const. An unasserted neighbor keeps its exact type.
+    function values(decl) {
+        const val = field(decl, 'value');
+        const obj = val?.type === 'as_expression' && val.lastChild.text === 'const' ? only(val) : val;
+        if (!obj) return [];
+        return obj.type === 'object' ? obj.namedChildren.map(n => field(n, 'value')) : [obj];
+    }
+    const left = values(previous), right = values(current);
+    if (left.length !== right.length || right.length > 256) return;
+    const i = right.findIndex((v, j) => v?.text !== left[j]?.text);
+    const x = left[i], y = right[i];
+    if (x?.type !== 'as_expression' || y?.type !== x.type || x.namedChildCount !== 2 ||
+        y.namedChildCount !== 2 || !sameAround(x.firstNamedChild, y.firstNamedChild)) return;
+    const valid = n => {
+        const value = n.firstNamedChild, type = n.lastNamedChild;
+        if (type.type !== 'predefined_type') return false;
+        if (type.text === 'number') return value.type === 'number' && decimal(value);
+        return type.text === 'string' && value.type === 'string' && !value.text.includes('\\');
+    };
+    if (valid(x) && valid(y)) return [key(name)];
+}
+
+function java(a, b) {
+    if (a.type !== 'class_declaration' || b.type !== a.type) return;
+    const fields = n => field(n, 'body').namedChildren.filter(m => m.type === 'field_declaration');
+    const old = fields(a), current = fields(b);
+    if (old.length !== current.length) return;
+    const i = current.findIndex((n, j) => n.text !== old[j].text);
+    const decl = current[i];
+    if (!decl || field(decl, 'type')?.type !== 'integral_type' || !sameAround(old[i], decl)) return;
+    const mods = f => f.namedChildren.find(n => n.type === 'modifiers')?.children || [];
+    const vol = mods(decl).filter(m => m.type === 'volatile');
+    if (vol.length !== 1 || mods(decl).some(m => !['public', 'private', 'protected', 'static', 'volatile'].includes(m.type))) return;
+    const start = vol[0].startIndex - decl.startIndex;
+    if (decl.text.slice(0, start) + decl.text.slice(vol[0].endIndex - decl.startIndex).trimStart() !== old[i].text) return;
+    return [key(field(b, 'name')), ...decl.childrenForFieldName('declarator').map(d => key(field(d, 'name')))];
+}
+
+function stableValues(index, file, base) {
+    const lang = index.files.get(file)?.language;
+    const syntax = langTraits(lang)?.callExpressionSyntax;
+    if (!['go', 'typescript', 'java'].includes(syntax) || !base || base.length > 256 * 1024) return;
+    let text;
+    try { text = index._readFile(file); } catch { return; }
+    if (!text || text.length > 256 * 1024) return;
+    const before = parseRevision(base, lang);
+    const after = index._getParsedTree(file, text, lang)?.rootNode || parseRevision(text, lang);
+    if (!before || !after || before.hasError || after.hasError || before.namedChildCount !== after.namedChildCount) return;
+    const left = before.namedChildren, right = after.namedChildren;
+    const i = right.findIndex((n, j) => n.text !== left[j].text);
+    if (i < 0) return;
+    const proof = { go, typescript, java }[syntax](left[i], right[i], index);
+    if (proof) return new Set(proof);
+}
+
+module.exports = { stableValues };

@@ -161,3 +161,39 @@ it('fix #705: a quoted import can observe a callable type under another name', (
         'app.ts': 'import { "same" as cb } from "./lib"; const fn: (x: number, s: string) => number = cb;',
     }, false);
 });
+
+describe('fix #702: the type or exact value observed by retained consumers', () => {
+    it('requires explicit widening inside as const, including in TSX', () => {
+        const before = 'export const cfg = { major: 2, minor: 3 as number } as const;\n';
+        const files = { 'app.ts': 'import {cfg} from "./lib"; export const major: 2 = cfg.major;\n' };
+        check('lib.ts', before, before.replace('3', '4'), files, true);
+        check('lib.tsx', before, before.replace('3', '4'), files, true);
+        check('lib.ts', before, before.replace('2', '4'), files, false);
+        check('lib.ts', before, before.replace('2', '4').replace('3', '4'), files, false);
+        check('lib.ts', before, before.replace('3', '04'), files, false);
+        // Pyright preserves an imported string as a Literal.
+        check('lib.py', 'mode = "a"\n', 'mode = "b"\n', {
+            'app.py': 'from typing import Literal\nfrom lib import mode\nx: Literal["a"] = mode\n',
+        }, false);
+    });
+
+    it('evaluates only bounded integer arithmetic and plain string slices in Go', () => {
+        const before = 'package p\nconst width = 8\nvar _ [8]byte = [width]byte{}\n';
+        for (const [expr, ok] of [['17/2', true], ['2 * (3+1)', true], ['8/0', false], ['9', false],
+            ['8.0', false], ['int(8)', false], ['-8', false]]) {
+            check('p.go', before, before.replace('= 8', '= ' + expr), {}, ok);
+        }
+        const items = 'package p\nvar labels = []string{"red"}\n';
+        check('p.go', items, items.replace('"red"', '"blue", "grey"'), {}, true);
+        check('p.go', items, items.replace('"red"', '1'), {}, false);
+        check('p.go', items, items.replace('"red"', '2:"red", 2:"green"'), {}, false);
+    });
+
+    it('keeps Java type, initializer and modifier conflicts visible', () => {
+        const field = 'class Gauge { public int value = 2; }\n';
+        check('Gauge.java', field, field.replace('int', 'volatile int'), {}, true);
+        check('Gauge.java', field, field.replace('int', 'final volatile int'), {}, false);
+        check('Gauge.java', field, field.replace('int', 'volatile long'), {}, false);
+        check('Gauge.java', field, field.replace('int', 'volatile int').replace('2', '"x"'), {}, false);
+    });
+});
