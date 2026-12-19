@@ -2697,6 +2697,7 @@ function diffImpact(index, options = {}) {
             // check verifies each changed signature individually. Let it
             // use these declarations from the very same base blob.
             options._baseDeclarations?.set(change.filePath, oldCallables);
+            options._baseSources?.set(change.filePath, oldContent);
             oldSymbolIdentities = new Set(oldCallables.map(fn => `${fn.name}\0${fn.className || ''}`));
         }
 

@@ -248,4 +248,190 @@ function classMethodShapeSafe({ index, rootOf, owner, node, definition, member }
     return closedModule(index, owner, rootOf);
 }
 
-module.exports = { classMethodShapeSafe };
+// When a class or interface and the literals typed by it change together,
+// no row alone establishes that the edit fits. Compare the two trees as a
+// unit. Admit only one member insertion and, in each changed literal, the
+// corresponding property insertion. The proof covers these exact rows.
+const memberTypes = new Set(['number', 'string', 'boolean']);
+const field = (node, key) => node?.childForFieldName(key);
+const declaration = node => node.type === 'export_statement' ? field(node, 'declaration') : node;
+const signature = node => node.children.map(n => n.type).join(' ');
+const proofKey = node => field(node, 'name').text + '\0' + (node.startPosition.row + 1);
+
+function insertion(before, after) {
+    if (!before || !after || before.type !== after.type || before.namedChildCount + 1 !== after.namedChildCount) return null;
+    const old = before.namedChildren;
+    let added = null;
+    let i = 0;
+    for (const child of after.namedChildren) {
+        if (old[i]?.type === child.type && old[i].text === child.text) i++;
+        else if (added) return null;
+        else added = child;
+    }
+    return added;
+}
+
+function addedMember(previous, current) {
+    const owner = declaration(current);
+    const old = declaration(previous);
+    if (!owner || !old || current.type !== previous.type || signature(old) !== signature(owner) ||
+        !['class type_identifier class_body', 'interface type_identifier interface_body'].includes(signature(owner)) ||
+        field(old, 'name').text !== field(owner, 'name').text) return null;
+    if (owner.parent.type === 'export_statement' && signature(current) !== signature(previous)) return null;
+    const member = insertion(field(old, 'body'), field(owner, 'body'));
+    const name = field(member, 'name');
+    if (!name || name.text.includes('\\')) return null;
+    const key = name.text;
+    const isPrivate = name.type === 'private_property_identifier';
+    if (isPrivate) {
+        if (member.firstChild.type !== 'static' || key === '#constructor') return null;
+    } else if (name.type !== 'property_identifier' || Object.hasOwn(Object.prototype, key) ||
+        Object.hasOwn(Function.prototype, key) || ['then', 'toJSON', 'prototype'].includes(key)) return null;
+    for (const other of field(old, 'body').namedChildren) {
+        if (other.type === 'comment') continue;
+        const token = field(other, 'name');
+        if (token?.type !== 'property_identifier' || token.text.includes('\\') || token.text === key ||
+            token.text === 'constructor') return null;
+    }
+    if (member.type === 'method_definition') {
+        const result = methodResult(member, null, false);
+        if (!result || (!isPrivate && member.children.some(c => c.type === 'static'))) return null;
+        return { owner, member, key, required: true, isPrivate, returns: result.type };
+    }
+    if (member.type === 'method_signature') {
+        const optional = signature(member) === 'property_identifier ? formal_parameters type_annotation';
+        const returns = field(member, 'return_type')?.firstNamedChild?.text;
+        if (!(optional || (owner.type === 'interface_declaration' &&
+            signature(member) === 'property_identifier formal_parameters type_annotation')) ||
+            field(member, 'parameters').namedChildCount || !memberTypes.has(returns)) return null;
+        return { owner, member, key, required: !optional, returns };
+    }
+    if (member.type === 'public_field_definition' &&
+        ((signature(member) === 'property_identifier ? type_annotation' && memberTypes.has(field(member, 'type')?.firstNamedChild?.text)) ||
+         (signature(member) === 'static property_identifier = ' + field(member, 'value')?.type && primitive(field(member, 'value'))))) {
+        return { owner, member, key, required: false };
+    }
+    return null;
+}
+
+function constBinding(node) {
+    const stmt = declaration(node);
+    if (stmt?.type !== 'lexical_declaration' || stmt.firstChild.type !== 'const' || stmt.namedChildCount !== 1) return null;
+    const variable = stmt.firstNamedChild;
+    return field(variable, 'name')?.type === 'identifier' ? variable : null;
+}
+
+function literalFits(value, addition, bindings, accepted, restricted) {
+    if (value?.type !== 'object') return false;
+    const keys = new Set();
+    function read(pair, spread) {
+        if (pair.type === 'comment') return true;
+        if (pair.type !== 'pair') return false;
+        const key = field(pair, 'key');
+        if (key.type !== 'property_identifier' || keys.has(key.text) || key.text.includes('\\') || key.text === '__proto__') return false;
+        keys.add(key.text);
+        if (key.text !== addition.key) return true;
+        if (!addition.required) return false;
+        accepted.add(key.id);
+        if (spread) addition.providedBySpread = true;
+        let fn = field(pair, 'value');
+        if (!spread && fn.type === 'identifier') {
+            const binding = bindings.get(fn.text);
+            if (!binding || field(binding, 'type') || binding.endIndex > value.startIndex) return false;
+            fn = field(binding, 'value');
+        }
+        return fn?.type === 'arrow_function' && fn.children.length === 3 &&
+            field(fn, 'parameters')?.namedChildCount === 0 && primitive(field(fn, 'body')) === addition.returns;
+    }
+    for (const pair of value.namedChildren) {
+        if (pair.type === 'spread_element') {
+            const ref = pair.firstNamedChild;
+            const source = ref?.type === 'identifier' && bindings.get(ref.text);
+            const object = source && field(source, 'value');
+            if (pair.namedChildCount !== 1 || object?.type !== 'object' || field(source, 'type') ||
+                source.endIndex > value.startIndex || source.parent.parent.type === 'export_statement' ||
+                !object.namedChildren.every(p => read(p, true))) return false;
+            // A spread source cannot be mutated through another alias.
+            restricted.add(ref.text);
+            accepted.add(ref.id);
+            accepted.add(field(source, 'name').id);
+        } else if (!read(pair, false)) return false;
+    }
+    return !addition.required || keys.has(addition.key);
+}
+
+function provedMemberAddition({ index, file, before }) {
+    const entry = index.files.get(file);
+    const traits = langTraits(entry.language);
+    if (traits.declarationFilePattern?.test(file)) return;
+    const { parseRevision } = require('../core/change-kinds');
+    const rootOf = path => index._getParsedTree(path, index._readFile(path), index.files.get(path).language)?.rootNode;
+    const root = rootOf(file);
+    if (!root || root.hasError || !root.namedChildren.some(n => n.type === 'export_statement' || n.type === 'import_statement')) return;
+    const base = parseRevision(before, entry.language);
+    if (!base || base.hasError || root.namedChildCount !== base.namedChildCount) return;
+    const previous = base.namedChildren;
+    const current = root.namedChildren;
+    const bindings = new Map();
+    const changed = [];
+    let addition;
+    for (const [i, node] of current.entries()) {
+        const binding = constBinding(node);
+        if (binding) bindings.set(field(binding, 'name').text, binding);
+        if (node.text === previous[i].text) continue;
+        const candidate = addedMember(previous[i], node);
+        if (candidate) {
+            if (addition) return;
+            addition = candidate;
+        } else changed.push(i);
+    }
+    if (!addition) return;
+    const { textOnly, opaque } = require('../core/source-universe').universe(index);
+    if (textOnly.length || opaque.length) return;
+    const { owner, member, key, isPrivate } = addition;
+    const proof = new Map();
+    const reasons = new Set(['shape-of-existing-type', 'new-requirement', 'field-of-existing-type']);
+    proof.set(proofKey(member), reasons);
+    proof.set(proofKey(owner), new Set(['declaration-change']));
+    // A static #method is lexically private, even to a structural value
+    // assigned to typeof C. TypeScript private and protected are different.
+    if (isPrivate) {
+        if (!changed.length && root.descendantsOfType('private_property_identifier').length === 1 &&
+            !root.descendantsOfType('comment').some(n => checkDirectiveComment(n.text))) return proof;
+        return;
+    }
+    const name = field(owner, 'name');
+    const accepted = new Set([name.id, field(member, 'name').id]);
+    const restricted = new Set([name.text]);
+    const updated = new Set(changed);
+    for (const [i, stmt] of current.entries()) {
+        const binding = constBinding(stmt);
+        const annotation = field(binding, 'type')?.firstNamedChild;
+        if (annotation?.type !== 'type_identifier' || annotation.text !== name.text) continue;
+        const value = field(binding, 'value');
+        if (!literalFits(value, addition, bindings, accepted, restricted)) return;
+        const variable = field(binding, 'name');
+        restricted.add(variable.text);
+        accepted.add(variable.id);
+        accepted.add(annotation.id);
+        if (updated.delete(i)) {
+            const old = constBinding(previous[i]);
+            if (!old || stmt.type !== previous[i].type || signature(stmt) !== signature(previous[i]) || signature(binding) !== signature(old) ||
+                field(old, 'name').text !== variable.text || field(old, 'type')?.text !== field(binding, 'type').text) return;
+            const inserted = insertion(field(old, 'value'), value);
+            if (field(inserted, 'key')?.text !== key) return;
+            proof.set(proofKey(binding), new Set(['value-change']));
+        }
+    }
+    if (updated.size) return;
+    for (const ref of root.descendantsOfType(['identifier', 'type_identifier', 'property_identifier',
+        'shorthand_property_identifier', 'shorthand_property_identifier_pattern', 'this', 'this_type', 'decorator', 'meta_property'])) {
+        if (['this', 'this_type', 'decorator', 'meta_property'].includes(ref.type) || ref.text.includes('\\')) return;
+        if ((restricted.has(ref.text) || ref.text === key) && !accepted.has(ref.id)) return;
+    }
+    if (!closedModule(index, entry, rootOf)) return;
+    if (addition.providedBySpread && index.files.size === 1) reasons.add('name-in-use');
+    return proof;
+}
+
+module.exports = { classMethodShapeSafe, provedMemberAddition };

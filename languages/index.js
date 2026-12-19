@@ -607,6 +607,7 @@ const STRUCTURAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    provedMemberAddition: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
     compatibleHeader: null,
@@ -984,6 +985,7 @@ const NOMINAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    provedMemberAddition: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
     compatibleHeader: null,
@@ -1265,6 +1267,7 @@ const LANGUAGES = {
             reflectionApi: JS_REFLECTION_API,
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
+            provedMemberAddition: context => require('./typescript-shape').provedMemberAddition(context),
             classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),
@@ -1317,6 +1320,7 @@ const LANGUAGES = {
             reflectionApi: JS_REFLECTION_API,
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
+            provedMemberAddition: context => require('./typescript-shape').provedMemberAddition(context),
             classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),

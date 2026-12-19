@@ -873,11 +873,13 @@ function checkTarget(index, options, repoRoot, inventory) {
     const judge = siteReader(index);
     // This map belongs to exactly one diff, including its base and snapshot.
     const baseDeclarations = new Map();
+    const baseSources = new Map();
     let dr;
     try {
         dr = diffImpact(index, {
             command: 'check',
             _baseDeclarations: baseDeclarations,
+            _baseSources: baseSources,
             _worktreeInventory: inventory,
             base: options.base || 'HEAD',
             staged: !!options.staged,
@@ -1018,8 +1020,29 @@ function checkTarget(index, options, repoRoot, inventory) {
     // with the same name can have entirely different test sites.
     const modifiedItems = new Map();
     const outgoing = outgoingChecker(index, judge, addedLinesByFile);
+    const newMembers = new Set(allChanged.filter(fn => fn._kind === 'added' && fn.className).map(fn => fn.filePath));
+    const memberProofs = new Map();
     const withOutgoing = (item, fn) => {
         if (fn._kind === 'deleted') return item;
+        // A structural addition may also change the declaration of the
+        // owner and its constructed values. Settle only the specific rows
+        // and reasons covered by the same before/after proof.
+        if (item.verdict === 'review' && (fn._nonCallable || fn._kind === 'added') &&
+            item.reasons?.length && newMembers.has(fn.filePath) && baseSources.has(fn.filePath)) {
+            const file = fn.filePath;
+            const prove = langTraits(index.files.get(file)?.language)?.provedMemberAddition;
+            if (prove) {
+                if (!memberProofs.has(file)) {
+                    memberProofs.set(file, prove({ index, file, before: baseSources.get(file) }));
+                }
+                const proof = memberProofs.get(file)?.get(item.name + '\0' + item.line);
+                if (proof && item.reasons.every(reason => proof.has(reason))) {
+                    item.verdict = 'ready';
+                    item.reasons = [];
+                    delete item.sites;
+                }
+            }
+        }
         // A declaration the diff removed lines from (a line replaced or
         // deleted) holds every call it makes: what the removed text supplied
         // to the lines the change did not write is not read. So does one the
