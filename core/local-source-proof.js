@@ -157,9 +157,10 @@ function yieldedArray(x, y, owner, name) {
         type.namedChildCount !== 2 || init?.type !== 'initializer_expression' ||
         !init.namedChildren.every(n => n.type === 'integer_literal' && decimal(n, max))) return false;
     const body = field(owner, 'body'), loop = body.lastNamedChild;
-    return body.namedChildCount === 2 && loop.type === 'foreach_statement' && loop.firstChild.text === 'foreach' &&
+    const element = id(field(loop, 'left'));
+    return !!element && body.namedChildCount === 2 && loop.type === 'foreach_statement' && loop.firstChild.text === 'foreach' &&
         field(loop, 'type')?.text === 'var' && id(field(loop, 'right')) === name &&
-        field(loop, 'body')?.type === 'yield_statement' && id(only(field(loop, 'body'))) === id(field(loop, 'left'));
+        field(loop, 'body')?.type === 'yield_statement' && id(only(field(loop, 'body'))) === element;
 }
 
 // A local array or object with an explicit type witnesses the type deduced
@@ -280,7 +281,7 @@ function stableSource(before, after, syntax, sites, index) {
     if (!was.length || !now.length) return false;
     // Compiler name equivalence includes escaped and ignorable characters.
     // The local scan compares identifier spellings without normalization.
-    if (['java', 'csharp'].includes(syntax) &&
+    if (['java', 'csharp', 'cpp'].includes(syntax) &&
         (after.text.includes('\\') || after.descendantsOfType('identifier').some(n =>
             !/^[a-zA-Z_$][a-zA-Z_$0-9]*$/.test(n.text)))) return false;
     if (syntax === 'cpp') {

@@ -220,6 +220,22 @@ describe('fix #697: preserving the source of a retained read', () => {
             'int[] {1}', 'byte[] {9}', 'byte[] {256}', 'double[] {9}');
     });
 
+    it('fix #709: changing a tuple array must keep the deconstruction in review', () => {
+        const code = 'class C { IEnumerable<int> Read() {\n var nums = new (int, int)[]{(1,2)};\n' +
+            ' foreach(var (a,b) in nums) yield return a+b;\n}}';
+        for (const body of ['yield return a+b;', 'yield break;']) {
+            assert.ok(probe('csharp', code.replace('yield return a+b;', body),
+                '(int, int)[]{(1,2)}', 'int[]{1,2}').length);
+        }
+    });
+
+    it('fix #709: escaped C++ names can hide a retained array bound', () => {
+        const code = 'int f(){\n char café[] = "tag";\n static_assert(sizeof(caf\\u00E9) == 4);\n return café[1];\n}';
+        assert.ok(probe('cpp', code, 'café[]', 'café[5]').length);
+        assert.ok(probe('cpp', code.replace('static_assert(sizeof(caf\\u00E9) == 4);', 'char (&ref)[4] = caf\\u00E9;'),
+            'café[]', 'café[5]').length);
+    });
+
     it('does not drop C++ qualifiers, array bounds or aggregate structure', () => {
         pair('cpp', 'int f(){\n int xs[] = {2};\n for(int& x : xs){\n  x++;\n }\n return xs[0];\n}',
             'int& x', 'auto& x', 'const auto& x');
