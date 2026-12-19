@@ -160,7 +160,7 @@ const PARAMS = {
         text: 'Comma-separated projection. {valueSets}. Omitted: {defaults}.',
     },
     exclude: { type: 'string', cli: ['--exclude', '--not'], repeat: true, text: 'Comma-separated exclusions. A trailing slash matches a directory path (e.g. "tests/"). Bare words also match delimited filename parts.' },
-    includeTests: { type: 'boolean', text: 'Include test files in the requested view. find definitions and show relationships include tests by default. Set false to omit them.' },
+    includeTests: { type: 'boolean', text: 'Search omits test files by default. Set true for whole-project search. find definitions and show relationships include tests by default. Set false to omit them.' },
     excludeTests: { type: 'boolean', text: 'Exclude test files: the default for entrypoints (include_tests=true lists them); usages and endpoints list test files unless exclude_tests=true.' },
     includeMethods: {
         type: 'boolean',

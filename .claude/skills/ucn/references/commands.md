@@ -4,6 +4,18 @@ UCN exposes exactly 18 public commands. CLI spells multiword names with hyphens 
 
 Use text search (grep/ripgrep) for simple literals, error messages, configuration, filenames, Markdown, and unsupported languages. Use UCN for exact symbol identity, callers/callees, change impact, test linkage, dependency/API questions, and AST structural or code-only search.
 
+### Structured arguments
+
+Pass the project root in `project_dir` and use snake case for MCP fields.
+
+| CLI input | MCP fields after `project_dir` |
+|---|---|
+| `search retry --code-only --include-tests` | `command=search term=retry code_only=true include_tests=true` |
+| `tests src/index.ts` | `command=tests name=src/index.ts` |
+| `deps src/main.ts --depth=1` | `command=deps file=src/main.ts depth=1` |
+| `api src/client.ts` | `command=api file=src/client.ts` |
+| `repo --sections=summary,health --deep --exclude=tests` | `command=repo sections=summary,health deep=true exclude=tests` |
+
 ## Understand and navigate
 
 | Command | Purpose |
@@ -11,7 +23,7 @@ Use text search (grep/ripgrep) for simple literals, error messages, configuratio
 | `show <handle>` | Symbol summary, callers, and callees. `--sections=summary,callers,callees,source,dependencies,tests,types,example,related` selects projections. |
 | `find <name>` | Locate definitions and their stable handles. Text shows the top 5 in detail and counts the rest. JSON returns up to 500. `--limit=N` sets both caps and `--all` lifts the defaults. `--type=type`, `--with-source`, `--compact`, `--exact`. |
 | `usages <name>` | Every line where the name occurs: definitions, calls, imports, type references, and comment/string/docstring text (`OTHER TEXT`), test files included. `--code-only`, `--exclude-tests`, `--context=N`. |
-| `search [term]` | Literal text by default; `--regex` for RE2-compatible linear-time regular expressions; structural filters `--type` (`function`, `class`, `call`, `method`, `type`, `constructor`, `state`, `field`, `constant`, `macro`, `variable`, `interface`, `enum`, `struct`, `trait`, `record`, `namespace`), `--param`, `--receiver`, `--returns`, `--decorator`, `--exported`, `--unused`. |
+| `search [term]` | Use `term` in MCP. Text and structural search omit test files unless `--include-tests`. Literal text by default; `--regex` for RE2-compatible linear-time regular expressions; structural filters `--type` (`function`, `class`, `call`, `method`, `type`, `constructor`, `state`, `field`, `constant`, `macro`, `variable`, `interface`, `enum`, `struct`, `trait`, `record`, `namespace`), `--param`, `--receiver`, `--returns`, `--decorator`, `--exported`, `--unused`. |
 | `source <handle\|file:range>` | Extract a function, class-like declaration, or exact line range (`src/a.js:10-30`, `src/a.js --range=10-30`, or `--file=PATH --range=N-M`; MCP `name` or `file` with `range`). `--raw`, `--max-lines=N`. |
 | `trace <handle>` | Callees by default (depth 3). `--direction=callers` for blast radius, `--to=entrypoints` for paths to roots (depth 5), `--depth=N`, `--expand-unverified`. |
 
@@ -155,7 +167,7 @@ A name with no definition of exactly that name matches by similarity (substring 
 
 ### search
 
-The term is literal by default; pass `--regex` only when regular-expression semantics are intended. Ordinary regex patterns run through an RE2-compatible linear-time engine; unsafe nested repetition is rejected, and unsupported advanced syntax should be handed to ripgrep. Structural `--param` matches parameter names, types, and defaults; `--returns` matches return annotations; both exclude AST comments and preserve string contents. `--type` accepts the kinds the table above lists. `--unused` lists callable symbols without call edges, not safe-delete candidates: decorated runtime registrations may still appear, and its safety note and decorator tags are kept in `--lines` output. Structural search discloses hidden test files, including on empty results; `--include-tests` gives the full indexed inventory.
+The term is literal by default; pass `--regex` only when regular-expression semantics are intended. Ordinary regex patterns run through an RE2-compatible linear-time engine; unsafe nested repetition is rejected, and unsupported advanced syntax should be handed to ripgrep. Structural `--param` matches parameter names, types, and defaults; `--returns` matches return annotations; both exclude AST comments and preserve string contents. `--type` accepts the kinds the table above lists. `--unused` lists callable symbols without call edges, not safe-delete candidates: decorated runtime registrations may still appear, and its safety note and decorator tags are kept in `--lines` output. Text and structural search disclose hidden test files, including on empty results. Use `--include-tests` for the full indexed inventory.
 
 ### show and impact
 

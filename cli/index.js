@@ -756,6 +756,7 @@ Commands:
                                   included; --exclude-tests hides them with a count)
   search [term]                   Text or structural search
     literal text by default; --regex enables regular-expression syntax
+    --include-tests               Include test files in text and structural searches
   source <symbol|file:range>      Exact function, class, or line extraction
   trace <symbol>                  Call graph
     --direction=${values('direction', 'trace')}   Downstream or upstream (default: ${paramDefault('direction', 'trace')})

@@ -87,7 +87,8 @@ const COMMAND_CONTRACTS = Object.freeze({
             { name: 'text', when: 'A term is supplied without structural filters.', answer: 'File/line text matches, optionally excluding comments and strings.' },
             { name: 'structural', when: '`type`, `param`, `receiver`, `returns`, `decorator`, `exported`, or `unused` is supplied.', answer: 'AST/index records matching the requested shape.' },
         ],
-        defaults: ['Text term is literal unless `regex=true`.', 'Case-insensitive unless `caseSensitive=true`.'],
+        defaults: ['Text term is literal unless `regex=true`.', 'Case-insensitive unless `caseSensitive=true`.',
+            'Text and structural searches omit test files unless `includeTests=true`.'],
         truth: 'Text mode is text-ground exact for the configured regex/literal semantics; structural mode is an index-shape query, not compiler binding.',
         nonGoals: ['Exact target references.', 'Data flow or arbitrary semantic predicates.'],
         invalidCombinations: [

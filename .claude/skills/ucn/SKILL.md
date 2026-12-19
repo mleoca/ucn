@@ -9,13 +9,14 @@ UCN uses a tree-sitter index to answer questions across files. Use the smallest 
 
 ## Start with the question
 
-- **New repository** — Run `ucn repo`. Start at a listed entry file and follow its shared dependencies with `ucn deps <file> --depth=1`. The map shows file dependencies. Use `trace` to investigate calls. Check `ucn repo --sections=health --deep` for scope and blind spots.
+- **New repository** — Run `ucn repo`. Start at a listed entry file and follow its shared dependencies with `ucn deps <file> --depth=1`. The map shows file dependencies. Use `trace` to investigate calls. For a combined overview and health assessment, use `ucn repo --sections=summary,health --deep`. Apply `--exclude` to scope both, for example `--exclude=tests` for a project with a tests directory.
 - **Known name** — Run `ucn find <name> --exact` and copy the right `path:line:name` handle. Omit `--exact` to explore similar names. A plain name can select one of several definitions. Resolve ambiguity before acting. Re-run `find` if an edit moves the declaration.
 - **Known declaration** — Use its handle directly. `ucn show <handle>` returns a summary, callers and callees. `--sections` replaces that selection. Ask for `--sections=callers` or `--sections=callees` to skip the other direction. An omitted direction has no account or totals. JSON lists it in `data.context.omittedSections`.
 
 For example, after `ucn find handleRequest` returns `src/server.ts:42:handleRequest`, choose the relevant query.
 
 ```bash
+ucn show src/server.ts:42:handleRequest --sections=summary,callers
 ucn show src/server.ts:42:handleRequest --sections=summary,source,tests
 ucn trace src/server.ts:42:handleRequest --direction=callers --to=entrypoints
 ucn source src/server.ts:40-80 --raw
@@ -24,13 +25,16 @@ ucn source src/server.ts:40-80 --raw
 | Question | Command |
 |---|---|
 | Where does this spelling occur? | `ucn usages <name>` |
-| Which files contain this literal or syntax? | `ucn search <term>` or `ucn search <glob> --type=call` |
+| Where does this text appear in code across the whole project? | `ucn search <term> --code-only --include-tests` |
+| Which calls match a name pattern? | `ucn search <glob> --type=call` |
 | What does this call transitively? | `ucn trace <handle> --direction=callees` |
 | What depends on the pending diff? | `ucn impact` |
 | Where are the public API, entry points or HTTP routes? | `ucn api [file]`, `ucn entrypoints`, `ucn endpoints` |
 | Which imports form cycles? | `ucn deps --cycles` |
 | Where does a stack frame lead? | `ucn stacktrace <text>` |
 | Which async results deserve review? | `ucn audit-async` |
+
+Both text and structural `search` hide test files by default. Include them for a whole-codebase search. `usages` includes tests by default and follows the literal spelling. Look up aliases separately.
 
 ## Read the evidence
 
@@ -51,6 +55,8 @@ ucn source src/server.ts:40-80 --raw
 ## Efficient output
 
 Use `ucn [directory] <command>` or the single MCP tool `ucn` with `project_dir`, `command` and snake_case parameters. MCP and `ucn --interactive` keep the index warm. CLI `--json` returns `{ meta, data }`. Check `meta.contract` and resolve relative paths from `meta.pathBase`.
+
+MCP uses `term` for search, `file` for deps and api, `stack` for stacktrace, and `name` for symbol targets and file targets of tests. For example, to search code in production and tests, send `{"project_dir":"/project","command":"search","term":"retry","code_only":true,"include_tests":true}`.
 
 Text output has a character budget of 3K for broad sweeps (`repo`, `entrypoints`, `endpoints`, `deadcode`, `deps`, `check`, `audit-async`), 10K for every other command, with a 100K ceiling. Narrow the scope before raising `--max-chars` or MCP `max_chars`. A truncated or withheld answer requires follow-up before relying on omitted details.
 
