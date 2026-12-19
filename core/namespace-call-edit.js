@@ -113,7 +113,22 @@ function stableModule(a, b) {
     if (item.type !== 'export_statement' || decl?.firstChild.type !== 'const' || !validBinding(id) ||
         !value || !['number', 'string', 'regex'].includes(value.type) ||
         (type && type.text !== (value.type === 'regex' ? 'RegExp' : value.type))) return false;
-    return !left.some(n => n.descendantsOfType(['identifier', 'type_identifier']).some(t => t.text === id.text));
+    if (value.type === 'number' && String(Number(value.text)) !== value.text) return false;
+    if (value.type === 'string' && value.text.includes('\\')) return false;
+    if (value.type === 'regex' && (field(value, 'flags') || !type ||
+        !left.some(n => {
+            const v = only(field(n, 'declaration'));
+            return field(v, 'value')?.type === 'regex' && only(field(v, 'type'))?.text === type.text;
+        }))) return false;
+    if (value.type === 'regex') {
+        // Only validate the grammar of an AST regex literal. The pattern
+        // is never applied to source or executed against input.
+        const pattern = field(value, 'pattern');
+        if (!pattern || pattern.text.length > 2048) return false;
+        try { new RegExp(pattern.text); } catch { return false; }
+    }
+    return !left.some(n => n.descendantsOfType(['identifier', 'type_identifier', 'string_fragment'])
+        .some(t => t.text.includes('\\') || t.text === id.text));
 }
 
 // Named and namespace re-exports can introduce ambiguity without any
@@ -124,7 +139,7 @@ function exportList(root, names) {
     for (const n of root.namedChildren) {
         if (n.type !== 'export_statement') continue;
         const decl = field(n, 'declaration');
-        if (!decl) list.push(n.text);
+        if (!decl || n.children.some(c => c.type === 'default')) list.push(n.text);
         else if (names) {
             const id = field(decl, 'name') || field(only(decl), 'name');
             list.push(id ? [decl.type, id.text] : n.text);
@@ -137,7 +152,7 @@ function stableContributors(index, revision, start, root, current) {
     const pending = [[start, root]], seen = new Set([start]);
     for (const [file, node] of pending) {
         for (const n of node.namedChildren) {
-            if (n.type !== 'export_statement' || n.child(1)?.type !== '*') continue;
+            if (n.type !== 'export_statement' || !n.children.some(c => c.type === '*')) continue;
             const source = only(field(n, 'source'));
             if (source?.type !== 'string_fragment' || seen.size > 64) return false;
             const target = moduleFile(index, file, source.text, revision);
@@ -154,6 +169,19 @@ function stableContributors(index, revision, start, root, current) {
         }
     }
     return true;
+}
+
+// Adding a name to a leaf forwarded with export * can conflict with
+// another contributor, even through a quoted or escaped export alias.
+function forwarded(index, leaf, current) {
+    const target = index.files.get(leaf).relativePath;
+    for (const [file, entry] of index.files) {
+        if (!entry.moduleResolved || !Object.values(entry.moduleResolved).includes(target)) continue;
+        const root = current(file);
+        if (!root || root.namedChildren.some(n => n.type === 'export_statement' &&
+            n.children.some(c => c.type === '*') && entry.moduleResolved[only(field(n, 'source'))?.text] === target)) return true;
+    }
+    return false;
 }
 
 function sameNamespaceCall(index, definition, pair, issues, revision) {
@@ -212,7 +240,9 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     if (!stable) return false;
     const cache = revision.contributors || (revision.contributors = new Map());
     if (!cache.has(barrel)) cache.set(barrel, stableContributors(index, revision, barrel, hub, current));
-    return cache.get(barrel);
+    const key = 'leaf:' + leaf;
+    if (revision.base.has(leaf) && !cache.has(key)) cache.set(key, !forwarded(index, leaf, current));
+    return cache.get(barrel) && (!revision.base.has(leaf) || cache.get(key));
 }
 
 module.exports = { sameNamespaceCall };

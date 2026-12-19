@@ -332,6 +332,9 @@ describe('fix #718: preserve a constant through a TypeScript namespace re-export
     for (const [label, changed, ready] of [
         ['an independent export', { 'value.ts': extra['value.ts'] + 'export const other = 1;\n' }, true],
         ['a changed constant', { 'value.ts': 'export const hint: string = "one";\n' }, false],
+        ['fix #727: an invalid numeric addition', { 'value.ts': extra['value.ts'] + 'export const other = 010;\n' }, false],
+        ['a mismatched integer kind', { 'value.ts': extra['value.ts'] + 'export const other: number = 1n;\n' }, false],
+        ['a conflicting regex type', { 'value.ts': extra['value.ts'] + 'export const other: RegExp = /ok/;\n' }, false],
         ['fix #721: a duplicate export', {
             'value.ts': extra['value.ts'] + 'const other = "oops"; export { other as hint };\n',
         }, false],
@@ -363,7 +366,7 @@ describe('fix #721: conflicts at the caller or another export-star contributor',
         const input = {
             base: {
                 'index.ts': 'export * as values from "./value.js";\nexport * from "./consume.js";\n' +
-                    'export * from "./another.js";\n',
+                    'export /* public */ * from "./another.js";\n',
                 'value.ts': 'export const hint: number = 1;\n',
                 'consume.ts': 'export function take(n: number) { return n; }\n',
                 'another.ts': 'export {};\n', 'entry.ts': before,
@@ -377,4 +380,34 @@ describe('fix #721: conflicts at the caller or another export-star contributor',
             assert.strictEqual(worktree.changed.find(item => item.name === 'invoke').verdict, 'review');
         } finally { rm(dir); }
     });
+});
+
+it('fix #727: an export added beside a retained TypeScript constant must be independent', () => {
+    const header = 'import * as hub from "./index.js";\n';
+    const invoke = v => 'export function invoke(): number { return hub.take(' + v + '); }\n';
+    const value = 'export const hint: RegExp = /a/;\n';
+    const base = {
+        'index.ts': 'export * as values from "./value.js";\nexport * from "./consume.js";\n',
+        'consume.ts': 'export function take(n: RegExp) { return n.source.length; }\n',
+        'value.ts': value, 'entry.ts': header + invoke('hub.values.hint'),
+    };
+    for (const [pattern, ready, more] of [
+        ['/b/', true], ['/(/', false], ['/[z-a]/', false], ['/a/gg', false],
+        ['/b/', false, { 'forward.ts': 'export * from "./value.js";\nexport * from "./other.js";\n',
+            'other.ts': 'const v = 2; export { v as oth\\u0065r };\n' }],
+    ]) {
+        const input = {
+            base: { ...base, ...more },
+            after: {
+                'value.ts': value + 'export const other: RegExp = ' + pattern + ';\n',
+                'entry.ts': header + 'import * as src from "./value.js";\n' + invoke('src.hint'),
+            },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            assert.strictEqual(worktree.changed.find(i => i.name === 'invoke').verdict === 'ready', ready, pattern);
+        } finally { rm(dir); }
+    }
 });
