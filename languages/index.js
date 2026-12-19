@@ -608,6 +608,7 @@ const STRUCTURAL_TRAITS = {
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
     provedMemberAddition: null,
+    duplicateImplementations: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
     compatibleHeader: null,
@@ -986,6 +987,7 @@ const NOMINAL_TRAITS = {
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
     provedMemberAddition: null,
+    duplicateImplementations: null,
     classMethodShapeSafe: null,
     callExpressionSyntax: null,
     compatibleHeader: null,
@@ -1268,6 +1270,7 @@ const LANGUAGES = {
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
             provedMemberAddition: context => require('./typescript-shape').provedMemberAddition(context),
+            duplicateImplementations: context => require('./typescript-shape').duplicateImplementations(context),
             classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),
@@ -1321,6 +1324,7 @@ const LANGUAGES = {
             languageProtocolMember: JS_PROTOCOL_MEMBERS,
             classComparedByShape: (classNode, ignoredLines) => !require('./javascript').classHasNominalMember(classNode, ignoredLines),
             provedMemberAddition: context => require('./typescript-shape').provedMemberAddition(context),
+            duplicateImplementations: context => require('./typescript-shape').duplicateImplementations(context),
             classMethodShapeSafe: context => require('./typescript-shape').classMethodShapeSafe(context),
             classMemberRole: (classNode, name, line) => require('./javascript').classMemberRole(classNode, name, line),
             typedLiteralMembers: (root, line) => require('./javascript').typedLiteralMembers(root, line),

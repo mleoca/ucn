@@ -365,7 +365,11 @@ function provedMemberAddition({ index, file, before }) {
     const traits = langTraits(entry.language);
     if (traits.declarationFilePattern?.test(file)) return;
     const { parseRevision } = require('../core/change-kinds');
-    const rootOf = path => index._getParsedTree(path, index._readFile(path), index.files.get(path).language)?.rootNode;
+    const rootOf = path => {
+        try {
+            return index._getParsedTree(path, index._readFile(path), index.files.get(path).language)?.rootNode;
+        } catch { return null; } // A missing sibling invalidates the proof.
+    };
     const root = rootOf(file);
     if (!root || root.hasError || !root.namedChildren.some(n => n.type === 'export_statement' || n.type === 'import_statement')) return;
     const base = parseRevision(before, entry.language);
@@ -434,4 +438,68 @@ function provedMemberAddition({ index, file, before }) {
     return proof;
 }
 
-module.exports = { classMethodShapeSafe, provedMemberAddition };
+// Concrete implementations share a slot only within their immediate
+// class or literal. Type signatures do not implement a slot. One getter
+// and one setter may implement the same property together.
+function implementationGroups(root) {
+    const owners = new Map();
+    for (const method of root.descendantsOfType('method_definition')) {
+        const owner = method.parent;
+        if (!['class_body', 'object'].includes(owner.type) || !field(method, 'body')) continue;
+        const name = field(method, 'name');
+        const token = name?.type === 'computed_property_name' && name.namedChildCount === 1 ? name.firstNamedChild : name;
+        const hidden = token?.type === 'private_property_identifier';
+        const key = hidden ? token.text : keyOf(token);
+        if (key == null) continue;
+        const isStatic = method.children.some(c => c.type === 'static');
+        const kind = method.children.find(c => c.type === 'get' || c.type === 'set')?.type;
+        // A lexical private name cannot be declared on both sides.
+        const slot = (hidden ? 'private' : isStatic ? 'static' : 'instance') + '\0' + key;
+        if (!owners.has(owner.id)) owners.set(owner.id, new Map());
+        const slots = owners.get(owner.id);
+        if (!slots.has(slot)) slots.set(slot, []);
+        slots.get(slot).push({ method, name, kind, isStatic });
+    }
+    const conflicts = [];
+    for (const slots of owners.values()) {
+        for (const group of slots.values()) {
+            const [a, b] = group;
+            if (!b || (group.length === 2 && a.kind && b.kind && a.kind !== b.kind && a.isStatic === b.isStatic)) continue;
+            conflicts.push(group);
+        }
+    }
+    return conflicts;
+}
+
+function duplicateImplementations({ index, file, before }) {
+    const language = index.files.get(file).language;
+    const root = index._getParsedTree(file, index._readFile(file), language)?.rootNode;
+    if (!root || root.hasError) return [];
+    const current = implementationGroups(root);
+    if (!current.length) return [];
+
+    // Discount only identical pre-existing conflicts. Do not lose a
+    // repeated body just because the diff paired it with the original.
+    const fingerprint = group => JSON.stringify(group.map(row => row.method.text));
+    const previous = before && require('../core/change-kinds').parseRevision(before, language);
+    const existing = new Map();
+    for (const group of previous ? implementationGroups(previous) : []) {
+        const key = fingerprint(group);
+        existing.set(key, (existing.get(key) || 0) + 1);
+    }
+    const added = [];
+    for (const group of current) {
+        const key = fingerprint(group);
+        if (existing.get(key)) {
+            existing.set(key, existing.get(key) - 1);
+            continue;
+        }
+        added.push(group.map(({ method, name }) => ({
+            name: name.text, startLine: method.startPosition.row + 1,
+            line: name.startPosition.row + 1, column: name.startPosition.column,
+        })));
+    }
+    return added.sort((a, b) => a[0].line - b[0].line || a[0].column - b[0].column);
+}
+
+module.exports = { classMethodShapeSafe, provedMemberAddition, duplicateImplementations };

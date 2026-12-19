@@ -868,6 +868,41 @@ function check(live, options = {}) {
     }
 }
 
+// A second implementation may be attributed to an existing method, or
+// coalesced entirely if both bodies are identical. In the latter case the
+// file still needs review even when no ordinary change row remains.
+function reviewDuplicateImplementations(index, baseSources, addedFiles, changes, moduleItems) {
+    const inspect = (file, before) => {
+        const entry = index.files.get(file);
+        const detect = entry && langTraits(entry.language)?.duplicateImplementations;
+        if (!detect) return;
+        const groups = detect({ index, file, before });
+        if (!groups.length) return;
+        const targets = new Map();
+        for (const fn of changes) {
+            if (fn.filePath === file && !fn._nonCallable) targets.set(fn.name + '\0' + fn.startLine, fn);
+        }
+        const unclaimed = [];
+        for (const group of groups) {
+            const site = group.findLast(row => targets.has(row.name + '\0' + row.startLine));
+            if (!site) unclaimed.push(group);
+            else {
+                const fn = targets.get(site.name + '\0' + site.startLine);
+                (fn._implementations ??= []).push(group);
+            }
+        }
+        if (unclaimed.length) {
+            moduleItems.push({
+                name: '(module)', file: entry.relativePath, line: unclaimed[0][0].line, kind: 'module',
+                callerCount: 0, unverifiedCallerCount: 0, signatureMismatches: 0,
+                verdict: 'review', reasons: ['duplicate-implementation'], implementations: unclaimed,
+            });
+        }
+    };
+    for (const [file, before] of baseSources) inspect(file, before);
+    for (const file of addedFiles) inspect(path.join(index.root, file), null);
+}
+
 function checkTarget(index, options, repoRoot, inventory) {
     // What this check reads about each site: nothing outlives it.
     const judge = siteReader(index);
@@ -926,6 +961,7 @@ function checkTarget(index, options, repoRoot, inventory) {
     // Outside the declarations: what each changed module still provides to
     // its importers, which imports it dropped, what loose code it runs.
     const moduleItems = [];
+    reviewDuplicateImplementations(index, baseSources, dr?.addedFiles || [], allChanged, moduleItems);
     for (const moved of dr?.moduleChanges || []) {
         const outcome = assessModuleChange(index, moved, judge);
         if (outcome.verdict === 'ready') continue;
@@ -1042,6 +1078,11 @@ function checkTarget(index, options, repoRoot, inventory) {
                     delete item.sites;
                 }
             }
+        }
+        if (fn._implementations) {
+            item.implementations = fn._implementations;
+            if (item.verdict === 'ready') item.verdict = 'review';
+            item.reasons.push('duplicate-implementation');
         }
         // A declaration the diff removed lines from (a line replaced or
         // deleted) holds every call it makes: what the removed text supplied
@@ -1433,7 +1474,14 @@ function checkTarget(index, options, repoRoot, inventory) {
     const actions = [];
     const reasonText = code => CHANGE_TEXT[code] || BODY_TEXT[code] || HAZARD_TEXT[code] || REASON_TEXT[code] || null;
     for (const it of items) {
-        if (it.kind !== 'module') continue;
+        for (const group of it.implementations || []) {
+            const sites = group.map(row => siteLocation(row, it.file));
+            actions.push({
+                severity: 'warn', kind: 'duplicate_implementation',
+                message: `Compare the implementations of ${group[0].name} at ${sites.join(', ')} and keep one body per member`,
+            });
+        }
+        if (it.kind !== 'module' || it.implementations) continue;
         for (const code of it.reasons) {
             actions.push({
                 severity: it.verdict === 'blocked' ? 'error' : 'warn',
@@ -1566,7 +1614,7 @@ function checkTarget(index, options, repoRoot, inventory) {
         }
         if (it.kind === 'added') {
             for (const code of it.reasons) {
-                if (code === 'literal-lacks-new-member' || OUTGOING_REASONS.has(code)) continue;
+                if (code === 'literal-lacks-new-member' || code === 'duplicate-implementation' || OUTGOING_REASONS.has(code)) continue;
                 actions.push({
                     severity: 'warn',
                     kind: 'addition_hazard',

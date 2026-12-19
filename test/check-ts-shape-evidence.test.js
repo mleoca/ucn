@@ -56,3 +56,73 @@ describe('fix #671: prove a structural addition together with its typed literals
             extra: { 'use.ts': 'import { item } from "./lib";\n' + mapped } });
     });
 });
+
+describe('fix #676: concrete TypeScript member implementations', () => {
+    function inspect(before, after, assertRows, file = 'lib.ts') {
+        const change = { base: { 'marker.ts': 'export const flag = 1;\n', ...(before && { [file]: before }) },
+            after: { [file]: after } };
+        const dir = materialize(change);
+        try {
+            const { worktree, staged } = answersFor(change, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            assert.deepStrictEqual(worktree.actions, staged.actions);
+            for (const result of [worktree, staged]) {
+                const actions = result.actions.filter(a => a.kind === 'duplicate_implementation');
+                assertRows(result, actions);
+            }
+        } finally { rm(dir); }
+    }
+
+    const score = '  score() { return 1; }';
+    const wrap = methods => ['class Price {', ...methods, '}', 'export const version = 1;', ''].join('\n');
+    const review = (result, actions) => {
+        assert.strictEqual(result.trust.status, 'REVIEW_REQUIRED');
+        assert.strictEqual(actions.length, 1);
+        assert.match(actions[0].message, /lib\.tsx?:2:\d+, lib\.tsx?:3:\d+/);
+        assert.ok(result.changed.some(item => item.reasons.includes('duplicate-implementation')));
+    };
+
+    it('shows both locations when an added body looks like a modified method', () => {
+        inspect(wrap([score]), wrap([score, score.replace('1', '2')]), review);
+    });
+
+    it('retains the evidence even when duplicate identical bodies coalesce', () => {
+        inspect(wrap([score]), wrap([score, score]), review);
+        inspect(wrap(['  constructor() {}']), wrap(['  constructor() {}', '  constructor() {}']), review);
+    });
+
+    it('checks a newly added file and lexical private names', () => {
+        const hidden = score.replace('score', 'static #score');
+        inspect(null, wrap([hidden, hidden.replace('1', '2')]), review, 'lib.tsx');
+    });
+
+    it('recognizes a repeated accessor and the same literal key in a method pair', () => {
+        const getter = score.replace('score', 'get score');
+        inspect(wrap([getter]), wrap([getter, getter.replace('1', '2')]), review);
+        const object = methods => ['export const item = {', ...methods, '};', ''].join('\n');
+        inspect(object([score + ',']), object([score + ',', score.replace('score', '["score"]')]), review);
+    });
+
+    it('keeps legal overloads, accessor pairs, distinct owners and class sides separate', () => {
+        const before = wrap([score]);
+        const after = wrap([
+            score, '  static score() { return 2; }',
+            '  get cost() { return 1; }', '  set cost(value: number) {}',
+            '  label(x: string): string;', '  label(x: number): string;',
+            '  label(x: string | number) { return String(x); }',
+        ]) + 'class Other { score() { return 1; } }\n' +
+            'interface Rating { rate(x: number): number; rate(x: string): number; }\n' +
+            'abstract class A { abstract rate(x: number): number; abstract rate(x: string): number; }\n';
+        inspect(before, after, (result, actions) => {
+            assert.strictEqual(actions.length, 0);
+            assert.ok(result.changed.every(row => !row.reasons.includes('duplicate-implementation')));
+        });
+    });
+
+    it('does not re-report an unchanged conflict after an unrelated edit', () => {
+        const before = wrap([score, score.replace('1', '2')]);
+        inspect(before, before.replace('version = 1', 'version = 2'), (result, actions) => {
+            assert.strictEqual(actions.length, 0);
+        });
+    });
+});
