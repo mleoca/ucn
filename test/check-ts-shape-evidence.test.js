@@ -199,3 +199,35 @@ describe('fix #699: primitive results of complete TypeScript implementations', (
         }
     });
 });
+
+describe('fix #701: inspect the consumers of a modified public member', () => {
+    const before = 'export class Port {\n  constructor(public name: string) {}\n  display() { return this.name; }\n}\n';
+    const after = before.replace('public ', 'public readonly ');
+    const use = 'import { Port } from "./lib";\nconst port = new Port("input");\n';
+    it('allows readonly when consumers only project scalar values', () => {
+        compare({ before, after, extra: { 'app.ts': use + 'export const name = port.name;\n' }, ready: true });
+    });
+    it('withholds readonly on assignments, escaping instances and aliases', () => {
+        for (const suffix of ['port.name = "x";', 'port["name"] = "x";', 'export const other = port;',
+            'type Alias = Port;', 'export const { name } = port;']) {
+            compare({ before, after, extra: { 'app.ts': use + suffix + '\n' }, ready: false });
+        }
+        const write = s => s.replace('return this.name;', 'this.name = "x";');
+        compare({ before: write(before), after: write(after), ready: false });
+        compare({ before, after: after.replace('public', 'private'), extra: { 'app.ts': use + 'port.name;\n' }, ready: false });
+    });
+    const options = 'export interface Data {\n  key: string;\n  slot?: number;\n}\n' +
+        'export function read(data: Data) { return data.key; }\n';
+    const wider = options.replace('number;', 'number | "last";');
+    const extra = { 'app.ts': 'import {read} from "./lib";\nexport const label = read({key: "x"});\n' };
+    it('allows an unused optional scalar input to widen while another field is read', () => {
+        compare({ before: options, after: wider, extra, ready: true });
+    });
+    it('keeps new obligations, changed output types and outside observers', () => {
+        compare({ before: options, after: wider.replace('slot?', 'slot'), extra, ready: false });
+        const returns = s => s.replace('data.key', 'data.slot');
+        compare({ before: returns(options), after: returns(wider), extra, ready: false });
+        compare({ before: options, after: wider, extra: { ...extra, 'observer.ts':
+            'import {Data} from "./lib";\nexport const run = (d: Data) => d.slot?.toFixed();\n' }, ready: false });
+    });
+});

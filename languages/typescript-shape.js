@@ -367,7 +367,142 @@ function literalFits(value, addition, bindings, accepted, restricted) {
     return !addition.required || keys.has(addition.key);
 }
 
-function provedMemberAddition({ index, file, before }) {
+// A public constructor property can become readonly only if every
+// reachable value is used solely to read the property. An optional
+// interface slot can widen if it is never observed and the whole input
+// still travels as a plain literal. Neither proof permits a type query,
+// alias, re-export, destructuring or a value escaping via another API.
+const one = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
+const simpleRead = (node, key) => {
+    const access = node.parent;
+    if (access.type !== 'member_expression' || !sameNode(field(access, 'object'), node) ||
+        field(access, 'property')?.text !== key) return false;
+    return ['binary_expression', 'return_statement'].includes(access.parent.type) ||
+        (access.parent.type === 'variable_declarator' && sameNode(field(access.parent, 'value'), access));
+};
+
+function readonlyChange(owner, old) {
+    if (signature(owner) !== 'class type_identifier class_body') return;
+    const methods = field(owner, 'body').namedChildren;
+    if (methods.some(m => m.type !== 'method_definition')) return;
+    const ctor = methods.find(m => field(m, 'name')?.text === 'constructor');
+    const param = one(field(ctor, 'parameters'));
+    if (!param || signature(param) !== 'accessibility_modifier readonly identifier type_annotation' ||
+        param.firstChild.text !== 'public' || !memberTypes.has(one(field(param, 'type'))?.text)) return;
+    // Remove exactly the new token and the space it introduced.
+    const pos = param.child(1).startIndex - owner.startIndex;
+    if (owner.text.slice(0, pos) + owner.text.slice(pos + 'readonly'.length).trimStart() !== old.text) return;
+    const key = field(param, 'pattern').text;
+    if (owner.descendantsOfType(['this', 'this_type']).some(ref => ref.type !== 'this' || !simpleRead(ref, key))) return;
+    const proof = new Map([
+        [proofKey(ctor), new Set(['header'])],
+        [key + '\0' + (param.startPosition.row + 1), new Set(['value-change'])],
+    ]);
+    return { key, proof };
+}
+
+function widenedInput(owner, old) {
+    if (signature(owner) !== 'interface type_identifier interface_body') return;
+    const members = field(owner, 'body').namedChildren;
+    const previous = field(old, 'body')?.namedChildren;
+    if (!previous || members.length !== previous.length || members.some(n => n.type !== 'property_signature')) return;
+    const slot = members.find((n, i) => n.text !== previous[i].text);
+    if (!slot || signature(slot) !== 'property_identifier ? type_annotation') return;
+    const union = one(field(slot, 'type'));
+    if (union?.type !== 'union_type' || union.namedChildCount !== 2 ||
+        !memberTypes.has(union.firstNamedChild.text) ||
+        !(memberTypes.has(union.lastNamedChild.text) || primitive(one(union.lastNamedChild)))) return;
+    if (owner.text.slice(0, union.firstNamedChild.endIndex - owner.startIndex) +
+        owner.text.slice(union.endIndex - owner.startIndex) !== old.text) return;
+    const key = field(slot, 'name').text;
+    const proof = new Map([
+        [proofKey(owner), new Set(['declaration-change'])],
+        [proofKey(slot), new Set(['value-change'])],
+    ]);
+    return { key, proof, input: true };
+}
+
+// The complete boundary of the input is a single typed parameter. Its
+// uses must be direct reads of unchanged, explicitly primitive fields.
+function inputReader(fn, owner, key) {
+    if (fn?.type !== 'function_declaration' || signature(fn) !== 'function identifier formal_parameters statement_block') return;
+    const arg = one(field(fn, 'parameters'));
+    if (!arg || signature(arg) !== 'identifier type_annotation' ||
+        one(field(arg, 'type'))?.text !== field(owner, 'name').text) return;
+    const name = field(arg, 'pattern').text;
+    const fields = new Set(field(owner, 'body').namedChildren
+        .filter(n => memberTypes.has(one(field(n, 'type'))?.text)).map(n => field(n, 'name').text));
+    fields.delete(key);
+    const exit = one(field(fn, 'body')), read = one(exit);
+    if (exit?.type !== 'return_statement' || read?.type !== 'member_expression' ||
+        field(read, 'object')?.text !== name || !fields.has(field(read, 'property')?.text)) return;
+    return field(fn, 'name')?.text;
+}
+
+function readOnlyConsumer(root, exposed, change) {
+    const refs = new Set(), instances = new Set();
+    for (const stmt of root.namedChildren) {
+        if (stmt.type === 'import_statement') {
+            const spec = one(one(stmt.firstNamedChild));
+            if (spec?.type !== 'import_specifier' || one(spec)?.text !== exposed) return false;
+            refs.add(one(spec).id);
+            continue;
+        }
+        const binding = constBinding(stmt);
+        const value = field(binding, 'value');
+        if (!binding || !value || field(binding, 'type')) return false;
+        if (change.input) {
+            const arg = one(field(value, 'arguments')), callee = field(value, 'function');
+            if (value.type !== 'call_expression' || callee?.text !== exposed || arg?.type !== 'object' ||
+                arg.namedChildren.some(n => n.type !== 'pair' || field(n, 'key')?.type !== 'property_identifier' ||
+                    !primitive(field(n, 'value')))) return false;
+            refs.add(callee.id);
+        } else if (value.type === 'new_expression') {
+            const target = field(value, 'constructor');
+            if (target?.text !== exposed || stmt.type === 'export_statement') return false;
+            const name = field(binding, 'name');
+            instances.add(name.text);
+            refs.add(target.id);
+            refs.add(name.id);
+        } else if (value.type !== 'member_expression') return false;
+    }
+    for (const n of root.descendantsOfType(['identifier', 'type_identifier', 'shorthand_property_identifier',
+        'shorthand_property_identifier_pattern'])) {
+        if (refs.has(n.id)) continue;
+        if (n.text === exposed || (instances.has(n.text) && !simpleRead(n, change.key))) return false;
+    }
+    return true;
+}
+
+function compatibleShape(index, entry, base, root, rootOf) {
+    if (root.namedChildCount > 2) return;
+    const at = root.namedChildren.findIndex((n, i) => n.text !== base.namedChild(i).text);
+    if (at < 0 || root.namedChild(at).type !== 'export_statement') return;
+    const owner = declaration(root.namedChild(at)), old = declaration(base.namedChild(at));
+    if (!old || !owner || old.type !== owner.type || !['class_declaration', 'interface_declaration'].includes(owner.type)) return;
+    if (root.text.slice(0, owner.startIndex) !== base.text.slice(0, old.startIndex) ||
+        root.text.slice(owner.endIndex) !== base.text.slice(old.endIndex)) return;
+    const change = readonlyChange(owner, old) || widenedInput(owner, old);
+    if (!change || root.namedChildCount !== (change.input ? 2 : 1)) return;
+    const key = field(owner, 'name').text;
+    const exposed = change.input ? inputReader(declaration(root.namedChild(1 - at)), owner, change.key) : key;
+    if (!exposed || root.descendantsOfType(['identifier', 'type_identifier', 'shorthand_property_identifier'])
+        .filter(n => n.text === key || n.text === exposed).length !== (change.input ? 3 : 1)) return;
+    if (!require('../core/typed-call-edit').closedModules(index)) return;
+    for (const source of index.files.values()) {
+        const targets = new Set();
+        if (!inspectModule(source, rootOf, targets)) return;
+        if (source.path === entry.path || targets.has(entry.relativePath)) {
+            const tree = rootOf(source.path);
+            if (!tree || tree.descendantsOfType(['identifier', 'type_identifier', 'property_identifier',
+                'shorthand_property_identifier', 'shorthand_property_identifier_pattern']).some(n => n.text.includes('\\'))) return;
+            if (source.path !== entry.path && !readOnlyConsumer(tree, exposed, change)) return;
+        }
+    }
+    return change.proof;
+}
+
+function provedMemberAddition({ index, file, before, addition: adding = true }) {
     const entry = index.files.get(file);
     const traits = langTraits(entry.language);
     if (traits.declarationFilePattern?.test(file)) return;
@@ -381,6 +516,7 @@ function provedMemberAddition({ index, file, before }) {
     if (!root || root.hasError || !root.namedChildren.some(n => n.type === 'export_statement' || n.type === 'import_statement')) return;
     const base = parseRevision(before, entry.language);
     if (!base || base.hasError || root.namedChildCount !== base.namedChildCount) return;
+    if (!adding) return compatibleShape(index, entry, base, root, rootOf);
     const previous = base.namedChildren;
     const current = root.namedChildren;
     const bindings = new Map();

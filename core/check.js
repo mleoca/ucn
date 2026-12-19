@@ -1063,6 +1063,7 @@ function checkTarget(index, options, repoRoot, inventory) {
     const modifiedItems = new Map();
     const outgoing = outgoingChecker(index, judge, addedLinesByFile);
     const newMembers = new Set(allChanged.filter(fn => fn._kind === 'added' && fn.className).map(fn => fn.filePath));
+    const changedShapes = new Set(allChanged.filter(fn => fn._nonCallable && fn._kind === 'modified').map(fn => fn.filePath));
     const memberProofs = new Map();
     const withOutgoing = (item, fn) => {
         const result = settleCalls(item, fn);
@@ -1079,16 +1080,17 @@ function checkTarget(index, options, repoRoot, inventory) {
     };
     const settleCalls = (item, fn) => {
         if (fn._kind === 'deleted') return item;
-        // A structural addition may also change the declaration of the
+        // A structural edit may also change the declaration of the
         // owner and its constructed values. Settle only the specific rows
         // and reasons covered by the same before/after proof.
-        if (item.verdict === 'review' && (fn._nonCallable || fn._kind === 'added') &&
-            item.reasons?.length && newMembers.has(fn.filePath) && baseSources.has(fn.filePath)) {
+        const memberEdit = fn._kind === 'modified' && changedShapes.has(fn.filePath);
+        if (item.verdict === 'review' && (memberEdit || (newMembers.has(fn.filePath) && (fn._nonCallable || fn._kind === 'added'))) &&
+            item.reasons?.length && baseSources.has(fn.filePath)) {
             const file = fn.filePath;
             const prove = langTraits(index.files.get(file)?.language)?.provedMemberAddition;
             if (prove) {
                 if (!memberProofs.has(file)) {
-                    memberProofs.set(file, prove({ index, file, before: baseSources.get(file) }));
+                    memberProofs.set(file, prove({ index, file, before: baseSources.get(file), addition: newMembers.has(file) }));
                 }
                 const proof = memberProofs.get(file)?.get(item.name + '\0' + item.line);
                 if (proof && item.reasons.every(reason => proof.has(reason))) {
