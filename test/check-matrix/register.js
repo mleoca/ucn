@@ -8,6 +8,7 @@ const { CASES } = require('../../eval/check-matrix-cases');
 const PARTS = ['part-1.js', 'part-2.js', 'part-3.js', 'part-4.js'];
 
 function registerCases(cases) {
+    require('../helpers/fixture-git').useFixtureGit();
     // eval/check-matrix-cases.js: `expect` is what the language's own
     // toolchain says about the change (judged by eval/run-check-matrix.js,
     // not here); `answer` and `detail` are the check's. Each change is
@@ -41,6 +42,7 @@ function casesForPart(filename) {
 }
 
 function registerPart(filename) {
+    if (path.basename(filename) === PARTS[0]) require('./register-git');
     describe('check: one change each, and whether it breaks code the change did not touch', () => {
         registerCases(casesForPart(filename));
     });

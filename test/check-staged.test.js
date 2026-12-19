@@ -9,6 +9,7 @@
  */
 
 require('./helpers/cache-root');
+require('./helpers/fixture-git').useFixtureGit();
 const { describe, it } = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
