@@ -11993,4 +11993,26 @@ describe('fix #610: Python call risks on inserted lines', () => {
             edit(['if isinstance(1, bool): truth(n)'], [5]);
         });
     });
+
+    describe('fix #625: Python conversions, complex numbers and variadic tails', () => {
+        const lib = 'def save(v: str, *args: int, opt: str = ""): pass\n' +
+            'def keyed(v: str, **kwargs: int): pass\ndef measure(n: complex): pass\nasync def send(): pass\n';
+        function edit(statements, lines, prefix = '') {
+            const source = body => ({ 'lib.py': prefix + lib + 'def update(n: int):\n' + body + '    return 1\n' });
+            assertRisks(source(''), source(statements.map(text => '    ' + text + '\n').join('')),
+                lines.map(line => [line, 'argument-type-conflict']));
+        }
+        it('recognizes the builtin at the call without trusting a local namesake', () => {
+            edit(['save(bool(n))', 'save(-1j)', 'save(1.0J)'], [6, 7, 8]);
+            edit(['measure(1j)', 'measure(1.0)', 'measure(n)', 'measure(bool(n))'], []);
+            edit(['save(bool(n))'], [], 'def bool(x): return "s"\n');
+        });
+        it('preserves fixed parameters in calls with variadic tails', () => {
+            edit(['save(1, 2, 3)', 'keyed(1, a=2, b=3)', 'save("s", 1, opt=2)'], [6, 7, 8]);
+            edit(['save("s", 1, 2, opt="t")', 'keyed("s", a=2, b=3)'], []);
+        });
+        it('skips a literal False branch but still checks the else clause', () => {
+            edit(['if False: send()', 'if False: save(n)', 'else: save(n)'], [8]);
+        });
+    });
 });

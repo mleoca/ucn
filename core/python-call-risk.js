@@ -12,7 +12,9 @@ function unwrapped(node) {
     return node;
 }
 
-const NUMERIC = ['bool', 'int', 'float'];
+// Python's numeric tower, in widening order.
+const NUMERIC = ['bool', 'int', 'float', 'complex'];
+const BUILTINS = [...NUMERIC, 'str', 'bytes'];
 function declaration(index, def) {
     if (!def.sourceSpan) return null;
     const memo = index._opMemo?.('pythonCallDeclarations', () => new WeakMap());
@@ -32,15 +34,18 @@ function referenceScope(index, node, name) {
     return referenceScopeNode(node, name, memo);
 }
 
+function builtinAt(index, file, token, name) {
+    if (!token || !BUILTINS.includes(name)) return null;
+    if (index.files.get(file)?.importDetails?.some(detail => detail.names?.includes('*'))) return null;
+    const scope = referenceScope(index, token, name);
+    return scope?.type === 'module' && !pythonScopeBindings(scope).has(name) ? name : null;
+}
+
 // An annotation sees the declaration's enclosing scope. A method, nested
 // def or import in a different scope cannot hide the builtin (fix #616).
 function builtin(index, def, name) {
-    if (name !== 'str' && name !== 'bytes' && !NUMERIC.includes(name)) return null;
-    if (index.files.get(def.file)?.importDetails?.some(detail => detail.names?.includes('*'))) return null;
-    const node = declaration(index, def);
-    if (!node) return null;
-    const scope = referenceScope(index, node.childForFieldName('parameters'), name);
-    return scope?.type === 'module' && !pythonScopeBindings(scope).has(name) ? name : null;
+    if (!BUILTINS.includes(name)) return null;
+    return builtinAt(index, def.file, declaration(index, def)?.childForFieldName('parameters'), name);
 }
 
 function signedOperand(node) {
@@ -59,7 +64,7 @@ function literal(node) {
         const parts = node.namedChildren.filter(n => n.type !== 'comment').map(literal);
         return parts.length && parts.every(type => type === parts[0]) ? parts[0] : null;
     }
-    if (node?.type === 'integer' || node?.type === 'float') return node.text.toLowerCase().endsWith('j') ? null
+    if (node?.type === 'integer' || node?.type === 'float') return node.text.toLowerCase().endsWith('j') ? 'complex'
         : node.type === 'integer' ? 'int' : 'float';
     if (node?.type === 'true' || node?.type === 'false') return 'bool';
     if (node?.type === 'string' && node.firstNamedChild?.type === 'string_start') {
@@ -98,8 +103,15 @@ function argumentsOf(call, def, skip) {
         if (arg.type === 'comment') continue;
         if (arg.type === 'list_splat' || arg.type === 'dictionary_splat') return null;
         const named = arg.type === 'keyword_argument';
-        const param = named ? params.find(p => p.name === arg.childForFieldName('name')?.text) : params[pos++];
+        const param = named ? params.find(p => p.name === arg.childForFieldName('name')?.text) : params[pos];
+        // Extra arguments captured by *args or **kwargs do not change the
+        // already matched slots. Never advance past *args into keyword-only
+        // parameters or treat its annotation as the type of the whole tuple.
+        if (named && !param && params.some(p => p.rest && p.name.startsWith('**'))) continue;
+        if (!named && param?.rest && !param.name.startsWith('**')) continue;
+        if (!named && param?.keywordOnly) return null;
         if (!param || param.rest || values.has(param.name)) return null;
+        if (!named) pos++;
         values.set(param.name, unwrapped(named ? arg.childForFieldName('value') : arg));
     }
     return values;
@@ -181,6 +193,10 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
         const expected = inherited ? builtin(index, base, base.paramsStructured[i].type) : builtin(index, def, param.type);
         if (!expected) continue;
         let actual = literal(arg);
+        if (arg.type === 'call') {
+            const fn = arg.childForFieldName('function');
+            if (fn?.type === 'identifier') actual = builtinAt(index, definition.file, fn, fn.text);
+        }
         const value = signedOperand(arg) || arg;
         if (value.type === 'identifier' && callable) {
             const own = definition.paramsStructured?.find(p => p.name === value.text && !p.rest);
@@ -190,7 +206,7 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
                 if (actual === 'bool') actual = 'int';
             }
         }
-        // bool fits int and both fit float.
+        // Widening a numeric type is compatible.
         if (!actual || actual === expected ||
             (NUMERIC.includes(actual) && NUMERIC.indexOf(actual) <= NUMERIC.indexOf(expected))) continue;
         // Walk the caller's scope only for a potential conflict.
@@ -260,12 +276,20 @@ function writtenCallRisk(context) {
     if (!checkArgs && value.parent?.type !== 'expression_statement' && value.parent?.type !== 'binary_operator') return null;
     const def = target(index, candidates[0]);
     if (!def) return null;
-    if (def.isAsync && !def.isGenerator && value.parent?.type === 'expression_statement') return 'discarded-coroutine';
-    if (checkArgs) {
-        const risk = argumentRisk(context, def);
-        if (risk) return risk;
+    let risk = null;
+    if (def.isAsync && !def.isGenerator && value.parent?.type === 'expression_statement') risk = 'discarded-coroutine';
+    if (!risk && checkArgs) risk = argumentRisk(context, def);
+    if (!risk) risk = operatorRisk(context, def, value);
+    if (!risk) return null;
+    // A literal False disables the consequent, never its else branch.
+    for (let up = call.parent; up && !sameNode(up, context.callable); up = up.parent) {
+        if (up.type !== 'block') continue;
+        const branch = up.parent;
+        if (['if_statement', 'elif_clause'].includes(branch?.type) &&
+            sameNode(up, branch.childForFieldName('consequence')) &&
+            unwrapped(branch.childForFieldName('condition'))?.type === 'false') return null;
     }
-    return operatorRisk(context, def, value);
+    return risk;
 }
 
 module.exports = { writtenCallRisk };
