@@ -2352,7 +2352,7 @@ function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file)
         const [, oldOid, status] = header;
         const change = { filePath, relativePath, gitRelativePath, addedLines: [], deletedLines: [],
             ...(status === 'A' ? { isNew: true } : { oldOid }),
-            ...(status === 'D' && { isDeleted: true }) };
+            ...(status === 'D' && { isDeleted: true }), ...(status === 'T' && { typeChanged: true }) };
         changes.push(change);
         // An unsupported file counts once. Expanding millions of line
         // numbers (and a Set of them) cannot affect any source verdict.
@@ -2376,7 +2376,10 @@ function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file)
     // Attributes can hide an ordinary source edit behind a "binary files
     // differ" message. Retry only the missing source paths, as literal
     // pathspecs, leaving binary assets out. Empty files can still lack hunks.
-    const missing = [...source.values()].filter(row => !row.addedLines.length && !row.deletedLines.length);
+    // On a file type change Git can hide just one side as binary. One
+    // visible hunk is insufficient to identify both sides of that change.
+    const missing = [...source.values()].filter(row =>
+        row.typeChanged ? !row.addedLines.length || !row.deletedLines.length : !row.addedLines.length && !row.deletedLines.length);
     if (missing.length) {
         const paths = missing.map(row => row.relativePath);
         const retry = readChangeOutput(repoRoot, [...diffArgs, '--text', '--numstat', '-z', '--', ...paths], true);

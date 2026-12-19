@@ -727,6 +727,7 @@ describe('fix #593: source paths remain literal during binary patch recovery', (
         const dir = repo({ '.gitattributes': '*.py -diff\n', [name]: LIB });
         const previous = process.env.GIT_LITERAL_PATHSPECS;
         try {
+            git(dir, 'config', 'core.quotePath', 'false');
             write(dir, name, 'def widened(a, b):\n    return a\n');
             process.env.GIT_LITERAL_PATHSPECS = '1';
             const result = execute(idx(dir), 'impact', {});
@@ -737,5 +738,27 @@ describe('fix #593: source paths remain literal during binary patch recovery', (
             else process.env.GIT_LITERAL_PATHSPECS = previous;
             rm(dir);
         }
+    });
+});
+
+describe('fix #599: do not lose the old side when Git changes the file type', () => {
+    it('checks a regular file replaced by a symlink even with a binary attribute on the old side', () => {
+        const before = '# notes\n\n\n\n' + LIB;
+        const dir = repo({ '.gitattributes': '*.py -diff\n', 'lib.py': before, 'use.py': USE,
+            'replacement.py': before.replace('widened(a)', 'widened(a, b)') });
+        try {
+            fs.unlinkSync(path.join(dir, 'lib.py'));
+            fs.symlinkSync('replacement.py', path.join(dir, 'lib.py'));
+            git(dir, 'add', 'lib.py');
+            for (const staged of [false, true]) {
+                if (staged) {
+                    fs.unlinkSync(path.join(dir, 'lib.py'));
+                    write(dir, 'lib.py', before);
+                }
+                const answer = check(idx(dir), { staged });
+                assert.strictEqual(answer.trust?.status, 'BLOCKED', answer.error);
+                assert.strictEqual(answer.changed[0].mismatches[0].file, 'use.py');
+            }
+        } finally { rm(dir); }
     });
 });
