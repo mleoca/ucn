@@ -148,3 +148,57 @@ it('fix #720: one source line can contain constructions from separate Rust funct
         }
     } finally { rm(dir); }
 });
+
+describe('fix #726: missing Go selectors through parentheses and closures', () => {
+    function checkFields(declarations, cases) {
+        const source = changed => ['package p', declarations, ...cases.map(([call], i) =>
+            'func (w *W) run' + i + '() {\n ' + (changed ? call : 'println(w)') + '\n}')].join('\n') + '\n';
+        const input = {
+            lang: 'go',
+            base: { 'go.mod': 'module example.com/fields\n\ngo 1.22\n', 'main.go': source(false) },
+            after: { 'main.go': source(true) },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            assert.strictEqual(detailOf(worktree), detailOf(staged));
+            for (const [i, [call, missing]] of cases.entries()) {
+                const caller = worktree.changed.find(item => item.name === 'run' + i);
+                const unresolved = (caller.outgoingReview || []).filter(r => r.reason === 'unresolved-callee');
+                assert.deepStrictEqual(unresolved.map(r => r.name), missing ? ['apply'] : [], call);
+                if (missing) assert.strictEqual(caller.verdict, 'review', call);
+            }
+        } finally { rm(dir); }
+    }
+
+    it('checks builtin and unnamed field types without rejecting the error method', () => {
+        checkFields('type W struct { a complex64; b complex128; c any; d error; e []string; f [2]byte; ' +
+            'g map[string]int; h chan int; i interface{} }', [
+            ...Array.from('abcdefghi', key => ['w.' + key + '.apply()', true]),
+            ['println(w.d.Error())', false],
+        ]);
+    });
+
+    it('distinguishes captured receivers from intervening parameters and local variables', () => {
+        checkFields('type W struct{ a int }\ntype V struct{ a struct{ apply func() } }', [
+            ['(w.a).apply()', true],
+            ['(w).a.apply()', true],
+            ['func(){ w.a.apply() }()', true],
+            ['defer func(){ ((w).a).apply() }()', true],
+            ['func(w V){ w.a.apply() }(V{})', false],
+            ['func(){ w := V{}; (w).a.apply() }()', false],
+            ['{ w := V{}; func(){ (w.a).apply() }() }', false],
+        ]);
+    });
+
+    it('preserves aliases, promoted members, named collections and explicit interfaces', () => {
+        checkFields([
+            'type V struct{ apply func() }',
+            'type any = V',
+            'type error struct{ V }',
+            'type List []int',
+            'func (List) apply() {}',
+            'type W struct{ a any; b error; c List; d interface{ apply() } }',
+        ].join('\n'), Array.from('abcd', key => ['w.' + key + '.apply()', false]));
+    });
+});

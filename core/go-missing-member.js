@@ -45,25 +45,41 @@ function members(record, key) {
         : simple(field(n, 'type')) === key);
 }
 
+function ungroup(node) {
+    while (node?.type === 'parenthesized_expression') node = single(node);
+    return node;
+}
+
+// These are unnamed types. A named slice, map or channel may have
+// methods, so this check must use the field's own type node.
+const unnamed = new Set(['array_type', 'slice_type', 'map_type', 'channel_type']);
+const builtins = new Set([...primitive, 'complex64', 'complex128', 'any', 'error']);
+
 // A newly written r.field.method() can have no candidate at all. For a
 // direct field of the receiver's local struct, a builtin or a local struct
 // without promoted members is enough to flag a missing method for review.
 // Leave external types, aliases, generic records and function fields alone.
 function missingGoMember(index, call, key) {
-    const method = field(call, 'function'), member = field(method, 'operand'), base = field(member, 'operand');
+    const method = field(call, 'function'), member = ungroup(field(method, 'operand'));
+    const base = ungroup(field(member, 'operand'));
     if (method?.type !== 'selector_expression' || field(method, 'field')?.text !== key ||
         member?.type !== 'selector_expression' || base?.type !== 'identifier') return false;
     let fn = call.parent;
-    while (fn && !['method_declaration', 'func_literal'].includes(fn.type)) fn = fn.parent;
+    // A closure can capture the method receiver. sameReceiver also rules
+    // out parameters and intervening local bindings inside that closure.
+    while (fn && fn.type !== 'method_declaration') fn = fn.parent;
     if (fn?.type !== 'method_declaration' || fn.parent.hasError || fn.parent.endIndex > 256 * 1024 ||
         fn.endIndex - fn.startIndex > 16384) return false;
     const owner = receiver(fn);
     if (!owner || base.text !== owner.id || !sameReceiver(fn, owner.id, base)) return false;
     const directFields = members(struct(fn.parent, owner.type), field(member, 'field').text);
     if (directFields.length !== 1) return false;
-    const type = direct(field(directFields[0], 'type'));
+    const declaration = field(directFields[0], 'type');
+    if (unnamed.has(declaration?.type) ||
+        (declaration?.type === 'interface_type' && !declaration.namedChildCount)) return true;
+    const type = direct(declaration);
     if (!type) return false;
-    if (primitive.has(type) && !index.symbols.has(type)) return true;
+    if (builtins.has(type) && !index.symbols.has(type)) return type !== 'error' || key !== 'Error';
     const record = struct(fn.parent, type);
     return !!record && !index.symbols.has(key) && fields(record).every(n => name(n)) &&
         !members(record, key).length;
