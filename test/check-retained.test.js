@@ -49,9 +49,16 @@ describe('fix #674: only unrelated calls survive a proved local substitution', (
         const code = test => 'function f(key: string) { if (' + test + ') return; keep(key); }';
         const before = code('key.startsWith("A")');
         assert.ok(paired(before, code('/^foo-/i.test(key)'), 'typescript'));
+        const nested = test => 'function f(key: string, keys: Code[]) { keys.forEach(key => { if (' +
+            test + ') { keep(key); } }); }';
+        assert.ok(!paired(nested('key.startsWith("A")'), nested('/^foo/.test(key)'), 'typescript'));
+        const guard = test => 'function f(key: string) { if (isCode(key)) { if (' + test + ') keep(key); } }';
+        assert.ok(!paired(guard('key.startsWith("A")'), guard('/^foo/.test(key)'), 'typescript'));
+        const early = test => 'function f(key: string) { if (!isCode(key)) return; if (' + test + ') keep(key); }';
+        assert.ok(!paired(early('key.startsWith("A")'), early('/^foo/.test(key)'), 'typescript'));
         const project = { symbols: new Map([['String', [{}]]]) };
         assert.ok(!paired(before, code('/^foo/i.test(key)'), 'typescript', project));
-        for (const test of ['/^foo/i.test(other)', '/[a-z]/.test(key)', '/^foo/.test(key) && other']) {
+        for (const test of ['/^foo/i.test(other)', '/^foo/.test<number>(key)', '/[a-z]/.test(key)', '/^foo/.test(key) && other']) {
             assert.ok(!paired(before, code(test), 'typescript'));
         }
         assert.ok(!paired(before, code('/^foo/i.test(key)').replace('keep(key)', 'keep(1)'), 'typescript'));
@@ -94,7 +101,7 @@ describe('fix #675: Python inferred results and fixed tuple inputs', () => {
         const after = 'def f():\n    args = (1, 2)\n    return calculate(*args)';
         assert.ok(tupleExpansion(original, read(after)));
         for (const edit of [after.replace('1, 2', '1,'), after.replace('1, 2', '1, 3'),
-            ...['async', 'await', '__ｄebug__', 'calculate'].map(name => after.replaceAll('args', name)), after.replace('calculate', 'other')]) {
+            ...['async', 'await', 'as', 'in', 'is', 'else', 'except', 'finally', '__ｄebug__', 'calculate'].map(name => after.replaceAll('args', name)), after.replace('calculate', 'other')]) {
             assert.ok(!tupleExpansion(original, read(edit)));
         }
     });

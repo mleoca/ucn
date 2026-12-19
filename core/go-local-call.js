@@ -98,6 +98,7 @@ const OTHER_SCOPES = new Set(['if_statement', 'for_statement', 'expression_switc
 // A sole call argument supplies all of its results (fix #680). Count only
 // a literal or a visible local with a written function signature. Stop at
 // the first binding even when its type is unknown: it can hide a closure.
+const forwardedBlocks = new WeakMap();
 function forwardedResultCount(list) {
     const call = ungroup(single(list));
     if (call?.type !== 'call_expression' || call.hasError) return;
@@ -106,7 +107,13 @@ function forwardedResultCount(list) {
         for (let node = call.parent; node; node = node.parent) {
             if (OTHER_SCOPES.has(node.type)) return;
             if (node.type !== 'block') continue;
-            const binding = bindings(node, node.parent).get(target.text);
+            // One tree owns all the bindings used by calls in a block.
+            // Never share names or offsets across reparsed revisions.
+            const tree = node.tree;
+            if (!forwardedBlocks.has(tree)) forwardedBlocks.set(tree, new Map());
+            const blocks = forwardedBlocks.get(tree);
+            if (!blocks.has(node.id)) blocks.set(node.id, bindings(node, node.parent));
+            const binding = blocks.get(node.id).get(target.text);
             if (!binding || binding.start > call.startIndex) continue;
             target = ungroup(binding.type);
             break;

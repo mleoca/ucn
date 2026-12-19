@@ -95,7 +95,8 @@ function parameter(owner, name, type) {
     // Do not use the parameter's type after a local shadow or assignment.
     const body = field(owner, 'body');
     for (const n of body.descendantsOfType(['variable_declarator', 'assignment_expression', 'augmented_assignment_expression',
-        'required_parameter', 'optional_parameter', 'catch_clause', 'for_in_statement', 'function_declaration'])) {
+        'required_parameter', 'optional_parameter', 'catch_clause', 'for_in_statement', 'function_declaration',
+        'arrow_function', 'function_expression', 'class_declaration'])) {
         const target = field(n, 'name') || field(n, 'left') || field(n, 'pattern') || field(n, 'parameter');
         if (target?.text === name || target?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
             .some(t => t.text === name)) return null;
@@ -138,7 +139,7 @@ function stringTest(node) {
 // Tree-sitter accepts malformed regular expressions as literal tokens.
 function regexTest(node) {
     const call = node.type === 'unary_expression' && node.firstChild.type === '!' ? field(node, 'argument') : node;
-    if (property(call) !== 'test' || args(call).length !== 1 || !id(args(call)[0])) return;
+    if (property(call) !== 'test' || field(call, 'type_arguments') || args(call).length !== 1 || !id(args(call)[0])) return;
     const regex = receiver(call);
     if (regex?.type !== 'regex' || !['', 'i'].includes(field(regex, 'flags')?.text || '')) return;
     const pattern = field(regex, 'pattern')?.text;
@@ -149,18 +150,42 @@ function regexTest(node) {
         (c === '+' && pattern.startsWith('[')) || (c === '-' && pattern.startsWith('^')))) return args(call)[0].text;
 }
 
+// A predicate or assertion from another file can narrow a parameter
+// even on the fallthrough path. Do not rely on its written type after
+// passing it to another call. Direct tests on literal RegExps cannot
+// supply a project-defined predicate when augmentation is ruled out.
+function stringParameter(owner, name, test) {
+    const param = parameter(owner, name, 'string');
+    if (!param) return null;
+    const root = owner.tree.rootNode;
+    for (const call of field(owner, 'body').descendantsOfType('call_expression')) {
+        if (call.startIndex >= test.startIndex) break;
+        if (!field(call, 'arguments')?.descendantsOfType('identifier').some(arg => arg.text === name)) continue;
+        if (property(call) !== 'test') return null;
+        const re = receiver(call);
+        if (re?.type === 'regex') continue;
+        if (!id(re)) return null;
+        const definitions = root.descendantsOfType('variable_declarator').filter(n => field(n, 'name')?.text === re.text);
+        const binding = definitions[0];
+        if (definitions.length !== 1 || field(binding, 'value')?.type !== 'regex' || field(binding, 'type') ||
+            binding.parent.firstChild.type !== 'const' || binding.parent.parent.type !== 'program' ||
+            field(owner, 'parameters').descendantsOfType('identifier').some(n => n.text === re.text)) return null;
+    }
+    return param;
+}
+
 function equalTest(owner, a, b) {
     if (a.text === b.text) return true;
     const name = regexTest(b);
     if (name) {
-        const param = parameter(owner, name, 'string');
+        const param = stringParameter(owner, name, b);
         return param?.type === 'required_parameter' && stringTest(a) === name;
     }
     const parts = n => field(n, 'operator')?.text === '&&' ? [...parts(field(n, 'left')), field(n, 'right')] : [n];
     const left = parts(a), right = parts(b);
     if (left.length < 2 || right.length < 2) return false;
     const last = right.at(-1), key = regexTest(last);
-    if (key && right.at(-2).text === key && parameter(owner, key, 'string') && right.length <= left.length &&
+    if (key && right.at(-2).text === key && stringParameter(owner, key, last) && right.length <= left.length &&
         right.slice(0, -1).every((n, i) => n.text === left[i].text) &&
         left.slice(right.length - 1).every(n => stringTest(n) === key)) return true;
     return left.length === right.length && left.every((n, i) => equalTest(owner, n, right[i]));
@@ -174,6 +199,9 @@ function sameTests(before, after, issues) {
     for (let i = 0; i < left.length; i++) {
         const a = left[i], b = right[i];
         if (a.text === b.text) continue;
+        // An outer guard or nested callback can change the receiver
+        // from the parameter's annotated type to a predicate overload.
+        if (!sameNode(b.parent?.parent, field(after, 'body')) || !sameNode(a.parent?.parent, field(before, 'body'))) return false;
         if (a.namedChildCount !== 1 || b.namedChildCount !== 1 ||
             a.descendantsOfType('comment').length || b.descendantsOfType('comment').length ||
             !equalTest(after, a.firstNamedChild, b.firstNamedChild)) return false;
@@ -195,7 +223,7 @@ function retainedCalls(before, after, syntax, issues, index) {
     if (['Number', 'String', 'RegExp'].some(name => index?.symbols.has(name))) return false;
     if (after.tree.rootNode.descendantsOfType(['interface_declaration', 'ambient_declaration']).some(n =>
         ['Number', 'String', 'RegExp'].includes(field(n, 'name')?.text))) return false;
-    return sameTests(before, after, issues) ||
+    return (!after.tree.rootNode.descendantsOfType('type_predicate').length && sameTests(before, after, issues)) ||
         paired(before, after, 'binary_expression', (a, b) => numberDefault(after, a, b), issues);
 }
 

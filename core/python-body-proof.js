@@ -22,6 +22,11 @@ const builtin = (owner, name) => {
             (n.parent.type === 'call' && field(n.parent, 'function')?.startIndex === n.startIndex));
 };
 
+// The grammar accepts some reserved words as assignment targets.
+// Soft keywords such as match and case remain valid local variables.
+const RESERVED = new Set(('False None True and as assert async await break class continue def del elif else except ' +
+    'finally for from global if import in is lambda nonlocal not or pass raise return try while with yield __debug__').split(' '));
+
 // A tuple of unchanged literal positionals expanded into the same
 // invocation. Do not mask an altered expression, keyword or target.
 function tupleExpansion(a, b) {
@@ -36,7 +41,7 @@ function tupleExpansion(a, b) {
     const callee = field(first, 'function'), unpack = one(field(last, 'arguments'));
     if (!id(callee) || callee.text !== field(last, 'function')?.text || unpack?.type !== 'list_splat' ||
         !id(one(unpack)) || one(unpack).text !== target.text ||
-        [callee.text.normalize('NFKC'), '__debug__', 'async', 'await'].includes(target.text.normalize('NFKC'))) return false;
+        callee.text.normalize('NFKC') === target.text.normalize('NFKC') || RESERVED.has(target.text.normalize('NFKC'))) return false;
     const inputs = field(first, 'arguments').namedChildren;
     return inputs.length > 0 && inputs.length === tuple.namedChildCount && inputs.every((n, i) =>
         ['integer', 'float', 'true', 'false', 'none'].includes(n.type) && n.text === tuple.namedChild(i).text);
