@@ -253,16 +253,16 @@ function heldAsValue(index, definition) {
 }
 
 /**
- * Is a declaration's callable held by something whose written type it must
- * fit (`const h: Handler = (c) => ..`, a member of an object a typed binding
- * holds, a field written with a type)? The checker holds it to that type
+ * Locate the written type a declaration's callable must fit, if any
+ * (`const h: Handler = (c) => ..`, a member of an object a typed binding
+ * holds, a field written with a type). The checker holds it to that type
  * wherever it is called from, and where it is not called at all.
  */
-function typedByHolder(index, definition) {
-    const memo = index._opMemo?.('checkTypedByHolder', () => new Map());
+function holderTypeSite(index, definition) {
+    const memo = index._opMemo?.('checkHolderTypeSite', () => new Map());
     const key = `${definition.file}\0${definition.startLine}\0${definition.name}`;
     if (memo?.has(key)) return memo.get(key);
-    let held = false;
+    let held = null;
     const callable = ownCallableNode(index, definition);
     if (callable && (FUNCTION_VALUE_NODES.has(callable.type) || callable.parent?.type === 'object')) {
         const checkedExpressions = langTraits(index.files.get(definition.file)?.language)?.bindingCallInterface?.checkedExpressions;
@@ -270,7 +270,17 @@ function typedByHolder(index, definition) {
         // `satisfies` and type assertions have no "type" field. A checker
         // can still reject the value there, even through parentheses.
         for (let up = callable.parent; up; up = up.parent) {
-            if (up.childForFieldName('type') || checkedExpressions?.includes(up.type)) { held = true; break; }
+            const annotation = up.childForFieldName('type');
+            if (annotation || checkedExpressions?.includes(up.type)) {
+                // In an assertion the type can precede or follow the value.
+                // Even an unreadable type must still keep the review.
+                const target = annotation || up.namedChildren.find(child => !child.isExtra &&
+                    (child.endIndex <= callable.startIndex || child.startIndex >= callable.endIndex)) || up;
+                const { row, column } = target.startPosition;
+                held = { file: definition.relativePath, line: row + 1, column,
+                    ...(!sameNode(target, up) && { expression: target.text }) };
+                break;
+            }
             if (isUnit(up) || BLOCK_NODES.has(up.type) || up.type === 'arguments') break;
         }
     }
@@ -1152,4 +1162,4 @@ function calleeIdentifierAt(index, file, callSite) {
     }
 }
 
-module.exports = { unsettledReason, UNSETTLED, plainOwner, callNodeAt, calleeIdentifierAt, resultReach, typedByHolder, carriesUnwrittenNames };
+module.exports = { unsettledReason, UNSETTLED, plainOwner, callNodeAt, calleeIdentifierAt, resultReach, holderTypeSite, carriesUnwrittenNames };

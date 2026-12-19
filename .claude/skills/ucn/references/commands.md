@@ -203,6 +203,17 @@ Read the worst diff verdict in `TRUST`. `BLOCKED` reports a detected break such 
 
 `check <handle>` validates confirmed call-site arity and compares the declaration with its version at `--base` (default `HEAD`): call sites the old declaration bound are checked against the new signature and the remaining overloads. A site that fits no overload is a mismatch, never an excluded other-target line; one that another overload may take after the change is uncertain. A Python method called through a class's name, its own or a subclass's, is the unbound function: `Box.run(box, 1)` is counted with the receiver it writes, and `Box.run(1)` is a mismatch; a static method takes every parameter it writes, and a receiver the file's bindings do not settle is uncertain when the count fits only one reading. Python `@overload` stubs are one call interface: a call is counted against each stub, so one that binds another overload is no mismatch of the stub being checked, and one no stub takes is a mismatch; the implementation beside them is checked against its own parameters. Target-less `check` composes the diff impact, signature validation and affected tests for the pending change; modified or deleted type declarations, and deleted values, make it `BLOCKED` until reviewed with the language toolchain, because arity checks cannot validate shape or inheritance compatibility. A modified field, constant or module value is a `value_change` warning with its value access sites (`REVIEW_REQUIRED`). A changed line belongs to each callable whose own source changed: a member added to a one-line class is `ADDED`, and the members beside it on that line stay unchanged.
 
+When a declaration can be matched uniquely on both sides and its displayed signature changes, diff `impact` and `check` show the pair in `signatureChange.before` and `signatureChange.after`. For example, a return type changing from `int` to `str` can leave every argument count correct while breaking a caller that adds the result to a number.
+
+For a modified callable, diff `check` can also give you these starting points in text and JSON. Each is a sample. Use `impact <handle>` for the full caller breakdown.
+
+| Field | What to inspect |
+|---|---|
+| `reviewSite` | A confirmed caller or a reference such as a function passed as a callback. UCN prioritizes production use, then lines outside the change. A detected argument mismatch takes precedence. |
+| `candidateSite` | An unverified call or reference. Check the binding before assuming the change reaches it. |
+| `typeSite` | The enclosing type constraint that still needs checking when there are no static dependents. |
+| `testSite` | A test linked to this specific change. A direct link identifies the same call or reference in the test. A link marked `via` names the callable used by the test. A link with neither marker has no established route. Verify that the test exercises the changed behavior. |
+
 For a diff, start at the location in each action. The affected line can be outside the edit. For example, changing a local from a number to a string can invalidate an unchanged `return total`. Use `check --all` to see additional sites. JSON includes them in the changed item's `bodyReview` array with `reason`, `name`, one-based `line` and, when available, zero-based `column`. Displayed columns are one-based.
 
 | Reason | What to inspect |

@@ -2114,3 +2114,104 @@ describe('fix #587: before and after signatures in diff reviews', () => {
         }
     });
 });
+
+describe('fix #589: start a contract review at a site that depends on the change', () => {
+    const pricing = 'def quote(cents: int, qty: int) -> int:\n    return cents * qty\n';
+    const orders = 'from pricing import quote as total_for\n\ndef total_due(price, qty):\n    return total_for(price, qty) + 499\n';
+
+    it('prefers an untouched production caller through an alias, keeping test and caller separate', () => {
+        const dir = repo({
+            'pricing.py': pricing,
+            'orders.py': orders,
+            'another.py': 'from pricing import quote\namount = quote(350, 2)\n',
+            'a_test.py': 'from pricing import quote\n\ndef test_total():\n    assert quote(350, 2) == 700\n',
+        });
+        try {
+            edit(dir, 'pricing.py', '-> int', '-> str');
+            edit(dir, 'another.py', '350', '360');
+            const worktree = checked(dir);
+            git(dir, 'add', '-A');
+            write(dir, 'pricing.py', pricing);
+            write(dir, 'orders.py', '');
+            for (const result of [worktree, checked(dir, { staged: true })]) {
+                const item = result.changed.find(it => it.name === 'quote');
+                assert.strictEqual(item.callerCount, 3);
+                assert.deepStrictEqual(item.reviewSite, { kind: 'call', tier: 'confirmed', file: 'orders.py', line: 4,
+                    column: 11, callerName: 'total_due', expression: 'return total_for(price, qty) + 499' });
+                assert.strictEqual(item.testSite.name, 'test_total');
+                assert.ok(result.actions.some(a => a.message.includes('inspect the caller at orders.py:4:12')));
+                for (const surface of ['cli', 'mcp']) {
+                    const text = output.formatPublicText('check', result, {}, { surface });
+                    assert.ok(text.includes('Caller: orders.py:4:12 [total_due]  return total_for(price, qty) + 499'));
+                    assert.ok(text.includes('Test (direct): a_test.py:4:12  test_total'));
+                    assert.ok(!text.includes(dir));
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('points to a callable passed by value without counting it as a call', () => {
+        const dir = repo({
+            'pricing.py': pricing,
+            'pipeline.py': 'from pricing import quote\n\ndef hook():\n    return register(quote)\n',
+        });
+        try {
+            edit(dir, 'pricing.py', '-> int', '-> str');
+            const result = checked(dir);
+            const [item] = result.changed;
+            assert.strictEqual(item.callerCount, 0);
+            assert.strictEqual(item.callableReferenceCount, 1);
+            assert.deepStrictEqual(item.reviewSite, { kind: 'reference', tier: 'confirmed', file: 'pipeline.py',
+                line: 4, expression: 'return register(quote)' });
+            const text = output.formatCheck(result);
+            assert.ok(text.includes('Reference: pipeline.py:4  return register(quote)'));
+            assert.ok(text.includes('inspect the reference at pipeline.py:4'));
+            assert.doesNotMatch(text, /review its 0/);
+        } finally { rm(dir); }
+    });
+
+    it('keeps possible calls unverified, even with no confirmed caller', () => {
+        const dir = repo({
+            'a.js': 'function run(x) {return x;}\nmodule.exports = {run};\n',
+            'b.js': 'function go(obj) {\n  return obj.run(1);\n}\nmodule.exports = { go };\n',
+        });
+        try {
+            edit(dir, 'a.js', '(x)', '(x=1)');
+            const result = checked(dir);
+            const [item] = result.changed;
+            assert.strictEqual(item.reviewSite, undefined);
+            assert.strictEqual(item.candidateSite.tier, 'unverified');
+            assert.strictEqual(item.candidateSite.reason, 'method-ambiguous');
+            assert.strictEqual(item.callerCount, 0);
+            const text = output.formatCheck(result);
+            assert.ok(text.includes('Unverified caller: b.js:2 [go] (method-ambiguous)  return obj.run(1);'));
+            assert.doesNotMatch(text, /review its 0|Caller: b.js/);
+        } finally { rm(dir); }
+    });
+
+    it('names the type a caller-free result must satisfy, even below the edit', () => {
+        const dir = repo({ 'lib.ts': 'type Handler = (c: number) => number;\nconst h = (c: number) => {\n' +
+            '  return 1;\n} satisfies Handler;\nexport {};\n' });
+        try {
+            edit(dir, 'lib.ts', 'return 1;', 'return "bad";');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed[0].typeSite, { file: 'lib.ts', line: 4, column: 12, expression: 'Handler' });
+            const text = output.formatCheck(result);
+            assert.ok(text.includes('Enclosing type: lib.ts:4:13  Handler'));
+            assert.ok(text.includes('check against the enclosing type at lib.ts:4:13'));
+            assert.doesNotMatch(text, /review its 0/);
+        } finally { rm(dir); }
+    });
+
+    it('leads with the mismatch instead of a different caller that already fits', () => {
+        const dir = repo({ 'pricing.py': pricing, 'orders.py': orders,
+            'another.py': 'from pricing import quote\namount = quote(350, 2, 1)\n' });
+        try {
+            edit(dir, 'pricing.py', 'qty: int', 'qty: int, fee: int');
+            const result = checked(dir);
+            assert.strictEqual(result.trust.status, 'BLOCKED');
+            assert.strictEqual(result.changed[0].reviewSite, undefined);
+            assert.ok(output.formatCheck(result).includes('inspect the mismatched call at orders.py:4'));
+        } finally { rm(dir); }
+    });
+});

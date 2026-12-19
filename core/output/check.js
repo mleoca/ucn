@@ -108,6 +108,16 @@ function itemLines(it, options = {}) {
         const { before, after } = it.signatureChange;
         lines.push(`    Signature: ${before} → ${after}`.replace(/[\r\n]/g, ' '));
     }
+    for (const site of [it.typeSite, it.reviewSite, it.candidateSite]) {
+        if (!site) continue;
+        const label = site.kind === 'reference' ? 'Reference' : site.kind === 'call' ? 'Caller' : 'Enclosing type';
+        const title = site.tier === 'unverified' ? `Unverified ${label.toLowerCase()}` : label;
+        const caller = site.callerName ? ` [${site.callerName}]` : '';
+        const reason = site.reason ? ` (${site.reason})` : '';
+        const code = site.expression || '';
+        const excerpt = code.length > 160 ? `${code.slice(0, 159)}…` : code;
+        lines.push(`    ${title}: ${siteLocation(site)}${caller}${reason}  ${excerpt}`.trimEnd().replace(/[\r\n]/g, ' '));
+    }
     if (it.testSite) {
         const site = it.testSite;
         const link = site.direct ? 'direct' : site.via ? `via ${site.via}` : 'linked';

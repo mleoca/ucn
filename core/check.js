@@ -44,11 +44,11 @@
 const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analysis');
 const { providedNames } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
-const { typedByHolder, carriesUnwrittenNames } = require('./call-fit');
+const { holderTypeSite, carriesUnwrittenNames } = require('./call-fit');
 const { outgoingSummary, outgoingAction, siteLocation } = require('./output/check');
 const fs = require('fs');
 const path = require('path');
-const { isValueDefinition, isTestPath } = require('./shared');
+const { isValueDefinition, isTestPath, codeUnitCompare } = require('./shared');
 const { langTraits } = require('../languages');
 const { assessDeletion, definiteDependentsOf, REASON_TEXT } = require('./deletion');
 const { occurrencesOutsideChange, captureHazards, shapeChangeOf, literalsLackingMember, newOwnerUnreached,
@@ -91,6 +91,42 @@ const CHANGE_TEXT = Object.freeze({
     'contract-unreadable': 'its contract before the change could not be read',
     'site-not-checked': 'the sites that no longer fit are under a comment that tells the toolchain not to check them: they are listed, and a build will not show them',
 });
+
+// Select from the very sites diffImpact attributed to the declaration.
+// Prefer unchanged production users. Keep references distinct from calls,
+// and never fill the confirmed slot with a guess.
+function contractSites(fn, written) {
+    let confirmed, candidate;
+    const compare = (a, b) => a.rank - b.rank || codeUnitCompare(a.file, b.file) ||
+        a.line - b.line || (a.column ?? Infinity) - (b.column ?? Infinity) ||
+        codeUnitCompare(a.expression, b.expression);
+    function consider(row, kind, tier) {
+        const file = kind === 'call' ? row.relativePath : row.file;
+        const line = row.line;
+        if (!file || path.isAbsolute(file) || !line) return;
+        const point = row.provenance?.facts?.site;
+        const column = row.column ?? (point?.file === file && point.line === line ? point.column : null);
+        const rank = (isTestPath(file) ? 4 : 0) + (written.get(file)?.has(line) ? 2 : 0) +
+            (kind === 'reference' ? 1 : 0);
+        const site = { rank, kind, tier, file, line, ...(column != null && { column }),
+            ...(row.callerName && { callerName: row.callerName }),
+            expression: row.expression || row.content || '',
+            ...(tier === 'unverified' && row.reason && { reason: row.reason }) };
+        if (tier === 'confirmed') {
+            if (!confirmed || compare(site, confirmed) < 0) confirmed = site;
+        } else if (!candidate || compare(site, candidate) < 0) candidate = site;
+    }
+    for (const row of fn.callers || []) consider(row, 'call', row.tier === 'unverified' ? 'unverified' : 'confirmed');
+    for (const row of fn.unverifiedCallers || []) consider(row, 'call', 'unverified');
+    for (const row of fn.callableReferences || []) {
+        if (row.tier === 'confirmed' || !fn.unverifiedCallers?.length) {
+            consider(row, 'reference', row.tier === 'confirmed' ? 'confirmed' : 'unverified');
+        }
+    }
+    const publicSite = ({ rank, ...site }) => site;
+    return { ...(confirmed && { reviewSite: publicSite(confirmed) }),
+        ...(candidate && { candidateSite: publicSite(candidate) }) };
+}
 
 // What a change did to a module outside its declarations, in words.
 const MODULE_TEXT = Object.freeze({
@@ -1143,18 +1179,26 @@ function checkTarget(index, options, repoRoot) {
                 const definition = definitionOf(index, fn);
                 let dependents;
                 try { dependents = definition ? assessDeletion(index, definition) : null; } catch (_) { dependents = null; }
-                if (dependents && dependents.verdict === 'no-static-dependents' &&
-                    !change.reasons.includes('inferred-member-type') && !typedByHolder(index, definition)) {
+                const independent = dependents?.verdict === 'no-static-dependents' &&
+                    !change.reasons.includes('inferred-member-type');
+                const typeSite = independent && holderTypeSite(index, definition);
+                if (independent && !typeSite) {
                     item.verdict = 'ready';
                     item.reasons = [];
                     item.noDependents = true;
                 } else {
                     item.verdict = 'review';
                     item.reasons = [...change.reasons];
+                    if (typeSite) item.typeSite = typeSite;
                     if (dependents && dependents.verdict === 'review') item.shield = dependents.reason;
                 }
             }
             item.reviewItems = reviewItemsOf(unverifiedCallers);
+            if (item.verdict !== 'ready') {
+                const { reviewSite, candidateSite } = contractSites(fn, addedLinesByFile);
+                if (reviewSite && !marked.length) item.reviewSite = reviewSite;
+                if (candidateSite) item.candidateSite = candidateSite;
+            }
             items.push(withOutgoing(withBodyChecks(item), fn));
             continue;
         }
@@ -1424,12 +1468,22 @@ function checkTarget(index, options, repoRoot) {
                     message: `${it.name}: ${BODY_TEXT[code]}${detail ? ` (${detail})` : ''}`,
                 });
             }
-            const moved = it.reasons.filter(code => CHANGE_TEXT[code]).map(code => CHANGE_TEXT[code]);
+            const moved = it.reasons.filter(code => CHANGE_TEXT[code]).map(code =>
+                code === 'header' && it.signatureChange ? 'signature changed' : CHANGE_TEXT[code]);
             if (moved.length > 0) {
+                const mismatch = blocking.find(row => !row.target) || it.mismatches?.find(row => !row.target);
+                const site = it.reviewSite || it.candidateSite;
+                let next;
+                if (mismatch?.file) next = `inspect the mismatched call at ${siteLocation(mismatch)}`;
+                else if (it.typeSite) next = `check against the enclosing type at ${siteLocation(it.typeSite)}`;
+                else if (site) {
+                    const kind = site.kind === 'reference' ? 'reference' : 'caller';
+                    next = `inspect the ${site.tier === 'unverified' ? 'unverified ' : ''}${kind} at ${siteLocation(site)}`;
+                } else next = `review the declaration at ${siteLocation(it)}`;
                 actions.push({
                     severity: 'warn',
                     kind: 'contract_change',
-                    message: `${it.name}: ${moved.join('; ')}; review its ${it.callerCount} caller(s)` +
+                    message: `${it.name}: ${moved.join('; ')}; ${next}` +
                         (it.shield ? ` (${reasonText(it.shield) || it.shield})` : ''),
                 });
             }
@@ -1465,7 +1519,8 @@ function checkTarget(index, options, repoRoot) {
                 actions.push({
                     severity: 'warn',
                     kind: 'unverified_callers',
-                    message: `${it.name}: review ${it.unverifiedCallerCount} unverified caller candidate(s)`,
+                    message: `${it.name}: review ${it.unverifiedCallerCount} unverified caller candidate(s)` +
+                        (it.candidateSite?.kind === 'call' ? `, starting at ${siteLocation(it.candidateSite)}` : ''),
                 });
             }
             if (it.account && it.account.filtered > 0) {
