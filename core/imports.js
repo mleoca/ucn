@@ -1598,9 +1598,10 @@ function rustInlineChainAt(inlineModules, line) {
  * build.rs), whose module directory is the file's directory: that layout is
  * the fallback when the first one names no indexed file. `exists(path)`
  * decides which candidate is loaded. Returns Map name -> [files] (several
- * files for cfg-selected alternatives of one name).
+ * files for cfg-selected alternatives of one name). onResolved, when
+ * supplied, receives the individual declaration and the file it names.
  */
-function rustModDeclarationFiles(filePath, fileEntry, exists, inlineModules = null) {
+function rustModDeclarationFiles(filePath, fileEntry, exists, inlineModules = null, onResolved = null) {
     const out = new Map();
     const details = (fileEntry.importDetails || []).filter(detail => detail.type === 'mod' && detail.module);
     if (details.length === 0) return out;
@@ -1631,6 +1632,7 @@ function rustModDeclarationFiles(filePath, fileEntry, exists, inlineModules = nu
             if (hit) break;
         }
         if (!hit) continue;
+        if (onResolved) onResolved(detail, hit);
         if (!out.has(detail.module)) out.set(detail.module, []);
         if (!out.get(detail.module).includes(hit)) out.get(detail.module).push(hit);
     }

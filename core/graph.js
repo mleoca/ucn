@@ -9,7 +9,7 @@
 
 const path = require('path');
 const { codeUnitCompare } = require('./shared');
-const { extractImports, resolveImport } = require('./imports');
+const { extractImports, resolveImport, rustModDeclarationFiles } = require('./imports');
 const { langTraits } = require('../languages');
 const { isTestFile } = require('./discovery');
 
@@ -21,6 +21,29 @@ function importDeferralFields(imp, fileEntry) {
     }
     return { deferred: !!imp.deferred,
         ...(imp.deferredReason && { deferredReason: imp.deferredReason }) };
+}
+
+// One module spelling can belong to distinct declarations in the same
+// file. Rust mod declarations carry paths and cfg-selected alternatives.
+// Resolve them with the graph builder, keeping each declaration separate.
+function rustModTargets(index, filePath, entry, details, includeUnindexed = false) {
+    if (!details.some(detail => detail.type === 'mod')) return null;
+    const targets = new Map();
+    const source = { symbols: entry.symbols, importDetails: details };
+    const record = (detail, file) => targets.set(detail, file);
+    rustModDeclarationFiles(filePath, source, file => index.files.has(file), null, record);
+    if (includeUnindexed && details.some(d => d.type === 'mod' && !targets.has(d))) {
+        const fs = require('fs');
+        rustModDeclarationFiles(filePath, source, file => {
+            try { return fs.statSync(file, { throwIfNoEntry: false })?.isFile(); }
+            catch { return false; }
+        }, null, (detail, file) => { if (!targets.has(detail)) record(detail, file); });
+    }
+    return targets;
+}
+
+function importKey(index, detail) {
+    return detail.type === 'using' ? require('./graph-build')._csharpUsingModule(index, detail) : detail.module;
 }
 
 /**
@@ -40,8 +63,11 @@ function imports(index, filePath) {
     }
 
     try {
-        const content = index._readFile(normalizedPath);
-        const { imports: rawImports } = extractImports(content, fileEntry.language);
+        // The per-import dynamic flag is not persisted. Consult the parser
+        // where an expression might masquerade as a module name.
+        const rawImports = fileEntry.dynamicImports === 0 && fileEntry.importDetails
+            ? fileEntry.importDetails : extractImports(index._readFile(normalizedPath), fileEntry.language).imports;
+        const mods = rustModTargets(index, normalizedPath, fileEntry, rawImports, true);
 
         return rawImports.map(imp => {
             // Every parser records the import's AST line; use it directly.
@@ -53,7 +79,7 @@ function imports(index, filePath) {
             if (!imp.module) {
                 return {
                     module: null,
-                    names: imp.names,
+                    names: imp.names?.slice(),
                     type: imp.type,
                     resolved: null,
                     isExternal: false,
@@ -70,7 +96,7 @@ function imports(index, filePath) {
             if (isUnresolvableDynamic) {
                 return {
                     module: imp.module,
-                    names: imp.names,
+                    names: imp.names?.slice(),
                     type: imp.type,
                     resolved: null,
                     isExternal: false,
@@ -80,12 +106,28 @@ function imports(index, filePath) {
                 };
             }
 
-            let resolvedPath = resolveImport(imp.module, normalizedPath, {
-                aliases: index.config.aliases,
-                language: fileEntry.language,
-                root: index.root,
-                workspacePackages: require('./graph-build').jsWorkspacePackagesOf(index),
-            });
+            // The graph already knows the effective package or header.
+            // A second bare-path lookup can silently find a namesake.
+            const key = importKey(index, imp);
+            const relative = fileEntry.moduleResolved?.[key];
+            let resolvedPath = typeof relative === 'string' ? path.resolve(index.root, relative) : null;
+            if (imp.type === 'mod') {
+                resolvedPath = mods.get(imp);
+            } else {
+                // A namespace-relative using also registers its short
+                // spelling. It is not evidence for a using at another scope.
+                if (imp.type === 'using' && resolvedPath &&
+                    !require('./graph-build')._csharpUsingKeys(index.files.get(resolvedPath)).has(key)) {
+                    resolvedPath = null;
+                }
+                if (!resolvedPath) resolvedPath = resolveImport(key, normalizedPath, {
+                    aliases: index.config.aliases,
+                    includePaths: index.config.includePaths,
+                    language: fileEntry.language,
+                    root: index.root,
+                    workspacePackages: require('./graph-build').jsWorkspacePackagesOf(index),
+                });
+            }
 
             // Java package imports: resolve by progressive suffix matching
             // Handles regular, static (com.pkg.Class.method), and wildcard (com.pkg.Class.*) imports
@@ -93,12 +135,12 @@ function imports(index, filePath) {
                 resolvedPath = index._resolveJavaPackageImport(imp.module);
             }
             if (!resolvedPath && fileEntry.language === 'csharp') {
-                resolvedPath = index._resolveCSharpUsing(imp.module);
+                resolvedPath = index._resolveCSharpUsing(key);
             }
 
             return {
                 module: imp.module,
-                names: imp.names,
+                names: imp.names?.slice(),
                 type: imp.type,
                 resolved: resolvedPath ? path.relative(index.root, resolvedPath) : null,
                 indexed: !!(resolvedPath && index.files.has(resolvedPath)),

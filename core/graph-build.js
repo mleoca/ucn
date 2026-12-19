@@ -307,24 +307,33 @@ function _resolveJavaPackageImport(index, importModule, javaFileIndex, opts = {}
     return opts.all ? [] : null;
 }
 
+function _csharpUsingKeys(fileEntry) {
+    const keys = new Set();
+    for (const symbol of fileEntry?.symbols || []) {
+        if (!symbol.namespace || !['class', 'interface', 'struct', 'record', 'enum'].includes(symbol.type)) continue;
+        keys.add(symbol.namespace);
+        keys.add(`${symbol.namespace}.${symbol.name}`);
+    }
+    return keys;
+}
+
 function _buildCSharpNamespaceIndex(index) {
     const namespaces = new Map();
-    const add = (key, file) => {
-        if (!key) return;
-        if (!namespaces.has(key)) namespaces.set(key, []);
-        if (!namespaces.get(key).includes(file)) namespaces.get(key).push(file);
-    };
     for (const [filePath, fileEntry] of index.files) {
         if (fileEntry.language !== 'csharp') continue;
-        for (const symbol of fileEntry.symbols || []) {
-            if (!['class', 'interface', 'struct', 'record', 'enum'].includes(symbol.type)) {
-                continue;
-            }
-            add(symbol.namespace, filePath);
-            if (symbol.namespace) add(`${symbol.namespace}.${symbol.name}`, filePath);
+        for (const key of _csharpUsingKeys(fileEntry)) {
+            if (!namespaces.has(key)) namespaces.set(key, []);
+            namespaces.get(key).push(filePath);
         }
     }
     return namespaces;
+}
+
+function _csharpUsingModule(index, detail) {
+    const name = detail.namespace
+        ? require('./type-denotation').csharpResolveUsingName(index, detail.module, detail.namespace)
+        : String(detail.module);
+    return name.replace(/<.*$/s, '');
 }
 
 /**
@@ -334,18 +343,13 @@ function _buildCSharpNamespaceIndex(index) {
  * written spellings of names that resolved to something else.
  */
 function _csharpResolvedImports(index, fileEntry, written) {
-    const { csharpResolveUsingName } = require('./type-denotation');
     const details = (fileEntry.importDetails || []).filter(detail => detail.module);
     if (details.length === 0) return fileEntry.imports || [];
     const out = [];
     for (const detail of details) {
-        if (!detail.namespace) {
-            out.push(String(detail.module).replace(/<.*$/s, ''));
-            continue;
-        }
-        const resolved = csharpResolveUsingName(index, detail.module, detail.namespace).replace(/<.*$/s, '');
+        const resolved = _csharpUsingModule(index, detail);
         out.push(resolved);
-        if (resolved !== detail.module) {
+        if (detail.namespace && resolved !== detail.module) {
             if (!written.has(resolved)) written.set(resolved, []);
             written.get(resolved).push(detail.module);
         }
@@ -939,5 +943,7 @@ module.exports = {
     splitParentList,
     _resolveJavaPackageImport,
     _resolveCSharpUsing,
+    _csharpUsingModule,
+    _csharpUsingKeys,
     _rustWalkUsePath,
 };

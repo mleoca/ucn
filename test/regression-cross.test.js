@@ -18,6 +18,93 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #791: detailed imports agree with graph resolution', () => {
+    function check(files, file, expected, graphTargets) {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const answer = execute(index, 'deps', { file, direction: 'imports', depth: 1, detailed: true });
+            assert.ok(answer.ok, answer.error);
+            assert.deepStrictEqual(answer.result.imports.map(r => [r.line, r.resolved, r.indexed]), expected);
+            assert.deepStrictEqual(answer.result.graph.nodes.slice(1).map(n => n.relativePath).sort(), graphTargets);
+        } finally { rm(dir); }
+    }
+
+    it('prefers the configured C include directory over a competing include root', () => {
+        const files = {
+            'main.c': '#include <widget.h>\nint main(void) { return score(); }\n',
+            'library/widget.h': 'int score(void);\n',
+            'include/widget.h': 'int wrong(void);\n',
+        };
+        check({ ...files, '.ucn.json': '{"includePaths":["library"]}' }, 'main.c',
+            [[1, 'library/widget.h', true]], ['library/widget.h']);
+        check({ ...files, '.ucn.json': '{"includePaths":["library"],"exclude":["library/widget.h"]}' },
+            'main.c', [[1, 'library/widget.h', false]], []);
+    });
+
+    it('keeps a unique quoted C++ header suffix and never picks between two', () => {
+        const files = {
+            'main.cpp': '#include "widget.h"\nint main() { return score(); }\n',
+            'first/widget.h': 'int score();\n',
+        };
+        check(files, 'main.cpp', [[1, 'first/widget.h', true]], ['first/widget.h']);
+        check({ ...files, 'second/widget.h': 'int score();\n' }, 'main.cpp', [[1, null, false]], []);
+    });
+
+    it('resolves each C# using from its own namespace, including a non-project target', () => {
+        const files = {
+            'Use.cs': 'namespace Acme.Tests {\n using Internal;\n class One { Cache field; }\n}\n' +
+                'namespace More.Tests {\n using Internal;\n class Two { Cache field; }\n}\n',
+            'One.cs': 'namespace Acme.Internal; public class Cache {}',
+        };
+        check(files, 'Use.cs', [[2, 'One.cs', true], [6, null, false]], ['One.cs']);
+        check({ ...files, 'Two.cs': 'namespace More.Internal; public class Cache {}',
+            'Third.cs': 'namespace Internal; public class Cache {}' }, 'Use.cs',
+            [[2, 'One.cs', true], [6, 'Two.cs', true]], ['One.cs', 'Two.cs']);
+    });
+
+    const cargo = { 'Cargo.toml': '[package]\nname="probe"\nversion="0.1.0"\nedition="2021"\n' };
+    it('uses the parent module directory and path of each Rust cfg alternative', () => {
+        check({
+            ...cargo, 'src/lib.rs': 'mod top;\n',
+            'src/top.rs': 'pub mod inner;\n',
+            'src/top/inner.rs': 'pub fn read() {}\n',
+            'src/inner.rs': 'pub fn wrong() {}\n',
+        }, 'src/top.rs', [[1, 'src/top/inner.rs', true]], ['src/top/inner.rs']);
+        check({
+            ...cargo,
+            'src/lib.rs': '#[cfg(unix)]\n#[path = "unix.rs"]\nmod os;\n#[cfg(not(unix))]\n#[path = "other.rs"]\nmod os;\n',
+            'src/unix.rs': 'pub fn read() {}\n',
+            'src/other.rs': 'pub fn read() {}\n',
+            'src/os.rs': 'pub fn wrong() {}\n',
+        }, 'src/lib.rs', [[3, 'src/unix.rs', true], [6, 'src/other.rs', true]], ['src/other.rs', 'src/unix.rs']);
+    });
+
+    it('does not replace a missing or unindexed Rust path with a sibling namesake', () => {
+        const files = {
+            ...cargo,
+            'src/lib.rs': '#[path = "implementation.rs"]\nmod os;\n',
+            'src/os.rs': 'pub fn wrong() {}\n',
+        };
+        check(files, 'src/lib.rs', [[2, null, false]], []);
+        check({ ...files, 'src/implementation.rs': 'pub fn read() {}\n',
+            '.ucn.json': '{"exclude":["src/implementation.rs"]}' }, 'src/lib.rs', [[2, 'src/implementation.rs', false]], []);
+    });
+
+    it('distinguishes a dynamic expression, a string literal and a bare external module', () => {
+        const dir = tmp({
+            'app.js': "import('./local.js');\nconst plug = name => require(name);\nconst load = name => import(name);\nrequire('external');\n",
+            'local.js': 'export const value = 1;\n',
+        });
+        try {
+            const rows = idx(dir).imports('app.js');
+            assert.deepStrictEqual(rows.map(r => [r.line, r.resolved, r.isDynamic, r.isExternal]), [
+                [1, 'local.js', true, false], [2, null, true, false], [3, null, true, false], [4, null, false, true],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #569: receiver hints through module declaration wrappers', () => {
     for (const [file, lines] of [
         ['use.py', ['def target(): pass', 'def wrap(f): return f', '@wrap', 'def lazy(): return obj',
