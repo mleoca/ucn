@@ -164,6 +164,18 @@ function tsResultFits(node, keyword) {
     }
 }
 
+// An initializer before a required slot still needs a positional
+// argument. After trimming the optional tail, TypeScript permits omitting
+// trailing void parameters too. A tuple or generic rest may require slots.
+function tsMinimumArguments(parameters, rest) {
+    let count = parameters.length;
+    while (count && (parameters[count - 1].optional || parameters[count - 1].default !== undefined)) count--;
+    if (!rest || (typeof rest.type === 'string' && rest.type.endsWith('[]'))) {
+        while (count && parameters[count - 1].type === 'void') count--;
+    }
+    return count;
+}
+
 const STRUCTURAL_TRAITS = {
     typeSystem: 'structural',
     // How a callable's return contract can come from its body instead of its
@@ -259,6 +271,7 @@ const STRUCTURAL_TRAITS = {
     memberHidingModifier: null,
     virtualMemberModifiers: null,
     hasArityOverloads: false,
+    minimumCallArguments: null,
     // Bounded literal proofs for changed project calls; absent means unknown.
     checkLiteralArguments: null,
     // What a checker requires of a call beyond the binding of its callee.
@@ -793,6 +806,7 @@ const NOMINAL_TRAITS = {
     // the caller contract: a pinned overload is only confirmed when the call
     // site provably binds it.
     hasArityOverloads: false,
+    minimumCallArguments: null,
     // Bounded literal proofs for changed project calls; absent means unknown.
     checkLiteralArguments: null,
     // See STRUCTURAL_TRAITS.
@@ -1220,6 +1234,7 @@ const LANGUAGES = {
             scalarParameters: { kinds: ['required_parameter', 'optional_parameter'], name: 'pattern', shadowable: false,
                 types: ['boolean', 'number', 'string', 'bigint', 'symbol'] },
             callExpressionSyntax: 'typescript',
+            minimumCallArguments: tsMinimumArguments,
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
@@ -1271,6 +1286,7 @@ const LANGUAGES = {
             scalarParameters: { kinds: ['required_parameter', 'optional_parameter'], name: 'pattern', shadowable: false,
                 types: ['boolean', 'number', 'string', 'bigint', 'symbol'] },
             callExpressionSyntax: 'typescript',
+            minimumCallArguments: tsMinimumArguments,
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },

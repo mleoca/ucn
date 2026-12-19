@@ -14006,3 +14006,34 @@ describe('fix #520: runtime boundaries in impact and trace', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #669: TypeScript positional minimum with omitted void parameters', () => {
+    it('counts defaults, optional tails and array rest arguments', () => {
+        const signatures = [
+            ['end', 'a: number, b: void', 1, 2],
+            ['empty', 'a: void, b: void', 0, 2],
+            ['optional', 'a: number, b: void, c?: boolean', 1, 3],
+            ['required', 'a: number, b: void, c: boolean', 3, 3],
+            ['explicit', 'a: number, b: undefined', 2, 2],
+            ['beforeVoid', 'a = 1, b: void', 1, 2],
+            ['beforeRequired', 'a = 1, b: number', 2, 2],
+            ['afterVoid', 'a: void, b = 1', 0, 2],
+            ['ordinaryRest', 'a: number, b: void, ...more: number[]', 1, null],
+        ];
+        for (const ext of ['ts', 'tsx']) {
+            const code = signatures.map(([name, params]) => 'function ' + name + '(' + params + ') {}').join('\n');
+            const dir = tmp({ ['input.' + ext]: code + '\nend(2);\nend();\nend(3, undefined, 1);\n' });
+            try {
+                const index = idx(dir);
+                for (const [name, , min, max] of signatures) {
+                    const result = index.verify(name);
+                    assert.deepStrictEqual(result.expectedArgs, { min, max }, name);
+                    if (name === 'end') {
+                        assert.strictEqual(result.valid, 1);
+                        assert.strictEqual(result.mismatches, 2);
+                    }
+                }
+            } finally { rm(dir); }
+        }
+    });
+});

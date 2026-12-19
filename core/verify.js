@@ -2487,11 +2487,13 @@ function verify(index, name, options = {}, direct = null) {
         [(arrowTypes?.paramsStructured) || def.paramsStructured || []];
     if (direct) direct.parameterLists = rawParamLists.map(stripSelf);
     const params = stripSelf(rawParamLists[0]);
+    const minimum = langTraits(lang)?.minimumCallArguments;
     const arities = rawParamLists.map(l => {
         const list = stripSelf(l);
         const nonRest = list.filter(p => !p.rest);
-        const optional = nonRest.filter(p => p.optional || p.default !== undefined).length;
-        return { hasRest: list.some(p => p.rest), max: nonRest.length, min: nonRest.length - optional };
+        const rest = list.find(p => p.rest);
+        const min = minimum ? minimum(nonRest, rest) : nonRest.filter(p => !p.optional && p.default === undefined).length;
+        return { hasRest: !!rest, max: nonRest.length, min };
     });
     const hasRest = inheritedCtorOnly || arities.some(a => a.hasRest);
     // Rest params don't count toward expected/min — they accept 0+ extra args

@@ -1446,3 +1446,37 @@ describe('fix #668: Go format checks across repeated operands and fixed string s
         } finally { rm(dir); }
     });
 });
+
+describe('fix #669: a trailing TypeScript void does not make an argument mandatory', () => {
+    it('retains the required positions and the distinction from undefined', () => {
+        const cases = [
+            ['omitted', 'a: number, b: void', '1, undefined', '1', 'review'],
+            ['missing', 'a: number, b: void', '1', '', 'blocked'],
+            ['explicit', 'a: number, b: undefined', '1, undefined', '1', 'blocked'],
+            ['defaulted', 'a = 1, b: number', '1, 2', '1', 'blocked'],
+            ['beforeVoid', 'a = 1, b: void', '1, undefined', '', 'blocked'],
+            ['tupleRest', 'a: number, b: void, ...more: [number]', '1, undefined, 2', '1', 'blocked'],
+        ];
+        const source = side => cases.map(row => {
+            const [name, params] = row;
+            return 'export function ' + name + '(): number {\n    const add' + name + ' = (' + params +
+                ') => a + 1;\n    return add' + name + '(' + row[side] + ');\n}\n';
+        }).join('\n');
+        const base = { 'app.ts': source(2) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'app.ts': source(3) });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                for (const [name, , , , verdict] of cases) {
+                    const item = result.changed.find(c => c.name === name);
+                    assert.strictEqual(item?.verdict, verdict, name);
+                    assert.strictEqual(item.reasons.includes('outgoing-signature-mismatch'), verdict === 'blocked');
+                }
+            }
+        } finally { rm(dir); }
+    });
+});
