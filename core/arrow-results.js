@@ -25,7 +25,7 @@ function literal(node) {
 // A plain alias, a one-parameter alias returning that parameter, or an
 // interface whose calls all write the same result. Inheritance is a single
 // base with no additional calls. None of this widens verify's call shapes.
-function signatureOf(written, async, read) {
+function signatureOf(written, async, read, unshadowed) {
     const generic = written?.type === 'generic_type';
     const name = generic ? field(written, 'name') : written;
     if (name?.type !== 'type_identifier') return null;
@@ -55,7 +55,8 @@ function signatureOf(written, async, read) {
         let type = field(signature, 'return_type');
         if (type?.type === 'type_annotation') type = only(type);
         if (async) {
-            if (type?.type !== 'generic_type' || field(type, 'name')?.text !== 'Promise') return null;
+            if (type?.type !== 'generic_type' || field(type, 'name')?.text !== 'Promise' ||
+                only(parameter)?.text === 'Promise' || !unshadowed?.(file, 'Promise')) return null;
             type = only(field(type, 'type_arguments'));
         }
         const current = generic && type?.type === 'type_identifier' && type.text === only(parameter).text
@@ -97,7 +98,7 @@ function operandType(expression, parameters, constants, signature, read, fallbac
     return signature.result;
 }
 
-function stableArrowResult(node, read, returned) {
+function stableArrowResult(node, { bindingDeclaration: read, unshadowedType }, returned) {
     if (typeof read !== 'function' || node.hasError) return null;
     let arrow = node;
     let owner = node.parent;
@@ -125,7 +126,7 @@ function stableArrowResult(node, read, returned) {
     const parameters = formal ? formal.namedChildren.map(arg => only(arg)) : [field(arrow, 'parameter')];
     if (!parameters.every(arg => arg?.type === 'identifier' && !arg.text.includes('\\'))) return null;
     const names = parameters.map(arg => arg.text);
-    const signature = signatureOf(written, arrow.firstChild.type === 'async', read);
+    const signature = signatureOf(written, arrow.firstChild.type === 'async', read, unshadowedType);
     if (!signature) return null;
     statements.push(...body.namedChildren);
     const last = statements.pop();

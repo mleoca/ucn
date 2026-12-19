@@ -1175,4 +1175,4 @@ function calleeIdentifierAt(index, file, callSite) {
     }
 }
 
-module.exports = { unsettledReason, UNSETTLED, plainOwner, callNodeAt, calleeIdentifierAt, resultReach, holderTypeSite, carriesUnwrittenNames };
+module.exports = { unshadowed, unsettledReason, UNSETTLED, plainOwner, callNodeAt, calleeIdentifierAt, resultReach, holderTypeSite, carriesUnwrittenNames };

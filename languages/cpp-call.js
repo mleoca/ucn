@@ -14,6 +14,12 @@ const returned = block => {
     return statement?.type === 'return_statement' ? single(statement) : null;
 };
 
+// A directive nested in a function can redefine an identifier outside it.
+function preprocessed(root) {
+    return root.descendantsOfType(['preproc_if', 'preproc_ifdef', 'preproc_def', 'preproc_function_def',
+        'preproc_include', 'preproc_call']).length > 0;
+}
+
 // A typedef or unscoped enum used like a call has no parameter list.
 // Resolve it where it is declared, checking both the conversion operand
 // and its destination. Exclude includes, macros, overloads and user types.
@@ -34,7 +40,8 @@ function scalarConversion(caller, prior, next) {
     if (call?.type !== 'call_expression' || target?.type !== 'identifier' || !constant(operand)) return false;
     const declarations = root.namedChildren.filter(n => n.endIndex < caller.startIndex &&
         (n.type === 'type_definition' ? field(n, 'declarator')?.text : name(n)) === target.text);
-    if (declarations.length !== 1) return false;
+    if (declarations.length !== 1 || root.descendantsOfType('identifier').some(n =>
+        n.startIndex < caller.startIndex && n.text === target.text)) return false;
     const type = declarations[0];
     if (type.type === 'type_definition') {
         return !condition && type.namedChildCount === 2 && field(type, 'type')?.type === 'primitive_type' &&
@@ -77,8 +84,7 @@ function defaultedMember(index, before, after) {
         root.text.slice(params.endIndex - root.startIndex) !== old.text.slice(prior.endIndex - old.startIndex)) return false;
     if (prior.children.some(child => !child.isNamed && !['(', ',', ')'].includes(child.type)) ||
         params.children.some(child => !child.isNamed && !['(', ',', ')'].includes(child.type)) ||
-        root.descendantsOfType(['preproc_if', 'preproc_ifdef', 'preproc_def', 'preproc_function_def',
-            'preproc_include', 'template_declaration', 'using_declaration']).length) return false;
+        preprocessed(root) || root.descendantsOfType(['template_declaration', 'using_declaration']).length) return false;
     const extras = new Set();
     for (const [i, parameter] of params.namedChildren.entries()) {
         const binding = field(parameter, 'declarator');
@@ -104,4 +110,4 @@ function defaultedMember(index, before, after) {
     return [...extras].every(key => counts.get(key) === 1);
 }
 
-module.exports = { scalarConversion, defaultedMember };
+module.exports = { scalarConversion, defaultedMember, preprocessed };

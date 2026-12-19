@@ -147,7 +147,7 @@ function sameReceiver(ctx, prior, next) {
             return parameter.type === 'required_parameter' && plain(parameter, previous.text, parameterType) &&
                 plain(method, name, '()', result, body(method)) && single(result)?.text === type.text;
         case 'python':
-            return fields.every(n => n.type === 'function_definition') &&
+            return !hop.name.startsWith('_') && fields.every(n => n.type === 'function_definition') &&
                 plain(parameter, previous.text, ':', type) && list?.namedChildCount === 1 &&
                 identifier(single(list)) && plain(method, 'def', name, list, '->', result, ':', body(method)) &&
                 [type.text, '"' + type.text + '"', "'" + type.text + "'"].includes(result.text);
@@ -462,7 +462,15 @@ function settledCallEdit(index, definition, change, language, issues) {
     if (syntax === 'python' && (ordinary || issues.every(issue => issue.reason === 'callable-value')) &&
         require('./python-preserved-call').pythonCallEdit(index, definition, change)) return true;
     if (!ordinary) return false;
-    if (syntax === 'cpp' && require('../languages/cpp-call').scalarConversion(caller, prior, next)) return true;
+    if (syntax === 'cpp') {
+        const { preprocessed, scalarConversion } = require('../languages/cpp-call');
+        if (preprocessed(root)) return false;
+        if (scalarConversion(caller, prior, next)) return true;
+    }
+    // A verbatim or escaped name may be another declaration of a target
+    // whose source spelling looks unique. Retain all overload diagnostics.
+    if (['java', 'csharp'].includes(syntax) && root.descendantsOfType('identifier').some(n =>
+        n.text.startsWith('@') || n.text.includes('\\'))) return false;
     if (require('./preserved-method-call').preservedMethodCall(index, change, syntax)) return true;
     const form = signature(caller, syntax);
     if (!form || form.name !== definition.name) return false;

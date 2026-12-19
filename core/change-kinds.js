@@ -1536,7 +1536,7 @@ function callableContract(root, language, symbol, context = null) {
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
         arrowResult: { value: traits.bindingCallInterface && context?.bindingDeclaration
-            ? () => stableArrowResult(node, context.bindingDeclaration, !!returnedCallable) : null },
+            ? () => stableArrowResult(node, context, !!returnedCallable) : null },
         restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
         effects: { value: bodyEffects(body, traits) },
         initializedFields: { value: fieldInitializers(node, traits) },

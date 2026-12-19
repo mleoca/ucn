@@ -54,7 +54,8 @@ function fitsIntegralTarget(method, argument) {
 // No captures, parameters, other statements or opportunities for shadowing.
 function refLocal(method) {
     const block = body(method);
-    if (field(method, 'parameters')?.namedChildCount || block?.namedChildCount !== 3) return null;
+    if (method.namedChildren.some(n => n.type === 'type_parameter_list') ||
+        field(method, 'parameters')?.namedChildCount || block?.namedChildCount !== 3) return null;
     const [local, statement, result] = block.namedChildren;
     const declaration = local.firstNamedChild;
     const variable = declaration?.lastNamedChild;
@@ -111,6 +112,7 @@ function preservesHandler(before, after) {
     } else {
         const parameter = next.handler.firstNamedChild;
         if (parameter?.type !== 'catch_formal_parameter' || parameter.namedChildCount !== 2 ||
+            nameOf(parameter) !== nameOf(prior.handler.firstNamedChild) || !nameOf(parameter) ||
             parameter.firstNamedChild.text !== 'RuntimeException' ||
             body(prior.handler).text !== body(next.handler).text ||
             after.tree.rootNode.namedChildren.some(n => n.type === 'import_declaration' &&

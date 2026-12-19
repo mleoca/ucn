@@ -2305,6 +2305,7 @@ function calleeFacts(index, entry, filePath, cache) {
         // The keyword return type a binding's written type names, read
         // where the project declares the type now.
         boundReturnType: written => require('./verify').boundReturnType(index, filePath, written),
+        unshadowedType: (file, type) => require('./call-fit').unshadowed(index, file, type),
         bindingDeclaration: (name, from = filePath) => {
             typeReader ||= require('./verify').writtenTypeReader(index, traits.bindingCallInterface);
             return typeReader.declarationOf(name, from);

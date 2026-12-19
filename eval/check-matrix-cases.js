@@ -2167,4 +2167,39 @@ writtenPair('written-ts-union-constant', 'ts', auditString,
         expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'fee:modified=review(header)' });
 }
 
+// Adjacent calls can keep their spelling while a local name, overload,
+// type parameter or handler changes their validity (fix #659).
+function rejectedVariant(originalId, id, transform, detail) {
+    const original = CASES.find(row => row.id === originalId);
+    const apply = (files, after) => Object.fromEntries(Object.entries(files).map(([file, source]) =>
+        [file, transform(source, after, file)]));
+    CASES.push({ ...original, id, base: apply(original.base, false), after: apply(original.after, true),
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail });
+}
+
+rejectedVariant('written-java-throwing-call-replaced-with-its-handler', 'java-handler-name-conflict',
+    text => text.replace('static int run()', 'static int run(int user)').replace('RuntimeException e)', 'RuntimeException user)'),
+    'run:modified=review(outgoing-call-unverified)');
+rejectedVariant('callshape-cpp-functional-cast-to-enum', 'cpp-function-hides-enum',
+    text => text.replace('double far()', 'const char *Color(int) { return ""; }\ndouble far()'),
+    'shade:modified=review(outgoing-call-unverified)');
+rejectedVariant('outgoing-review2-cs-ref-modifier-removed-valid', 'cs-local-conflicts-with-type-parameter',
+    text => text.replace('static int changed()', 'static int changed<other>()').replace('return changed();', 'return changed<int>();'),
+    'changed:modified=review(outgoing-call-unverified)');
+{
+    const asyncResult = value => ({ 'lib.ts': L('type Promise<T> = globalThis.Promise<1>;',
+        'type Handler = () => Promise<number>;', 'export const f: Handler = async () => {',
+        '    return ' + value + ';', '};') });
+    CASES.push({ id: 'ts-aliased-async-result', lang: 'ts', base: asyncResult(1), after: asyncResult(2),
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'f:modified=review(inferred-return-contract)' });
+}
+
+rejectedVariant('outgoing-review2-cs-byte-range-valid', 'cs-escaped-overload',
+    text => text.replace('static int compute(byte',
+        'static int @compute(sbyte n) { return n; } [System.Obsolete("error", true)] static int compute(byte'),
+    'changed:modified=review(outgoing-call-unverified)');
+rejectedVariant('callshape-cpp-functional-cast-to-alias', 'cpp-macro-hides-type',
+    text => text.replace('double far()', 'void setup() {\n#define Meters(v) "bad"\n}\ndouble far()'),
+    'far:modified=review(outgoing-call-unverified)');
+
 module.exports = { CASES };
