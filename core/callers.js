@@ -9253,6 +9253,10 @@ function findCallees(index, definition, options = {}) {
                 else if (_goImportQualifierCandidate(index, def.file, fileEntry, call)) importQualifier = true;
             }
             const siteId = siteOrdinal;
+            // check can receive several unspanned calls on a single line.
+            // Ordinals belong to this filtered range, not the file array.
+            // Give the requesting operation the original record by identity.
+            if (options.siteRecords) options.siteRecords.set(siteId, calls[siteId]);
             siteEvidence.set(siteId, {
                 call,
                 evidence: {

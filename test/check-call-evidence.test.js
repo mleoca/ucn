@@ -85,3 +85,66 @@ describe('fix #717: missing method on a direct Go receiver field', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #720: construction sites without saved call spans', () => {
+    const first = 'A{b:true}', second = 'A{b:false}';
+    for (const [label, lang, file, base, addition] of [
+        ['Go', 'go', 'lib.go', 'package p\ntype A struct{ b bool }\n',
+            'func edit(){\n _, _ = ' + first + ', ' + second + '\n}\n'],
+        ['Rust', 'rs', 'lib.rs', 'struct A {b:bool}\n',
+            'pub fn edit(){\n let _ = (' + first + ', ' + second + ');\n}\n'],
+    ]) it('keeps both ' + label + ' literals even on one line', () => {
+        const source = base + addition;
+        const input = {
+            lang, base: { [file]: base, ...(lang === 'go' && { 'go.mod': 'module example.com/c\n\ngo 1.22\n' }) },
+            after: { [file]: source },
+        };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            const found = result => result.changed.find(item => item.name === 'edit');
+            const item = found(worktree);
+            assert.deepStrictEqual(found(staged).outgoingReview, item.outgoingReview);
+            assert.strictEqual(item.verdict, 'review');
+            assert.strictEqual(item.outgoingCalls.unverified, 2);
+            assert.deepStrictEqual(item.outgoingReview.map(r => source.slice(r.span.start, r.span.end)), [first, second]);
+            for (const row of item.outgoingReview) {
+                assert.strictEqual(row.reach, 'construction-unverified');
+                assert.strictEqual(row.role, 'verdict');
+                assert.strictEqual(row.column, row.span.start - source.lastIndexOf('\n', row.span.start) - 1);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('never pairs a Rust Self spelling with another construction', () => {
+        const base = 'struct A {b:bool}\nimpl A {\n}\n';
+        const code = base.replace('impl A {', 'impl A {\n fn edit() { let _ = (Self{b:true}, A{b:false}); }');
+        const input = { lang: 'rs', base: { 'lib.rs': base }, after: { 'lib.rs': code } };
+        const dir = materialize(input);
+        try {
+            const { worktree, staged } = answersFor(input, dir);
+            for (const result of [worktree, staged]) {
+                const item = result.changed.find(c => c.name === 'edit');
+                assert.strictEqual(item.verdict, 'review');
+                assert.ok(item.outgoingReview.length);
+                assert.ok(item.outgoingReview.every(r => !r.span && r.reach === 'call-not-located'));
+            }
+        } finally { rm(dir); }
+    });
+});
+
+it('fix #720: one source line can contain constructions from separate Rust functions', () => {
+    const source = 'struct A { n: u64 }\n';
+    const after = source + 'fn other(){ let _ = A{n:1}; } fn edit(){ let _ = A{n:2}; }\n';
+    const input = { lang: 'rs', base: { 'lib.rs': source }, after: { 'lib.rs': after } };
+    const dir = materialize(input);
+    try {
+        const { worktree, staged } = answersFor(input, dir);
+        for (const result of [worktree, staged]) {
+            for (const [name, expected] of [['other', 'A{n:1}'], ['edit', 'A{n:2}']]) {
+                const item = result.changed.find(c => c.name === name);
+                assert.deepStrictEqual(item.outgoingReview.map(r => after.slice(r.span.start, r.span.end)), [expected]);
+            }
+        }
+    } finally { rm(dir); }
+});

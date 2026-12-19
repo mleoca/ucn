@@ -87,16 +87,39 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         const data = read(definition.file);
         const changedRanges = !added ? change?.changedCalls : null;
         const lines = addedLinesByFile.get(definition.relativePath) || new Set();
-        const records = data.calls.filter(call => !callableReferenceUse(call) &&
-            call.line >= definition.startLine && call.line <= definition.endLine &&
-            (changedRanges ? changedRanges.some(range =>
-                range.start <= (call.callStart ?? call.callSite?.start) &&
-                range.end >= (call.callEnd ?? call.callSite?.end ?? call.callStart ?? call.callSite?.start))
-                : added || lines.has(call.line)));
+        const locate = record => require('./struct-literal').locate(index, data, definition.file, record);
+        const records = data.calls.filter(call => {
+            if (callableReferenceUse(call) || call.line < definition.startLine || call.line > definition.endLine) return false;
+            const { start, end } = recordSite(call);
+            if (changedRanges) return changedRanges.some(range => range.start <= start && range.end >= (end ?? start));
+            if (!added && !lines.has(call.line)) return false;
+            if (start == null && call.isConstructor && definition.sourceSpan) {
+                const construction = locate(call);
+                if (construction && (construction.startIndex < definition.sourceSpan.start ||
+                    construction.endIndex > definition.sourceSpan.end)) return false;
+            }
+            return true;
+        });
         if (records.length === 0) return { mismatches, unsettled };
-        const bySite = new Map(records.map(call => [siteKey(recordSite(call)), call]));
+        const bySite = new Map();
+        const unlocated = new Set();
+        for (const record of records) {
+            const key = siteKey(recordSite(record));
+            if (key == null) unlocated.add(record);
+            else bySite.set(key, record);
+        }
+        // Never join unrelated records on a missing span. The ordinal is
+        // meaningful only inside this definition's resolution walk.
+        const siteRecords = unlocated.size ? new Map() : null;
+        const keyOf = site => siteKey(site) ?? `#${definition.startLine}:${definition.endLine}:${site.siteId}`;
+        const lookup = site => {
+            const key = siteKey(site);
+            if (key != null) return bySite.get(key);
+            const record = siteRecords?.get(site.siteId);
+            if (unlocated.has(record)) return record;
+        };
         const callees = index.findCallees(definition, {
-            collectAccount: true, includeMethods: true,
+            collectAccount: true, includeMethods: true, siteRecords,
             siteStarts: new Set(records.map(call => recordSite(call).start)),
         });
         const relative = definition.relativePath;
@@ -114,7 +137,7 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
             // The class's public constructor overloads are the call
             // interface; an initializer edge also projects their body.
             const owner = callee.initializerOf || (callee.type === 'class' ? callee.name : null);
-            return JSON.stringify([siteKey(site), callee.file, owner || callee.name,
+            return JSON.stringify([keyOf(site), callee.file, owner || callee.name,
                 owner ? null : callee.className, callee.namespace, callee.enclosingType]);
         };
         // A call the change wrote whose value stays on lines the change
@@ -133,7 +156,16 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
                     }) : 'call-not-located';
                 } catch (_) { reach = 'call-not-located'; }
             }
-            unsettled.push({ file: relative, line: site.line, ...rowLocation(site, record), name, reason,
+            let location = rowLocation(site, record);
+            if (reach === 'call-not-located' && record?.isConstructor && !location.span) {
+                const construction = locate(record);
+                if (construction) {
+                    location = { column: construction.startPosition.column,
+                        span: { start: construction.startIndex, end: construction.endIndex } };
+                    reach = 'construction-unverified';
+                }
+            }
+            unsettled.push({ file: relative, line: site.line, ...location, name, reason,
                 role: reach ? 'verdict' : 'note', ...(reach && { reach }) });
         };
         // Every (declaration, site) the change's calls are checked against.
@@ -142,9 +174,9 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         for (const callee of callees) {
             if (callee.functionReference) continue;
             for (const site of callee.siteProvenance || []) {
-                const record = bySite.get(siteKey(site));
+                const record = lookup(site);
                 if (!record) continue;
-                answered.add(siteKey(site));
+                answered.add(keyOf(site));
                 reached.push({ callee, site, record, provenance: site.provenance });
             }
         }
@@ -153,9 +185,9 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
             // project declaration, however, cannot silently become READY.
             if (!(entry.ownerCount > 0 || entry.initializerOf || index.symbols.has(entry.name))) continue;
             for (const site of entry.siteProvenance || []) {
-                const record = bySite.get(siteKey(site));
+                const record = lookup(site);
                 if (!record) continue;
-                answered.add(siteKey(site));
+                answered.add(keyOf(site));
                 const members = entry.initializerOf ? [] : reachedThroughReceiver(definition.file, entry.name, site);
                 // One owner: members of several types at one site are not
                 // an overload set, and none of them is established.
@@ -173,7 +205,7 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         }
         for (const { callee, site, record, provenance, receiverProven } of reached) {
             const family = familyOf(callee, site);
-            const key = JSON.stringify([definition.file, siteKey(site), callee.file, callee.startLine,
+            const key = JSON.stringify([definition.file, keyOf(site), callee.file, callee.startLine,
                 callee.sourceSpan?.start, callee.sourceSpan?.end, callee.name, callee.className,
                 callee.type, callee.paramsStructured]);
             let result = checked.get(key);

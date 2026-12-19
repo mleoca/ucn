@@ -217,6 +217,7 @@ describe('fix #504: usable test selectors and qualified empty audit results', ()
             ['read-on-unwritten-line', ' — check which values existing code reads'],
             ['binding-facts-unread', ' — trace where the result is stored or used'],
             ['call-not-located', ' — match the call to its declaration manually'],
+            ['construction-unverified', ' — compare the initialized fields with the struct declaration'],
             ['unknown', ''],
         ]) {
             const outgoingReview = [{ ...site, reach }];

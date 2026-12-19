@@ -65,6 +65,7 @@ const REACH_HINT = new Map([
     ['lines-replaced', 'look for removed assignments, guards or uses'],
     ['read-on-unwritten-line', 'check which values existing code reads'],
     ['binding-facts-unread', 'trace where the result is stored or used'],
+    ['construction-unverified', 'compare the initialized fields with the struct declaration'],
     ['call-not-located', 'match the call to its declaration manually'],
 ]);
 
