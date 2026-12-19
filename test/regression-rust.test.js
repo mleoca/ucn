@@ -16,6 +16,61 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #681: Rust ownership changes reach retained uses', () => {
+    const { parseRevision } = require('../core/change-kinds');
+    const { borrowChanges } = require('../core/rust-borrow-change');
+    const owner = source => parseRevision(source, 'rust').firstNamedChild;
+    const changes = (before, after) => borrowChanges(owner(before), owner(after));
+    const risk = (name, line) => [{ reason: 'borrow-use-changed', name, line }];
+
+    it('follows a consuming iterator through a chain, stopping at a copy of the input', () => {
+        const edit = count => `fn total(xs: Vec<u8>) -> usize {
+            let n = ${count};
+            n + xs.len()
+        }`;
+        const base = edit('xs.len()');
+        assert.deepStrictEqual(changes(base, edit('xs.into_iter().skip(1).count()')), risk('xs', 3));
+        assert.deepStrictEqual(changes(base, edit('xs.iter().skip(1).count()')), []);
+        assert.deepStrictEqual(changes(base, edit('xs.clone().into_iter().count()')), []);
+        assert.deepStrictEqual(changes(base, edit('{ let xs = vec![1]; xs.into_iter().count() }')), []);
+    });
+
+    it('distinguishes a live element borrow from a copied element or a last use in the arguments', () => {
+        const edit = (binding, call, result = '*item') => `fn value(v: &mut Vec<u8>) -> u8 {
+            ${binding}
+            ${call}
+            ${result}
+        }`;
+        const borrow = 'let item = &v[1];';
+        const base = edit(borrow, '');
+        assert.deepStrictEqual(changes(base, edit(borrow, 'v.insert(0, *item);')), risk('item', 4));
+        assert.deepStrictEqual(changes(base, edit('let copy = v[1]; let item = &copy;', 'v.insert(0, copy);')), []);
+        assert.deepStrictEqual(changes(base, edit(borrow, 'v.insert(0, *item); let item = &v[0];')), []);
+        assert.deepStrictEqual(changes(base, edit(borrow, 'v.push(*item);', '0')), []);
+    });
+
+    it('checks a retained compound write against the mode of the iterator item', () => {
+        const edit = (input, pattern = 'entry') => `fn increment(xs: &mut [u8]) {
+            for ${pattern} in ${input} {
+                *entry += 1;
+            }
+        }`;
+        assert.deepStrictEqual(changes(edit('xs'), edit('xs.iter().rev().take(3)')), risk('entry', 3));
+        assert.deepStrictEqual(changes(edit('xs'), edit('xs.iter_mut().rev().take(3)')), []);
+        assert.deepStrictEqual(changes(edit('xs'), edit('xs.iter().map(|x| Box::new(*x))', 'mut entry')), []);
+    });
+
+    it('does not re-report an unchanged possible move or a shared input reference', () => {
+        const edit = (type, n) => `fn count(xs: ${type}) -> usize {
+            let n = xs.into_iter().skip(${n}).count();
+            n + xs.len()
+        }`;
+        assert.deepStrictEqual(changes(edit('[u8; 3]', 0), edit('[u8; 3]', 1)), []);
+        const shared = edit('&[u8]', 1);
+        assert.deepStrictEqual(changes(shared.replace('into_iter', 'iter'), shared), []);
+    });
+});
+
 describe('fix #414: primitive receiver identity survives declared return flow', () => {
     const cases = [
         {
