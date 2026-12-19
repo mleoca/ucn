@@ -358,6 +358,14 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
         }
     });
 
+    it('fix #719: a raw or decomposed Rust identifier can rebind the predicate', () => {
+        for (const name of ['a\u0301', 'r#a\u0301']) {
+            const code = 'fn edit<F>(mut á: F) -> usize where F: FnMut(u64) -> bool { ' +
+                'let ' + name + ' = |_:u64| 42u64; EXPR }';
+            assert.ok(!conversion(code, 'á(1)'));
+        }
+    });
+
     function addition(code, macro = { type: 'macro', file: 'else.rs', macroScope: { kind: 'mod' } }, offset = 0) {
         const root = parseRevision(code, 'rust');
         assert.ok(!root.hasError);
@@ -382,7 +390,8 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
         for (const edit of [code.replace('One(u32)', 'One'), code.replace('One(u32)', 'Other(u32)'),
             code.replace('One(u32)', '#[cfg(any())] One(u32)'), code.replace('derive(Clone)', 'cfg(any())'),
             code.replace('Choice::', 'Other::'), code.replace('(..)', '(_, _)'), code.replace('bool', 'u64'),
-            'use custom::*; ' + code, 'use custom::matches; ' + code]) assert.ok(!addition(edit), edit);
+            'use custom::*; ' + code, 'use custom::matches; ' + code, 'emit! {} ' + code,
+            '#[cfg(any())] /* gap */ ' + code]) assert.ok(!addition(edit), edit);
         assert.ok(!addition(code, undefined, 1));
         for (const macro of [{}, { macroScope: { kind: 'mod', macroUse: true } },
             { macroScope: { kind: 'mod' }, modifiers: ['macro_export'] }]) {

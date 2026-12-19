@@ -3,7 +3,8 @@
 const { sameNode } = require('../languages/utils');
 const field = (node, key) => node?.childForFieldName(key);
 const nameOf = node => field(node, 'name')?.text;
-const canonical = name => name?.startsWith('r#') ? name.slice(2) : name;
+// Rust resolves identifiers after removing raw prefixes and NFC normalization.
+const canonical = name => (name?.startsWith('r#') ? name.slice(2) : name)?.normalize('NFC');
 const only = nodes => nodes?.length === 1 ? nodes[0] : null;
 const ungroup = node => node?.type === 'parenthesized_expression' && node.childCount === 3 ? node.child(1) : node;
 
@@ -28,7 +29,7 @@ function plainScope(index, root, targets) {
     for (const item of root.namedChildren) {
         if (targets && standard.includes(canonical(nameOf(item)))) return false;
         if (names.has(canonical(nameOf(item))) || ['inner_attribute_item', 'extern_crate_declaration',
-            'macro_definition', 'expression_statement'].includes(item.type)) return false;
+            'macro_definition', 'macro_invocation', 'expression_statement'].includes(item.type)) return false;
         if (targets && item.type === 'trait_item' &&
             field(item, 'body')?.namedChildren.some(n => canonical(nameOf(n)) === 'from')) return false;
         if (item.type !== 'use_declaration') continue;
@@ -162,7 +163,9 @@ function settledRustAddition(index, definition, issues) {
         i.span?.start === path.startIndex && i.span.end === fields.endIndex)) return false;
     const type = only(root.namedChildren.filter(n => n.type === 'enum_item' && nameOf(n) === owner.text));
     if (!type || field(type, 'type_parameters')) return false;
-    for (let attr = type.previousNamedSibling; attr?.type === 'attribute_item'; attr = attr.previousNamedSibling) {
+    for (let attr = type.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
+        if (['line_comment', 'block_comment'].includes(attr.type)) continue;
+        if (attr.type !== 'attribute_item') break;
         if (attr.firstNamedChild?.firstNamedChild?.text !== 'derive') return false;
     }
     const variants = field(type, 'body').namedChildren;
