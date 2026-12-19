@@ -387,22 +387,35 @@ describe('fix #715: Rust boolean conversions and enum predicates', () => {
             '#[cfg_attr(all(), no_implicit_prelude)]']) assert.ok(!check(attr + '\nmod inner;'));
     });
 
-    function addition(code, macro = { type: 'macro', file: 'else.rs', macroScope: { kind: 'mod' } }, offset = 0) {
+    function addition(code, macro = { type: 'macro', file: 'else.rs', macroScope: { kind: 'mod' } },
+        offset = 0, parent = 'mod inner;') {
         const root = parseRevision(code, 'rust');
         assert.ok(!root.hasError);
         const caller = root.descendantsOfType('function_item')[0];
         const call = caller.descendantsOfType('macro_invocation')[0];
         const tokens = call.lastNamedChild;
         const index = {
-            symbols: new Map([['matches', [macro]]]), files: new Map([['lib.rs', { language: 'rust' }]]),
-            _readFile: () => code, _getParsedTree: () => root.tree,
+            symbols: new Map([['matches', [macro]]]),
+            files: new Map([['lib.rs', { language: 'rust' }], ['inner.rs', { language: 'rust' }]]),
+            _readFile: file => file === 'lib.rs' ? parent : code,
+            _getParsedTree: file => file === 'lib.rs' ? parseRevision(parent, 'rust').tree : root.tree,
         };
-        return settledRustAddition(index, { name: 'is_one', file: 'lib.rs', sourceSpan: span(caller) }, [
+        return settledRustAddition(index, { name: 'is_one', file: 'inner.rs', sourceSpan: span(caller) }, [
             { name: 'matches', reason: 'macro-scope-unknown', reach: 'call-not-located', span: span(call) },
             { name: 'One', reason: 'call-arguments-unread', reach: 'call-not-located',
                 span: { start: tokens.child(4).startIndex + offset, end: tokens.child(7).endIndex } },
         ]);
     }
+
+    it('fix #728: parent lint attributes can reject a newly added private method', () => {
+        const code = 'pub enum Choice { One(u32), Two }\n' +
+            'impl Choice { fn is_one(&self) -> bool { matches!(*self, Choice::One(..)) } }';
+        const check = attr => addition(code, undefined, 0, attr + '\npub mod inner;');
+        for (const attr of ['#![deny(dead_code)]', '#[deny(warnings)]', '#![forbid(unused)]',
+            '#[cfg_attr(all(), deny(dead_code))]', '#![no_implicit_prelude]']) assert.ok(!check(attr), attr);
+        for (const attr of ['// #![deny(dead_code)]', '#![allow(dead_code)]',
+            '#![deny(missing_docs)]\n#![allow(dead_code)]']) assert.ok(check(attr), attr);
+    });
 
     it('settles only a complete matches! predicate against the local tuple variant', () => {
         const code = '#[derive(Clone)] enum Choice { One(u32), Two }\n' +

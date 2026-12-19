@@ -16,33 +16,49 @@ const ordinary = new Set(['method-ambiguous', 'provenance-incomplete', 'possible
 const integers = new Set(['u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize']);
 const booleanOps = new Set(['&&', '||', '==', '!=', '<', '>', '<=', '>=']);
 
+// A new private method can be an error under a parent module's lint
+// settings. Include groups and conditional attributes. A spelling in a
+// doc comment, or another independent attribute, is not a lint setting.
+const methodLints = ['dead_code', 'unused', 'warnings', 'non_snake_case', 'nonstandard_style', 'bad_style'];
+function deniesMethod(attr) {
+    const names = attr.descendantsOfType('identifier').map(n => canonical(n.text));
+    return ['deny', 'forbid', 'cfg_attr'].includes(names[0]) &&
+        (names.includes('deny') || names.includes('forbid')) && names.some(n => methodLints.includes(n));
+}
+
 // A crate or parent module can disable both matches! and From in child
-// files. Bound this negative check and share it only during one operation.
-// The substring prefilter skips parsing files without the attribute name.
-function implicitPrelude(index) {
+// files. Bound the prelude and lint checks to one scan per operation.
+// The substring prefilter skips parsing files without a relevant attribute.
+function projectScope(index) {
     const { opaque, textOnly } = universe(index);
     if (opaque.length || textOnly.some(item => item.relativePath.toLowerCase().endsWith('.rs'))) return false;
-    let remaining = 4 * 1024 * 1024, files = 512;
+    let remaining = 4 * 1024 * 1024, files = 512, additions = true;
     for (const [file, entry] of index.files) {
         if (langTraits(entry.language)?.callExpressionSyntax !== 'rust') continue;
         if (--files < 0 || entry.size > remaining) return false;
         try {
             const text = index._readFile(file);
             if (text == null || (remaining -= text.length) < 0) return false;
-            if (!text.includes('no_implicit_prelude')) continue;
+            const lint = additions && (text.includes('deny') || text.includes('forbid')) &&
+                methodLints.some(name => text.includes(name));
+            if (!text.includes('no_implicit_prelude') && !lint) continue;
             const root = index._getParsedTree(file, text, entry.language)?.rootNode;
             if (!root || root.hasError || root.descendantsOfType('identifier').some(n =>
                 canonical(n.text) === 'no_implicit_prelude')) return false;
+            if (lint && root.descendantsOfType('attribute').some(deniesMethod)) additions = false;
         } catch { return false; }
     }
-    return true;
+    return { additions };
 }
 
-function hasPrelude(index) {
+function hasPrelude(index, addition = false) {
     const cache = index._opMemo?.('rustImplicitPrelude');
-    if (!cache) return implicitPrelude(index);
-    if (!cache.has('project')) cache.set('project', implicitPrelude(index));
-    return cache.get('project');
+    let scope = cache?.get('project');
+    if (scope === undefined) {
+        scope = projectScope(index);
+        cache?.set('project', scope);
+    }
+    return scope && (!addition || scope.additions);
 }
 
 // Neither a use alias nor a wildcard supplies evidence about prelude names.
@@ -202,7 +218,7 @@ function settledRustAddition(index, definition, issues) {
     const variants = field(type, 'body').namedChildren;
     if (!variants.every(n => n.type === 'enum_variant')) return false;
     const selected = only(variants.filter(n => nameOf(n) === variant.text));
-    return field(selected, 'body')?.type === 'ordered_field_declaration_list' && hasPrelude(index);
+    return field(selected, 'body')?.type === 'ordered_field_declaration_list' && hasPrelude(index, true);
 }
 
 module.exports = { settledRustEdit, settledRustAddition };
