@@ -1062,7 +1062,7 @@ module.exports = [
         },
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "run:modified=review(local-callee-rebound)"
+        "detail": "run:modified=review(local-callee-rebound,local-call-type-conflict)"
     },
     {
         "id": "written-go-written-local-sink",
@@ -1157,7 +1157,7 @@ module.exports = [
         },
         "expect": "break",
         "answer": "REVIEW_REQUIRED",
-        "detail": "run:modified=review(local-callee-rebound)"
+        "detail": "run:modified=review(local-callee-rebound,local-call-type-conflict)"
     },
     {
         "id": "written-cs-local-delegate-type-changed",
