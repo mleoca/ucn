@@ -940,6 +940,54 @@ describe('fix #341: lines and raw over MCP', () => {
     });
 });
 
+describe('fix #773: MCP output modes must not silently fall back to prose', () => {
+    it('refuses unsupported output modes before choosing a command branch', async () => {
+        const { CANONICAL_COMMANDS, FLAG_APPLICABILITY, toMcpName } = require('../core/registry');
+        const dir = tmp({ 'lib.js': 'function run() {}' });
+        const client = new McpClient();
+        try {
+            await client.start();
+            await client.initialize();
+            for (const command of CANONICAL_COMMANDS) {
+                for (const mode of ['lines', 'raw']) {
+                    if (FLAG_APPLICABILITY[command].includes(mode)) continue;
+                    const result = await client.callTool({
+                        command: toMcpName(command), project_dir: dir, [mode]: true,
+                    });
+                    assert.strictEqual(result.isError, true, command + ': ' + result.text);
+                    assert.match(result.text, new RegExp('^Error: ' + mode + '=true is supported'), command);
+                }
+            }
+        } finally { client.stop(); rm(dir); }
+    });
+
+    it('keeps bounded refusals distinguishable from results and recovers across projects', async () => {
+        const first = tmp({ 'lib.js': 'function run() { return 1; }' });
+        const second = tmp({ 'lib.js': 'function run() { return 2; }' });
+        const client = new McpClient();
+        try {
+            await client.start();
+            await client.initialize();
+            const ask = (project_dir, command, options) => client.callTool({ project_dir, command, name: 'run', ...options });
+            const raw = await ask(first, 'find', { raw: true, max_chars: 12 });
+            assert.strictEqual(raw.isError, true, raw.text);
+            assert.match(raw.text, /^Error: raw/);
+            assert.ok(raw.text.length <= 12);
+            const both = await ask(second, 'source', { raw: true, lines: true });
+            assert.strictEqual(both.isError, true, both.text);
+            assert.match(both.text, /lines=true is supported/);
+            assert.doesNotMatch(both.text, /function run/);
+            const source = await ask(second, 'source', { raw: true });
+            assert.strictEqual(source.isError, false, source.text);
+            assert.strictEqual(source.text.trim(), 'function run() { return 2; }');
+            fs.writeFileSync(path.join(first, 'lib.js'), 'function run(input) { return input; }');
+            const listing = await ask(first, 'find', { raw: false, lines: true });
+            assert.strictEqual(listing.isError, false, listing.text);
+            assert.match(listing.text, /^lib\.js:1:run\(input\)/);
+        } finally { client.stop(); rm(first); rm(second); }
+    });
+});
+
 // ============================================================================
 // fix #433: MCP `source` with name=<file>, range="N-M" (the v4 `lines` hint),
 // still path-checked before any content leaves the server; the tool

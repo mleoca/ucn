@@ -342,6 +342,10 @@ server.registerTool(
             const coreParams = new Set(GLOBAL_PARAMS);
             for (const key of Object.keys(ep)) {
                 if (coreParams.has(key)) continue;
+                // As in buildPublicParams for CLI and interactive requests,
+                // let execute() refuse an unsupported output shape. A note
+                // after prose is not a raw source or line-listing response.
+                if ((key === 'raw' || key === 'lines') && ep[key]) continue;
                 if (!applicable.includes(key) && ep[key] !== undefined &&
                     !(Array.isArray(ep[key]) && ep[key].length === 0)) {
                     strippedParams.push(REVERSE_PARAM_MAP[key] || key);
