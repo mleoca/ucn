@@ -68,6 +68,13 @@ function goStruct(top, key) {
     return only(type(decl))?.namedChildren;
 }
 
+// A method declared as _ is legal but adds no selectable member.
+function goMethod(top, receiver, key) {
+    if (key === '_') return null;
+    return unique(top, n => n.type === 'method_declaration' && name(n) === key &&
+        type(only(field(n, 'receiver')))?.text === receiver);
+}
+
 function tsMembers(top, key) {
     const owner = named(top, key);
     if (!plain(owner, 'class', key, body(owner))) return;
@@ -141,8 +148,7 @@ function projection(syntax, top, value) {
     const slot = named(goStruct(top, owner.text), last.property);
     if (last.property === '_' || !plain(slot, last.property, 'int')) return false;
     return hops.every(hop => {
-        const method = unique(top, n => n.type === 'method_declaration' && name(n) === hop.key &&
-            type(only(field(n, 'receiver')))?.text === owner.text);
+        const method = goMethod(top, owner.text, hop.key);
         const params = parameters(method);
         if (!plain(method, 'func', field(method, 'receiver'), hop.key, params, owner.text, body(method)) ||
             !fits(params, hop.args, syntax)) return false;
@@ -252,8 +258,7 @@ function goCallback(top, caller, next) {
     const factory = access(field(fn, 'function'));
     if (!id(key) || key.text === '_' || key.text === name(p) || !plain(bind, key.text, ':=', fn?.text) ||
         factory?.receiver.text !== name(p) || !plain(fn, field(fn, 'function'), '()')) return false;
-    const method = unique(top, n => n.type === 'method_declaration' && name(n) === factory.property &&
-        type(only(field(n, 'receiver')))?.text === type(p).text);
+    const method = goMethod(top, type(p).text, factory.property);
     const callback = field(method, 'result');
     const literalFn = result(only(body(method)));
     if (callback?.type !== 'function_type' || !plain(callback, 'func', parameters(callback), ret.text) ||
@@ -297,8 +302,7 @@ function goSort(top, caller, prior, next) {
     const declared = named(top.filter(n => n.type === 'type_declaration').flatMap(n => n.namedChildren), key.text);
     if (!plain(declared, key.text, type(input).text)) return false;
     return [['Len', 0, 'int'], ['Less', 2, 'bool'], ['Swap', 2, undefined]].every(([method, count, ret]) => {
-        const fn = unique(top, n => n.type === 'method_declaration' && name(n) === method &&
-            type(only(field(n, 'receiver')))?.text === key.text);
+        const fn = goMethod(top, key.text, method);
         const params = parameters(fn);
         return params && field(fn, 'result')?.text === ret &&
             params.namedChildren.every(n => n.type === 'parameter_declaration' && type(n)?.text === 'int') &&

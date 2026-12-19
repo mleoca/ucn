@@ -130,4 +130,47 @@ describe('fix #673: retained Go calls after library substitutions and scoped che
     it('does not assume the module supports benchmark or iteration APIs', () => {
         checkPairs([['benchmark loop', bench, loop, false], ['iterator', reverse, iter, false]], '1.22');
     });
+
+    it('fix #677: retained inputs and new range variables must still be read in their own scope', () => {
+        const shadow = code => code.replace('        lines[', '        s := "inner"\n        lines[');
+        const suffix = code => code.replaceAll('Prefix', 'Suffix').replace('s string', 's, affix string')
+            .replaceAll('"#"', 'affix').replace('        lines[', '        var affix = "#"\n        lines[');
+        const qualify = code => code.replace('import "strings"', 'import "strings"\nimport suffix "time"')
+            .replace('        lines[', '        var t suffix.Time\n        _ = t\n        lines[');
+        const write = (code, key) => code.replace('if ' + key + ' > 0 {\n            xs.keep(i)\n        }',
+            key + ' = 4\n        xs.keep(i)');
+        checkPairs([
+            ['shadowed subject', shadow(cut), shadow(reduced), false],
+            ['shadowed suffix', suffix(cut), suffix(reduced), false],
+            ['hidden package', qualify(cut), qualify(reduced), false],
+            ['write-only item', write(reverse, 'xs[i]'), write(iter, 'x'), false],
+        ]);
+    });
+
+    it('fix #677: a blank method cannot be selected in a chain or as a callback factory', () => {
+        const chain = [
+            'package proof',
+            'type Box struct { n int }',
+            'func (b Box) With(n int) Box { return Box{n:n} }',
+            'func (b Box) _(n int) Box { return Box{n:n} }',
+            'func run() int {',
+            '    return 0',
+            '}', '',
+        ].join('\n');
+        const callback = [
+            'package proof',
+            'type Command struct{}',
+            'func (c *Command) _() func(data interface{}) error {',
+            '    return func(data interface{}) error { return nil }',
+            '}',
+            'func fn() int { return 1 }',
+            'func (c *Command) run() error {',
+            '    return nil',
+            '}', '',
+        ].join('\n');
+        checkPairs([
+            ['chain', chain, chain.replace('return 0', 'return Box{}.With(1)._(2).n'), false],
+            ['factory', callback, callback.replace('    return nil', '    fn := c._()\n    return fn(c)'), false],
+        ]);
+    });
 });

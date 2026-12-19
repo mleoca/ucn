@@ -14,7 +14,7 @@ const body = node => field(node, 'body');
 const name = node => node?.type === 'identifier' && node.text !== '_' ? node.text : null;
 const only = node => node?.namedChildCount === 1 ? node.firstNamedChild : null;
 const operator = node => field(node, 'operator')?.text;
-const contains = (node, id) => node.descendantsOfType(['identifier', 'type_identifier']).some(n => n.text === id);
+const contains = (node, id) => node.descendantsOfType(['identifier', 'type_identifier', 'package_identifier']).some(n => n.text === id);
 const strings = ['interpreted_string_literal', 'raw_string_literal'];
 const ordinary = new Set(['call-interface-unverified', 'argument-compatibility-unverified',
     'possible-dispatch', 'call-requirements-unverified']);
@@ -118,6 +118,22 @@ function libraryMove(a, b, oldImports, newImports) {
     return edits.length > 0 && substitute(a, edits) === b.text;
 }
 
+// Reject declarations and writes, including those in nested blocks. A
+// replacement can remove a shadow's only use or leave a new range variable
+// written but never read. Admit only known value positions for these names.
+function readsOnly(block, names) {
+    const seen = new Set();
+    for (const n of block.descendantsOfType('identifier')) {
+        if (!names.includes(n.text)) continue;
+        const parent = n.parent;
+        if (!['argument_list', 'index_expression', 'binary_expression', 'selector_expression'].includes(parent.type) &&
+            !(parent.type === 'expression_list' && (parent.parent.type === 'return_statement' ||
+                sameNode(parent, field(parent.parent, 'right'))))) return false;
+        seen.add(n.text);
+    }
+    return names.every(id => seen.has(id));
+}
+
 // strings.CutPrefix/Suffix returns (string, bool). Both bound names
 // must be fresh in the whole if, including the else branch.
 function cut(a, b, old, next) {
@@ -133,6 +149,7 @@ function cut(a, b, old, next) {
     if (field(now, 'arguments').text !== args.text || args.namedChildCount !== 2 ||
         !args.namedChildren.every(n => name(n) || strings.includes(n.type))) return false;
     const block = field(old, 'consequence');
+    if (!readsOnly(block, args.namedChildren.map(name).filter(Boolean))) return false;
     // A standalone call may discard its result. A standalone variable
     // cannot. Require a value slot, never a statement, go or defer site.
     const replacements = block.descendantsOfType('call_expression').filter(n =>
@@ -194,7 +211,7 @@ function backwards(index, a, b, old, next, id, first, condition) {
     // The old loop header used i. The new one declares it, so it
     // must still have a real read in the body and no competing binding.
     const retained = body(next).descendantsOfType('identifier').filter(n => n.text === id);
-    return uses.length > 0 && retained.length > 0 &&
+    return uses.length > 0 && retained.length > 0 && readsOnly(body(next), [item]) &&
         retained.every(n => ['argument_list', 'index_expression', 'binary_expression'].includes(n.parent.type)) &&
         substitute(body(old), uses.map(n => [n, item])) === body(next).text;
 }
