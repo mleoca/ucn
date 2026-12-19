@@ -210,7 +210,7 @@ function sameTests(before, after, issues) {
     return sameAround(before, after, pairs, issues);
 }
 
-function retainedCalls(before, after, syntax, issues, index) {
+function retainedCalls(before, after, syntax, issues, index, revision, file) {
     if (syntax === 'python' && issues.every(i => i.reason === 'argument-count-not-static') &&
         require('./python-body-proof').tupleExpansion(before, after)) return true;
     if (syntax === 'python' && require('./python-retained-calls').settledPythonEdit(index, before, after, issues)) return true;
@@ -239,7 +239,8 @@ function retainedCalls(before, after, syntax, issues, index) {
     if (after.tree.rootNode.descendantsOfType(['interface_declaration', 'ambient_declaration']).some(n =>
         ['Number', 'String', 'RegExp'].includes(field(n, 'name')?.text))) return false;
     return (!after.tree.rootNode.descendantsOfType('type_predicate').length && sameTests(before, after, issues)) ||
-        paired(before, after, 'binary_expression', (a, b) => numberDefault(after, a, b), issues);
+        paired(before, after, 'binary_expression', (a, b) => numberDefault(after, a, b), issues) ||
+        require('./ts-retained-calls').guardedCalls(index, before, after, issues, revision, file, parameter);
 }
 
 module.exports = { retainedCalls };

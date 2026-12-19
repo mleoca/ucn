@@ -304,7 +304,7 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
         }
         if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
             (require('./retained-call').retainedCalls(...change.callExpressionNodes,
-                langTraits(language)?.callExpressionSyntax, unsettled, index) ||
+                langTraits(language)?.callExpressionSyntax, unsettled, index, revision, definition.file) ||
                 require('./call-expression').settledCallEdit(index, definition, change, language, unsettled) ||
                 (langTraits(language)?.callExpressionSyntax === 'typescript' &&
                     require('./namespace-call-edit').sameNamespaceCall(index, definition, change.callExpressionNodes,

@@ -572,3 +572,89 @@ describe('fix #747: changed TypeScript template text and private predicate patte
         compare({ before, after: code('def').replace('.test(s)', '.test(1)'), ready: false });
     });
 });
+
+describe('fix #757: TypeScript guard edits with retained calls', () => {
+    const spread = [
+        'const collect = (tag: string, ...args: string[]): string => args.join(tag)',
+        'export function show(input: string|string[]): string {',
+        '  let items',
+        '  const x = input',
+        '  items = Array.isArray(x) ? x : [x]',
+        '  return collect("-", ...items)',
+        '}', '',
+    ].join('\n');
+    const guard = text => text.replace('Array.isArray(x) ? x : [x]', 'x !== undefined ? (Array.isArray(x) ? x : [x]) : []');
+
+    it('accepts zero extra arguments only for a retained homogeneous rest target', () => {
+        for (const file of ['lib.ts', 'lib.tsx']) compare({ file, before: spread, after: guard(spread), ready: true });
+        for (const after of [
+            guard(spread).replace(': []', ': [42]'),
+            guard(spread).replace('x !== undefined', 'missing !== undefined'),
+            guard(spread).replace('string[]', 'number[]'),
+            guard(spread).replace('...items)', '...items, 42)'),
+        ]) compare({ before: spread, after, ready: false });
+    });
+
+    it('declines tuple, generic, escaped, shadowed and otherwise observed alternatives', () => {
+        for (const before of [
+            spread.replace('...args: string[]', '...args: [...string[]]'),
+            spread.replace('(tag:', '<T extends string>(tag:').replace('...args: string[]', '...args: T[]'),
+            spread.replaceAll('items', 'it\\u0065ms'),
+            spread.replace('  let items', '  const Array = { isArray: globalThis.Array.isArray }\n  let items'),
+            spread.replace('  return collect', '  const other = items\n  return collect'),
+        ]) compare({ before, after: guard(before), ready: false });
+        compare({ before: spread, after: guard(spread), ready: false,
+            extra: { 'global.ts': 'interface ArrayConstructor { isArray(value: unknown): boolean; }\n' } });
+    });
+
+    const lookup = [
+        'function use(x: string): void {}',
+        'export function copy(o: object, keys: string[]): void {',
+        '  for (const key of keys) {',
+        '    const d = Object.getOwnPropertyDescriptor(o, key)!;',
+        '    if (!d.enumerable) continue;',
+        '    use(d.value);',
+        '  }',
+        '}', '',
+    ].join('\n');
+    const skip = text => text.replace(')!;', ');\n    if (!d) continue;');
+    const chain = text => text.replace(')!;', ');').replace('!d.enumerable', '!d?.enumerable');
+
+    it('preserves the non-null descriptor type on the remaining path only', () => {
+        for (const after of [skip(lookup), chain(lookup)]) compare({ before: lookup, after, ready: true });
+        for (const after of [
+            lookup.replace(')!;', ');'),
+            skip(lookup).replace('if (!d)', 'if (d)'),
+            chain(lookup).replace('d?.enumerable', 'd?.unavailable'),
+            skip(lookup).replace('use(d.value)', 'use(d.get)'),
+            chain(lookup).replace('const d =', 'const other ='),
+        ]) compare({ before: lookup, after, ready: false });
+        for (const before of [
+            lookup.replace('use(d.value)', 'use(() => d.value)'),
+            lookup.replace('use(d.value)', 'const item: typeof d = d; use(d.value)'),
+            lookup.replace('const d =', 'const Object = globalThis.Object; const d ='),
+        ]) compare({ before, after: chain(before), ready: false });
+    });
+
+    it('a lifted literal exclusion needs a stable general string parameter', () => {
+        const source = [
+            'function emit(s: string | null): void {}',
+            'export function update(key: string, value: unknown): void {',
+            '  if (value === null || value === undefined) { return }',
+            '  if (typeof value === "function") {',
+            '    if (!key.startsWith("on") && key !== "skip") { throw new Error(`bad ${key}`) }',
+            '    return',
+            '  }',
+            '  emit(key)',
+            '}', '',
+        ].join('\n');
+        const move = text => text.replace('if (value ===', 'if (key === "skip" || value ===')
+            .replace(' && key !== "skip"', '');
+        compare({ before: source, after: move(source), ready: true });
+        for (const before of [
+            source.replace('key: string', 'key: "skip" | "emit"'),
+            source.replace('  emit(key)', '  key = "emit"\n  emit(key)'),
+        ]) compare({ before, after: move(before), ready: false });
+        compare({ before: source, after: move(source).replace('emit(key)', 'emit(value)'), ready: false });
+    });
+});
