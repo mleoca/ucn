@@ -1004,10 +1004,12 @@ function visitNameNodes(tree, code, name, callback) {
         (c >= 97 && c <= 122) || c === 95 || c === 36; // [0-9A-Za-z_$]
     const len = name.length;
     let idx = code.indexOf(name);
+    let root;
     while (idx !== -1) {
         if ((idx === 0 || !isWordCode(code.charCodeAt(idx - 1))) &&
             (idx + len >= code.length || !isWordCode(code.charCodeAt(idx + len)))) {
-            const node = tree.rootNode.descendantForIndex(idx);
+            root ||= tree.rootNode;
+            const node = root.descendantForIndex(idx);
             if (node) callback(node);
         }
         idx = code.indexOf(name, idx + len);

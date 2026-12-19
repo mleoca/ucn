@@ -5010,3 +5010,56 @@ describe('fix #611: reuse reference syntax without sharing ownership decisions',
         }
     });
 });
+
+describe('fix #683: value reference lookup', () => {
+    it('checks type parameter shadows for both a class and its alias before confirming a field', () => {
+        const dir = tmp({ 'item.cpp': [
+            'struct Item { int count; };',
+            'using Alias = Item;',
+            'int read(Item xs) { return xs.count; }',
+            'template <class Item> int shadow(Item xs) { return xs.count; }',
+            'int from_alias(Alias xs) { return xs.count; }',
+            'template <class Alias> int hidden(Alias xs) { return xs.count; }',
+            'int external(Foreign xs) { return xs.count; }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const query = () => execute(index, 'impact', { name: 'item.cpp:1:count' }).result.valueAccesses;
+            const answer = query();
+            assert.deepStrictEqual(answer.byFile[0].sites.map(site => site.line), [3, 5]);
+            assert.deepStrictEqual(answer.unverifiedSites.map(site => site.line), [4, 6, 7]);
+            assert.deepStrictEqual(query(), answer);
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('searches each enclosing C++ function once and keeps outer imports visible in a lambda', () => {
+        const dir = tmp({ 'counts.cpp': [
+            'namespace a { int count; }',
+            'namespace b { int count; }',
+            'int sum() { using a::count; auto f = [] { return count; }; return count; }',
+            'int other() { using b::count; return count; }',
+            'int last() { return count; }',
+        ].join('\n') });
+        const { SyntaxNode } = require('tree-sitter');
+        const original = SyntaxNode.prototype.descendantsOfType;
+        try {
+            const index = idx(dir);
+            const scans = [];
+            SyntaxNode.prototype.descendantsOfType = function (type, ...args) {
+                if (type === 'using_declaration') scans.push([this.type, this.startPosition.row]);
+                return original.call(this, type, ...args);
+            };
+            const query = line => execute(index, 'impact', { name: `counts.cpp:${line}:count` }).result.valueAccesses;
+            const a = query(1);
+            assert.deepStrictEqual(a.byFile[0].sites.map(site => site.line), [3, 3, 3]);
+            assert.deepStrictEqual(query(2).byFile[0].sites.map(site => site.line), [4, 4]);
+            assert.deepStrictEqual(query(1), a);
+            assert.deepStrictEqual(scans, [2, 3, 4].map(row => ['function_definition', row]));
+        } finally {
+            SyntaxNode.prototype.descendantsOfType = original;
+            rm(dir);
+        }
+    });
+});

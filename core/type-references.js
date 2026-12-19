@@ -743,8 +743,9 @@ const C_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union
 
 function classifyC(node, language) {
     const parent = node.parent;
-    const field = fieldOf(node);
-    if (C_TYPE_SPECIFIERS.has(parent.type) && field === 'name') {
+    // Most C/C++ references do not use their field. Look it up only for
+    // grammar rules where the field changes the role.
+    if (C_TYPE_SPECIFIERS.has(parent.type) && fieldOf(node, parent) === 'name') {
         return parent.childForFieldName('body')
             ? { role: 'decl', declNode: parent, tag: parent.type }
             : { role: 'type', tag: parent.type, elaborated: true };
@@ -752,7 +753,7 @@ function classifyC(node, language) {
     switch (parent.type) {
         case 'qualified_identifier': {
             const scope = parent.childForFieldName('scope');
-            if (field === 'name') {
+            if (fieldOf(node, parent) === 'name') {
                 let qualified = parent;
                 while (qualified.parent?.type === 'qualified_identifier' && isField(qualified, 'name')) {
                     qualified = qualified.parent;
@@ -782,7 +783,7 @@ function classifyC(node, language) {
             return { role: 'ctor', classNode: ancestor(node, C_TYPE_SPECIFIERS) };
         }
         case 'function_declarator': {
-            if (field !== 'declarator') break;
+            if (fieldOf(node, parent) !== 'declarator') break;
             // `typedef int F(void *data);` names a function type (fix #427).
             if (parent.parent?.type === 'type_definition' && isField(parent, 'declarator')) {
                 return { role: 'decl', declNode: parent.parent, typedef: true };
@@ -809,32 +810,32 @@ function classifyC(node, language) {
             if (sameNode(parent.namedChild(0), node)) return { role: 'meminit' };
             break;
         case 'template_type':
-            if (field === 'name') return { role: 'type', cppQualified: true };
+            if (fieldOf(node, parent) === 'name') return { role: 'type', cppQualified: true };
             break;
         case 'template_function': case 'template_method':
-            if (field === 'name') return { role: 'value', cppQualified: true };
+            if (fieldOf(node, parent) === 'name') return { role: 'value', cppQualified: true };
             break;
         case 'type_definition':
-            if (field === 'declarator') return { role: 'decl', declNode: parent, typedef: true };
+            if (fieldOf(node, parent) === 'declarator') return { role: 'decl', declNode: parent, typedef: true };
             break;
         case 'alias_declaration':
-            if (field === 'name') return { role: 'decl', declNode: parent, typedef: true };
+            if (fieldOf(node, parent) === 'name') return { role: 'decl', declNode: parent, typedef: true };
             break;
         case 'namespace_definition':
             return skip('namespace-name');
         case 'field_expression':
-            if (field === 'field') return skip('member');
+            if (fieldOf(node, parent) === 'field') return skip('member');
             break;
         case 'field_declaration':
             if (node.type === 'field_identifier') return skip('field-name');
             break;
         case 'enumerator':
-            if (field === 'name') return skip('enumerator');
+            if (fieldOf(node, parent) === 'name') return skip('enumerator');
             break;
         case 'type_parameter_declaration': case 'optional_type_parameter_declaration':
         case 'variadic_type_parameter_declaration':
             // `template <typename T = Widget>`: the default is a reference.
-            if (field === 'default_type') return { role: 'type' };
+            if (fieldOf(node, parent) === 'default_type') return { role: 'type' };
             return skip('type-parameter', { typeParam: true });
         case 'preproc_def': case 'preproc_function_def': case 'preproc_params':
             return skip('macro-name');
@@ -852,7 +853,7 @@ function classifyC(node, language) {
         case 'init_declarator': case 'parameter_declaration': case 'optional_parameter_declaration':
         case 'pointer_declarator': case 'array_declarator':
         case 'declaration':
-            if (['identifier', 'field_identifier'].includes(node.type) && field === 'declarator') {
+            if (['identifier', 'field_identifier'].includes(node.type) && fieldOf(node, parent) === 'declarator') {
                 return skip('variable', { binding: true });
             }
             break;
@@ -951,6 +952,18 @@ function bindingScope(node, family, token) {
         if (family === 'python' && current.type === 'class_definition') return current;
     }
     return null;
+}
+
+// A visible local import must bind in a scope enclosing this token.
+// Search the outermost such scope, including imports from enclosing
+// functions of a lambda. Root and class imports are never local here.
+function cppLocalImportScope(node) {
+    let outer = null;
+    for (let parent = node.parent; parent; parent = parent.parent) {
+        if (parent.type !== 'translation_unit' && parent.type !== 'field_declaration_list' &&
+            (FUNCTION_SCOPES.c.has(parent.type) || BLOCK_SCOPES.c.has(parent.type))) outer = parent;
+    }
+    return outer;
 }
 
 function typeParamScope(node) {
@@ -3605,6 +3618,7 @@ function csharpAttributeShortSites(index, def, name) {
 
 module.exports = {
     cppSiteContextOf,
+    cppLocalImportScope,
     csharpAttributeShortSites,
     TYPE_RENAME_KINDS,
     isTypeRenamePin,

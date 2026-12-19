@@ -3,7 +3,7 @@
 const { langTraits, LANGUAGES, getParser, safeParse } = require('../languages');
 const { sameNode, visitNameNodes } = require('../languages/utils');
 const { referenceScope, pythonClassBodyOrder } = require('../languages/lexical-scope');
-const { TypeReferenceResolver, referenceRole, referenceBindingScope, referenceTypeParameterScope,
+const { TypeReferenceResolver, referenceRole, cppLocalImportScope, referenceBindingScope, referenceTypeParameterScope,
     typeReferenceSites, referenceImportVerdict } = require('./type-references');
 const { ownerRefOf, classDefsNamed, findDeclaringClass, relationToTargets, descendsFromTargets, shareDescendant,
     parentRefsOf, supertypeRefsOf, lexicalClassRefOf, completeForwardDeclaration } = require('./class-identity');
@@ -1395,20 +1395,25 @@ class ValueReferenceResolver extends TypeReferenceResolver {
                 isWrittenBinding(token.node) && !this.localBinding(file, token.node, syntax.name, true));
             if (rebound) return null;
         }
-        const parameters = this.syntaxNodes(file, syntax.node.tree, syntax.name).some(token =>
-            token.role.typeParam && contains(referenceTypeParameterScope(token.node), syntax.node));
-        const matches = [];
-        let uncertain = parameters;
-        if (this.ambiguousClassFamily({ name: syntax.name })) uncertain = true;
+        // A type parameter can suppress a match, never create one. Only
+        // item-scope lookup, following aliases or recording forward
+        // declarations needs this check before ordinary type lookup.
+        const language = this.index.files.get(file)?.language;
         let classes = classDefsNamed(this.index, syntax.name).entries;
         let aliases = (this.index.symbols.get(syntax.name) || []).filter(d => d.type === 'type');
+        const checkEarly = langTraits(language)?.itemScopeResolution || aliases.length ||
+            classes.some(entry => entry.def.forwardDeclaration);
+        const shadowed = () => this.syntaxNodes(file, syntax.node.tree, syntax.name).some(token =>
+            token.role.typeParam && contains(referenceTypeParameterScope(token.node), syntax.node));
+        if (checkEarly && shadowed()) return null;
+        const matches = [];
+        let uncertain = this.ambiguousClassFamily({ name: syntax.name });
         let namedTypes = localTypes;
         if (localTypes) {
             classes = classes.filter(entry => localTypes.has(entry.def));
             aliases = [];
         }
-        const language = this.index.files.get(file)?.language;
-        if (!parameters && langTraits(language)?.itemScopeResolution) {
+        if (langTraits(language)?.itemScopeResolution) {
             const written = [syntax.qualifierText, syntax.name].filter(Boolean).join('::');
             const binding = LANGUAGES[language].module().typePathScopeBinding?.(syntax.node, written);
             const named = require('./rust-names').resolveRustPathQualifier(this.index, file,
@@ -1423,7 +1428,7 @@ class ValueReferenceResolver extends TypeReferenceResolver {
                 aliases = [...namedTypes].filter(def => def.type === 'type');
             } else if (binding) return null;
         }
-        if (!parameters) for (const entry of classes) {
+        for (const entry of classes) {
             if (entry.def.file === file && this.scopeRelation(file,
                 entry.def.nameLine || entry.def.startLine, syntax.node) !== 'yes') {
                 uncertain = true;
@@ -1441,7 +1446,7 @@ class ValueReferenceResolver extends TypeReferenceResolver {
             }
             if (verdict.verdict === 'unknown') uncertain = true;
         }
-        if (!parameters) for (const alias of aliases) {
+        for (const alias of aliases) {
             const verdict = namedTypes?.has(alias) ? { verdict: 'yes' }
                 : this.typeVerdict(file, syntax, alias, useFile);
             if (verdict.verdict === 'unknown') uncertain = true;
@@ -1453,7 +1458,7 @@ class ValueReferenceResolver extends TypeReferenceResolver {
             else uncertain = true;
         }
         const keys = new Set(matches.map(entry => entry.key));
-        const result = !uncertain && keys.size === 1
+        const result = !uncertain && keys.size === 1 && (checkEarly || !shadowed())
             ? { name: matches[0].def.name, key: matches[0].key, def: matches[0].def } : null;
         this.typeMemo.set(key, result);
         return result;
@@ -2067,10 +2072,14 @@ class ValueReferenceResolver extends TypeReferenceResolver {
     localUsingAt(file, node) {
         // The list is syntax alone. The declaration's visibility and the
         // owner of any imported name still depend on this use.
-        let declarations = USING_DECLARATIONS_BY_TREE.get(node.tree);
+        const outer = cppLocalImportScope(node);
+        if (!outer) return null;
+        let scopes = USING_DECLARATIONS_BY_TREE.get(node.tree);
+        if (!scopes) USING_DECLARATIONS_BY_TREE.set(node.tree, scopes = new Map());
+        let declarations = scopes.get(outer.id);
         if (!declarations) {
-            declarations = node.tree.rootNode.descendantsOfType('using_declaration');
-            USING_DECLARATIONS_BY_TREE.set(node.tree, declarations);
+            declarations = outer.descendantsOfType('using_declaration');
+            scopes.set(outer.id, declarations);
         }
         const visible = declarations.filter(declaration => declaration.startIndex < node.startIndex)
             .map(declaration => ({ declaration, scope: referenceBindingScope(declaration,
