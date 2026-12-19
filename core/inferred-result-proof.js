@@ -366,13 +366,26 @@ function openKey(type) {
     return primitive(name) === 'string' && empty.type === 'object_type' && plain(empty, '{', '}');
 }
 
+// Tree-sitter accepts more property_identifier tokens than tsc. Unlike a
+// fixed-shape row, an open dictionary can introduce a brand new spelling.
+function plainKey(key) {
+    if (key?.type !== 'property_identifier' || key.text === '__proto__') return false;
+    const text = key.text;
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (!(c === '$' || c === '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+            i > 0 && c >= '0' && c <= '9')) return false;
+    }
+    return text.length > 0;
+}
+
 function literalObject(node, fits) {
     if (node?.type !== 'object' || node.namedChildCount > 256 || !completeList(node)) return false;
     const seen = new Set();
     for (const pair of node.namedChildren) {
         const key = field(pair, 'key'), value = field(pair, 'value');
-        if (pair.type !== 'pair' || key.type !== 'property_identifier' || !plain(pair, key, ':', value) ||
-            key.text.includes('\\') || key.text === '__proto__' || seen.has(key.text) || !fits(key.text, value)) return false;
+        if (pair.type !== 'pair' || !plainKey(key) || !plain(pair, key, ':', value) ||
+            seen.has(key.text) || !fits(key.text, value)) return false;
         seen.add(key.text);
     }
     return true;

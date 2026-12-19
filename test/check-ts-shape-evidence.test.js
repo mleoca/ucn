@@ -519,7 +519,7 @@ describe('fix #747: local TypeScript dictionaries with an open, optional key set
     });
     it('retains unresolved keys, restrictions, duplicate spellings and unrelated edits', () => {
         for (const row of ['blue: 1', 'blue: missing()', 'red: "R", red: "r"', 'red: "R", \\u0072ed: "r"',
-            'red: "R", "red": "r"', '...other', 'red: "\\xZZ"', '__proto__: "abc"']) {
+            'red: "R", "red": "r"', '...other', 'red: "\\xZZ"', '__proto__: "abc"', 'red: "R", ☃: "B"']) {
             compare({ before: source(a), after: source(row), ready: false });
         }
         for (const opts of [{ keys: 'Known', read: 'names.red ?? key' },
