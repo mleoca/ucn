@@ -83,8 +83,8 @@ function locatingCommand(lang, [cmd, args]) {
  * a package's first type error, so a rejected Go change is also compiled
  * with every error reported; that run only adds locations.
  */
-function judgeLocated(lang, toolchain, files, root) {
-    const verdict = run(locatingCommand(lang, toolchain.judge(files)), root);
+function judgeLocated(lang, toolchain, files, root, project = files) {
+    const verdict = run(locatingCommand(lang, toolchain.judge(files, project)), root);
     let output = verdict.output;
     if (!verdict.ok && lang === 'go') output += `\n${run(['go', ['build', '-gcflags=-e', './...']], root).output}`;
     return { verdict: verdict.ok ? 'clean' : 'break', located: locate(lang, output, root) };
@@ -160,7 +160,7 @@ function runCase(testCase, toolchain) {
             for (const output of BUILD_OUTPUTS) fs.rmSync(path.join(root, output), { recursive: true, force: true });
             const present = files.filter(file => fs.existsSync(path.join(root, file)));
             if (toolchain.prepare) succeeds(toolchain.prepare(present), root);
-            return judgeLocated(testCase.lang, toolchain, present, root);
+            return judgeLocated(testCase.lang, toolchain, present, root, files);
         };
         const baseline = judge();
         for (const output of BUILD_OUTPUTS) fs.rmSync(path.join(root, output), { recursive: true, force: true });

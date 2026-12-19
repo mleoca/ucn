@@ -2283,4 +2283,21 @@ for (const lang of ['cpp', 'cs']) {
         after: { [file]: cs ? text.replace('#if true', '#if false') : text.replace('#if 1', '#if 0') } });
 }
 
+// JSX needs to be a compiler root even when no ordinary .ts file imports it.
+{
+    const text = L('declare namespace JSX { interface IntrinsicElements { row: { units: number | string } } }',
+        'function show(units: number) { return <row units={units}/>; }', 'show(1);');
+    CASES.push({ id: 'typed-root-tsx-jsx', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'show:modified=review(header)', base: { 'view.tsx': text },
+        after: { 'view.tsx': text.replace('units: number)', 'units: string)') } });
+}
+for (const [kind, type] of [['clean', 'number'], ['break', 'string']]) {
+    const show = annotation => L('export function show(units: ' + annotation + '): number | string {', '    return units;', '}');
+    CASES.push({ id: 'typed-root-tsx-import-' + kind, lang: 'ts', expect: kind,
+        answer: kind === 'clean' ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: kind === 'clean' ? 'show:modified=ready' : 'show:modified=review(header)',
+        base: { 'view.tsx': show('number'), 'main.ts': L('import { show } from "./view";', 'show(1);') },
+        after: { 'view.tsx': show(type).replace('return units;', 'return (units);') } });
+}
+
 module.exports = { CASES };

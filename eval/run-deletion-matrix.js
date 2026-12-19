@@ -51,8 +51,15 @@ const TOOLCHAINS = {
     ts: {
         label: 'tsc --noEmit --strict',
         probe: [path.join(BIN, 'tsc'), ['--version']],
-        judge: files => [path.join(BIN, 'tsc'),
-            ['--noEmit', '--strict', '--target', 'es2020', ...files.filter(f => f.endsWith('.ts'))]],
+        judge: (files, project = files) => {
+            // Both sides of an edit need the same JSX and module settings,
+            // including when the edit adds or removes the sole such file.
+            const options = ['--noEmit', '--strict', '--target', 'es2020'];
+            if (project.some(f => f.endsWith('.tsx'))) options.push('--jsx', 'preserve');
+            if (project.some(f => f.endsWith('.mts') || f.endsWith('.cts'))) options.push('--module', 'preserve');
+            return [path.join(BIN, 'tsc'), [...options, ...files.filter(f =>
+                f.endsWith('.ts') || f.endsWith('.tsx') || f.endsWith('.mts') || f.endsWith('.cts'))]];
+        },
     },
     py: {
         label: 'pyright',

@@ -116,6 +116,18 @@ describe('fix #511: where a new error is (boundaries)', () => {
     });
 });
 
+describe('fix #808: TypeScript matrix compiler inputs', () => {
+    const { ts } = require('../eval/run-deletion-matrix').TOOLCHAINS;
+    it('passes every typed root to tsc and keeps options fixed across file additions and removals', () => {
+        const roots = ['lib.ts', 'view.tsx', 'esm.mts', 'node.cts', 'view.d.ts'];
+        const files = [...roots, 'package.json', 'data.txt', 'helper.js'];
+        const expected = ['--noEmit', '--strict', '--target', 'es2020', '--jsx', 'preserve', '--module', 'preserve'];
+        assert.deepStrictEqual(ts.judge(files)[1], [...expected, ...roots]);
+        assert.deepStrictEqual(ts.judge(['lib.ts'], files)[1], [...expected, 'lib.ts']);
+        assert.deepStrictEqual(ts.judge(['lib.ts'])[1], ['--noEmit', '--strict', '--target', 'es2020', 'lib.ts']);
+    });
+});
+
 describe('fix #511: judges read with their locations', () => {
     it('tsc: an error line, not its related information', () => {
         const text = 'lib.ts(5,14): error TS2420: Class \'Square\' incorrectly implements interface \'Shape\'.\n' +
