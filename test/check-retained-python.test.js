@@ -265,8 +265,30 @@ describe('fix #748: Python export additions and local annotations', () => {
 
     it('fix #752: an eager export lookup cannot precede its definition', () => {
         const source = list => 'class Alpha: pass\n' + list +
-            'for item in __all__:\n    obj = locals()[item]\nclass Beta: pass\n';
+            'for item in __all__:\n    setattr(locals()[item], "__module__", "lib")\nclass Beta: pass\n';
         check(source(old), source(current), false);
+    });
+
+    it('fix #755: only the module namespace supplies every exported name to a loop', () => {
+        const loop = 'ns = locals()\nfor key in __all__:\n    if not key.startswith("_"):\n' +
+            '        setattr(ns[key], "__module__", "lib")\n';
+        const edit = (suffix, ok) => check(defs + old + suffix, defs + current + suffix, ok);
+        edit(loop, true);
+        edit(loop.replace('locals()', '{"Alpha": Alpha}'), false);
+        edit('registry = {"Alpha": Alpha}\nfor item in __all__:\n    obj = registry[item]\n', false);
+        edit(loop.replace('ns[key]', 'ns[key.upper()]'), false);
+        edit(loop.replace('startswith("_")', 'startswith("A")').replace('ns[key]', 'ns[key,]'), false);
+        edit(loop.replace('__module__', 'label'), false);
+        edit('def locals(): return {"Alpha": Alpha}\n' + loop, false);
+        edit(loop + 'assert key == "Alpha"\n', false);
+        const plain = defs.replace('Beta:', 'Beta(Alpha):');
+        check(plain + old + loop, plain + current + loop, true);
+        const custom = 'class Meta(type):\n    def __setattr__(cls, name, value): raise TypeError()\n' +
+            'class Base(metaclass=Meta): pass\n';
+        for (const base of ['metaclass=Meta', 'Base']) {
+            const src = custom + defs.replace('Beta:', 'Beta(' + base + '):');
+            check(src + old + loop, src + current + loop, false);
+        }
     });
 
     function pair(ready, prefix = '', extra = {}, sourcePrefix = '') {
