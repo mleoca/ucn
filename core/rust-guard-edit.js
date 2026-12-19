@@ -116,4 +116,86 @@ function sameGuards(before, after) {
     return compare(prior, root, null) && proved;
 }
 
-module.exports = { sameGuards };
+const canonical = text => (text.startsWith('r#') ? text.slice(2) : text).normalize('NFC');
+const normalName = n => canonical(field(n, 'name')?.text || '');
+function plainItem(n, derive = false) {
+    if (!n || field(n, 'body')?.namedChildren.some(c => c.type === 'inner_attribute_item')) return false;
+    for (let a = n.previousNamedSibling; a; a = a.previousNamedSibling) {
+        if (['line_comment', 'block_comment'].includes(a.type)) continue;
+        if (a.type !== 'attribute_item') break;
+        if (!derive || a.firstNamedChild?.firstNamedChild?.text !== 'derive' ||
+            a.descendantsOfType('identifier').some(id => !['derive', 'Clone', 'Copy', 'Debug'].includes(id.text))) return false;
+    }
+    return true;
+}
+
+// An early return can leave every following invocation in its old
+// context. It must not move anything, create a binding, or rely on a
+// method whose signature is only guessed from the receiver spelling.
+function emptyGuard(before, after) {
+    const body = field(after, 'body'), prior = before.tree.rootNode, root = after.tree.rootNode;
+    const statement = body?.firstNamedChild, guard = only(statement);
+    if (guard?.type !== 'if_expression' || statement.type !== 'expression_statement' ||
+        field(after, 'parameters')?.text !== '(&self)' || prior.hasError || root.hasError ||
+        root.endIndex > 128 * 1024 || root.startIndex || prior.startIndex || !plainItem(after) || after.namedChildren.some(n =>
+            ['type_parameters', 'function_modifiers', 'where_clause'].includes(n.type))) return false;
+    const test = field(guard, 'condition'), then = field(guard, 'consequence');
+    const receiver = field(field(test, 'function'), 'value'), key = field(receiver, 'field');
+    const ret = only(then), expr = only(ret), ok = only(expr);
+    const call = only(field(ok, 'arguments')), target = field(call, 'function');
+    const result = field(after, 'return_type'), success = field(result, 'type_arguments')?.firstNamedChild;
+    if (result?.type !== 'generic_type' || field(result, 'type')?.text !== 'Result' ||
+        success?.type !== 'type_identifier' || !plain(guard, 'if', test, then) ||
+        test?.type !== 'call_expression' || key?.type !== 'field_identifier' ||
+        test.text !== 'self.' + key.text + '.is_empty()' || expr?.type !== 'return_expression' ||
+        target?.type !== 'scoped_identifier' || target.text !== success.text + '::' + normalName(target) ||
+        !plain(ret, expr, ';') || !plain(expr, 'return', ok) || ok.text !== 'Ok(' + target.text + '())') return false;
+    const impl = after.parent.parent, owner = field(impl, 'type');
+    const next = statement.nextNamedSibling;
+    if (impl.type !== 'impl_item' || impl.childCount !== 3 || impl.parent?.type !== 'source_file' ||
+        owner?.type !== 'type_identifier' || !plainItem(impl) || !next ||
+        before.startIndex !== after.startIndex ||
+        root.text.slice(0, statement.startIndex) + root.text.slice(next.startIndex) !== prior.text ||
+        body.descendantsOfType(['use_declaration', 'inner_attribute_item', 'attribute_item', 'function_item',
+            'macro_definition', 'const_item', 'static_item', 'union_item', 'foreign_mod_item',
+            'struct_item', 'type_item', 'enum_item',
+            'mod_item', 'trait_item', 'impl_item', 'extern_crate_declaration']).length ||
+        // A standalone macro can emit an item in this entire block.
+        // A closure body is an expression in its own scope.
+        body.descendantsOfType('macro_invocation').some(n => n.text !== 'vec![]' ||
+            n.parent.type !== 'closure_expression' || !sameNode(n, field(n.parent, 'body')))) return false;
+    // A macro can forward a bare identifier to a second invocation
+    // that observes the location of code shifted by the insertion.
+    if (root.descendantsOfType('identifier').some(n => n.parent.type === 'token_tree' &&
+        ['line', 'column'].includes(canonical(n.text)))) return false;
+    const top = root.namedChildren;
+    const record = name => top.filter(n => n.type === 'struct_item' && normalName(n) === name);
+    const [source] = record(owner.text), [dest] = record(success.text);
+    if (!plainItem(source, true) || !plainItem(dest, true) ||
+        record(owner.text).length !== 1 || record(success.text).length !== 1) return false;
+    const fields = field(source, 'body')?.namedChildren.filter(n => n.type === 'field_declaration' &&
+        normalName(n) === key.text);
+    const vec = field(fields?.[0], 'type');
+    if (fields?.length !== 1 || !plainItem(fields[0]) || vec?.type !== 'generic_type' ||
+        field(vec, 'type')?.text !== 'Vec') return false;
+    let found = false;
+    for (const n of top) {
+        if (['macro_definition', 'macro_invocation', 'expression_statement', 'extern_crate_declaration', 'foreign_mod_item'].includes(n.type) ||
+            ['Vec', 'Result', 'Ok'].includes(normalName(n))) return false;
+        if (n.type === 'use_declaration' && (n.descendantsOfType(['use_wildcard', 'use_as_clause']).length ||
+            n.descendantsOfType('identifier').some(id => ['Vec', 'Result', 'Ok', 'vec'].includes(canonical(id.text))))) return false;
+        if (n.type !== 'impl_item' || field(n, 'type')?.text !== success.text) continue;
+        for (const method of field(n, 'body').namedChildren) {
+            if (method.type !== 'function_item' || normalName(method) !== normalName(target)) continue;
+            if (found || n.childCount !== 3 || !plainItem(n) || !plainItem(method) ||
+                field(method, 'name').text !== field(target, 'name').text ||
+                field(method, 'parameters')?.text !== '()' ||
+                !['Self', success.text].includes(field(method, 'return_type')?.text) ||
+                method.namedChildren.some(c => ['type_parameters', 'function_modifiers', 'where_clause'].includes(c.type))) return false;
+            found = true;
+        }
+    }
+    return found;
+}
+
+module.exports = { sameGuards, emptyGuard };

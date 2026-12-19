@@ -35,7 +35,7 @@ function exemptExamples(attr) {
 // An unchanged consumer in another module can turn deprecation into
 // a compilation error. Include groups, cfg_attr, lint expectations and
 // macros which may supply attributes indirectly.
-function sensitive(root) {
+function sensitive(root, bodyEdit) {
     for (const n of root.descendantsOfType(['attribute', 'macro_definition', 'macro_invocation'])) {
         const ids = identifiers(n);
         if (!ids.some(i => ['deny', 'forbid', 'expect'].includes(i))) continue;
@@ -44,12 +44,14 @@ function sensitive(root) {
             // variable could expand to a different lint or group.
             for (const directive of n.descendantsOfType('identifier')) {
                 if (!['deny', 'forbid', 'expect'].includes(canonical(directive.text))) continue;
+                if (bodyEdit && directive.previousSibling?.text === '.') continue;
                 const arg = directive.nextSibling;
                 if (arg?.type !== 'token_tree' || arg.childCount !== 3 || arg.child(1).type !== 'identifier' ||
                     ['warnings', 'deprecated'].includes(canonical(arg.child(1).text))) return true;
             }
             continue;
         }
+        if (bodyEdit && !ids.every(i => ['deny', 'forbid', 'missing_docs', 'unsafe_code'].includes(i))) return true;
         if (ids.some(i => i === 'warnings' || i === 'deprecated') && !exemptExamples(n)) return true;
     }
     return false;
@@ -58,30 +60,72 @@ function sensitive(root) {
 // The insertion moves line!() and Location::caller() in const expressions.
 // Other modules may also depend on this source file's length via include
 // macros. A literal path to a non-Rust data file is independent.
-function sourceDependent(root) {
+function sourceDependent(root, bodyEdit) {
     for (const id of root.descendantsOfType('identifier')) {
         const name = canonical(id.text);
+        if (bodyEdit && ['path', 'line', 'column'].includes(name) && id.parent.type === 'token_tree' &&
+            !['!', 'as'].includes(id.nextSibling?.text) &&
+            (id.nextSibling?.text !== '=' || id.nextSibling?.nextSibling?.type === 'identifier')) {
+            // A plain data argument, such as format!("{}", path.display()),
+            // isn't a path attribute or line! invocation. Keep attribute
+            // inputs, macro definitions, and nested macro calls sensitive.
+            let outer = id.parent;
+            while (outer.type === 'token_tree') outer = outer.parent;
+            if (outer.type === 'macro_invocation') continue;
+        }
+        if (bodyEdit && name === 'include' && id.parent.type === 'function_item') continue;
         // A path attribute can load Rust from a file with any extension.
         if (name === 'path' && ['attribute', 'token_tree'].includes(id.parent.type)) return true;
         if (!['line', 'column', 'caller', 'include', 'include_str', 'include_bytes'].includes(name)) continue;
         if ((name === 'line' || name === 'column') && (id.nextSibling?.text === '.' ||
             !['macro_invocation', 'scoped_identifier', 'token_tree', 'use_as_clause'].includes(id.parent.type))) continue;
         if (name !== 'include_str' && name !== 'include_bytes') return true;
-        const tokens = id.parent.lastNamedChild;
-        if (id.parent.type !== 'macro_invocation' || tokens?.childCount !== 3 ||
+        const nested = bodyEdit && id.parent.type === 'token_tree' && id.nextSibling?.text === '!';
+        const tokens = nested ? id.nextSibling.nextSibling : id.parent.lastNamedChild;
+        if ((!nested && id.parent.type !== 'macro_invocation') || tokens?.childCount !== 3 ||
             !simpleString(tokens.child(1)) || tokens.child(1).text.toLowerCase().endsWith('.rs"')) return true;
     }
     return false;
 }
 
+// Target-specific code generation does not introduce a lint directive.
+// Recognize only literal pairs, with no includes, escapes or other keys.
+function codegenOnly(index, folder) {
+    if (!fs.lstatSync(folder).isDirectory() ||
+        fs.lstatSync(path.join(folder, 'config'), { throwIfNoEntry: false })) return false;
+    const file = path.join(folder, 'config.toml');
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 16384) return false;
+    const lines = index._readFile(file).split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#'));
+    const chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-';
+    for (let i = 0; i < lines.length; i++) {
+        const head = lines[i];
+        if (!head.startsWith('[target.') || !head.endsWith(']') || head.length <= 9 ||
+            [...head.slice(8, -1)].some(c => !chars.includes(c))) return false;
+        let flags = lines[++i];
+        if (!flags?.startsWith('rustflags = [')) return false;
+        while (!flags.endsWith(']') && i + 1 < lines.length) flags += lines[++i];
+        if (!flags.endsWith(']')) return false;
+        const words = flags.slice(13, -1).split(',').map(s => s.trim());
+        if (!words.at(-1)) words.pop();
+        if (!words.length || words.length % 2 !== 0 || !words.every((w, j) => j % 2 === 0 ? w === '"-C"' :
+            ['"target-feature=+crt-static"', '"target-feature=-crt-static"', '"link-self-contained=yes"',
+                '"link-self-contained=no"'].includes(w))) return false;
+    }
+    return !!lines.length;
+}
+
 function projectProof(index, declarations) {
+    const bodyEdit = declarations === 'body';
     const { opaque, textOnly } = universe(index);
     if (opaque.length || textOnly.some(item => item.relativePath.toLowerCase().endsWith('.rs'))) return false;
     let remaining = 4 * 1024 * 1024, files = 512;
     try {
         for (const dir of new Set(['', ...(index.cargoManifests || []).map(m => m.dir)])) {
             const folder = path.join(index.root, dir);
-            if (--files < 0 || fs.existsSync(path.join(folder, '.cargo'))) return false;
+            const config = path.join(folder, '.cargo');
+            if (--files < 0 || (fs.lstatSync(config, { throwIfNoEntry: false }) &&
+                (!bodyEdit || !codegenOnly(index, config)))) return false;
             const manifest = path.join(folder, 'Cargo.toml');
             if (!fs.existsSync(manifest)) continue;
             const stat = fs.lstatSync(manifest);
@@ -97,9 +141,24 @@ function projectProof(index, declarations) {
             const source = text.includes('path') || text.includes('include') || text.includes('column') || text.includes('caller') ||
                 text.replaceAll('inline', '').includes('line');
             const orderSensitive = declarations && (text.includes('macro_use') || text.includes('expect'));
-            if (!lints && !source && !orderSensitive) continue;
+            const receiver = bodyEdit && (text.includes('is_empty') || text.includes('trait'));
+            if (!lints && !source && !orderSensitive && !receiver) continue;
             const root = index._getParsedTree(file, text, entry.language)?.rootNode;
-            if (!root || root.hasError || (lints && sensitive(root)) || (source && sourceDependent(root))) return false;
+            if (!root || root.hasError || (lints && sensitive(root, bodyEdit)) || (source && sourceDependent(root, bodyEdit))) return false;
+            // A trait taking self by value can win lookup over Vec's
+            // borrowed method, even when imported from another module.
+            if (receiver && root.descendantsOfType('trait_item').some(trait =>
+                field(trait, 'body').namedChildren.some(n => n.type === 'macro_invocation' ||
+                    (canonical(field(n, 'name')?.text || '') === 'is_empty' &&
+                    field(n, 'parameters')?.firstNamedChild?.text !== '&self')))) return false;
+            // A macro can capture the method token from an apparent
+            // call and use it to generate a trait in a different file.
+            if (receiver && text.includes('trait') && root.descendantsOfType('token_tree').some(tokens =>
+                tokens.children.some(n => n.type === 'trait' || (n.type === 'identifier' && n.text === 'trait')))) return false;
+            // Macro output may supply such a trait. An ordinary method
+            // use in a token tree is not a declaration of its name.
+            if (receiver && root.descendantsOfType('identifier').some(n => n.parent.type === 'token_tree' &&
+                canonical(n.text) === 'is_empty' && n.previousSibling?.text !== '.')) return false;
             // An inner macro_use exports macros into the parent at the
             // position of the mod. A new doc can also defeat expect(missing_docs).
             if (orderSensitive && root.descendantsOfType(['inner_attribute_item', 'attribute_item']).some(attr => {

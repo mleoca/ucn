@@ -139,6 +139,12 @@ const contexts = new Set(['source_file', 'impl_item', 'declaration_list', 'funct
     'binary_expression', 'compound_assignment_expr', 'while_expression']);
 
 function settledRustEdit(index, definition, before, after, issues) {
+    if (nameOf(after) === definition.name && issues.some(i => i.reach === 'binding-facts-unread') &&
+        issues.every(i => (ordinary.has(i.reason) || i.reason === 'uncertain-receiver') &&
+            ['unwritten-line', 'binding-facts-unread'].includes(i.reach) &&
+            i.span?.start >= after.startIndex && i.span.end <= after.endIndex) &&
+        require('./rust-guard-edit').emptyGuard(before, after) && hasPrelude(index) &&
+        require('./rust-method-attributes').projectAllowsEdit(index, 'body')) return true;
     if (nameOf(after) !== definition.name || !issues.some(i => i.name === 'from') || !issues.every(i =>
         (ordinary.has(i.reason) || (i.name === 'from' && i.reason === 'single-owner')) &&
         ['unwritten-line', 'lines-replaced'].includes(i.reach) && i.span?.start >= after.startIndex &&
