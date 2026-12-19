@@ -101,15 +101,23 @@ function git(cwd, args, env = null) {
  * these `git diff` reports nothing whatever the file holds, or whether it
  * exists, so a quiet diff says nothing about them.
  * If supplied, fill `tracked` from the same listing, including tracked
- * files matched by ignore rules.
+ * files matched by ignore rules. With an `untracked` array, include the
+ * unignored additions in the same NUL-delimited inventory. Tags, never
+ * the first character of a path, distinguish them from tracked files.
  * @returns {{path: string, skipWorktree: boolean}[]}
  */
-function flaggedPaths(root, tracked = null) {
+function flaggedPaths(root, tracked = null, untracked = null, read = git) {
     const flagged = [];
-    const records = git(root, ['ls-files', '-v', '-z', '--', '.']).split('\0');
+    const args = ['ls-files', '-v', '-z'];
+    if (untracked) args.push('--cached', '--others', '--exclude-standard');
+    const records = read(root, [...args, '--', '.']).split('\0');
     if (records.pop() !== '') throw new Error('incomplete tracked file list');
     for (const record of records) {
         if (record.length < 3 || record[1] !== ' ') throw new Error('invalid tracked file entry');
+        if (untracked && record[0] === '?') {
+            untracked.push(record.slice(2));
+            continue;
+        }
         tracked?.add(record.slice(2));
         if (record[0] === 'H') continue;
         flagged.push({ path: record.slice(2), skipWorktree: record[0] === 'S' || record[0] === 's' });
@@ -129,7 +137,8 @@ function worktreeMatchesIndex(root, index = null) {
         // A path git was told not to compare is one a quiet diff cannot
         // vouch for: the worktree may hold anything there, or nothing.
         const tracked = index ? new Set() : null;
-        const flagged = flaggedPaths(root, tracked);
+        const untracked = [];
+        const flagged = flaggedPaths(root, tracked, untracked);
         if (flagged.length > 0) {
             return { same: false, why: `${flagged[0].path} is marked assume-unchanged or skip-worktree: git does not compare it` };
         }
@@ -141,7 +150,6 @@ function worktreeMatchesIndex(root, index = null) {
             if (error.status === 1) return { same: false, why: 'tracked files have unstaged changes' };
             throw error;
         }
-        const untracked = git(root, ['ls-files', '--others', '--exclude-standard', '-z', '--', '.']);
         if (untracked.length > 0) return { same: false, why: 'untracked files exist' };
         // Ignored files, with wholly ignored directories listed as one
         // entry: analysis does not walk into those either.

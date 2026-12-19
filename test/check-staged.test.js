@@ -568,7 +568,7 @@ describe('fix #591: one tracked inventory per staged comparison or export', () =
                 assert.strictEqual(target.index.symbols.has('run'), false);
             } finally { target.dispose(); }
             const listings = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
-                .filter(row => row.event === 'start' && row.argv[1] === 'ls-files' && !row.argv.includes('--others'));
+                .filter(row => row.event === 'start' && row.argv[1] === 'ls-files' && !row.argv.includes('--ignored'));
             assert.deepStrictEqual(listings.map(row => row.argv[2]), ['-v', '-s']);
         } finally {
             if (previous == null) delete process.env.GIT_TRACE2_EVENT;
@@ -736,6 +736,45 @@ describe('fix #593: source paths remain literal during binary patch recovery', (
         } finally {
             if (previous == null) delete process.env.GIT_LITERAL_PATHSPECS;
             else process.env.GIT_LITERAL_PATHSPECS = previous;
+            rm(dir);
+        }
+    });
+});
+
+describe('fix #613: one worktree inventory for additions and skipped paths', () => {
+    it('keeps filenames intact, preserves flags and refreshes the inventory on the next check', () => {
+        const name = process.platform === 'win32' ? 'H new file.py' : '? H new\nfile.py';
+        const dir = repo({ 'app/package.json': '{}', 'app/kept.py': LIB, 'app/.gitignore': 'ignored.py\n', 'outside.py': USE });
+        const project = path.join(dir, 'app');
+        const trace = path.join(dir, '.git', 'events.json');
+        const previous = process.env.GIT_TRACE2_EVENT;
+        try {
+            write(project, name, 'def local_addition():\n    return 1\n');
+            write(project, 'ignored.py', USE);
+            write(dir, 'other.py', USE);
+            const index = idx(project);
+            git(project, 'update-index', '--assume-unchanged', 'kept.py');
+            process.env.GIT_TRACE2_EVENT = trace;
+            const first = check(index);
+            assert.strictEqual(first.untrackedPaths, 1, first.error);
+            assert.deepStrictEqual(first.changed.map(row => row.file), [name]);
+            assert.ok(first.notes.some(note => note.includes('kept.py')));
+            const listings = fs.readFileSync(trace, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+                .filter(row => row.event === 'start' && row.argv[1] === 'ls-files');
+            assert.strictEqual(listings.length, 1);
+            for (const flag of ['-v', '--cached', '--others', '--exclude-standard', '-z']) {
+                assert.ok(listings[0].argv.includes(flag), flag);
+            }
+            git(project, 'update-index', '--no-assume-unchanged', 'kept.py');
+            assert.strictEqual(worktreeMatchesIndex(project, index).why, 'untracked files exist');
+            git(project, 'add', '--', name);
+            const second = check(index);
+            assert.strictEqual(second.untrackedPaths, 0);
+            assert.ok(!second.notes?.some(note => note.includes('kept.py')));
+            assert.deepStrictEqual(second.changed.map(row => row.file), [name]);
+        } finally {
+            if (previous == null) delete process.env.GIT_TRACE2_EVENT;
+            else process.env.GIT_TRACE2_EVENT = previous;
             rm(dir);
         }
     });

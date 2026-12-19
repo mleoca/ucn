@@ -13,7 +13,7 @@ const { execFileSync } = require('child_process');
 const { UcnError } = require('./errors');
 const { readBaseBlobs } = require('./base-blobs');
 const { sharesExportedName } = require('./deletion');
-const { assertGitBaseRef, SOURCE_DIFF_FLAGS } = require('./snapshot');
+const { assertGitBaseRef, SOURCE_DIFF_FLAGS, flaggedPaths } = require('./snapshot');
 const { paramFact } = require('./registry');
 const { parse } = require('./parser');
 const { detectLanguage, langTraits, getParser } = require('../languages');
@@ -2469,11 +2469,24 @@ function diffImpact(index, options = {}) {
     // additions (staged mode keeps its index-only meaning).
     let untrackedPaths = 0;
     if (!staged) {
-        const lsArgs = ['ls-files', '--others', '--exclude-standard', '-z'];
-        if (file) lsArgs.push('--', file);
-        const untrackedText = readChangeOutput(repoRoot, lsArgs);
+        let untracked = [];
+        // A whole-tree check also discloses paths Git was told to skip.
+        // For a scoped query the pathspec applies only to additions. If
+        // combining the two exceeds the patch buffer, read them separately.
+        if (options._worktreeInventory && !file) {
+            try {
+                options._worktreeInventory.flagged = flaggedPaths(repoRoot, null, untracked, readChangeOutput);
+            } catch (error) {
+                if (error.cause?.code !== 'ENOBUFS') throw error;
+            }
+        }
+        if (!options._worktreeInventory?.flagged) {
+            const lsArgs = ['ls-files', '--others', '--exclude-standard', '-z'];
+            if (file) lsArgs.push('--', file);
+            untracked = readChangeOutput(repoRoot, lsArgs).split('\0').filter(Boolean);
+        }
         const known = new Set(changes.map(c => c.relativePath));
-        for (const localRel of untrackedText.split('\0').filter(Boolean).sort(codeUnitCompare)) {
+        for (const localRel of untracked.sort(codeUnitCompare)) {
             if (known.has(localRel)) continue;
             const filePath = path.join(index.root, localRel);
             const fileEntry = index.files.get(filePath);

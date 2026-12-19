@@ -836,14 +836,15 @@ function check(live, options = {}) {
     }
     target.index._beginOp();
     try {
-        const result = checkTarget(target.index, options, target.repoRoot);
+        const inventory = {};
+        const result = checkTarget(target.index, options, target.repoRoot, inventory);
         const notes = [...target.notes];
         // A worktree check reads the worktree, but which files CHANGED is
         // git's answer, and git does not look at a path it was told to
         // assume unchanged or to skip.
         if (!options.staged && result && result.ok !== false) {
             let flagged;
-            try { flagged = flaggedPaths(live.root); } catch (_) { flagged = []; }
+            try { flagged = inventory.flagged || flaggedPaths(live.root); } catch (_) { flagged = []; }
             if (flagged.length > 0) {
                 notes.push(`${flagged.length} tracked path(s) are marked assume-unchanged or skip-worktree ` +
                     `(${flagged[0].path}${flagged.length > 1 ? ', ...' : ''}): git does not report their changes, so they are not checked`);
@@ -863,7 +864,7 @@ function check(live, options = {}) {
     }
 }
 
-function checkTarget(index, options, repoRoot) {
+function checkTarget(index, options, repoRoot, inventory) {
     // What this check reads about each site: nothing outlives it.
     const judge = siteReader(index);
     // This map belongs to exactly one diff, including its base and snapshot.
@@ -873,6 +874,7 @@ function checkTarget(index, options, repoRoot) {
         dr = diffImpact(index, {
             command: 'check',
             _baseDeclarations: baseDeclarations,
+            _worktreeInventory: inventory,
             base: options.base || 'HEAD',
             staged: !!options.staged,
             file: options.file,
