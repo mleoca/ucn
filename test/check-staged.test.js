@@ -985,3 +985,26 @@ describe('fix #621: Git normalization of a recreated source file', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #744: ignored Cargo configuration belongs only to the worktree', () => {
+    it('agrees before and after an unrelated edit forces a staged export', () => {
+        const before = 'pub trait T {\n    fn foo(&self) {}\n}\n';
+        const after = before.replace('    fn foo', '    #[inline]\n    fn foo');
+        const dir = repo({ '.gitignore': '.cargo/\n', 'lib.rs': before, 'README.md': 'base\n' });
+        try {
+            write(dir, 'lib.rs', after);
+            git(dir, 'add', 'lib.rs');
+            assert.strictEqual(staged(dir).trust.status, 'READY_FOR_TOOLCHAIN');
+            write(dir, '.cargo/config.toml', '[build]\nrustflags = ["-Dwarnings"]\n');
+            const live = idx(dir);
+            assert.strictEqual(worktreeMatchesIndex(dir, live).same, false);
+            assert.strictEqual(check(live, {}).trust.status, 'REVIEW_REQUIRED');
+            const first = staged(dir);
+            assert.strictEqual(first.trust.status, 'READY_FOR_TOOLCHAIN');
+            write(dir, 'README.md', 'unstaged\n');
+            assert.deepStrictEqual(verdicts(staged(dir)), verdicts(first));
+            git(dir, 'add', '-f', '.cargo/config.toml');
+            assert.strictEqual(staged(dir).trust.status, 'REVIEW_REQUIRED');
+        } finally { rm(dir); }
+    });
+});

@@ -162,6 +162,26 @@ function worktreeMatchesIndex(root, index = null) {
             for (const file of index.files.keys()) {
                 if (!tracked.has(relative(file))) return { same: false, why: `${relative(file)} is indexed and not in the git index` };
             }
+            // The Rust proofs treat a .cargo directory as possible local
+            // lint configuration. Ignored and empty directories are absent
+            // from the export unless a tracked path creates them.
+            if (index.cargoManifests) {
+                const folders = new Set(['', ...index.cargoManifests.map(m => m.dir)]);
+                const local = new Set();
+                for (const folder of folders) {
+                    const config = path.join(root, folder, '.cargo');
+                    if (fs.existsSync(config)) local.add(relative(config));
+                }
+                if (local.size) {
+                    for (const file of tracked) {
+                        if (!file.includes('.cargo')) continue;
+                        local.delete(file);
+                        const at = file.indexOf('.cargo/');
+                        if (at >= 0) local.delete(file.slice(0, at + 6));
+                    }
+                    if (local.size) return { same: false, why: 'local Cargo configuration is not in the git index' };
+                }
+            }
             // Source the engine searches as text or could not read
             // (core/source-universe.js): part of every answer too.
             const { universe } = require('./source-universe');
