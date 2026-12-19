@@ -2344,14 +2344,15 @@ function trackedChanges(index, repoRoot, gitRoot, projectPrefix, diffArgs, file)
     const source = new Map();
     for (let i = 0; i < records.length; i += 2) {
         const gitRelativePath = records[i + 1];
-        const header = /^:\d+ \d+ ([0-9a-f]+) [0-9a-f]+ ([A-Z])$/.exec(records[i]);
+        const header = /^:\d+ (\d+) ([0-9a-f]+) [0-9a-f]+ ([A-Z])$/.exec(records[i]);
         if (!header || !gitRelativePath) throw new UcnError('git diff failed — invalid path inventory');
         if (projectPrefix && !gitRelativePath.startsWith(projectPrefix + '/')) continue;
         const relativePath = projectPrefix ? gitRelativePath.slice(projectPrefix.length + 1) : gitRelativePath;
         const filePath = path.join(index.root, relativePath);
-        const [, oldOid, status] = header;
+        const [, newMode, oldOid, status] = header;
         const change = { filePath, relativePath, gitRelativePath, addedLines: [], deletedLines: [],
             ...(status === 'A' ? { isNew: true } : { oldOid }),
+            ...(newMode === '120000' && { symlink: true }),
             ...(status === 'D' && { isDeleted: true }), ...(status === 'T' && { typeChanged: true }) };
         changes.push(change);
         // An unsupported file counts once. Expanding millions of line
@@ -2550,10 +2551,10 @@ function diffImpact(index, options = {}) {
 
         // Handle deleted files: entire file was removed, all functions are deleted
         if (!fileEntry) {
-            // A regular file replaced by a dangling symlink still has a
-            // tracked path. Neither a deletion nor an empty diff is known.
-            if (change.typeChanged) {
-                throw new UcnError(`git diff failed — file type changed and the new source could not be indexed: ${change.relativePath}`);
+            // A retargeted symlink is M and a new one A. Only a change
+            // between a regular file and a link is T.
+            if (change.typeChanged || change.symlink) {
+                throw new UcnError(`git diff failed — source link or file type changed and could not be indexed: ${change.relativePath}`);
             }
             if (change.isDeleted) deletedFiles.push(change.relativePath);
             if (change.isDeleted && change.deletedLines.length > 0) {

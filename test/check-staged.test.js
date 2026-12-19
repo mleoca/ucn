@@ -763,28 +763,36 @@ describe('fix #599: do not lose the old side when Git changes the file type', ()
     });
 });
 
-describe('fix #601: unreadable source after a type change', () => {
-    it('never reports a clean tree when a dangling symlink replaces a module', () => {
-        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
-        try {
-            fs.unlinkSync(path.join(dir, 'lib.py'));
-            fs.symlinkSync('gone.py', path.join(dir, 'lib.py'));
-            git(dir, 'add', 'lib.py');
-            for (const staged of [false, true]) {
-                if (staged) {
+describe('fix #601 / fix #603: unreadable source symlinks', () => {
+    for (const prior of ['file', 'symlink', 'absent']) {
+        it(`refuses a dangling module symlink when the prior path was ${prior}`, () => {
+            const dir = repo({ 'old.py': LIB, 'use.py': USE });
+            try {
+                if (prior !== 'absent') {
+                    if (prior === 'file') write(dir, 'lib.py', LIB);
+                    else fs.symlinkSync('old.py', path.join(dir, 'lib.py'));
+                    git(dir, 'add', 'lib.py');
+                    git(dir, 'commit', '-qm', 'readable module');
                     fs.unlinkSync(path.join(dir, 'lib.py'));
-                    write(dir, 'lib.py', LIB);
                 }
-                const index = idx(dir);
-                const result = check(index, { staged });
-                assert.strictEqual(result.ok, false);
-                assert.strictEqual(result.status, 'diff-failed');
-                assert.match(result.error, /lib\.py/);
-                assert.strictEqual(result.empty, undefined);
-                const impact = execute(index, 'impact', { staged });
-                assert.strictEqual(impact.ok, false);
-                assert.match(impact.error, /lib\.py/);
-            }
-        } finally { rm(dir); }
-    });
+                fs.symlinkSync('gone.py', path.join(dir, 'lib.py'));
+                git(dir, 'add', 'lib.py');
+                for (const staged of [false, true]) {
+                    if (staged) {
+                        fs.unlinkSync(path.join(dir, 'lib.py'));
+                        write(dir, 'lib.py', LIB);
+                    }
+                    const index = idx(dir);
+                    const result = check(index, { staged });
+                    assert.strictEqual(result.ok, false);
+                    assert.strictEqual(result.status, 'diff-failed');
+                    assert.match(result.error, /lib\.py/);
+                    assert.strictEqual(result.empty, undefined);
+                    const impact = execute(index, 'impact', { staged });
+                    assert.strictEqual(impact.ok, false);
+                    assert.match(impact.error, /lib\.py/);
+                }
+            } finally { rm(dir); }
+        });
+    }
 });
