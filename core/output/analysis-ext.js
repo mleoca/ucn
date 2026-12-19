@@ -238,7 +238,8 @@ function formatDiffImpact(result, options = {}) {
         for (const fn of result.functions) {
             lines.push(`\n  ${fn.name}`);
             lines.push(`  ${fn.relativePath}:${fn.startLine}`);
-            lines.push(`  ${fn.signature}`);
+            const before = fn.change?.signatureChange?.before;
+            lines.push(before ? `  ${before} → ${fn.signature}`.replace(/[\r\n]/g, ' ') : `  ${fn.signature}`);
             if (fn.addedLines.length > 0) {
                 lines.push(`  Added at lines: ${formatLineRanges(fn.addedLines)}`);
             }

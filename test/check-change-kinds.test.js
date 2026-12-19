@@ -2030,3 +2030,44 @@ describe('fix #585: check body review locations', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #587: before and after signatures in diff reviews', () => {
+    it('shows the same declaration pair in check and impact, including a staged return type edit', () => {
+        const base = 'def quote(cents: int, qty: int) -> int:\n    return cents * qty\n';
+        const dir = repo({ 'pricing.py': base, 'orders.py': 'from pricing import quote\namount = quote(350, 2)\n' });
+        try {
+            edit(dir, 'pricing.py', '-> int', '-> str');
+            const before = 'quote (cents: int, qty: int) : int';
+            const after = 'quote (cents: int, qty: int) : str';
+            const diff = execute(idx(dir), 'diffImpact', {}).result;
+            assert.deepStrictEqual(diff.functions[0].change.signatureChange, { before, after });
+            assert.ok(output.formatDiffImpact(diff).includes(`${before} → ${after}`));
+            const worktree = checked(dir);
+            git(dir, 'add', '-A');
+            write(dir, 'pricing.py', base);
+            for (const result of [worktree, checked(dir, { staged: true })]) {
+                assert.deepStrictEqual(result.changed[0].signatureChange, { before, after });
+                for (const surface of ['cli', 'mcp']) {
+                    assert.ok(output.formatPublicText('check', result, {}, { surface }).includes(`${before} → ${after}`));
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not present a nearest overload or an identical rendered pair as a signature change', () => {
+        for (const [file, code, from, to] of [
+            ['A.java', 'class A {\n int add(int a) { return a; }\n int add(int a, int b) { return a+b; }\n}\n',
+                'int add(int a)', 'int add(int a, int b, int c)'],
+            ['lib.py', 'def f(x: str) -> str:\n    return x\n', 'def f', '@other\ndef f'],
+        ]) {
+            const dir = repo({ [file]: code });
+            try {
+                edit(dir, file, from, to);
+                const fn = execute(idx(dir), 'diffImpact', {}).result.functions[0];
+                assert.ok(fn.change.reasons.includes('header'));
+                assert.strictEqual(fn.change.signatureChange, undefined);
+                assert.strictEqual(checked(dir).changed[0].signatureChange, undefined);
+            } finally { rm(dir); }
+        }
+    });
+});

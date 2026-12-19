@@ -1058,6 +1058,7 @@ function checkTarget(index, options, repoRoot) {
                 line: fn.startLine || fn.line,
                 kind: 'modified',
                 change: change.kind,
+                ...(change.signatureChange && { signatureChange: change.signatureChange }),
                 callerCount: callers.length,
                 ...(fn.callableReferences?.length && { callableReferenceCount: fn.callableReferences.length }),
                 unverifiedCallerCount: unverifiedCallers.length,

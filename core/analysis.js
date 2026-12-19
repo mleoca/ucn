@@ -2560,10 +2560,23 @@ function diffImpact(index, options = {}) {
                 currentRoot = content == null ? null
                     : (index._getParsedTree(change.filePath, content, fileLang)?.rootNode || parseRevision(content, fileLang));
             }
-            const base = baseCounterpart(baseEntryOf()?.symbols, symbol, isDiffCallable);
-            return classifyChange(
+            const previous = baseEntryOf();
+            const base = baseCounterpart(previous?.symbols, symbol, isDiffCallable);
+            const contract = classifyChange(
                 base ? callableContract(baseRoot, fileLang, base, calleeFacts(index, baseEntryOf(), change.filePath, calleeFactsByEntry)) : null,
                 callableContract(currentRoot, fileLang, symbol, calleeFacts(index, fileEntry, change.filePath, calleeFactsByEntry)), fileLang);
+            // The classifier can choose a nearest overload for analysis.
+            // Never present that heuristic as an exact before/after pair.
+            if (base && contract.reasons.includes('header')) {
+                const unique = entry => entry.symbols.filter(other => other.name === symbol.name &&
+                    (other.className || '') === (symbol.className || '') && isDiffCallable(other)).length === 1;
+                if (unique(previous) && unique(fileEntry)) {
+                    const before = index.formatSignature(base);
+                    const after = index.formatSignature(symbol);
+                    if (before !== after) contract.signatureChange = { before, after };
+                }
+            }
+            return contract;
         };
 
         // Several callables can share a changed line (`class Box {

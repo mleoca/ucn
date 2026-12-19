@@ -104,6 +104,10 @@ function itemLines(it, options = {}) {
     if (it.symbolType) {
         lines.push(`    Dependencies: ${it.dependencyCount || 0} confirmed, ${it.unverifiedDependencyCount || 0} unverified`);
     }
+    if (it.signatureChange) {
+        const { before, after } = it.signatureChange;
+        lines.push(`    Signature: ${before} → ${after}`.replace(/[\r\n]/g, ' '));
+    }
     for (const m of it.mismatches || []) {
         const problem = m.expected ? `expected ${m.expected}, got ${m.actual}` : (m.reason || 'arity mismatch');
         const where = m.file ? (m.target ? siteLocation(m) : `${m.file}:${m.line}`) : '';
