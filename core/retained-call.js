@@ -224,7 +224,16 @@ function retainedCalls(before, after, syntax, issues, index) {
     if (after.tree.rootNode.descendantsOfType(['identifier', 'type_identifier', 'property_identifier'])
         .some(n => n.text.includes('\\'))) return false;
     // Ambient declarations may add a predicate overload in another module.
-    if (['Number', 'String', 'RegExp'].some(name => index?.symbols.has(name))) return false;
+    if (index) {
+        const augmented = () => {
+            if (['Number', 'String', 'RegExp'].some(name => index.symbols.has(name))) return true;
+            // Another source file may also spell an ambient type with
+            // Unicode escapes. Decline instead of decoding raw spellings.
+            for (const name of index.symbols.keys()) if (name.includes('\\')) return true;
+            return false;
+        };
+        if (index._opMemo?.('possiblyAugmentedPrimitives', augmented) ?? augmented()) return false;
+    }
     if (after.tree.rootNode.descendantsOfType(['interface_declaration', 'ambient_declaration']).some(n =>
         ['Number', 'String', 'RegExp'].includes(field(n, 'name')?.text))) return false;
     return (!after.tree.rootNode.descendantsOfType('type_predicate').length && sameTests(before, after, issues)) ||
