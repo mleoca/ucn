@@ -736,6 +736,29 @@ describe('fix #609: local TypeScript calls with a concrete risk', () => {
     });
 });
 
+function assertWrittenArguments(edits, helpers = '') {
+    const source = changed => 'function audit(k: string): void {}\n' + helpers +
+        edits.map(([name, param, code]) => `export function ${name}(flag: boolean, ${param}): number {\n` +
+            (changed ? `  ${code}\n` : '') + '  return 1;\n}\n').join('');
+
+    for (const ext of ['ts', 'tsx']) it(ext + ': review only the conflicting or possibly absent arguments', () => {
+        const file = 'lib.' + ext;
+        const base = { [file]: source(false) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { [file]: source(true) });
+            const result = check(dir);
+            assert.deepStrictEqual(result.changed.map(item => [
+                item.name, item.verdict, (item.outgoingReview || []).filter(r => r.role === 'verdict').map(r => r.reach),
+            ]), edits.map(([name, , , risk]) => [name, risk ? 'review' : 'ready', risk ? [risk] : []]));
+            git(dir, 'add', '-A');
+            write(dir, base);
+            assert.deepStrictEqual(check(dir, { staged: true }).changed, result.changed);
+        } finally { rm(dir); }
+    });
+}
+
 describe('fix #615: TypeScript written arguments follow local bindings and conditional writes', () => {
     const absent = 'possibly-undefined-argument';
     const wrong = 'argument-type-conflict';
@@ -762,24 +785,38 @@ describe('fix #615: TypeScript written arguments follow local bindings and condi
         ['caseMatch', 'k: number', 'switch (flag) { case true: const k = "v"; audit(k); break; }'],
         ['defaultLocal', 'k: string', 'switch (flag) { default: const k: number = 1; audit(k); }', wrong],
     ];
-    const source = changed => 'function audit(k: string): void {}\n' +
-        edits.map(([name, param, code]) => `export function ${name}(flag: boolean, ${param}): number {\n` +
-            (changed ? `  ${code}\n` : '') + '  return 1;\n}\n').join('');
+    assertWrittenArguments(edits);
+});
 
-    for (const ext of ['ts', 'tsx']) it(ext + ': review only the conflicting or possibly absent arguments', () => {
-        const file = 'lib.' + ext;
-        const base = { [file]: source(false) };
-        const dir = tmp(base);
-        try {
-            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
-            write(dir, { [file]: source(true) });
-            const result = check(dir);
-            assert.deepStrictEqual(result.changed.map(item => [
-                item.name, item.verdict, (item.outgoingReview || []).filter(r => r.role === 'verdict').map(r => r.reach),
-            ]), edits.map(([name, , , risk]) => [name, risk ? 'review' : 'ready', risk ? [risk] : []]));
-            git(dir, 'add', '-A');
-            write(dir, base);
-            assert.deepStrictEqual(check(dir, { staged: true }).changed, result.changed);
-        } finally { rm(dir); }
-    });
+describe('fix #620: TypeScript written literals, optional receivers and local resets', () => {
+    const absent = 'possibly-undefined-argument';
+    const wrong = 'argument-type-conflict';
+    const receiver = 'possibly-undefined-receiver';
+    const param = 'v: string, k?: string';
+    assertWrittenArguments([
+        ['missing', param, 'audit(undefined);', absent],
+        ['explicitNull', param, 'audit(null);', wrong],
+        ['optional', param, 'accept(undefined);'],
+        ['defaulted', param, 'fallback(undefined);'],
+        ['negative', param, 'audit(-1);', wrong],
+        ['positive', param, 'const n = +(1); audit(n);', wrong],
+        ['numeric', param, 'count(-1);'],
+        ['unsafe', param, 'audit(k.trim());', receiver],
+        ['unsafeAt', param, 'audit(k.at(0));', receiver],
+        ['safe', param, 'if (k) audit(k.trim());'],
+        ['property', param, 'if (k?.length) audit(k);'],
+        ['method', param, 'if (!k?.trim()) return 1; audit(k);'],
+        ['weak', param, 'if (k?.length !== 0) audit(k);', absent],
+        ['block', param, 'if (!k) return 1; { k = undefined; } audit(k);', absent],
+        ['parens', param, 'if (k) { (k) = undefined; audit(k); }', absent],
+        ['initializer', param, 'if (!k) return 1; const other = (k = undefined); audit(k);', absent],
+        ['sequence', param, 'if (!k) return 1; (k = undefined, audit(k));', absent],
+        ['pattern', param, 'if (!k) return 1; [k] = [undefined]; audit(k);', absent],
+        ['exit', param, 'if (!k) return 1; if (flag) { k = undefined; return 1; } audit(k);'],
+        ['normalized', param, 'if (!k) return 1; k = k.trim(); audit(k);'],
+        ['normalizedOptional', param, 'k = k?.trim(); audit(k);', absent],
+        ['forwarded', param, 'if (!k) k = v; audit(k);'],
+        ['both', param, 'if (flag) k = "v"; else k = "w"; audit(k);'],
+        ['assigned', param, 'if ((k = "v")) audit(k);'],
+    ], 'function count(n: number): void {}\nfunction accept(v?: string): void {}\nfunction fallback(k: string = ""): void {}\n');
 });
