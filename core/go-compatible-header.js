@@ -14,19 +14,49 @@ const ids = ['identifier', 'type_identifier', 'field_identifier', 'package_ident
 const single = n => n?.namedChildCount === 1 ? n.firstNamedChild : null;
 
 // Compare the entire header, replacing only named, unqualified type nodes.
-// A defined type with the same underlying representation is not an alias.
-function aliasEdit(before, after, aliases) {
-    if (!aliases.size || field(before, 'body').text !== field(after, 'body').text) return false;
-    const end = field(after, 'body').startIndex;
-    let header = after.text.slice(0, end - after.startIndex);
-    for (const id of after.descendantsOfType('type_identifier').reverse()) {
+// The spelling of an embedded field also determines its name, so it
+// cannot be erased by this comparison.
+function aliasHeader(fn, aliases) {
+    const end = field(fn, 'body').startIndex;
+    let header = fn.text.slice(0, end - fn.startIndex);
+    for (const id of fn.descendantsOfType('type_identifier').reverse()) {
         if (id.startIndex >= end || !aliases.has(id.text)) continue;
-        if (!['parameter_declaration', 'variadic_parameter_declaration', 'function_declaration',
-            'pointer_type', 'slice_type', 'channel_type'].includes(id.parent.type)) return false;
-        header = header.slice(0, id.startIndex - after.startIndex) + aliases.get(id.text) +
-            header.slice(id.endIndex - after.startIndex);
+        if (!['parameter_declaration', 'variadic_parameter_declaration', 'function_declaration', 'method_declaration',
+            'pointer_type', 'slice_type', 'channel_type'].includes(id.parent.type)) return;
+        header = header.slice(0, id.startIndex - fn.startIndex) + aliases.get(id.text) +
+            header.slice(id.endIndex - fn.startIndex);
     }
-    return before.text === header + field(after, 'body').text;
+    return header;
+}
+
+function aliasEdit(before, after, aliases) {
+    // A receiver can declare a type parameter with the alias's name.
+    if (!aliases.size || field(after, 'receiver')?.descendantsOfType('generic_type').length ||
+        field(before, 'body').text !== field(after, 'body').text) return false;
+    const prior = aliasHeader(before, aliases);
+    return prior !== undefined && prior === aliasHeader(after, aliases);
+}
+
+// Require the rest of the file, including the body and any directives
+// adjacent to the declaration, to be unchanged.
+function onlyEdit(before, after) {
+    const root = after.tree.rootNode;
+    return before.tree.rootNode.text === root.text.slice(0, after.startIndex - root.startIndex) +
+        before.text + root.text.slice(after.endIndex - root.startIndex);
+}
+
+function namedResult(index, before, old, next) {
+    if (!old || next?.type !== 'parameter_list' || next.childCount !== 3) return false;
+    const p = single(next), id = name(p);
+    if (p?.type !== 'parameter_declaration' || p.childCount !== 2 || !id || id === '_' || id === 'main' ||
+        predeclared.has(id) || require('./verify').isReservedWord('go', id) || index.symbols.has(id)) return false;
+    // A result is in scope throughout the body. A single existing read,
+    // declaration, parameter or receiver with that name rules it out.
+    if (before.descendantsOfType(ids).some(n => n.text === id) ||
+        before.parent.descendantsOfType('import_spec').some(s => name(s) === id)) return false;
+    const prior = old.type === 'parameter_list' ? single(old) : null;
+    if (old.type === 'parameter_list' && (prior?.type !== 'parameter_declaration' || prior.childCount !== 1)) return false;
+    return (prior ? field(prior, 'type') : old)?.text === field(p, 'type')?.text && onlyEdit(old, next);
 }
 
 // A changed function type must not flow into a callback, an interface
@@ -132,6 +162,23 @@ function compatibleHeader(index, before, after, file) {
     }
     const a = field(before, 'parameters'), b = field(after, 'parameters');
     const old = field(before, 'result'), next = field(after, 'result');
+    if (namedResult(index, before, old, next)) return true;
+    // An unchanged alias can appear on either side of the edit. Only
+    // direct, unique aliases in this file establish type identity.
+    if (onlyEdit(before, after)) {
+        for (const decl of after.parent.namedChildren) {
+            if (decl.type !== 'type_declaration') continue;
+            for (const alias of decl.namedChildren) {
+                if (alias.type !== 'type_alias' || field(alias, 'type_parameters')) continue;
+                const id = name(alias), target = field(alias, 'type');
+                if (id && id !== '_' && !predeclared.has(id) && index.symbols.get(id)?.length === 1 &&
+                    target?.type === 'type_identifier' && primitive.has(target.text) && !index.symbols.has(target.text)) {
+                    aliases.set(id, target.text);
+                }
+            }
+        }
+        if (aliasEdit(before, after, aliases)) return true;
+    }
     if (old?.type === 'channel_type' && next?.type === 'channel_type' && a.text === b.text &&
         old.firstChild.type === 'chan' && old.childCount === 2 && next.firstChild.type === '<-' &&
         field(old, 'value').text === field(next, 'value').text &&

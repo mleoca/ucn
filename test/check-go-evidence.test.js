@@ -202,6 +202,43 @@ describe('fix #700: Go header compatibility under retained consumers', () => {
         pair(before, after.replace('return v', 'return nil'), caller, false);
     });
 
+    it('fix #711: compares existing file aliases in both directions but keeps defined types distinct', () => {
+        const before = 'type Key = string\ntype Code string\nfunc Echo(v string) string { return v }';
+        const after = before.replace('(v string) string', '(v Key) Key');
+        const caller = 'var Next func(string) string = Echo';
+        pair(before, after, caller, true);
+        pair(after, before, caller, true);
+        pair(before, before.replace('(v string) string', '(v Code) Code'), caller, false);
+        pair(before, after.replace('return v', 'return 0'), caller, false);
+        const grouped = 'type (\n Rank = int\n Count = int\n)\ntype Box struct{}\nfunc (Box) Get(n Rank) Rank { return n }';
+        pair(grouped, grouped.replace('(n Rank) Rank', '(n int) Count'), 'var Read func(Box, int) int = Box.Get', true);
+        const embedded = 'type N = int\nfunc Extract(s struct{ int }) int { return s.int }';
+        pair(embedded, embedded.replace('struct{ int }', 'struct{ N }'), 'var _ = Extract(struct{ int }{})', false);
+        const method = 'type Key = int\ntype Box[T any] struct{}\nfunc (b Box[Key]) Get(v int) int { return v }';
+        pair(method, method.replace('v int', 'v Key'), 'var Read func(Box[string], int) int = Box[string].Get', false);
+    });
+
+    it('fix #711: names a single result without changing its type, body or receiver', () => {
+        const before = 'type Box struct { n int }\nfunc (b Box) Get() int { return b.n }';
+        const caller = 'var Read func(Box) int = Box.Get';
+        const after = before.replace('Get() int', 'Get() (value int)');
+        pair(before, after, caller, true);
+        pair(before, after.replace('b Box', 'b *Box'), caller, false);
+        pair(before, after.replace('value int', 'b int'), caller, false);
+        pair(before, after.replace('value int', 'value string'), caller, false);
+        pair(before, after.replace('return b.n', 'return nil'), caller, false);
+    });
+
+    it('fix #711: keeps shadowed result names and multiple results under review', () => {
+        const before = 'func Step(v int) int { total := v + 1; return total }';
+        const caller = 'var Next func(int) int = Step';
+        const result = text => before.replace(') int', ') (' + text + ')');
+        pair(before, result('answer int'), caller, true);
+        pair(result('int'), result('answer int'), caller, true);
+        for (const name of ['v', 'total', 'nil', 'len', '_']) pair(before, result(name + ' int'), caller, false);
+        pair(before, result('a, b int'), caller, false);
+    });
+
     it('requires an immediate receive at every channel use and no interface signature', () => {
         const before = 'type Pipe struct { c chan int }\nfunc (p Pipe) Read() chan int { return p.c }';
         const after = before.replace('() chan', '() <-chan');
