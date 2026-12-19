@@ -45,7 +45,7 @@ const { diffImpact, composeAccount, callNotResolvedEntries } = require('./analys
 const { providedNames } = require('./change-kinds');
 const { outgoingChecker } = require('./outgoing-check');
 const { typedByHolder, carriesUnwrittenNames } = require('./call-fit');
-const { outgoingSummary, outgoingSummaryText } = require('./output/check');
+const { outgoingSummary, outgoingAction } = require('./output/check');
 const fs = require('fs');
 const path = require('path');
 const { isValueDefinition, isTestPath } = require('./shared');
@@ -1346,7 +1346,7 @@ function checkTarget(index, options, repoRoot) {
             actions.push({
                 severity: 'warn',
                 kind: 'outgoing_calls_unverified',
-                message: `${it.name}: ${outgoingSummaryText(it.outgoingCalls)}; the compiler or type checker decides them`,
+                message: outgoingAction(it),
             });
         }
         if (it.kind === 'deleted' && it.verdict === 'blocked') {

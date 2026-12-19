@@ -313,6 +313,32 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         assert.strictEqual(item.signatureMismatches, 2);
         assert.deepStrictEqual(item.mismatches.map(row => row.span),
             [after.indexOf('add(1)'), after.lastIndexOf('add(1)')].map(start => ({ start, end: start + 'add(1)'.length })));
+        const line = after.split('\n')[1];
+        assert.deepStrictEqual(item.mismatches.map(row => row.column), [line.indexOf('add(1)'), line.lastIndexOf('add(1)')]);
+    });
+
+    it('fix #578: nested arguments and multiline chains point to each called name', () => {
+        const base = 'export function add(x, y) { return x + y; }\nexport function f() { return 0; }\n';
+        const nested = base.replace('return 0', 'return add(add(1))');
+        const { item } = rowsOf({ 'lib.js': base }, { 'lib.js': nested }, 'f');
+        const line = nested.split('\n')[1];
+        assert.deepStrictEqual(item.outgoingReview.map(row => [row.name, row.line, row.column]),
+            [['add', 2, line.indexOf('add')], ['add', 2, line.lastIndexOf('add')]]);
+
+        const before = 'class Box { with(a: number) { return this; } }\nexport function f() { return new Box(); }\n';
+        const after = before.replace('new Box()', 'new Box()\n    .with(1)\n        .with(2)');
+        const chain = rowsOf({ 'lib.ts': before }, { 'lib.ts': after }, 'f');
+        const methods = chain.item.outgoingReview.filter(row => row.name === 'with');
+        assert.deepStrictEqual(methods.map(row => [row.line, row.column]), [[3, 5], [4, 9]]);
+        const text = require('../core/output').formatPublicText('check', chain.result, { all: true }, { surface: 'cli' });
+        assert.ok(text.includes('lib.ts:3:6  with:') && text.includes('lib.ts:4:10  with:'), text);
+
+        // A computed key has no identifier token. Never borrow the next
+        // method's column, even when it has the same spelling.
+        const computed = before.replace('new Box()', 'new Box()["with"](1).with(2)');
+        const mixed = rowsOf({ 'lib.ts': before }, { 'lib.ts': computed }, 'f');
+        assert.deepStrictEqual(mixed.item.outgoingReview.filter(row => row.name === 'with').map(row => row.column),
+            [undefined, computed.split('\n')[1].lastIndexOf('with')]);
     });
 
     it('the summary counts calls, the rows stay in the result, and the text lists them only on request', () => {
@@ -349,17 +375,19 @@ describe('fix #506: what settles a changed call, and what is said of the rest', 
         const strict = rowsOf({ 'lib.py': LIB, 'app.py': APP }, edit(body), 'use', { strict: true }).result;
         assert.deepStrictEqual([strict.trust.status, strict.trust.passes], ['READY_FOR_TOOLCHAIN', true]);
         // One call that holds the verdict and one that is a note: the
-        // line counts both and says how many reach unwritten lines; the
-        // action repeats it.
+        // summary counts both and the action sends the reader only to the
+        // call that matters for the verdict, even if a note comes first.
         const base = 'from lib import Box, add, later, scale, typed\n\n\ndef use():\n    value = 1\n    return value\n';
         const mixed = rowsOf({ 'lib.py': LIB, 'app.py': base },
-            { 'app.py': base.replace('    value = 1\n', '    value = 1\n    value = typed(len("a"))\n    typed(len("b"))\n') }, 'use');
+            { 'app.py': base.replace('    value = 1\n', '    value = 1\n    typed(len("b"))\n    value = typed(len("a"))\n') }, 'use');
         assert.strictEqual(mixed.item.verdict, 'review');
         assert.deepStrictEqual(mixed.item.outgoingCalls.notes, 1);
-        const mixedLine = '2 outgoing call(s) not verified (argument-compatibility-unverified 2); 1 reach lines the change did not write';
+        const mixedLine = '2 outgoing call(s) not verified (argument-compatibility-unverified 2); 1 for review, 1 note';
         const mixedText = output.formatPublicText('check', mixed.result, {}, { surface: 'cli' });
         assert.ok(mixedText.includes(`    ↳ ${mixedLine}; use --all to list each`), mixedText);
-        assert.ok(mixedText.includes(`  ⚠ use: ${mixedLine}; the compiler or type checker decides them`), mixedText);
+        const action = 'use: review typed at app.py:7:13 (argument-compatibility-unverified, read-on-unwritten-line)';
+        assert.ok(mixedText.includes(`  ⚠ ${action}`), mixedText);
+        assert.ok(output.formatPublicText('check', mixed.result, {}, { surface: 'mcp' }).includes(action));
     });
 
     it('a language with no checker of calls settles a new call that binds one declaration', () => {
@@ -476,6 +504,7 @@ describe('fix #506c: what a call-shaped expression is counted against', () => {
         const methods = repeated.item.outgoingReview.filter(row => row.name === 'with');
         assert.deepStrictEqual(methods.map(row => at(repeated.fixture, row)),
             ['new Box().with(1)', 'new Box().with(1).with(2)']);
+        assert.deepStrictEqual(methods.map(row => [row.line, row.column]), [[18, 21], [18, 29]]);
         assert.strictEqual(repeated.item.outgoingCalls.unverified, 3); // includes the construction
     });
 

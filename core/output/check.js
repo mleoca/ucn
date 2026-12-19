@@ -26,8 +26,8 @@ function callersText(it) {
 
 /**
  * `3 outgoing call(s) not verified (reason 2, reason 1)`, then what decides
- * them: a call whose value stays on lines the change wrote is a note the
- * toolchain decides; the others reach lines the change did not write.
+ * them. A review need not mean an observed effect on an unchanged line:
+ * removing a line, for instance, can make that effect impossible to rule out.
  */
 function outgoingSummaryText(summary) {
     const line = `${summary.unverified} outgoing call(s) not verified (` +
@@ -35,7 +35,22 @@ function outgoingSummaryText(summary) {
     const notes = summary.notes || 0;
     if (notes === 0) return line;
     if (notes === summary.unverified) return `${line}: written by this change, the toolchain decides them`;
-    return `${line}; ${summary.unverified - notes} reach lines the change did not write`;
+    return `${line}; ${summary.unverified - notes} for review, ${notes} note${notes === 1 ? '' : 's'}`;
+}
+
+function callLocation(row) {
+    return `${row.file}:${row.line}${row.column != null ? `:${row.column + 1}` : ''}`;
+}
+
+// Keep a usable starting point even when the output budget cuts the detail
+// under the symbol. Rows are in source order. Count distinct sites, not
+// reasons or constructor/initializer rows, and never send a reader to a note.
+function outgoingAction(item) {
+    const first = item.outgoingReview.find(row => row.role !== 'note');
+    const more = item.outgoingCalls.unverified - item.outgoingCalls.notes - 1;
+    const why = first.reach && first.reach !== first.reason ? `${first.reason}, ${first.reach}` : first.reason;
+    return `${item.name}: review ${first.name} at ${callLocation(first)} (${why})` +
+        (more > 0 ? ` (+${more} more)` : '');
 }
 
 /**
@@ -103,8 +118,9 @@ function itemLines(it, options = {}) {
     const review = it.outgoingReview || [];
     if (review.length > 0 && options.all) {
         for (const site of review) {
-            lines.push(`    ↳ ${site.file}:${site.line}${site.column != null ? `:${site.column + 1}` : ''}  ${site.name}: ${site.reason}` +
-                `${site.role === 'note' ? '  (note)' : ''}`);
+            const detail = site.role === 'note' ? 'note' : site.reach !== site.reason && site.reach;
+            lines.push(`    ↳ ${callLocation(site)}  ${site.name}: ${site.reason}` +
+                (detail ? `  (${detail})` : ''));
         }
     } else if (review.length > 0) {
         lines.push(`    ↳ ${outgoingSummaryText(it.outgoingCalls || outgoingSummary(review))}` +
@@ -228,4 +244,4 @@ function formatCheckJson(result) {
     return JSON.stringify(result, null, 2);
 }
 
-module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText };
+module.exports = { formatCheck, formatCheckJson, outgoingSummary, outgoingSummaryText, outgoingAction };

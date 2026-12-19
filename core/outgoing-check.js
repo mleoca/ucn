@@ -4,7 +4,7 @@
 const { callableReferenceUse, getCachedCalls } = require('./callers');
 const { verifyCallSites } = require('./verify');
 const { langTraits } = require('../languages');
-const { unsettledReason, plainOwner, calleeIdentifierAt, resultReach } = require('./call-fit');
+const { unsettledReason, plainOwner, callNodeAt, calleeIdentifierAt, resultReach } = require('./call-fit');
 
 const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
@@ -19,12 +19,22 @@ const recordSite = call => ({
     start: call.callStart ?? call.callSite?.start,
     end: call.callEnd ?? call.callSite?.end,
 });
-// Keep the site through row deduplication and summary counting. verify's
-// mismatch.span is non-enumerable, so spreading a mismatch alone loses it.
-const rowLocation = (site, record, span = record && recordSite(record)) => ({
-    column: site.column ?? record?.callSite?.column,
-    ...(Number.isInteger(span?.start) && Number.isInteger(span.end) && { span }),
-});
+
+// Some records locate the whole call but omit the column of its name.
+// Read just that call's head, never its receiver or arguments: either can
+// contain another call of the same name, even on a different line.
+const NAME_TOKENS = new Set(['identifier', 'property_identifier', 'private_property_identifier', 'field_identifier', 'type_identifier']);
+function calleeColumn(index, file, record, span) {
+    const call = callNodeAt(index, file, span);
+    if (!call) return;
+    const head = call.childForFieldName('function') || call.childForFieldName('name') || call.childForFieldName('constructor');
+    if (!head) return;
+    const token = head.childForFieldName('property') || head.childForFieldName('attribute') ||
+        head.childForFieldName('field') || head.childForFieldName('name') || head;
+    if (NAME_TOKENS.has(token.type) && token.text === record.name && token.startPosition.row + 1 === record.line) {
+        return token.startPosition.column;
+    }
+}
 
 /** One reader and result cache for a check, including all changed symbols. */
 function outgoingChecker(index, judge, addedLinesByFile) {
@@ -91,6 +101,12 @@ function outgoingChecker(index, judge, addedLinesByFile) {
         });
         const relative = definition.relativePath;
         const language = index.files.get(definition.file)?.language;
+        // Keep the site through row deduplication and summary counting. verify's
+        // mismatch.span is non-enumerable, so spreading a mismatch alone loses it.
+        const rowLocation = (site, record, span = record && recordSite(record)) => ({
+            column: site.column ?? record?.callSite?.column ?? calleeColumn(index, definition.file, record, span),
+            ...(Number.isInteger(span?.start) && Number.isInteger(span.end) && { span }),
+        });
         const positiveFamilies = new Set();
         const possibleFamilies = new Set();
         const issues = [];

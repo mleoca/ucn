@@ -176,9 +176,22 @@ describe('fix #504: usable test selectors and qualified empty audit results', ()
         const held = [...notes, { file: 'app.py', line: 7, column: 4, name: 'grow', reason: 'uncertain-receiver', role: 'verdict', reach: 'read-on-unwritten-line' }];
         const review = { base: 'HEAD', changed: [{ name: 'run', file: 'app.py', line: 2, kind: 'modified', verdict: 'review',
             reasons: ['outgoing-call-unverified'], outgoingReview: held, outgoingCalls: outgoingSummary(held) }] };
-        assert.match(output.formatCheck(review, {}), /3 outgoing call\(s\) not verified \(argument-compatibility-unverified 1, result-use-unverified 1, uncertain-receiver 1\); 1 reach lines the change did not write/);
-        assert.match(output.formatCheck(review, { all: true }), /app\.py:7:5 {2}grow: uncertain-receiver$/m);
+        assert.match(output.formatCheck(review, {}), /3 outgoing call\(s\) not verified \(argument-compatibility-unverified 1, result-use-unverified 1, uncertain-receiver 1\); 1 for review, 2 notes/);
+        assert.match(output.formatCheck(review, { all: true }), /app\.py:7:5 {2}grow: uncertain-receiver {2}\(read-on-unwritten-line\)$/m);
         assert.deepStrictEqual(outgoingSummary(held.map(row => ({ ...row, role: undefined }))).notes, 0);
+    });
+
+    it('fix #578: the action points past notes and counts remaining sites once', () => {
+        const { outgoingSummary, outgoingAction } = require('../core/output/check');
+        const site = { file: 'app.py', line: 8, column: 3, reason: 'call-interface-unverified', reach: 'lines-replaced' };
+        const outgoingReview = [
+            { ...site, line: 7, name: 'first', role: 'note' },
+            { ...site, name: 'Box' },
+            { ...site, name: '__init__' },
+            { ...site, line: 9, name: 'other' },
+        ];
+        assert.strictEqual(outgoingAction({ name: 'run', outgoingReview, outgoingCalls: outgoingSummary(outgoingReview) }),
+            'run: review Box at app.py:8:4 (call-interface-unverified, lines-replaced) (+1 more)');
     });
 });
 

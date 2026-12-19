@@ -594,7 +594,7 @@ describe('fix #506: a budget keeps the symbols of a check before the lines under
             assert.ok(itemsOf(small) >= 8 && details(small) <= 1, small);
             assert.match(small, /^REVIEW \(14\) — [^\n]*\n {2}fresh_helper_00 \(app\.py:\d+\)/m);
             assert.match(small, /^READY \(1\) — [^\n]*\n {2}fresh_plain \(app\.py:\d+\) \[ADDED, ORPHAN\]/m);
-            assert.match(small, /^Action items:\n {2}⚠ fresh_helper_00: 1 outgoing call\(s\) not verified/m);
+            assert.match(small, /^Action items:\n {2}⚠ fresh_helper_00: review typed at app\.py:5:13 \(result-use-unverified, lines-replaced\)/m);
             assert.match(small, /^ {2}\.\.\. \+\d+ more (?:symbol|action item|line)s?\b/m);
             assert.match(small, /^TRUST: REVIEW_REQUIRED — /m);
             // A larger one: every symbol before the lines under them.
