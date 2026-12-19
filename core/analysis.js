@@ -2550,6 +2550,11 @@ function diffImpact(index, options = {}) {
 
         // Handle deleted files: entire file was removed, all functions are deleted
         if (!fileEntry) {
+            // A regular file replaced by a dangling symlink still has a
+            // tracked path. Neither a deletion nor an empty diff is known.
+            if (change.typeChanged) {
+                throw new UcnError(`git diff failed — file type changed and the new source could not be indexed: ${change.relativePath}`);
+            }
             if (change.isDeleted) deletedFiles.push(change.relativePath);
             if (change.isDeleted && change.deletedLines.length > 0) {
                 const oldContent = getBase(change);

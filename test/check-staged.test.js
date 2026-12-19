@@ -762,3 +762,29 @@ describe('fix #599: do not lose the old side when Git changes the file type', ()
         } finally { rm(dir); }
     });
 });
+
+describe('fix #601: unreadable source after a type change', () => {
+    it('never reports a clean tree when a dangling symlink replaces a module', () => {
+        const dir = repo({ 'lib.py': LIB, 'use.py': USE });
+        try {
+            fs.unlinkSync(path.join(dir, 'lib.py'));
+            fs.symlinkSync('gone.py', path.join(dir, 'lib.py'));
+            git(dir, 'add', 'lib.py');
+            for (const staged of [false, true]) {
+                if (staged) {
+                    fs.unlinkSync(path.join(dir, 'lib.py'));
+                    write(dir, 'lib.py', LIB);
+                }
+                const index = idx(dir);
+                const result = check(index, { staged });
+                assert.strictEqual(result.ok, false);
+                assert.strictEqual(result.status, 'diff-failed');
+                assert.match(result.error, /lib\.py/);
+                assert.strictEqual(result.empty, undefined);
+                const impact = execute(index, 'impact', { staged });
+                assert.strictEqual(impact.ok, false);
+                assert.match(impact.error, /lib\.py/);
+            }
+        } finally { rm(dir); }
+    });
+});
