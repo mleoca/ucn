@@ -11944,4 +11944,30 @@ describe('fix #610: Python call risks on inserted lines', () => {
         assertRisks(base, add('7, 8'), []);
         assertRisks(base, add('y="a", x="b"'), [[3, 'operator-type-conflict'], [3, 'operator-type-conflict']], [48, 65]);
     });
+
+    describe('fix #616: lexical namesakes and literal arguments', () => {
+        function inserted(prefix, lines, risks) {
+            const source = body => ({ 'lib.py': prefix + 'def update(n: int):\n' + body + '    return 1\n' });
+            assertRisks(source(''), source(lines), risks);
+        }
+        it('ignores a method and a remote local alias of builtins, but honors a module alias', () => {
+            const save = 'def save(text: str): pass\n';
+            for (const other of ['class Box:\n    def str(self): pass\n',
+                'def other():\n    from builtins import int as str\n', 'def other():\n    def str(): pass\n']) {
+                inserted(save + other, '    save(n)\n', [[5, 'argument-type-conflict']]);
+            }
+            inserted('str = int\n' + save, '    save(n)\n', []);
+            inserted('from builtins import int as str\n' + save, '    save(n)\n', []);
+        });
+        it('keeps the unique module coroutine distinct from a nested function', () => {
+            inserted('async def send(): pass\ndef other():\n    def send(): pass\n',
+                '    send()\n', [[5, 'discarded-coroutine']]);
+        });
+        it('distinguishes signed numbers and formatted strings from bytes', () => {
+            const prefix = 'def save(text: str): pass\ndef count(n: int): pass\n';
+            inserted(prefix, '    save(-1)\n    count(f"{n}")\n    save(+(1.5))\n    save(br"x")\n',
+                [4, 5, 6, 7].map(line => [line, 'argument-type-conflict']));
+            inserted(prefix, '    save(fr"{n}")\n    count(-2)\n', []);
+        });
+    });
 });

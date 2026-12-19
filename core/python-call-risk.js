@@ -4,6 +4,7 @@
 
 const { sameNode } = require('../languages/utils');
 const { referenceScopeNode, pythonBindingSites } = require('../languages/lexical-scope');
+const { pythonScopeBindings } = require('./python-binding-identity');
 const { ownerRefOf, findDeclaringClass } = require('./class-identity');
 
 function unwrapped(node) {
@@ -12,20 +13,44 @@ function unwrapped(node) {
 }
 
 const NUMERIC = ['bool', 'int', 'float'];
-function builtin(index, file, name) {
-    if (name !== 'str' && !NUMERIC.includes(name)) return null;
-    const entry = index.files.get(file);
-    if (index.symbols.get(name)?.some(def => def.file === file) ||
-        entry?.importDetails?.some(detail => detail.names?.includes('*')) ||
-        entry?.importBindings?.some(binding => binding.name === '*' || (binding.alias || binding.name) === name)) return null;
-    return name;
+function declaration(index, def) {
+    if (!def.sourceSpan) return null;
+    const memo = index._opMemo?.('pythonCallDeclarations', () => new WeakMap());
+    if (memo?.has(def)) return memo.get(def);
+    const tree = index._getParsedTree(def.file, index._readFile(def.file), index.files.get(def.file).language);
+    const node = tree?.rootNode.descendantForIndex(def.sourceSpan.start, def.sourceSpan.end - 1);
+    const found = node?.type === 'function_definition' ? node : null;
+    memo?.set(def, found);
+    return found;
+}
+
+// An annotation sees the declaration's enclosing scope. A method, nested
+// def or import in a different scope cannot hide the builtin (fix #616).
+function builtin(index, def, name) {
+    if (name !== 'str' && name !== 'bytes' && !NUMERIC.includes(name)) return null;
+    if (index.files.get(def.file)?.importDetails?.some(detail => detail.names?.includes('*'))) return null;
+    const node = declaration(index, def);
+    if (!node) return null;
+    // Lexical memo keys are offsets, so never reuse them between files.
+    const scopes = index._opMemo?.('pythonCallScopes', () => new WeakMap());
+    let memo = scopes?.get(node.tree);
+    if (!memo) { memo = new Map(); scopes?.set(node.tree, memo); }
+    const scope = referenceScopeNode(node.childForFieldName('parameters'), name, memo);
+    return scope?.type === 'module' && !pythonScopeBindings(scope).has(name) ? name : null;
 }
 
 function literal(node) {
+    if (node?.type === 'unary_operator' && ['+', '-'].includes(node.childForFieldName('operator')?.type)) {
+        node = unwrapped(node.childForFieldName('argument'));
+        if (node?.type !== 'integer' && node?.type !== 'float') return null;
+    }
     if (node?.type === 'integer' || node?.type === 'float') return node.text.toLowerCase().endsWith('j') ? null
         : node.type === 'integer' ? 'int' : 'float';
     if (node?.type === 'true' || node?.type === 'false') return 'bool';
-    if (node?.type === 'string' && ['"', "'"].includes(node.text[0])) return 'str';
+    if (node?.type === 'string' && node.firstNamedChild?.type === 'string_start') {
+        const start = node.firstNamedChild.text.toLowerCase();
+        if (!start.includes('t')) return start.includes('b') ? 'bytes' : 'str';
+    }
     return null;
 }
 
@@ -37,8 +62,14 @@ function target(index, callee) {
     if (memo?.has(callee)) return memo.get(callee);
     const matches = (index.symbols.get(callee.name) || []).filter(def =>
         def.file === callee.file && def.className === callee.className);
-    const def = matches[0];
-    const answer = matches.length === 1 && def.startLine === callee.startLine && def.paramsStructured &&
+    const def = matches.find(d => d.startLine === callee.startLine);
+    if (def && matches.length > 1) {
+        if (def.className) return null;
+        const node = declaration(index, def);
+        const sites = node && pythonScopeBindings(node.tree.rootNode).get(def.name);
+        if (sites?.length !== 1 || sites[0].kind !== 'def' || !sameNode(sites[0].node.parent, node)) return null;
+    }
+    const answer = def?.paramsStructured &&
         !def.decorators?.length && !def.isSignature ? def : null;
     memo?.set(callee, answer);
     return answer;
@@ -80,16 +111,16 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
         const arg = args.get(param.name);
         if (!arg) continue;
         const inherited = !param.type && base?.paramsStructured[i]?.name === param.name;
-        const expected = inherited ? builtin(index, base.file, base.paramsStructured[i].type) : builtin(index, def.file, param.type);
+        const expected = inherited ? builtin(index, base, base.paramsStructured[i].type) : builtin(index, def, param.type);
         if (!expected) continue;
         let actual = literal(arg);
         if (arg.type === 'identifier' && callable) {
             const own = definition.paramsStructured?.find(p => p.name === arg.text && !p.rest);
-            actual = builtin(index, definition.file, own?.type);
+            actual = builtin(index, definition, own?.type);
         }
         // bool fits int and both fit float.
         if (!actual || actual === expected ||
-            (actual !== 'str' && NUMERIC.indexOf(actual) <= NUMERIC.indexOf(expected))) continue;
+            (NUMERIC.includes(actual) && NUMERIC.indexOf(actual) <= NUMERIC.indexOf(expected))) continue;
         // Walk the caller's scope only for a potential conflict.
         if (arg.type === 'identifier' && (!sameNode(referenceScopeNode(arg, arg.text), callable) ||
             pythonBindingSites(callable, arg.text).length !== 1)) continue;
@@ -103,12 +134,10 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
 // supplied by literals or literal defaults. No nested calls or statements.
 function resultFamily(index, call, def) {
     if (!def || def.isAsync || def.isGenerator || def.className) return null;
-    if (def.returnType) return builtin(index, def.file, def.returnType);
+    if (def.returnType) return builtin(index, def, def.returnType);
     const args = argumentsOf(call, def, 0);
-    if (!args || !def.sourceSpan) return null;
-    const tree = index._getParsedTree(def.file, index._readFile(def.file), index.files.get(def.file).language);
-    const node = tree?.rootNode.descendantForIndex(def.sourceSpan.start, def.sourceSpan.end - 1);
-    if (node?.type !== 'function_definition') return null;
+    const node = args && declaration(index, def);
+    if (!node) return null;
     const body = node.childForFieldName('body')?.namedChildren.filter(child => child.type !== 'comment');
     if (body?.length !== 1 || body[0].type !== 'return_statement') return null;
     const value = unwrapped(body[0].firstNamedChild);
@@ -116,7 +145,7 @@ function resultFamily(index, call, def) {
         if (expr?.type !== 'identifier') return literal(expr);
         const param = def.paramsStructured.find(p => p.name === expr.text && !p.rest);
         if (!param) return null;
-        if (param.type) return builtin(index, def.file, param.type);
+        if (param.type) return builtin(index, def, param.type);
         if (args.has(param.name)) return literal(args.get(param.name));
         const declared = node.childForFieldName('parameters')?.namedChildren.find(p => p.childForFieldName('name')?.text === param.name);
         return literal(declared?.childForFieldName('value'));
@@ -127,7 +156,7 @@ function resultFamily(index, call, def) {
     const op = value.childForFieldName('operator')?.type;
     if (!left || !right || !['+', '-', '*'].includes(op)) return null;
     if (NUMERIC.includes(left) && NUMERIC.includes(right)) return 'number';
-    return op === '+' && left === 'str' && right === 'str' ? 'str' : null;
+    return op === '+' && left === right && ['str', 'bytes'].includes(left) ? left : null;
 }
 
 function operatorRisk({ index, call, callees }, def, value) {
@@ -145,7 +174,8 @@ function operatorRisk({ index, call, callees }, def, value) {
     }
     if (!other) return null;
     const own = resultFamily(index, call, def);
-    return own && (own === 'str') !== (other === 'str') ? 'operator-type-conflict' : null;
+    const family = type => NUMERIC.includes(type) ? 'number' : type;
+    return own && family(own) !== family(other) ? 'operator-type-conflict' : null;
 }
 
 function writtenCallRisk(context) {

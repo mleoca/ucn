@@ -1451,7 +1451,7 @@ function pythonNameUnbound(identifier, index = null, ambientCallables = null) {
     return !index || !projectNamesBuiltins(index);
 }
 
-module.exports = { pythonIdentity, pythonPossibleIdentities, pythonResolvedOrigins, pythonRuntimeOwners, pythonBoundValue, pythonNameUnbound,
+module.exports = { pythonScopeBindings: scopeBindings, pythonIdentity, pythonPossibleIdentities, pythonResolvedOrigins, pythonRuntimeOwners, pythonBoundValue, pythonNameUnbound,
     pythonDecoratorsRegisterNothing, pythonDecoratorsInert,
     pythonSourceName, pythonNormalizedNames, pythonProjectIdentityAffected, registrationUnknown,
     pythonPatchApi, pythonPatchSpelling, pythonPatchOwner, pythonPossibleValues, pythonContainerNodes: containerNodes,
