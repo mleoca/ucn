@@ -2673,8 +2673,6 @@ function diffImpact(index, options = {}) {
         // Pre-compute old file's symbol identities (BUG-F): use the old AST as the
         // authoritative source for "did this function exist before?". Avoids the
         // line-arithmetic guess that was wrong for tightly-packed 1-line functions.
-        // The identity key is `name\0className` (matches deletion-detection below).
-        let oldSymbolIdentities = null; // null = no base file (new or untracked)
         let oldCallables = null;        // old symbols WITH ranges — deleted lines are old-file coordinates
         let oldParsed = null;
         let oldLines = null;
@@ -2698,7 +2696,6 @@ function diffImpact(index, options = {}) {
             // use these declarations from the very same base blob.
             options._baseDeclarations?.set(change.filePath, oldCallables);
             options._baseSources?.set(change.filePath, oldContent);
-            oldSymbolIdentities = new Set(oldCallables.map(fn => `${fn.name}\0${fn.className || ''}`));
         }
 
         // Read the base file facts once for deletion, callable contracts
@@ -2707,20 +2704,30 @@ function diffImpact(index, options = {}) {
         collectNonCallableChanges(index, change, oldParsed, fileEntry.symbols, symbolChanges, oldLines, options, baseEntry);
         let baseRoot;
         let currentRoot;
+        let currentText = null;
+        const readRoots = () => {
+            if (baseRoot === undefined) baseRoot = parseRevision(oldText, fileEntry.language);
+            if (currentRoot === undefined) {
+                try { currentText = index._readFile(change.filePath); } catch { currentText = undefined; }
+                currentRoot = currentText == null ? null : parseRevision(currentText, fileEntry.language);
+            }
+            return [baseRoot, currentRoot];
+        };
+        const identity = require('./diff-callable-scope').callableScopes(langTraits(fileEntry.language),
+            baseEntry?.symbols, fileEntry.symbols, readRoots, isDiffCallable);
+        const oldSymbolIdentities = oldCallables && new Set(oldCallables.map(identity.before));
         const contractChange = symbol => {
             if (change.untracked || oldText == null) return { kind: 'unknown', reasons: ['contract-unreadable'] };
             const fileLang = fileEntry.language;
-            if (baseRoot === undefined) baseRoot = parseRevision(oldText, fileLang);
-            if (currentRoot === undefined) {
-                let content;
-                try { content = index._readFile(change.filePath); } catch { content = null; }
-                currentRoot = content == null ? null
-                    : (index._getParsedTree(change.filePath, content, fileLang)?.rootNode || parseRevision(content, fileLang));
-            }
-            const base = baseCounterpart(baseEntry?.symbols, symbol, isDiffCallable);
+            readRoots();
+            const root = currentText == null ? null :
+                index._getParsedTree(change.filePath, currentText, fileLang)?.rootNode || currentRoot;
+            const key = identity.after(symbol);
+            const base = baseCounterpart(baseEntry?.symbols, symbol, identity.scoped?.(symbol.name)
+                ? s => isDiffCallable(s) && identity.before(s) === key : isDiffCallable);
             const contract = classifyChange(
                 base ? callableContract(baseRoot, fileLang, base, calleeFacts(index, baseEntry, change.filePath, calleeFactsByEntry)) : null,
-                callableContract(currentRoot, fileLang, symbol, calleeFacts(index, fileEntry, change.filePath, calleeFactsByEntry)), fileLang);
+                callableContract(root, fileLang, symbol, calleeFacts(index, fileEntry, change.filePath, calleeFactsByEntry)), fileLang);
             // The classifier can choose a nearest overload for analysis.
             // Never present that heuristic as an exact before/after pair.
             if (base && contract.reasons.includes('header')) {
@@ -2739,7 +2746,6 @@ function diffImpact(index, options = {}) {
         // constructor(v) {..} get w() {..} }`, fix #434): the line belongs
         // to each whose own source changed, a callable whose text equals its
         // base twin's is unchanged by it.
-        let currentText = null;
         const spanText = (text, s) => text != null && s?.sourceSpan &&
             Number.isInteger(s.sourceSpan.start) && Number.isInteger(s.sourceSpan.end)
             ? text.slice(s.sourceSpan.start, s.sourceSpan.end) : null;
@@ -2752,8 +2758,9 @@ function diffImpact(index, options = {}) {
                     try { currentText = index._readFile(change.filePath); } catch { currentText = undefined; }
                 }
                 const text = spanText(currentText, symbol);
+                const key = identity.after(symbol);
                 unchanged = text != null && oldCallables.some(old => old.name === symbol.name &&
-                    (old.className || '') === (symbol.className || '') && spanText(oldText, old) === text);
+                    identity.before(old) === key && spanText(oldText, old) === text);
             }
             unchangedMemo.set(symbol, unchanged);
             return unchanged;
@@ -2807,9 +2814,12 @@ function diffImpact(index, options = {}) {
         const currentByIdentity = new Map();
         for (const s of fileEntry.symbols) {
             if (!isDiffCallable(s)) continue;
-            const k = `${s.name}\0${s.className || ''}`;
+            const k = identity.after(s);
             if (!currentByIdentity.has(k)) currentByIdentity.set(k, []);
             currentByIdentity.get(k).push(s);
+            // Inserting an enclosing header can move an unchanged local
+            // to a new function without touching the local's own lines.
+            if (!s.className && identity.scoped?.(s.name) && !oldSymbolIdentities.has(k)) affected(s);
         }
 
         for (const line of change.deletedLines) {
@@ -2839,7 +2849,7 @@ function diffImpact(index, options = {}) {
                     }
                 }
                 for (const bestOld of oldMatches) {
-                    const identityKey = `${bestOld.name}\0${bestOld.className || ''}`;
+                    const identityKey = identity.before(bestOld);
                     const candidates = currentByIdentity.get(identityKey);
                     if (candidates && candidates.length > 0) {
                         // Function still exists — a modification. Nearest
@@ -2904,13 +2914,13 @@ function diffImpact(index, options = {}) {
         }
 
         // Detect new functions: a function is new if it didn't exist in the old file
-        // by identity (name + className). This is authoritative — no more line-count
+        // by name and owner. This is authoritative — no more line-count
         // heuristics. Falls back to the old line-arithmetic approximation when the
         // old file is unreachable (e.g. untracked or pre-base).
         let sharedAdded;
         for (const [key, data] of affectedSymbols) {
             const { symbol, addedLines } = data;
-            const identityKey = `${symbol.name}\0${symbol.className || ''}`;
+            const identityKey = identity.after(symbol);
             let isNew;
             if (change.untracked) {
                 // fix #346: nothing in an untracked file existed at the base.
@@ -2945,19 +2955,20 @@ function diffImpact(index, options = {}) {
         }
 
         // Detect deleted functions: compare old file symbols with current by identity.
-        // Uses name+className counts to handle overloads (e.g. Java method overloading).
+        // Uses per-identity counts to handle overloads (e.g. Java method overloading).
         // oldCallables was parsed from the same base revision above.
-        if (change.deletedLines.length > 0 && oldCallables !== null) {
+        if (oldCallables !== null && (change.deletedLines.length > 0 || identity.scoped)) {
             const currentCounts = new Map();
             for (const s of fileEntry.symbols) {
                 if (!isDiffCallable(s)) continue;
-                const key = `${s.name}\0${s.className || ''}`;
+                const key = identity.after(s);
                 currentCounts.set(key, (currentCounts.get(key) || 0) + 1);
             }
             // Count old symbols by identity and detect deletions
             const oldCounts = new Map();
             for (const oldFn of oldCallables) {
-                const key = `${oldFn.name}\0${oldFn.className || ''}`;
+                if (!change.deletedLines.length && (oldFn.className || !identity.scoped(oldFn.name))) continue;
+                const key = identity.before(oldFn);
                 oldCounts.set(key, (oldCounts.get(key) || 0) + 1);
             }
             // For each identity, if old count > current count, the difference are deletions
@@ -2966,7 +2977,7 @@ function diffImpact(index, options = {}) {
                 const curCount = currentCounts.get(key) || 0;
                 if (oldCount > curCount) {
                     // Find the specific old symbols with this identity that were deleted
-                    const matching = oldCallables.filter(s => `${s.name}\0${s.className || ''}` === key);
+                    const matching = oldCallables.filter(s => identity.before(s) === key);
                     // Report the extra ones (by startLine descending — later ones more likely deleted)
                     const toReport = matching.slice(curCount);
                     sharedDeleted ??= sharedCallableOwners(oldCallables);
@@ -2987,17 +2998,16 @@ function diffImpact(index, options = {}) {
         // runs. Both revisions are needed; a new file has no "before".
         if (oldText != null && !change.untracked) {
             const fileLang = fileEntry.language;
-            const before = { fileEntry: baseEntry, root: parseRevision(oldText, fileLang) };
-            let currentContent;
-            try { currentContent = index._readFile(change.filePath); } catch { currentContent = null; }
+            readRoots();
+            const before = { fileEntry: baseEntry, root: baseRoot };
             // Like with like: both revisions as the parser alone records
             // them. The live entry also holds what later build phases add
             // (declarations a macro invocation expands to), which no base
             // entry has, and a macro invocation would read as code that
             // exists only before.
             const after = {
-                fileEntry: currentContent == null ? null : index.fileEntryForContent(change.filePath, currentContent),
-                root: currentContent == null ? null : parseRevision(currentContent, fileLang),
+                fileEntry: currentText == null ? null : index.fileEntryForContent(change.filePath, currentText),
+                root: currentRoot,
             };
             if (before.fileEntry && before.root && after.fileEntry && after.root) {
                 const moved = moduleChange(before, after, langTraits(fileLang) || {});
@@ -3055,8 +3065,12 @@ function diffImpact(index, options = {}) {
             // Call sites the base declaration bound that the changed one's
             // sweep excludes (fix #394) are the change's likeliest breaks:
             // unverified, never other-target.
+            const scoped = identity.scoped?.(symbol.name) && !symbol.className;
+            const key = identity.after(symbol);
             const baseDeclaration = oldCallables && targetDefs.length === 1
-                ? require('./verify').baseCounterpartOf(fileEntry.symbols, oldCallables, targetDefs[0]) : null;
+                ? require('./verify').baseCounterpartOf(
+                    scoped ? fileEntry.symbols.filter(s => identity.after(s) === key) : fileEntry.symbols,
+                    scoped ? oldCallables.filter(s => identity.before(s) === key) : oldCallables, targetDefs[0]) : null;
             if (baseDeclaration) {
                 const { sitesReboundByChange } = require('./verify');
                 const rebound = sitesReboundByChange(index, symbol.name, targetDefs[0], rawCallers,
