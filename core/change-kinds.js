@@ -293,11 +293,13 @@ function unitOf(node, options = {}) {
     const tokens = [];
     const names = new Set();
     let yields = false;
+    let callableValue = false;
     const isReceiver = text => receiverMembers && (text === 'this' || (selfName !== null && text === selfName));
     const visit = (candidate, top, quiet) => {
         if (COMMENT_NODES.has(candidate.type)) return;
         if (!top && candidate.isNamed && STATEMENT_SHAPE.test(candidate.type)) return;
         if (YIELD_NODES.has(candidate.type)) yields = true;
+        if (CALLABLE_NODES.has(candidate.type)) callableValue = true;
         if (!quiet && omit && sameNode(candidate, omit)) quiet = true;
         if (!quiet && MEMBER_NODES.has(candidate.type)) {
             const chain = chainOf(candidate);
@@ -319,7 +321,7 @@ function unitOf(node, options = {}) {
         for (const child of candidate.children) visit(child, false, quiet);
     };
     visit(node, true, false);
-    return { tokens, names, yields };
+    return { tokens, names, yields, callableValue };
 }
 
 /** The callee of a statement that is nothing but a call, or null. */
@@ -1053,9 +1055,12 @@ function callableContract(root, language, symbol, context = null) {
     const returnForm = returnFormOf(node, declaration, symbol, traits);
     const inferred = (traits.inferredReturnForms || []).includes(returnForm);
     let generator = false;
+    let nestedCallable = false;
     if (body) {
+        nestedCallable = CALLABLE_NODES.has(body.type);
         walkOwn(body, candidate => {
             if (YIELD_NODES.has(candidate.type)) generator = true;
+            if (CALLABLE_NODES.has(candidate.type)) nestedCallable = true;
             return true;
         });
     }
@@ -1099,6 +1104,18 @@ function callableContract(root, language, symbol, context = null) {
             boundReturn = boundReturnOf(node, units, traits, context && context.boundReturnType);
         } else {
             derivation = JSON.stringify(tokensOf(body));
+        }
+    }
+    // A written result type can itself hold a function value. For example
+    // in `function make(): Handler { return x => { ... }; }` the checker
+    // can reject a changed inner result at the unchanged *outer* return.
+    // Compare the same dependency slice as for an inferred result so that
+    // a captured binding counts and an unrelated local edit does not.
+    let returnedCallable = null;
+    if (traits.bindingCallInterface && returnForm === 'declared' && nestedCallable) {
+        const units = derivationUnits(body, bodyFacts());
+        if ([...units.slice].some(unit => unit.callableValue)) {
+            returnedCallable = serializedDerivation(units, false);
         }
     }
     // Where the body's paths end (trait `pathEnds`), whatever the return
@@ -1276,6 +1293,7 @@ function callableContract(root, language, symbol, context = null) {
         outgoingCalls: { value: outgoingCalls }, invocationContext: { value: invocationContext },
         contextText: { value: contextText },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
+        returnedCallable: { value: returnedCallable },
     });
     return contract;
 }
@@ -1350,6 +1368,9 @@ function classifyChange(before, after, language) {
     // Not a change of what callers rely on: the callable's own body is
     // what a toolchain holds to where its paths end.
     Object.defineProperty(change, 'pathEndsMoved', { value: pathEndsMoved(before, after, traits) });
+    Object.defineProperty(change, 'returnedCallableChanged', {
+        value: (before.returnedCallable || null) !== (after.returnedCallable || null),
+    });
     return change;
 }
 

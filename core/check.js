@@ -70,6 +70,7 @@ const OUTGOING_REASONS = new Set(['outgoing-signature-mismatch', 'outgoing-call-
 // What a change did inside a callable's own body that its callers cannot
 // see and the toolchain can: the item is reviewed whoever depends on it.
 const BODY_TEXT = Object.freeze({
+    'returned-callable-changed': 'check the returned function against the declared result type',
     'path-end-changed': 'where a path through its body ends changed (a return, a raise or throw, a break, an assertion, a call that may not return): ' +
         'the code after it, and every path that reaches the end of the body, is held to the types written there',
 });
@@ -1057,23 +1058,25 @@ function checkTarget(index, options, repoRoot) {
                 signatureMismatches: 0,
                 account: summarizeAccount(fn.account || null),
             };
-            // Where the body's paths end is the callable's own matter: no
-            // caller count and no absence of dependents settles it.
-            const withPathEnds = settled => {
-                if (!change.pathEndsMoved) return settled;
+            // These checks hold inside the body, even with no callers.
+            const withBodyChecks = settled => {
+                if (!change.pathEndsMoved && !change.returnedCallableChanged) return settled;
                 if (settled.verdict === 'ready') {
                     settled.verdict = 'review';
                     delete settled.noDependents;
                 }
-                settled.reasons = [...settled.reasons, 'path-end-changed'];
-                settled.pathEnds = change.pathEndsMoved;
+                if (change.pathEndsMoved) {
+                    settled.reasons.push('path-end-changed');
+                    settled.pathEnds = change.pathEndsMoved;
+                }
+                if (change.returnedCallableChanged) settled.reasons.push('returned-callable-changed');
                 return settled;
             };
             if (change.kind === 'inert') {
                 // The contract every caller relies on is untouched.
                 item.verdict = 'ready';
                 item.reasons = [];
-                items.push(withOutgoing(withPathEnds(item), fn));
+                items.push(withOutgoing(withBodyChecks(item), fn));
                 continue;
             }
             // The base revision decides which call sites the changed
@@ -1130,7 +1133,7 @@ function checkTarget(index, options, repoRoot) {
                 }
             }
             item.reviewItems = reviewItemsOf(unverifiedCallers);
-            items.push(withOutgoing(withPathEnds(item), fn));
+            items.push(withOutgoing(withBodyChecks(item), fn));
             continue;
         }
 
@@ -1381,7 +1384,7 @@ function checkTarget(index, options, repoRoot) {
                     const count = words.filter(other => other === word).length;
                     return count > 1 ? `${word} (${count})` : word;
                 }).join(', ');
-                const moved = it.pathEnds ? [
+                const moved = code === 'path-end-changed' && it.pathEnds ? [
                     it.pathEnds.removed.length ? `removed or replaced: ${listed(it.pathEnds.removed)}` : null,
                     it.pathEnds.added.length ? `added: ${listed(it.pathEnds.added)}` : null,
                 ].filter(Boolean).join('; ') : '';

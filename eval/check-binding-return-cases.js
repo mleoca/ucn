@@ -41,6 +41,20 @@ const checkedExpressions = [
     ['angle-assertion', 'const h = <Handler>((c: number) => {', '});'],
 ];
 
+// A function returned under a written type can fail at the outer return
+// even when the changed line is inside the inner body (fix #579).
+function returnedResult(id, body, from, to, expect, ready = false) {
+    const source = text => ({
+        'lib.ts': `type Handler = (c: number) => number;\n${text}\nexport {};\n`,
+    });
+    return {
+        id: `bindret-ts-returned-${id}`, lang: 'ts', base: source(body), after: source(body.replace(from, to)), expect,
+        answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: ready ? 'outer:modified=ready' : 'outer:modified=review(returned-callable-changed)',
+    };
+}
+const factory = 'function outer(): Handler {\n  const offset = 1;\n  const other = 1;\n  return c => {\n    return c + offset;\n  };\n}';
+
 module.exports = [
     {
         "id": "bindret-ts-alias-string-concat",
@@ -603,4 +617,11 @@ module.exports = [
     ]),
     checkedResult('plain-annotation', 'const h: Handler = (c: number) => {', '};', '42', 'clean', true),
     checkedResult('parentheses-only', 'const h = (((c: number) => {', '}));', '"ok"', 'clean', true),
+    returnedResult('arrow', factory, 'c + offset', 'String(c)', 'break'),
+    returnedResult('arrow-number', factory, 'c + offset', 'c - offset', 'clean'),
+    returnedResult('captured', factory, 'offset = 1', 'offset = "s"', 'break'),
+    returnedResult('unrelated', factory, 'other = 1', 'other = "s"', 'clean', true),
+    returnedResult('format', factory, 'c + offset', 'c  + /* comment */ offset', 'clean', true),
+    returnedResult('expression', 'const outer = (): Handler => c => {\n  return c;\n};', 'return c;', 'return "s";', 'break'),
+    returnedResult('function', 'function outer(): Handler {\n  return function(c) {\n    return c;\n  };\n}', 'return c;', 'return "s";', 'break'),
 ];
