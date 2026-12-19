@@ -263,6 +263,10 @@ function outgoingChecker(index, judge, addedLinesByFile, revision) {
                 }
             }
         }
+        if (added && !mismatches.length && unsettled.length && langTraits(language)?.callExpressionSyntax === 'rust' &&
+            require('./rust-retained-calls').settledRustAddition(index, definition, unsettled)) {
+            return { mismatches, unsettled: [] };
+        }
         if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
             (require('./retained-call').retainedCalls(...change.callExpressionNodes,
                 langTraits(language)?.callExpressionSyntax, unsettled, index) ||

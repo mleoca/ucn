@@ -317,3 +317,76 @@ describe('fix #697: preserving the source of a retained read', () => {
         assert.ok(probe('rust', code.replace('bool', '&str').replace('k == "hi"', 'k'), from, next).length);
     });
 });
+
+describe('fix #715: Rust boolean conversions and enum predicates', () => {
+    const { settledRustEdit, settledRustAddition } = require('../core/rust-retained-calls');
+    const span = node => ({ start: node.startIndex, end: node.endIndex });
+
+    function conversion(source, expr, next = expr, symbols = new Map(), extra = []) {
+        const owner = replacement => {
+            const root = parseRevision(source.replace('EXPR', replacement), 'rust');
+            assert.ok(!root.hasError);
+            return root.descendantsOfType('function_item').find(f => f.childForFieldName('name').text === 'edit');
+        };
+        const before = owner('(' + expr + ') as usize'), after = owner('usize::from(' + next + ')');
+        const site = after.descendantsOfType('call_expression').find(n => n.text.startsWith('usize::from('));
+        const issue = { name: 'from', reason: 'method-ambiguous', reach: 'lines-replaced', span: span(site) };
+        return settledRustEdit({ symbols }, { name: 'edit' }, before, after, [issue, ...extra]);
+    }
+
+    it('requires an identical boolean operand in a runtime expression and no competing trait', () => {
+        const code = 'fn edit(n: u64) -> usize { EXPR }';
+        for (const test of ['false', 'n < 10', 'n > 0 && n < 20', 'matches!(n, 0 | 1)']) {
+            assert.ok(conversion(code, test), test);
+        }
+        for (const expr of ['n', 'n as u64', 'n & 1', 'n.is_some()']) assert.ok(!conversion(code, expr));
+        assert.ok(!conversion(code, 'n < 10', 'other < 10'));
+        assert.ok(!conversion(code, 'true', 'true', new Map(), [{ reason: 'unresolved-callee' }]));
+        for (const prefix of ['const ', 'use extra::*; ', 'use crate::Other; ',
+            'trait Other { fn from(b: bool) -> Self; } ', 'use helper as matches; ']) {
+            assert.ok(!conversion(prefix + code, 'n > 0'), prefix);
+        }
+        assert.ok(!conversion(code, 'matches!(n, 0)', 'matches!(n, 0)', new Map([['matches', [{}]]])));
+    });
+
+    it('uses the single explicit predicate bound only while that parameter is unshadowed', () => {
+        const code = 'fn edit<F>(mut f: F) -> usize where F: FnMut(u64) -> bool { EXPR }';
+        assert.ok(conversion(code, 'f(1)'));
+        assert.ok(!conversion(code.replace('bool', 'u64'), 'f(1)'));
+        for (const name of ['f', 'r#f']) {
+            assert.ok(!conversion(code.replace('EXPR', 'let ' + name + ' = |_| 9u64; EXPR'), 'f(1)'));
+        }
+    });
+
+    function addition(code, macro = { type: 'macro', file: 'else.rs', macroScope: { kind: 'mod' } }, offset = 0) {
+        const root = parseRevision(code, 'rust');
+        assert.ok(!root.hasError);
+        const caller = root.descendantsOfType('function_item')[0];
+        const call = caller.descendantsOfType('macro_invocation')[0];
+        const tokens = call.lastNamedChild;
+        const index = {
+            symbols: new Map([['matches', [macro]]]), files: new Map([['lib.rs', { language: 'rust' }]]),
+            _readFile: () => code, _getParsedTree: () => root.tree,
+        };
+        return settledRustAddition(index, { name: 'is_one', file: 'lib.rs', sourceSpan: span(caller) }, [
+            { name: 'matches', reason: 'macro-scope-unknown', reach: 'call-not-located', span: span(call) },
+            { name: 'One', reason: 'call-arguments-unread', reach: 'call-not-located',
+                span: { start: tokens.child(4).startIndex + offset, end: tokens.child(7).endIndex } },
+        ]);
+    }
+
+    it('settles only a complete matches! predicate against the local tuple variant', () => {
+        const code = '#[derive(Clone)] enum Choice { One(u32), Two }\n' +
+            'impl Choice { fn is_one(&self) -> bool { matches!(*self, Choice::One(..)) } }';
+        assert.ok(addition(code));
+        for (const edit of [code.replace('One(u32)', 'One'), code.replace('One(u32)', 'Other(u32)'),
+            code.replace('One(u32)', '#[cfg(any())] One(u32)'), code.replace('derive(Clone)', 'cfg(any())'),
+            code.replace('Choice::', 'Other::'), code.replace('(..)', '(_, _)'), code.replace('bool', 'u64'),
+            'use custom::*; ' + code, 'use custom::matches; ' + code]) assert.ok(!addition(edit), edit);
+        assert.ok(!addition(code, undefined, 1));
+        for (const macro of [{}, { macroScope: { kind: 'mod', macroUse: true } },
+            { macroScope: { kind: 'mod' }, modifiers: ['macro_export'] }]) {
+            assert.ok(!addition(code, { type: 'macro', file: 'else.rs', ...macro }));
+        }
+    });
+});
