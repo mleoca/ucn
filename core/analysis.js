@@ -2556,9 +2556,12 @@ function diffImpact(index, options = {}) {
                 const oldParsed = parse(oldContent, lang);
                 collectNonCallableChanges(index, change, oldParsed, [], symbolChanges, null, options);
                 const baseEntry = index.fileEntryForContent(change.filePath, oldContent);
-                for (const oldFn of extractCallableSymbols(oldParsed)) {
+                const removed = extractCallableSymbols(oldParsed);
+                const shared = sharedCallableOwners(removed);
+                for (const oldFn of removed) {
                     deletedFunctions.push(withBaseDeclaration({
                         name: oldFn.name,
+                        ...(shared(oldFn) && { className: oldFn.className || '' }),
                         filePath: change.filePath,
                         relativePath: change.relativePath,
                         startLine: oldFn.startLine
@@ -2818,6 +2821,7 @@ function diffImpact(index, options = {}) {
         // by identity (name + className). This is authoritative — no more line-count
         // heuristics. Falls back to the old line-arithmetic approximation when the
         // old file is unreachable (e.g. untracked or pre-base).
+        let sharedAdded;
         for (const [key, data] of affectedSymbols) {
             const { symbol, addedLines } = data;
             const identityKey = `${symbol.name}\0${symbol.className || ''}`;
@@ -2833,17 +2837,23 @@ function diffImpact(index, options = {}) {
                 isNew = addedLines.length >= fnLineCount * 0.8 && data.deletedLines.length === 0;
             }
             if (isNew) {
-                newFunctions.push({
+                sharedAdded ??= sharedCallableOwners(fileEntry.symbols);
+                const pinOwner = sharedAdded(symbol);
+                const item = {
                     name: symbol.name,
                     filePath: change.filePath,
                     relativePath: change.relativePath,
                     startLine: symbol.startLine,
                     endLine: symbol.endLine,
                     signature: index.formatSignature(symbol),
-                    ...(symbol.className && { className: symbol.className }),
+                    ...((symbol.className || pinOwner) && { className: symbol.className || '' }),
                     // Nothing in a file the base does not have existed before.
                     ...((change.untracked || change.isNew) && { newFile: true }),
-                });
+                };
+                // Added methods always carry their class for resolution.
+                // Only a collision needs a qualified heading.
+                if (pinOwner) Object.defineProperty(item, 'pinOwner', { value: true });
+                newFunctions.push(item);
                 affectedSymbols.delete(key);
             }
         }
@@ -2865,6 +2875,7 @@ function diffImpact(index, options = {}) {
                 oldCounts.set(key, (oldCounts.get(key) || 0) + 1);
             }
             // For each identity, if old count > current count, the difference are deletions
+            let sharedDeleted;
             for (const [key, oldCount] of oldCounts) {
                 const curCount = currentCounts.get(key) || 0;
                 if (oldCount > curCount) {
@@ -2872,9 +2883,11 @@ function diffImpact(index, options = {}) {
                     const matching = oldCallables.filter(s => `${s.name}\0${s.className || ''}` === key);
                     // Report the extra ones (by startLine descending — later ones more likely deleted)
                     const toReport = matching.slice(curCount);
+                    sharedDeleted ??= sharedCallableOwners(oldCallables);
                     for (const oldFn of toReport) {
                         deletedFunctions.push(withBaseDeclaration({
                             name: oldFn.name,
+                            ...(sharedDeleted(oldFn) && { className: oldFn.className || '' }),
                             filePath: change.filePath,
                             relativePath: change.relativePath,
                             startLine: oldFn.startLine
@@ -3244,6 +3257,21 @@ function collectNonCallableChanges(index, change, oldParsed, currentSymbols, out
 // ========================================================================
 // STANDALONE HELPERS (used by diffImpact and parseDiff)
 // ========================================================================
+
+// Compare additions in the current revision and deletions in the base.
+// An unchanged sibling also makes a file:line:name handle ambiguous.
+function sharedCallableOwners(symbols) {
+    const owners = new Map();
+    const keyOf = symbol => `${symbol.startLine}\0${symbol.name}`;
+    for (const symbol of symbols) {
+        if (!isDiffCallable(symbol)) continue;
+        const key = keyOf(symbol);
+        const owner = symbol.className || '';
+        if (!owners.has(key)) owners.set(key, owner);
+        else if (owners.get(key) !== owner) owners.set(key, null);
+    }
+    return symbol => owners.get(keyOf(symbol)) === null;
+}
 
 function isDiffCallable(symbol) {
     const type = symbol.type || symbol.memberType || 'method';

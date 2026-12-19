@@ -296,7 +296,7 @@ function formatDiffImpact(result, options = {}) {
     if (result.newFunctions.length > 0) {
         lines.push('\nNEW FUNCTIONS:');
         for (const fn of result.newFunctions) {
-            lines.push(`  ${fn.name} — ${fn.relativePath}:${fn.startLine}`);
+            lines.push(`  ${fn.pinOwner && fn.className ? fn.className + '.' : ''}${fn.name} — ${fn.relativePath}:${fn.startLine}`);
             lines.push(`  ${fn.signature}`);
         }
     }
@@ -306,7 +306,7 @@ function formatDiffImpact(result, options = {}) {
     if (result.deletedFunctions.length > 0) {
         lines.push('\nDELETED FUNCTIONS:');
         for (const fn of result.deletedFunctions) {
-            lines.push(`  ${fn.name} — ${fn.relativePath}:${fn.startLine}`);
+            lines.push(`  ${fn.className ? fn.className + '.' : ''}${fn.name} — ${fn.relativePath}:${fn.startLine}`);
             const remaining = fn.remainingCallSites || [];
             if (remaining.length > 0) {
                 lines.push(`  ⚠ still called from ${remaining.length} site(s) — name-level matches:`);

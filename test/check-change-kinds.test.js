@@ -2361,3 +2361,80 @@ describe('fix #594: same-line callables keep their own callers and tests', () =>
         } finally { rm(dir); }
     });
 });
+
+describe('fix #600: added and deleted callables sharing a name and line', () => {
+    const empty = 'export class A {} export class B {}\n';
+    const a = 'export class A { static run(x: number) { return x; } }';
+    const b = 'export class B { static run(x: number) { return x; } }';
+    const free = 'export function run(x: number) { return x; }';
+    const client = "import { A, B } from './lib';\nA.run(1);\nB.run(2);\nB.run(3);\n";
+
+    it('labels each new method and keeps its confirmed caller count', () => {
+        const dir = repo({ 'lib.ts': empty, 'use.ts': client });
+        try {
+            write(dir, 'lib.ts', a + ' ' + b + '\n');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed.map(item => [item.className, item.kind, item.callerCount]),
+                [['A', 'added', 1], ['B', 'added', 2]]);
+            const text = output.formatCheck(result);
+            const impact = output.formatDiffImpact(execute(idx(dir), 'impact', {}).result);
+            for (const owner of ['A', 'B']) {
+                assert.ok(text.includes(owner + '.run (lib.ts:1)'));
+                assert.ok(text.includes(owner + '.run: the name already occurs'));
+                assert.ok(impact.includes(owner + '.run — lib.ts:1'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('pins a new free function even when the method beside it did not change', () => {
+        const dir = repo({ 'lib.ts': a + '\n',
+            'a.test.ts': "import test from 'node:test';\nimport { A } from './lib';\ntest('alpha', () => A.run(1));\n",
+            'free.test.ts': "import test from 'node:test';\nimport { run } from './lib';\ntest('free', () => run(2));\n" });
+        try {
+            write(dir, 'lib.ts', a + ' ' + free + '\n');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed.map(item => [item.className, item.callerCount]), [['', 1]]);
+            assert.deepStrictEqual(result.testFiles.map(row => row.file), ['free.test.ts']);
+        } finally { rm(dir); }
+    });
+
+    it('uses the base owners for removed methods and leaves name matches unverified', () => {
+        const dir = repo({ 'lib.ts': a + ' ' + b + '\n', 'use.ts': client });
+        try {
+            for (const wholeFile of [false, true]) {
+                if (wholeFile) fs.unlinkSync(path.join(dir, 'lib.ts'));
+                else write(dir, 'lib.ts', empty);
+                const result = checked(dir);
+                const removed = result.changed.filter(item => item.name === 'run');
+                assert.deepStrictEqual(removed.map(item => [item.className, item.callerCount, item.unverifiedCallerCount]),
+                    [['A', 0, 3], ['B', 0, 3]]);
+                const diff = execute(idx(dir), 'impact', {}).result;
+                assert.deepStrictEqual(diff.deletedFunctions.map(fn => fn.className), ['A', 'B']);
+                const impact = output.formatDiffImpact(diff);
+                const text = output.formatCheck(result);
+                for (const owner of ['A', 'B']) {
+                    assert.ok(text.includes(owner + '.run (lib.ts:1)'));
+                    assert.ok(impact.includes(owner + '.run — lib.ts:1'));
+                }
+                assert.ok(impact.includes('3 site(s) — name-level matches'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps ordinary additions and deletions unqualified on separate lines', () => {
+        const dir = repo({ 'lib.ts': a + '\nexport class B {}\n' });
+        try {
+            write(dir, 'lib.ts', 'export class A {}\n' + b + '\n');
+            const result = checked(dir);
+            assert.deepStrictEqual(result.changed.map(item => [item.kind, item.className]),
+                [['added', undefined], ['deleted', undefined]]);
+            const text = output.formatCheck(result);
+            const diff = execute(idx(dir), 'impact', {}).result;
+            assert.strictEqual(diff.newFunctions[0].className, 'B');
+            for (const line of [1, 2]) {
+                assert.ok(text.includes('  run (lib.ts:' + line + ')'));
+                assert.ok(output.formatDiffImpact(diff).includes('  run — lib.ts:' + line));
+            }
+        } finally { rm(dir); }
+    });
+});

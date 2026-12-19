@@ -903,7 +903,7 @@ function checkTarget(index, options, repoRoot) {
 
     const allChanged = [
         ...modified.map(f => ({ ...f, _kind: 'modified' })),
-        ...added.map(f => ({ ...f, _kind: 'added' })),
+        ...added.map(f => ({ ...f, _kind: 'added', _pinOwner: f.pinOwner })),
         ...declarations,
     ];
 
@@ -1215,6 +1215,7 @@ function checkTarget(index, options, repoRoot) {
         const outcome = assessAddition(index, fn, definition, addedLinesByFile, found.account, judge);
         const item = {
             name: fn.name,
+            ...(fn._pinOwner && { className: fn.className }),
             file: filePath,
             line: fn.startLine || fn.line,
             kind: 'added',
@@ -1249,6 +1250,7 @@ function checkTarget(index, options, repoRoot) {
         const outcome = assessRemoval(index, d, judge);
         items.push({
             name: d.name || '(unnamed)',
+            ...(d.className != null && { className: d.className }),
             file: d.relativePath || d.file || '',
             line: d.startLine || 0,
             kind: 'deleted',
