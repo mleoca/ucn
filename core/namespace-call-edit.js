@@ -194,6 +194,30 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     const edit = edits(before, after);
     if (!edit) return false;
     const { file } = definition;
+    // A changed target, overload or absent declaration needs its own
+    // argument check, even when the value route itself is identical.
+    const stable = issues.every(i => {
+        const target = unique(index.symbols.get(i.name) || []);
+        return target && !revision.base.has(target.file) && !revision.added.has(target.relativePath);
+    });
+    if (!stable) return false;
+    const routes = revision.namespaceRoutes || (revision.namespaceRoutes = new Map());
+    const routeKey = JSON.stringify([file, edit.root, edit.namespace, edit.leaf, edit.adding]);
+    if (!routes.has(routeKey)) routes.set(routeKey, proveRoute(index, file, pair, edit, revision));
+    const route = routes.get(routeKey);
+    if (!route) return false;
+    const { target, previous } = route;
+    for (const key of edit.names) {
+        const value = exported(target, key);
+        if (!value || exported(previous, key) !== value) return false;
+    }
+    return true;
+}
+
+// The base and working sources and their bindings are fixed for a single
+// check. Share the route proof, while checking the actual members and
+// callee declarations separately for every changed function.
+function proveRoute(index, file, pair, edit, revision) {
     const [a, b] = pair.map(n => n.tree.rootNode);
     const [direct, indirect] = edit.adding ? [b, a] : [a, b];
     const leafImport = unique(imports(direct).filter(n => route(n, 'namespace_import', edit.leaf)));
@@ -227,22 +251,12 @@ function sameNamespaceCall(index, definition, pair, issues, revision) {
     const spec = unique(hub.namedChildren.filter(n => n.type === 'export_statement')
         .map(n => route(n, 'namespace_export', edit.namespace)).filter(Boolean));
     if (moduleFile(index, barrel, spec, revision) !== leaf || !resolves(barrel, spec, leaf)) return false;
-    for (const key of edit.names) {
-        const value = exported(target, key);
-        if (!value || exported(previous, key) !== value) return false;
-    }
-    // A changed target, overload or absent declaration needs its own
-    // argument check, even when the value route itself is identical.
-    const stable = issues.every(i => {
-        const target = unique(index.symbols.get(i.name) || []);
-        return target && !revision.base.has(target.file) && !revision.added.has(target.relativePath);
-    });
-    if (!stable) return false;
     const cache = revision.contributors || (revision.contributors = new Map());
     if (!cache.has(barrel)) cache.set(barrel, stableContributors(index, revision, barrel, hub, current));
     const key = 'leaf:' + leaf;
     if (revision.base.has(leaf) && !cache.has(key)) cache.set(key, !forwarded(index, leaf, current));
-    return cache.get(barrel) && (!revision.base.has(leaf) || cache.get(key));
+    if (!cache.get(barrel) || (revision.base.has(leaf) && !cache.get(key))) return false;
+    return { target, previous };
 }
 
 module.exports = { sameNamespaceCall };

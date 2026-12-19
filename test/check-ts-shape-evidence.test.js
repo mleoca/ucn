@@ -411,3 +411,26 @@ it('fix #727: an export added beside a retained TypeScript constant must be inde
         } finally { rm(dir); }
     }
 });
+
+it('fix #732: sharing a namespace route still checks every exported member', () => {
+    const source = direct => 'import * as hub from "./index.js";\n' +
+        (direct ? 'import * as src from "./value.js";\n' : '') +
+        ['good', 'unknown', 'last'].map(key => 'export function ' + key + '(): number { return hub.take(' +
+            (direct ? 'src' : 'hub.values') + '.' + key + '); }\n').join('');
+    const input = {
+        base: {
+            'index.ts': 'export * as values from "./value.js";\nexport * from "./consume.js";\n',
+            'consume.ts': 'export function take(n: number) { return n; }\n',
+            'value.ts': 'export const good: number = 1;\nexport const unknown = 2;\nexport const last: number = 3;\n',
+            'entry.ts': source(false),
+        },
+        after: { 'entry.ts': source(true) },
+    };
+    const dir = materialize(input);
+    try {
+        const { worktree, staged } = answersFor(input, dir);
+        assert.strictEqual(detailOf(worktree), detailOf(staged));
+        assert.deepStrictEqual(Object.fromEntries(worktree.changed.map(i => [i.name, i.verdict])),
+            { good: 'ready', unknown: 'review', last: 'ready' });
+    } finally { rm(dir); }
+});
