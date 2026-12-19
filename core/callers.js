@@ -577,6 +577,16 @@ function _callsBearingName(index, filePath, calls, name) {
     // second name in the operation (fix #405).
     if (!memo || memo.calls !== calls) {
         caches.callsByName.set(filePath, { calls, byName: null });
+        // A prior type query already indexed a superset in record order.
+        // Its receiver-only hits still need the ordinary name test.
+        const existing = !index.isProvenanceFactIndex && TYPE_QUERY_RECORD_INDEX.get(calls);
+        if (existing?.length === calls.length && typeof name === 'string') {
+            const out = [];
+            for (const i of existing.keyed.get(name) || []) {
+                if (_callBearsName(calls[i], name)) out.push(calls[i]);
+            }
+            return out;
+        }
         return _recordsBearing(calls, name);
     }
     if (!memo.byName) {
@@ -33228,39 +33238,31 @@ function _typeOfCallResultFoldInner(index, fileEntry, filePath, record, ctx, con
  */
 function _chainedProducerRecords(ctx, call) {
     if (!call.receiverCall || !call.receiverCallLine || !ctx.records) return [];
-    if (!ctx.producerIndex) {
-        ctx.producerIndex = new Map();
+    // Most consumers have exact spans. Index only the requested coordinate:
+    // call ends generally separate even deeply nested builder chains, whose
+    // starts all coincide. Legacy line lookups have their own buckets.
+    const exact = call.receiverCallStart != null && call.receiverCallEnd != null;
+    let buckets = exact ? ctx.producerByEnd : ctx.producerByLine;
+    if (!buckets) {
+        buckets = new Map();
         for (const record of ctx.records) {
-            // Token-tree records used to lack stable identities and were
-            // excluded wholesale. Rust now emits complete spans for real
-            // macro invocations and for calls written inside token trees, so
-            // exact path/builder chains can participate. Legacy span-less
-            // records remain ineligible.
-            if ((record.isMacro || record.inMacro) &&
+            // Only complete spans identify macro/token-tree producers.
+            if ((exact || record.isMacro || record.inMacro) &&
                 (record.callStart == null || record.callEnd == null)) continue;
-            const keys = [
-                `line:${record.line}\x00${record.name}\x00${record.isMethod ? 1 : 0}`,
-            ];
-            if (record.callStart != null && record.callEnd != null) {
-                keys.push(`span:${record.callStart}:${record.callEnd}\x00${record.name}\x00${record.isMethod ? 1 : 0}`);
-            }
-            for (const key of keys) {
-                let group = ctx.producerIndex.get(key);
-                if (!group) {
-                    group = [];
-                    ctx.producerIndex.set(key, group);
-                }
-                group.push(record);
-            }
+            const key = exact ? record.callEnd : record.line;
+            const group = buckets.get(key);
+            if (group) group.push(record);
+            else buckets.set(key, [record]);
         }
+        if (exact) ctx.producerByEnd = buckets;
+        else ctx.producerByLine = buckets;
     }
-    // Kind match: the consumer knows whether its producer was a method-shaped
-    // call. `.arg(arg("x"))` has both a chained method `arg` and a plain
-    // closure call `arg` on one line; only the right kind folds.
-    const producerKey = call.receiverCallStart != null && call.receiverCallEnd != null
-        ? `span:${call.receiverCallStart}:${call.receiverCallEnd}\x00${call.receiverCall}\x00${call.receiverCallIsMethod ? 1 : 0}`
-        : `line:${call.receiverCallLine}\x00${call.receiverCall}\x00${call.receiverCallIsMethod ? 1 : 0}`;
-    return (ctx.producerIndex.get(producerKey) || []).filter(record => record !== call);
+    const group = buckets.get(exact ? call.receiverCallEnd : call.receiverCallLine);
+    // Keep every matching producer, in record order. `.arg(arg("x"))`
+    // on one line includes both a method and a plain call of the same name.
+    return group ? group.filter(record => record !== call &&
+        (!exact || record.callStart === call.receiverCallStart) &&
+        record.name === call.receiverCall && !!record.isMethod === !!call.receiverCallIsMethod) : [];
 }
 
 /**

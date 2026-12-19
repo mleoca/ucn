@@ -5063,3 +5063,32 @@ describe('fix #683: value reference lookup', () => {
         }
     });
 });
+
+describe('caller record lookups after a type query', () => {
+    it('reuses the name index without treating a receiver as a call or mixing chained producers', () => {
+        const dir = tmp({ 'demo.ts': [
+            'class Chain { next(): this { return this; } finish(): number { return 1; } }',
+            'class Other { next(): this { return this; } finish(): number { return 2; } }',
+            'function demo(finish: Other, a: Chain) {',
+            '    finish.next().finish();',
+            '    a.next().next().finish();',
+            '    unrelated();',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const target = index.symbols.get('finish').find(def => def.className === 'Chain');
+            const query = () => index.findCallers('finish', { targetDefinitions: [target], collectAccount: true });
+            const cold = query();
+            assert.deepStrictEqual(cold.map(call => call.line), [5]);
+            assert.ok(execute(index, 'impact', { name: 'demo.ts:1:Chain' }).ok);
+            const calls = index.getCachedCalls(path.join(index.root, 'demo.ts'));
+            let reads = 0;
+            Object.defineProperty(calls.find(call => call.name === 'unrelated'), 'resolvedName', {
+                get() { reads++; return undefined; },
+            });
+            assert.deepStrictEqual(query(), cold);
+            assert.strictEqual(reads, 0);
+        } finally { rm(dir); }
+    });
+});
