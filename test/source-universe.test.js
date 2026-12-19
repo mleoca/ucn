@@ -49,6 +49,188 @@ function scanLines(chunks, name) {
     return lines;
 }
 
+describe('fix #777: usages coverage follows the inventory scope', () => {
+    const mixed = {
+        'package.json': '{}',
+        'src/api.js': 'export function target(v) { return v; }\n// intro\ntarget(5); target(10);\ntarget("other");\n// target example\n',
+        'src/a.test.js': 'target(0);\ntarget(1);',
+        'src/a.test.rb': 'target(5)',
+        'src/api.js.rb': 'target()',
+        'src/unused.rb': 'targetΔ()',
+        'src/vendor/tool.rb': 'target()',
+        'outside/other.rb': 'target()\n'.repeat(60),
+    };
+
+    it('filters before sampling and preserves the full account for a handle', () => {
+        const dir = tmp(mixed);
+        try {
+            const index = idx(dir);
+            const scoped = execute(index, 'usages', { name: 'target', in: 'src', exclude: 'vendor,unused', excludeTests: true });
+            assert.deepStrictEqual(scoped.result.unsupportedMatches.files, ['src/api.js.rb']);
+            assert.deepStrictEqual(scoped.result.unsupportedMatches.sites, [
+                { file: 'src/api.js.rb', line: 1, text: 'target()' },
+            ]);
+            assert.strictEqual(scoped.result.unsupportedMatches.sitesTruncated, false);
+            const exact = execute(index, 'usages', { name: 'target', file: 'api.js' });
+            assert.strictEqual(exact.result.unsupportedMatches, undefined);
+            assert.strictEqual(exact.note, undefined);
+            const partial = execute(index, 'usages', { name: 'target', file: 'src/api' });
+            assert.deepStrictEqual(partial.result.unsupportedMatches.files, ['src/api.js.rb']);
+
+            const pinned = execute(index, 'usages', { name: 'src/api.js:1:target' });
+            assert.strictEqual(pinned.result.unsupportedMatches.lines, 63);
+            assert.strictEqual(pinned.result.unsupportedMatches.sitesTruncated, true);
+            const show = execute(index, 'show', { name: 'target' });
+            assert.deepStrictEqual(show.result.context.meta.account.unsupported, pinned.result.unsupportedMatches);
+        } finally { rm(dir); }
+    });
+
+    it('reports text-only scopes, even beyond file and size limits, and rejects missing paths and invalid handles', () => {
+        const dir = tmp({
+            '.ucn.json': JSON.stringify({ maxFiles: 1, maxFileSize: 100 }),
+            'a.js': 'export function target() {}',
+            'b.js': 'target()',
+            'big.js': 'target();\n//' + 'x'.repeat(250),
+            'legacy/example.rb': 'target()',
+        });
+        try {
+            const index = idx(dir);
+            for (const [scope, reason] of [
+                [{ file: 'legacy/example.rb' }, 'unsupported-language'],
+                [{ in: 'legacy' }, 'unsupported-language'],
+                [{ file: 'b.js' }, 'max-files'],
+                [{ file: 'big.js' }, 'max-file-size'],
+            ]) {
+                const response = execute(index, 'usages', { name: 'target', ...scope });
+                assert.ok(response.ok, response.error);
+                assert.strictEqual(response.result.length, 0);
+                assert.deepStrictEqual(response.result.unsupportedMatches.reasons, { [reason]: 1 });
+                assert.match(response.note, /1 line\(s\) in 1 unanalyzed/);
+            }
+            const zero = execute(index, 'usages', { name: 'missing', in: 'legacy' });
+            assert.ok(zero.ok);
+            assert.deepStrictEqual(zero.result, []);
+            assert.strictEqual(zero.note, undefined);
+            for (const scope of [
+                { file: 'missing.rb' }, { in: 'missing' }, { name: 'legacy/example.rb:1:target' },
+                { name: 'missing.js:1:target', file: 'legacy/example.rb' },
+            ]) {
+                const response = execute(index, 'usages', { name: 'target', ...scope });
+                assert.strictEqual(response.ok, false);
+                assert.match(response.error, /No files matched/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not open failed paths outside the requested inventory', () => {
+        const dir = tmp(mixed);
+        try {
+            const index = idx(dir);
+            for (const folder of ['src', 'outside']) {
+                const file = path.join(dir, folder, 'broken.js');
+                fs.writeFileSync(file, 'target();\ntarget();');
+                index.failedFiles.add(file);
+                index.failedFiles.add(path.join(dir, folder, 'gone.js'));
+            }
+            const scoped = execute(index, 'usages', { name: 'target', in: 'src' });
+            assert.deepStrictEqual(scoped.result.analysisGaps, {
+                unparsed: { fileCount: 1, lines: 2, files: ['src/broken.js'] },
+                unreadableFiles: ['src/gone.js'],
+            });
+            assert.doesNotMatch(scoped.note, /outside/);
+            const failedOnly = execute(index, 'usages', { name: 'target', file: 'outside/broken.js' });
+            assert.deepStrictEqual(failedOnly.result.analysisGaps.unparsed.files, ['outside/broken.js']);
+        } finally { rm(dir); }
+    });
+
+    it('prefers an exact unindexed path over a longer indexed path with the same spelling', () => {
+        const dir = tmp({
+            '.ucn.json': JSON.stringify({ maxFileSize: 100 }),
+            'prefix/big.js': 'target()',
+            'big.js': 'target();\n//' + 'x'.repeat(250),
+            'legacy/example.rb': 'target()',
+            'legacy/example.rb.js': 'target()',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['big.js', 'legacy/example.rb']) {
+                for (const selector of [file, './' + file, path.join(dir, file)]) {
+                    const response = execute(index, 'usages', { name: 'target', file: selector });
+                    assert.ok(response.ok, response.error);
+                    assert.strictEqual(response.result.length, 0);
+                    assert.deepStrictEqual(response.result.unsupportedMatches.files, [file]);
+                }
+                assert.strictEqual(execute(index, 'usages', { name: `${file}:1:target` }).ok, false);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('uses whole suffixes across source types before substring fallback', () => {
+        const dir = tmp({
+            '.ucn.json': JSON.stringify({ maxFileSize: 100 }),
+            'src/api.js': 'target()',
+            'vendor/api.js': 'target();\n//' + 'x'.repeat(250),
+            'src/pre-api.js': 'target()',
+            'notes.rb': 'target()',
+            'backup/notes.rb': 'target()',
+            'legacy/hooks.rb': 'target()',
+            'legacy/hooks.rb.js': 'target()',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['notes.rb', './notes.rb', path.join(dir, 'notes.rb')]) {
+                const root = execute(index, 'usages', { name: 'target', file });
+                assert.deepStrictEqual(root.result.unsupportedMatches.files, ['notes.rb']);
+            }
+            const suffix = execute(index, 'usages', { name: 'target', file: 'api.js' });
+            assert.deepStrictEqual(suffix.result.map(row => row.relativePath), ['src/api.js']);
+            assert.deepStrictEqual(suffix.result.unsupportedMatches.files, ['vendor/api.js']);
+            const text = execute(index, 'usages', { name: 'target', file: 'hooks.rb' });
+            assert.strictEqual(text.result.length, 0);
+            assert.deepStrictEqual(text.result.unsupportedMatches.files, ['legacy/hooks.rb']);
+            const partial = execute(index, 'usages', { name: 'target', file: 'api' });
+            assert.deepStrictEqual(partial.result.map(row => row.relativePath), ['src/api.js', 'src/pre-api.js']);
+            assert.deepStrictEqual(partial.result.unsupportedMatches.files, ['vendor/api.js']);
+            const explicit = execute(index, 'usages', { name: 'target', file: './src/api.js' });
+            assert.deepStrictEqual(explicit.result.map(row => row.relativePath), ['src/api.js']);
+        } finally { rm(dir); }
+    });
+
+    it('CLI JSON includes context for the visible prefix and scoped totals for the whole inventory', () => {
+        const dir = tmp(mixed);
+        try {
+            const json = JSON.parse(runCli(dir, 'usages', ['target'], [
+                '--json', '--no-cache', '--in=src', '--exclude-tests', '--exclude=vendor', '--limit=2', '--context=3',
+            ]));
+            assert.deepStrictEqual(json.data.map(u => u.line), [1, 3]);
+            assert.deepStrictEqual(json.data[1].before, ['export function target(v) { return v; }', '// intro']);
+            assert.deepStrictEqual(json.data[1].after, ['target("other");', '// target example', '']);
+            assert.deepStrictEqual([json.meta.shown, json.meta.total, json.meta.truncated], [2, 4, true]);
+            assert.deepStrictEqual(json.meta.unsupportedMatches.files, ['src/api.js.rb']);
+            assert.match(json.meta.note, /2 test-file usage\(s\) hidden/);
+        } finally { rm(dir); }
+    });
+
+    it('keeps context for direct token consumers and uses full counts with a limited listing', () => {
+        const dir = tmp(mixed);
+        try {
+            const index = idx(dir);
+            const all = index.usages('target', { file: 'api.js', context: 1, internalEvidence: true });
+            const call = all.find(u => u.line === 3);
+            assert.deepStrictEqual(call.before, ['// intro']);
+            assert.deepStrictEqual(call.sameLine[0].before, call.before);
+            assert.deepStrictEqual(call.sameLine[0].after, call.after);
+            const text = all.find(u => u.usageType === 'text');
+            assert.deepStrictEqual(text.before, ['target("other");']);
+            assert.deepStrictEqual(text.after, ['']);
+            const limited = execute(index, 'usages', { name: 'target', context: 1, limit: 2, excludeTests: true });
+            assert.strictEqual(limited.result.summaryCounts.calls, 2);
+            assert.strictEqual(limited.result.summaryCounts.text, 1);
+            assert.deepStrictEqual(limited.result[1].before, call.before);
+        } finally { rm(dir); }
+    });
+});
+
 describe('source universe: one name scanner', () => {
     // Deterministic generator: the cases are the same on every run.
     let seed = 20261110;

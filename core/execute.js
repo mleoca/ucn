@@ -225,6 +225,9 @@ function externalLinksForQuery(index, command, p, result) {
     const hideTests = p.excludeTests || p.includeTests === false ||
         (['search', 'deadcode'].includes(command) && !p.includeTests);
     const filters = { in: inventory ? p.in : undefined, exclude: applyTestExclusions(p.exclude, !hideTests) };
+    if (command === 'usages') {
+        return externalSymlinkSummary(index, require('./search').usagePathFilter(index, { ...filters, file }));
+    }
     return externalSymlinkSummary(index, relativePath =>
         (!file || relativePath.includes(file)) && index.matchesFilters(relativePath, filters));
 }
@@ -1365,14 +1368,24 @@ const HANDLERS = {
         const err = requireName(p.name);
         if (err) return { ok: false, error: err };
         applyClassMethodSyntax(p);
+        const { usagePathFilter, resolveUsagePath, hasUnclassifiedUsagePath, addUsageContext } = require('./search');
+        // A handle pins the definition. Only an explicit --file scopes sites.
+        const file = p._fileFromHandle ? undefined : p.file;
+        if (p._handleFile && !resolveUsagePath(index, p._handleFile)?.uniqueIndexed) {
+            return { ok: false, error: checkFilePatternMatch(index, p._handleFile) ||
+                `No unique indexed file matched handle path '${p._handleFile}'.` };
+        }
         const inErr = validateInFilter(index, p.in);
-        if (inErr) return { ok: false, error: inErr };
+        if (inErr && !hasUnclassifiedUsagePath(index, usagePathFilter(index, { in: p.in }))) {
+            return { ok: false, error: inErr };
+        }
+        if (file && !resolveUsagePath(index, file)) {
+            return { ok: false, error: checkFilePatternMatch(index, file) || `No files matched pattern '${file}'.` };
+        }
         // The literal-name inventory lists every line the ACCOUNT counts,
         // test files included (fix #394); --exclude-tests hides them with a
         // disclosed count.
         const exclude = applyTestExclusions(p.exclude, !p.excludeTests);
-        const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
         if (p.className) {
             const classErr = validateClassName(index, p.name, p.className);
             if (classErr) return { ok: false, error: classErr };
@@ -1383,33 +1396,29 @@ const HANDLERS = {
         // STRING, and matchesFilters iterates its CHARACTERS — exclude=test
         // emptied every TypeScript project ('t' matched the .ts extension).
         const userExclude = toExcludeArray(p.exclude);
+        const context = num(p.context, paramDefault('context'));
+        const limit = num(p.limit, undefined);
+        const notes = [];
         const unfiltered = index.usages(p.name, {
             codeOnly: p.codeOnly || false,
-            context: num(p.context, paramDefault('context')),
             className: p.className,
-            // A stable handle pins which definition is meant; it must not
-            // silently turn into a same-file-only usage scan. An explicit
-            // --file remains a deliberate scan scope.
-            file: p._fileFromHandle ? undefined : p.file,
+            file,
             definitionFile: p._fileFromHandle ? p.file : undefined,
             exclude: userExclude,
             in: p.in,
         });
-        const notes = [];
         let result = unfiltered;
         if (exclude.length !== userExclude.length && Array.isArray(unfiltered)) {
             result = unfiltered.filter(u => index.matchesFilters(u.relativePath, { exclude }));
             const hidden = unfiltered.length - result.length;
             if (hidden > 0) notes.push(`${hidden} test-file usage(s) hidden by --exclude-tests; omit it to list them.`);
         }
-        // Apply limit to total usages (result is a flat array). usages is the
-        // escape-hatch listing (fix #284): only an EXPLICIT limit caps it; the
-        // release command-surface gate reads every oracle reference from it.
-        const limit = num(p.limit, undefined);
-        let limited = result;
-        if (limit && limit > 0 && Array.isArray(result) && result.length > limit) {
+        // Only an explicit limit caps this escape-hatch inventory (fix #284).
+        // execute() keeps the source view alive while we copy visible excerpts.
+        const limited = limit > 0 && result.length > limit ? result.slice(0, limit) : result;
+        if (context > 0) addUsageContext(index, limited, context);
+        if (limited !== result) {
             notes.push(limitNote(limit, result.length));
-            limited = result.slice(0, limit);
             Object.defineProperty(limited, 'limitInfo', {
                 value: { total: result.length, shown: limited.length },
                 enumerable: false,
@@ -1441,7 +1450,8 @@ const HANDLERS = {
         // mixed repo). Counts ride a note + non-enumerable field; the
         // account-bearing commands list the actual sites.
         const accountTools = require('./account');
-        const unsupportedMatches = accountTools.scanUnsupportedFiles(index, p.name);
+        const includePath = usagePathFilter(index, { file, in: p.in, exclude });
+        const unsupportedMatches = accountTools.scanUnsupportedFiles(index, p.name, includePath);
         if (unsupportedMatches.lines > 0) {
             const langs = require('./source-universe').matchLabels(unsupportedMatches);
             notes.push(`${unsupportedMatches.lines} line(s) in ${unsupportedMatches.fileCount} ` +
@@ -1457,7 +1467,7 @@ const HANDLERS = {
         // scanned becomes such a path).
         const unsearched = require('./source-universe').unsearchedNote(index);
         if (unsearched) notes.push(unsearched);
-        const failed = accountTools.scanFailedFiles(index, p.name);
+        const failed = accountTools.scanFailedFiles(index, p.name, includePath);
         if (failed.unparsed.lines > 0) {
             notes.push(`${failed.unparsed.lines} matching line(s) in ${failed.unparsed.fileCount} unparsed file(s) were not classified: ${failed.unparsed.files.join(', ')}.`);
         }

@@ -78,11 +78,8 @@ function appendTextComplements(index, {
     content,
     lines,
     name,
-    context,
+    represented,
 }) {
-    const represented = new Set(usagesList
-        .filter(usage => usage.file === filePath)
-        .map(usage => usage.line));
     const pattern = literalNameRegex(name);
     let syntax;
     for (let idx = 0; idx < lines.length; idx++) {
@@ -108,14 +105,6 @@ function appendTextComplements(index, {
             textKind,
             isDefinition: false,
         };
-        if (context > 0) {
-            usage.before = [];
-            usage.after = [];
-            for (let i = 1; i <= context; i++) {
-                if (idx - i >= 0) usage.before.unshift(lines[idx - i]);
-                if (idx + i < lines.length) usage.after.push(lines[idx + i]);
-            }
-        }
         usagesList.push(usage);
     }
     syntax?.save();
@@ -279,6 +268,87 @@ function _applyFindFilters(index, matches, options) {
     return withCounts;
 }
 
+// An explicit usage scope can consist entirely of unclassified source.
+function hasUnclassifiedUsagePath(index, includePath) {
+    const { textOnly, opaque } = require('./source-universe').universe(index);
+    if (textOnly.some(entry => includePath(entry.relativePath)) ||
+        opaque.some(entry => entry.kind === 'file' && includePath(entry.relativePath))) return true;
+    for (const failedPath of index.failedFiles || []) {
+        if (includePath(path.relative(index.root, failedPath))) return true;
+    }
+    return false;
+}
+
+// Resolve once across both inventories. A root file wins over a suffix
+// anywhere else. A suffix wins over a substring, even when the suffix is
+// unindexed. Only a unique indexed path can serve as a definition handle.
+function resolveUsagePath(index, file) {
+    const absolute = path.resolve(index.root, file);
+    const indexed = index.files.get(absolute);
+    const requested = indexed?.relativePath || path.relative(index.root, absolute);
+    const exact = candidate => candidate === requested;
+    if (indexed) return { matches: exact, uniqueIndexed: true };
+
+    const memo = index._opMemo?.('usageFileSelectors');
+    if (memo?.has(file)) return memo.get(file);
+    let selection;
+    if (hasUnclassifiedUsagePath(index, exact)) {
+        selection = { matches: exact };
+    } else if (!path.isAbsolute(file) && !file.startsWith('./')) {
+        const suffix = candidate => candidate.endsWith(path.sep + file);
+        const resolved = index.resolveFilePathForQuery(file);
+        const unclassified = hasUnclassifiedUsagePath(index, suffix);
+        if (unclassified || typeof resolved === 'string' || resolved?.error === 'file-ambiguous') {
+            selection = { matches: suffix, uniqueIndexed: !unclassified && typeof resolved === 'string' };
+        } else {
+            const partial = candidate => candidate.includes(file);
+            if (hasUnclassifiedUsagePath(index, partial)) selection = { matches: partial };
+            else {
+                for (const entry of index.files.values()) {
+                    if (partial(entry.relativePath)) {
+                        selection = { matches: partial };
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    memo?.set(file, selection);
+    return selection;
+}
+
+// The same selector covers indexed rows, text-only matches and files that
+// failed to parse. A stable handle's file pins definitions separately.
+function usagePathFilter(index, options) {
+    const selector = options.file && resolveUsagePath(index, options.file);
+    return relativePath => (!options.file || selector?.matches(relativePath)) &&
+        index.matchesFilters(relativePath, options);
+}
+
+// The public handler selects visible rows before copying context. Direct
+// callers receive context for the complete inventory, including token evidence.
+function addUsageContext(index, rows, context) {
+    const radius = Math.floor(context);
+    let file;
+    let lines;
+    for (const row of rows) {
+        if (row.isDefinition) continue;
+        if (file !== row.file) {
+            file = row.file;
+            lines = index._getFileLines?.(file) || index._readFile(file).split('\n');
+        }
+        const at = row.line - 1;
+        row.before = lines.slice(Math.max(0, at - radius), at);
+        row.after = lines.slice(at + 1, at + 1 + radius);
+        if (row.sameLine) {
+            for (const other of row.sameLine) {
+                other.before = row.before.slice();
+                other.after = row.after.slice();
+            }
+        }
+    }
+}
+
 /**
  * Find all usages of a symbol grouped by type
  *
@@ -292,12 +362,7 @@ function usages(index, name, options = {}) {
     try {
     const usagesList = [];
 
-    // Resolve file pattern for --file scan filter. A stable-handle caller can
-    // separately pin definitions with definitionFile while scanning globally.
-    const fileFilterRaw = options.file ? index.resolveFilePathForQuery(options.file) : null;
-    // resolveFilePathForQuery may return error objects for ambiguous/not-found — fall back to substring matching
-    const fileFilter = typeof fileFilterRaw === 'string' ? fileFilterRaw : null;
-    const fileSubstring = options.file || null; // fallback for unresolved patterns
+    const includePath = usagePathFilter(index, options);
 
     // Get definitions (filtered)
     let allDefinitions = index.symbols.get(name) || [];
@@ -307,17 +372,12 @@ function usages(index, name, options = {}) {
     const definitionFileRaw = options.definitionFile
         ? index.resolveFilePathForQuery(options.definitionFile) : null;
     const definitionFile = typeof definitionFileRaw === 'string' ? definitionFileRaw : null;
-    if (definitionFile) {
-        allDefinitions = allDefinitions.filter(d => d.file === definitionFile);
-    } else if (fileFilter) {
-        allDefinitions = allDefinitions.filter(d => d.file === fileFilter);
-    } else if (fileSubstring) {
-        allDefinitions = allDefinitions.filter(d => d.relativePath && d.relativePath.includes(fileSubstring));
-    }
-    const definitions = options.exclude || options.in
-        ? allDefinitions.filter(d => index.matchesFilters(d.relativePath, options))
-        : allDefinitions;
-    for (const def of definitions) {
+    const definitionsByFile = new Map();
+    for (const def of allDefinitions) {
+        if (definitionFile ? def.file !== definitionFile || !index.matchesFilters(def.relativePath, options)
+            : !includePath(def.relativePath)) continue;
+        if (!definitionsByFile.has(def.file)) definitionsByFile.set(def.file, []);
+        definitionsByFile.get(def.file).push(def);
         usagesList.push({
             ...def,
             usageType: 'definition',
@@ -330,16 +390,7 @@ function usages(index, name, options = {}) {
 
     // Scan all files for usages
     for (const [filePath, fileEntry] of index.files) {
-        // Apply --file filter (exact match if resolved, substring fallback otherwise)
-        if (fileFilter && filePath !== fileFilter) {
-            continue;
-        } else if (!fileFilter && fileSubstring && !fileEntry.relativePath.includes(fileSubstring)) {
-            continue;
-        }
-        // Apply filters
-        if (!index.matchesFilters(fileEntry.relativePath, options)) {
-            continue;
-        }
+        if (!includePath(fileEntry.relativePath)) continue;
 
         try {
             const content = index._readFile(filePath);
@@ -347,7 +398,8 @@ function usages(index, name, options = {}) {
             // Fast pre-check: skip if name doesn't appear in file at all
             if (!content.includes(name)) continue;
 
-            const lines = content.split('\n');
+            const lines = index._getFileLines?.(filePath) || content.split('\n');
+            const definitions = definitionsByFile.get(filePath) || [];
 
             // Try AST-based detection first (with per-operation cache)
             // Refactoring internals also read each bare reference's lexical
@@ -355,11 +407,13 @@ function usages(index, name, options = {}) {
             const astUsages = index._getCachedUsages(filePath, name,
                 options.internalEvidence ? { lexicalScopes: true } : undefined);
             if (astUsages !== null) {
+                // Text complements need only lines represented in this file.
+                // Scanning all prior files' rows here was quadratic.
+                const represented = options.codeOnly ? null : new Set(definitions.map(d => d.nameLine || d.startLine));
                 for (const u of astUsages) {
                     // Public usages groups declaration lines into their definition
                     // entry. Refactoring needs every other AST token on that line.
-                    if (definitions.some(d => d.file === filePath &&
-                        (d.startLine === u.line || d.nameLine === u.line)) &&
+                    if (definitions.some(d => d.startLine === u.line || d.nameLine === u.line) &&
                         (!options.internalEvidence || u.usageType === 'definition' || u.declarationName)) {
                         continue;
                     }
@@ -417,19 +471,7 @@ function usages(index, name, options = {}) {
                         })
                     };
 
-                    // Add context lines if requested
-                    if (options.context && options.context > 0) {
-                        const idx = u.line - 1;
-                        const before = [];
-                        const after = [];
-                        for (let i = 1; i <= options.context; i++) {
-                            if (idx - i >= 0) before.unshift(lines[idx - i]);
-                            if (idx + i < lines.length) after.push(lines[idx + i]);
-                        }
-                        usage.before = before;
-                        usage.after = after;
-                    }
-
+                    represented?.add(u.line);
                     usagesList.push(usage);
                 }
                 if (!options.codeOnly) {
@@ -440,7 +482,7 @@ function usages(index, name, options = {}) {
                         content,
                         lines,
                         name,
-                        context: options.context || 0,
+                        represented,
                     });
                 }
                 continue; // Skip to next file
@@ -452,7 +494,7 @@ function usages(index, name, options = {}) {
                 const lineNum = idx + 1;
 
                 // Skip if this is a definition line
-                if (definitions.some(d => d.file === filePath && d.startLine === lineNum)) {
+                if (definitions.some(d => d.startLine === lineNum)) {
                     return;
                 }
 
@@ -492,18 +534,6 @@ function usages(index, name, options = {}) {
                         })
                     };
 
-                    // Add context lines if requested
-                    if (options.context && options.context > 0) {
-                        const before = [];
-                        const after = [];
-                        for (let i = 1; i <= options.context; i++) {
-                            if (idx - i >= 0) before.unshift(lines[idx - i]);
-                            if (idx + i < lines.length) after.push(lines[idx + i]);
-                        }
-                        usage.before = before;
-                        usage.after = after;
-                    }
-
                     usagesList.push(usage);
                 }
             });
@@ -533,6 +563,7 @@ function usages(index, name, options = {}) {
             kept.sameLine.push(u);
         }
     }
+    if (options.context > 0) addUsageContext(index, deduped, options.context);
     return deduped;
     } finally { index._endOp(); }
 }
@@ -2257,4 +2288,7 @@ function _deduplicateMatches(matches) {
     return [...byLine.values()].sort((a, b) => a.line - b.line);
 }
 
-module.exports = { find, _applyFindFilters, usages, search, structuralSearch, unsupportedSearchMatches, example, typedef, tests, isUnverifiedTestRow, linkedTestFiles };
+module.exports = {
+    find, _applyFindFilters, usages, usagePathFilter, resolveUsagePath, hasUnclassifiedUsagePath, addUsageContext,
+    search, structuralSearch, unsupportedSearchMatches, example, typedef, tests, isUnverifiedTestRow, linkedTestFiles,
+};

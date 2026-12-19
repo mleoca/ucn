@@ -206,8 +206,8 @@ function matchingGroundLines(content, name, wordRe) {
     return matched;
 }
 
-/** Scan only files the parser/index could not ingest. */
-function scanFailedFiles(index, name) {
+/** Only explicit inventories supply a scope. Caller accounts remain project-wide. */
+function scanFailedFiles(index, name, includePath = null) {
     const unparsed = { fileCount: 0, lines: 0, files: [] };
     const unreadableFiles = [];
     if (!index.failedFiles || index.failedFiles.size === 0) {
@@ -215,17 +215,19 @@ function scanFailedFiles(index, name) {
     }
     for (const failedPath of index.failedFiles) {
         if (index.files.has(failedPath)) continue;
+        const relativePath = path.relative(index.root, failedPath);
+        if (includePath && !includePath(relativePath)) continue;
         let matched;
         try {
             matched = countNameLines(failedPath, name);
         } catch (_) {
-            unreadableFiles.push(path.relative(index.root, failedPath));
+            unreadableFiles.push(relativePath);
             continue;
         }
         if (matched > 0) {
             unparsed.fileCount++;
             unparsed.lines += matched;
-            unparsed.files.push(path.relative(index.root, failedPath));
+            unparsed.files.push(relativePath);
         }
     }
     unparsed.files.sort(codeUnitCompare);
@@ -247,9 +249,10 @@ function scanFailedFiles(index, name) {
  *
  * @param {object} index - ProjectIndex
  * @param {string} name - Symbol name (matched with word boundaries)
+ * @param {function} [includePath] - Explicit inventory scope only
  */
-function scanUnsupportedFiles(index, name) {
-    return scanTextOnly(index, name);
+function scanUnsupportedFiles(index, name, includePath = null) {
+    return scanTextOnly(index, name, includePath);
 }
 
 /**
