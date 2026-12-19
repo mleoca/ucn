@@ -64,6 +64,86 @@ function sameConstants(index, a, b) {
     });
 }
 
+// The grammar admits some non-letters (including joiners) inside an
+// identifier that go vet rejects. Keep fresh bindings in the ASCII subset.
+function plainIdentifier(text) {
+    for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (!(c === '_' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' ||
+            i > 0 && c >= '0' && c <= '9')) return false;
+    }
+    return text.length > 0;
+}
+
+// A private package constant is visible in every file of its package,
+// including test files and other build configurations. Require the whole
+// rename (declarations and reads) to fit in one file. A competing name
+// anywhere else, even a local shadow, leaves the deletion in review.
+function privateRenames(index, file, base) {
+    const lang = index.files.get(file)?.language;
+    if (!lang || !base || base.length > 256 * 1024 || index.files.size > 256 ||
+        require('./go-packages').goFileConstraint(index, file)) return;
+    const text = index._readFile(file);
+    if (!text || text.length > 256 * 1024) return;
+    const { parseRevision } = require('./change-kinds');
+    const a = parseRevision(base, lang);
+    const b = index._getParsedTree(file, text, lang)?.rootNode || parseRevision(text, lang);
+    if (!a || !b || a.hasError || b.hasError || a.startIndex !== b.startIndex ||
+        base.slice(0, a.startIndex) !== text.slice(0, b.startIndex) ||
+        b.descendantsOfType('import_spec').some(s => name(s) === '.')) return;
+    const renamed = new Map(), keys = new Set(), used = new Set(), names = new Set();
+    const declaration = n => n.parent.type === 'const_spec' && n.parent.parent.parent?.type === 'source_file' &&
+        sameNode(field(n.parent, 'name'), n) && n.parent.childCount === 3 &&
+        ['interpreted_string_literal', 'raw_string_literal'].includes(single(field(n.parent, 'value'))?.type);
+    const locals = n => n.text[0] >= 'a' && n.text[0] <= 'z' && !predeclared.has(n.text) && plainIdentifier(n.text);
+    const reads = [];
+    if (!substitutions(a, b, ['identifier', 'type_identifier', 'package_identifier'], (l, r) => {
+        if (l.type !== 'identifier' || r.type !== 'identifier') return false;
+        if (declaration(l) && declaration(r)) {
+            if (!locals(l) || !locals(r) || names.has(l.text) || names.has(r.text) || index.symbols.has(l.text) ||
+                index.symbols.get(r.text)?.length !== 1) return false;
+            names.add(l.text);
+            names.add(r.text);
+            renamed.set(l.text, r.text);
+            keys.add(l.text + '\0' + (l.startPosition.row + 1));
+            return true;
+        }
+        if (!constantRead(l) || !constantRead(r)) return false;
+        reads.push([l.text, r.text]);
+        used.add(l.text);
+        return true;
+    }) || !keys.size || used.size !== keys.size || reads.some(([from, to]) => renamed.get(from) !== to)) return;
+    // Every mention of either name must be part of this substitution.
+    const mentions = n => n.descendantsOfType(['identifier', 'type_identifier', 'package_identifier'])
+        .filter(t => names.has(t.text)).length;
+    if (mentions(a) !== keys.size + reads.length || mentions(b) !== keys.size + reads.length) return;
+    const source = require('./source-universe').universe(index);
+    if (source.opaque.length || source.textOnly.length) return;
+    let bytes = 0;
+    for (const [other, entry] of index.files) {
+        const { goSamePackage } = require('./go-packages');
+        if (other === file || entry.language !== lang ||
+            !(goSamePackage(index, other, file) || goSamePackage(index, file, other))) continue;
+        const code = index._readFile(other);
+        if (code == null || (bytes += code.length) > 1024 * 1024) return;
+        if (![...names].some(key => code.includes(key))) continue;
+        const root = index._getParsedTree(other, code, lang)?.rootNode || parseRevision(code, lang);
+        if (!root || root.hasError || mentions(root)) return;
+    }
+    return keys;
+}
+
+function privateConstants(index, file, base) {
+    const memo = index._opMemo?.('goPrivateConstants', () => new Map());
+    const stored = memo?.get(file);
+    if (stored && base === stored.base) return stored.keys;
+    let keys;
+    try { keys = privateRenames(index, file, base); } catch { /* unreadable source */ }
+    keys ??= new Set();
+    memo?.set(file, { base, keys });
+    return keys;
+}
+
 function localMethod(root, type, key) {
     const fn = unique(root.namedChildren.filter(n => n.type === 'method_declaration' &&
         name(n) === key && receiver(n)?.type === type));
@@ -99,7 +179,7 @@ function embedded(root, type) {
 }
 
 function privateRename(index, file, a, b, type, from, to) {
-    if (from[0] < 'a' || from[0] > 'z' || protocolNames.has(to) ||
+    if (from[0] < 'a' || from[0] > 'z' || !plainIdentifier(to) || protocolNames.has(to) ||
         index.symbols.has(from) || index.symbols.get(to)?.length !== 1 || index.files.size > 80 ||
         embedded(b.parent, type) || struct(b.parent, type).descendantsOfType('field_declaration').some(n => !name(n)) ||
         a.parent.descendantsOfType('field_identifier').some(n => n.text === to) ||
@@ -202,4 +282,4 @@ function localEdit(index, file, a, b) {
     return sameConstants(index, a, b);
 }
 
-module.exports = { localEdit };
+module.exports = { localEdit, privateConstants, plainIdentifier };

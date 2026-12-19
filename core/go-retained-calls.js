@@ -8,6 +8,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { sameNode } = require('../languages/utils');
+const { goFileConstraint, goSamePackage } = require('./go-packages');
+const { members, receiver, struct } = require('./go-missing-member');
 
 const field = (node, key) => node?.childForFieldName(key);
 const body = node => field(node, 'body');
@@ -390,6 +392,7 @@ function validLayout(node, expression = false) {
         if (expression && prior && prior.endPosition.row < n.startPosition.row && !continuation.has(prior.type)) return false;
         prior = n;
     }
+    if (node.type === 'source_file') while (cursor < source.length && ' \t\r\n'.includes(source[cursor])) cursor++;
     return cursor === source.length;
 }
 
@@ -434,13 +437,14 @@ function rowShape(row) {
     if (edits.length) return substitute(row, edits);
 }
 
+function table(fn) {
+    const decl = body(fn).firstNamedChild, value = only(field(decl, 'right'));
+    if (decl?.type === 'short_var_declaration' && value?.type === 'composite_literal' &&
+        field(field(value, 'type'), 'element')?.type === 'struct_type' &&
+        field(value, 'type').type === 'slice_type') return body(value);
+}
+
 function tableEdit(a, b) {
-    const table = fn => {
-        const decl = body(fn).firstNamedChild, value = only(field(decl, 'right'));
-        if (decl?.type === 'short_var_declaration' && value?.type === 'composite_literal' &&
-            field(field(value, 'type'), 'element')?.type === 'struct_type' &&
-            field(value, 'type').type === 'slice_type') return body(value);
-    };
     const x = table(a), y = table(b);
     if (!x || !y || !sameAround(a, b, x, y) || !validLayout(y, true)) return false;
     const rows = value => value.namedChildren.filter(n => n.type !== 'comment');
@@ -459,6 +463,215 @@ function tableEdit(a, b) {
         if (shape === signatures[i]) i++;
     }
     return i === before.length;
+}
+
+// Builtin names are ordinary bindings in Go. Check package declarations
+// and file imports. A package can declare a name unrelated to its path.
+// Such a binding in the unchanged header must have a qualified use.
+function builtins(index, file, fn, ids) {
+    if (!index?.files?.has(file) || goFileConstraint(index, file) ||
+        ids.some(id => index.symbols.get(id)?.some(d => d.file &&
+            (goSamePackage(index, file, d.file) || goSamePackage(index, d.file, file))))) return false;
+    const source = require('./source-universe').universe(index);
+    if (source.opaque.length || source.textOnly.length) return false;
+    const memo = index._opMemo?.('goFileBindings', () => new WeakMap());
+    let names = memo?.get(fn.tree);
+    if (!names) {
+        names = new Set(fn.parent.descendantsOfType(['import_spec', 'package_identifier', 'selector_expression'])
+            .map(n => n.type === 'import_spec' ? field(n, 'name')?.text :
+                n.type === 'selector_expression' ? name(field(n, 'operand')) : n.text));
+        memo?.set(fn.tree, names);
+    }
+    return !names.has('.') && !ids.some(id => names.has(id));
+}
+
+// A new import creates a file binding and can conflict with a sibling
+// declaration. Apart from documentation, the rest of the file must be
+// unchanged after removing one complete import line and the edited owner.
+function addedLibrary(index, file, a, b, pkg) {
+    if (!imports(b, pkg) || contains(a.parent, pkg) || !validLayout(b.parent) ||
+        !builtins(index, file, a, [pkg])) return false;
+    const spec = b.parent.descendantsOfType('import_spec').find(s => s.text === '"' + pkg + '"');
+    if (spec?.parent.type !== 'import_spec_list') return false;
+    const group = spec.parent.parent, text = group.text;
+    const start = text.lastIndexOf('\n', spec.startIndex - group.startIndex) + 1;
+    const end = text.indexOf('\n', spec.endIndex - group.startIndex);
+    if (end < 0 || text.slice(start, end).trim() !== spec.text) return false;
+    const rest = fn => fn.parent.namedChildren.filter(n => n.type !== 'comment' && !sameNode(n, fn))
+        .map(n => sameNode(fn, b) && sameNode(n, group) ? text.slice(0, start) + text.slice(end + 1) : n.text);
+    return JSON.stringify(rest(a)) === JSON.stringify(rest(b));
+}
+
+// Standard library signatures for an inserted parse-and-return fast path.
+// Only exact argument and result types are admitted. A map index in an
+// expression contributes one value, never a second comma-ok result.
+const libraryTypes = new Map([
+    ['mime.ParseMediaType', [['string'], ['string', 'map[string]string', 'error']]],
+    ['net.SplitHostPort', [['string'], ['string', 'string', 'error']]],
+    ['strconv.Atoi', [['string'], ['int', 'error']]],
+    ['strconv.ParseBool', [['string'], ['bool', 'error']]],
+    ['strconv.Unquote', [['string'], ['string', 'error']]],
+    ['strings.ToLower', [['string'], ['string']]],
+    ['strings.ToUpper', [['string'], ['string']]],
+    ['strings.TrimSpace', [['string'], ['string']]],
+    ['slices.Contains', [['[]string', 'string'], ['bool']]],
+]);
+
+function parseGuard(index, file, a, b) {
+    const [decl, guard] = body(b).namedChildren, old = body(a).firstNamedChild;
+    const stmt = only(field(guard, 'consequence')), result = only(only(stmt));
+    if (b.type !== 'function_declaration' || field(b, 'type_parameters') || !old ||
+        decl?.type !== 'short_var_declaration' || guard?.type !== 'if_statement' || !result ||
+        field(guard, 'initializer') || field(guard, 'alternative') || stmt.type !== 'return_statement' ||
+        decl.endPosition.row >= guard.startPosition.row || !validLayout(decl, true) ||
+        !conditionFits(guard) || !validLayout(stmt, true)) return false;
+    const next = body(b).namedChildren.slice(2).find(n => n.type !== 'comment');
+    if (!next || guard.endPosition.row >= next.startPosition.row ||
+        !sameAround(a, b, old, next, old, decl) || old.text !== next.text) return false;
+    const parse = only(field(decl, 'right')), pkg = name(field(field(parse, 'function'), 'operand'));
+    // The grammar permits expressions here, but Go requires names on
+    // the left of := even when only one binding is newly declared.
+    const bindings = field(decl, 'left').namedChildren;
+    if (bindings.some(n => n.type !== 'identifier' || !require('./go-local-edit').plainIdentifier(n.text))) return false;
+    const ids = bindings.map(n => n.text);
+    if (!pkg || ids.at(-1) === '_' || field(guard, 'condition').text !== ids.at(-1) + ' == nil' ||
+        !addedLibrary(index, file, a, b, pkg) || !builtins(index, file, b, ['string', 'bool', 'int', 'nil'])) return false;
+    const types = new Map(), pending = new Set();
+    for (const p of field(b, 'parameters').namedChildren) {
+        const type = (p.type === 'variadic_parameter_declaration' ? '[]' : '') + field(p, 'type')?.text;
+        if (!['string', '[]string', 'int', 'bool'].includes(type)) return false;
+        for (const id of p.childrenForFieldName('name')) types.set(id.text, type);
+    }
+    if (types.has('nil')) return false;
+    function infer(node, depth = 0) {
+        if (!node || depth > 12) return;
+        if (name(node)) {
+            pending.delete(node.text);
+            return [types.get(node.text)];
+        }
+        if (plainString(node)) return ['string'];
+        const one = n => { const out = infer(n, depth + 1); return out?.length === 1 ? out[0] : null; };
+        if (node.type === 'index_expression' && one(field(node, 'operand')) === 'map[string]string' &&
+            one(field(node, 'index')) === 'string') return ['string'];
+        const fn = field(node, 'function'), module = name(field(fn, 'operand'));
+        const signature = libraryTypes.get(fn?.text);
+        if (!module || !signature || node.type !== 'call_expression' || node.childCount !== 2 ||
+            !imports(b, module) || (module === 'slices' && !(declaredMinor(index, file) >= 21))) return;
+        const args = field(node, 'arguments').namedChildren;
+        if (args.length === signature[0].length && args.every((n, i) => one(n) === signature[0][i])) return signature[1];
+    }
+    const values = infer(parse);
+    if (values?.at(-1) !== 'error' || values.length !== ids.length) return false;
+    for (const [i, id] of ids.entries()) {
+        if (id === '_') continue;
+        if (types.has(id) || contains(a, id) || ['true', 'false', 'nil', 'iota'].includes(id)) return false;
+        types.set(id, values[i]);
+        if (i !== ids.length - 1) pending.add(id);
+    }
+    const answer = infer(result);
+    return !pending.size && answer?.length === 1 && ['int', 'bool', 'string'].includes(answer[0]) &&
+        answer[0] === field(b, 'result')?.text;
+}
+
+// Only an unconditional, package-visible slice variable establishes a
+// nonconstant int result. A constant array length or import can instead
+// denote another type, and test files cannot supply production bindings.
+function packageSlice(index, file, id) {
+    const defs = index.symbols.get(id)?.filter(d => d.file && goSamePackage(index, file, d.file));
+    if (defs?.length !== 1) return false;
+    const target = defs[0].file, entry = index.files.get(target);
+    if (!entry?.packageName || entry.packageName !== index.files.get(file).packageName ||
+        goFileConstraint(index, target) || ['_', '.'].includes(path.basename(target)[0])) return false;
+    const memo = index._opMemo?.('goPackageSlices', () => new Map());
+    if (memo?.has(target)) return memo.get(target).has(id);
+    const names = new Set();
+    memo?.set(target, names);
+    try {
+        const code = index._readFile(target);
+        if (!code || code.length > 256 * 1024) return false;
+        const root = index._getParsedTree(target, code, entry.language)?.rootNode ||
+            require('./change-kinds').parseRevision(code, entry.language);
+        if (!root || root.hasError || root.descendantsOfType('import_spec')
+            .some(n => field(n, 'path')?.text === '"C"')) return false;
+        for (const n of root.namedChildren) {
+            if (n.type !== 'var_declaration') continue;
+            const spec = only(n);
+            if (spec?.type !== 'var_spec' || spec.childrenForFieldName('name').length !== 1) continue;
+            // Reading a package variable can create an initialization cycle
+            // through an indirect call or even a stored function reference.
+            const slice = t => t?.type === 'slice_type' && field(t, 'element')?.type === 'type_identifier';
+            const values = field(spec, 'value'), value = only(values);
+            if (!values ? slice(field(spec, 'type')) : !field(spec, 'type') &&
+                value?.type === 'composite_literal' && slice(field(value, 'type')) &&
+                body(value).namedChildren.every(el => [...strings, 'int_literal', 'float_literal', 'rune_literal']
+                    .includes(only(el)?.type))) names.add(name(field(spec, 'name')));
+        }
+        return names.has(id);
+    } catch { return false; }
+}
+
+// A keyed int cell of the first local record table can derive its value
+// from a package slice. Check its actual declaration, never the key alone.
+function tableSize(index, file, a, b) {
+    const x = table(a), y = table(b);
+    if (!x || !y || !sameAround(a, b, x, y)) return false;
+    const cells = n => n.descendantsOfType('keyed_element');
+    const left = cells(x), right = cells(y);
+    const i = right.findIndex((cell, j) => cell.text !== left[j]?.text);
+    const cell = right[i], prior = only(field(left[i], 'value')), value = only(field(cell, 'value'));
+    if (!cell || !sameNode(cell.parent?.parent?.parent, y) || prior?.type !== 'int_literal' ||
+        value?.type !== 'call_expression' || substitute(a, [[prior, value.text]]) !== b.text) return false;
+    const op = name(field(value, 'function')), id = name(only(field(value, 'arguments')));
+    const key = name(only(field(cell, 'key'))), fields = members(field(field(y.parent, 'type'), 'element'), key);
+    if (!key || fields.length !== 1 || field(fields[0], 'type')?.text !== 'int' ||
+        !id || !['len', 'cap'].includes(op) || value.text !== op + '(' + id + ')') return false;
+    const names = [id, op, 'int'];
+    return !b.namedChildren.some(n => n.type !== 'block' && names.some(k => contains(n, k))) &&
+        builtins(index, file, b, [op, 'int']) && packageSlice(index, file, id);
+}
+
+// A two-result assertion introduces a pointer of the receiver's type
+// and a boolean. Matching direct pointer fields are always comparable.
+// The guard must add exactly one panic with a type-checked format.
+function assertedGuard(index, file, a, b) {
+    const owner = receiver(b);
+    if (!owner || !imports(b, 'fmt')) return false;
+    const items = body(b).namedChildren.filter(n => n.type !== 'comment');
+    for (let i = 1; i < items.length; i++) {
+        const decl = items[i - 1], guard = items[i], check = field(guard, 'condition');
+        if (decl.type !== 'short_var_declaration' || guard.type !== 'if_statement' || operator(check) !== '&&' ||
+            field(guard, 'initializer') || field(guard, 'alternative') || !conditionFits(guard) ||
+            decl.endPosition.row >= guard.startPosition.row) continue;
+        const head = b.parent.text.slice(0, decl.endIndex - b.parent.startIndex);
+        const tail = b.parent.text.slice(guard.endIndex - b.parent.startIndex);
+        if (head + tail !== a.parent.text &&
+            !(tail.startsWith('\n\n') && head + tail.slice(1) === a.parent.text)) continue;
+        const assertion = only(field(decl, 'right')), ids = field(decl, 'left').namedChildren.map(name);
+        const [other, ok] = ids;
+        if (assertion?.type !== 'type_assertion_expression' || field(assertion, 'type').text !== '*' + owner.type ||
+            ids.length !== 2 || !other || !ok || name(field(check, 'left')) !== ok) return false;
+        const eq = field(check, 'right'), left = field(eq, 'left'), key = field(left, 'field')?.text;
+        const membersOfType = members(struct(b.parent, owner.type), key);
+        if (!key || key === '_' || operator(eq) !== '==' || !select(left, other, key) ||
+            !select(field(eq, 'right'), owner.id, key) || membersOfType.length !== 1 ||
+            field(membersOfType[0], 'type')?.type !== 'pointer_type') return false;
+        const stmt = only(field(guard, 'consequence')), invoke = only(stmt);
+        const fmt = only(field(invoke, 'arguments')), args = field(fmt, 'arguments'), literal = args?.firstNamedChild;
+        if (stmt?.type !== 'expression_statement' || invoke?.childCount !== 2 || name(field(invoke, 'function')) !== 'panic' ||
+            !call(fmt, 'fmt', 'Sprintf') || fmt.childCount !== 2 || args.namedChildCount !== 2 || !plainString(literal) ||
+            literal.text.split('%').length !== 2 || !literal.text.includes('%s') || !validLayout(stmt, true)) return false;
+        const param = name(args.lastNamedChild);
+        if (!param || !field(b, 'parameters').namedChildren.some(p => p.type === 'parameter_declaration' &&
+            field(p, 'type')?.text === 'string' && p.childrenForFieldName('name').some(n => name(n) === param))) return false;
+        // A short declaration may reassign a parameter instead of creating
+        // a fresh variable. A local type can hide the receiver's type too.
+        return !b.descendantsOfType(['identifier', 'type_identifier']).some(n =>
+            (n.startIndex < decl.startIndex && ids.includes(n.text)) ||
+            (n.startIndex < guard.startIndex && n.text === 'panic' && n.parent.type !== 'call_expression') ||
+            (n.startIndex < guard.startIndex && n.text === owner.type && ['type_spec', 'type_alias'].includes(n.parent.type))) &&
+            builtins(index, file, b, ['panic', 'string']) && validLayout(b);
+    }
+    return false;
 }
 
 // An additional empty-value check inside a strings.Cut* branch can
@@ -492,6 +705,19 @@ function cutGuard(a, b) {
     return false;
 }
 
+function fileHeader(index, root) {
+    const memo = index?._opMemo?.('goEditHeaders', () => new WeakMap());
+    const existing = memo?.get(root.tree);
+    if (existing) return existing;
+    const imports = root.namedChildren.filter(n => n.type === 'import_declaration')
+        .flatMap(n => n.descendantsOfType('import_spec')).map(s => s.text);
+    const conditional = root.namedChildren.some(n => n.type === 'comment' &&
+        (n.text.startsWith('//go:build') || n.text.startsWith('// +build') || n.text.startsWith('//+build')));
+    const header = { imports, conditional };
+    memo?.set(root.tree, header);
+    return header;
+}
+
 function settledGoEdit(index, definition, before, after, issues) {
     if (!before || !after || before.type !== after.type || !body(before) || !body(after) ||
         before.parent?.type !== 'source_file' || after.parent?.type !== 'source_file' ||
@@ -500,13 +726,12 @@ function settledGoEdit(index, definition, before, after, issues) {
         after.endIndex - after.startIndex > 16384 ||
         before.text.slice(0, body(before).startIndex - before.startIndex) !==
         after.text.slice(0, body(after).startIndex - after.startIndex)) return false;
-    const specs = root => root.namedChildren.filter(n => n.type === 'import_declaration')
-        .flatMap(n => n.descendantsOfType('import_spec')).map(s => s.text);
-    const prior = specs(before.parent), current = specs(after.parent);
+    const left = fileHeader(index, before.parent), right = fileHeader(index, after.parent);
+    const prior = left.imports, current = right.imports;
     const sameImports = JSON.stringify(prior) === JSON.stringify(current);
-    const conditional = root => root.namedChildren.some(n => n.type === 'comment' &&
-        (n.text.startsWith('//go:build') || n.text.startsWith('// +build') || n.text.startsWith('//+build')));
-    const stableHeader = sameImports && !conditional(before.parent) && !conditional(after.parent);
+    const stableHeader = sameImports && !left.conditional && !right.conditional;
+    const unwritten = issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason));
+    if (stableHeader && unwritten && tableSize(index, definition.file, before, after)) return true;
     if (stableHeader && issues.every(i => (ordinary.has(i.reason) && ['unwritten-line', 'lines-replaced'].includes(i.reach)) ||
             (i.reach === 'unwritten-line' && ['single-owner', 'uncertain-receiver'].includes(i.reason))) &&
         (conditionEdit(before, after) || bufferWrites(before, after) ||
@@ -515,8 +740,10 @@ function settledGoEdit(index, definition, before, after, issues) {
         (i.reason === 'single-owner' && i.reach === 'unwritten-line')) &&
         ['unwritten-line', 'lines-replaced'].includes(i.reach)) &&
         require('./go-local-edit').localEdit(index, definition.file, before, after)) return true;
-    if (!issues.every(i => i.reach === 'unwritten-line' && ordinary.has(i.reason))) return false;
-    if (!sameImports) return libraryMove(before, after, prior, current);
+    if (!unwritten) return false;
+    if (stableHeader && assertedGuard(index, definition.file, before, after)) return true;
+    if (!sameImports) return libraryMove(before, after, prior, current) ||
+        (!left.conditional && !right.conditional && parseGuard(index, definition.file, before, after));
     if (removedCheck(before, after)) return true;
     if (after.parent.namedChildren.some(n => n.type === 'comment' && n.text.startsWith('//go:build'))) return false;
     if (adjustedSize(index, before, after)) return true;

@@ -94,10 +94,13 @@ describe('fix #673: retained Go calls after library substitutions and scoped che
     function checkPairs(cases, version = '1.24') {
         const base = { 'go.mod': 'module example.com/check\n\ngo ' + version + '\n' };
         const edits = {};
-        for (const [i, [, before, after]] of cases.entries()) {
+        for (const [i, [, before, after, , sibling]] of cases.entries()) {
             const file = 'p' + i + '/example.go';
-            base[file] = before.replace('func run(', 'func run' + i + '(').replace(') run()', ') run' + i + '()');
-            edits[file] = after.replace('func run(', 'func run' + i + '(').replace(') run()', ') run' + i + '()');
+            if (sibling) base['p' + i + '/sibling_test.go'] = 'package proof\n' + sibling + '\n';
+            const rename = code => code.replace('func run(', 'func run' + i + '(')
+                .replace(') run(', ') run' + i + '(').replace('[]func(){run}', '[]func(){run' + i + '}');
+            base[file] = rename(before);
+            edits[file] = rename(after);
         }
         const dir = tmp(base);
         try {
@@ -125,6 +128,84 @@ describe('fix #673: retained Go calls after library substitutions and scoped che
 
     it('counts valid and rejected edits separately in live and staged snapshots', () => {
         checkPairs(examples);
+    });
+
+    it('fix #746: checks the type and binding of a dynamic table size', () => {
+        const table = [
+            'package proof',
+            'var words = []string{"a", "b"}',
+            'func sink(s string) {}',
+            'func run() {',
+            '    rows := []struct{ name string; n int }{{name:"old",n:1}}',
+            '    for _, row := range rows { sink(row.name) }',
+            '}', '',
+        ].join('\n');
+        const size = table.replace('n:1', 'n:len(words)');
+        const cycle = s => s.replace('[]string{"a", "b"}', '[]func(){run}');
+        checkPairs([
+            ['int', table, size, true],
+            ['capacity', table, size.replace('len(', 'cap('), true],
+            ['narrow', table.replace('n int', 'n int8'), size.replace('n int', 'n int8'), false],
+            ['hidden', table.replace('run()', 'run(len int)'), size.replace('run()', 'run(len int)'), false],
+            ['missing', table, size.replace('len(words)', 'len(unknown)'), false],
+            ['test shadow', table, size, false, 'var len = 42'],
+            ['test type', table, size, false, 'type int int8'],
+            ['initialization cycle', cycle(table), cycle(size), false],
+            ['other edit', table, size.replace('sink(row.name)', 'sink(row.n)'), false],
+        ]);
+    });
+
+    it('fix #746: requires a typed library parse, a fresh binding and a matching return', () => {
+        const code = [
+            'package proof',
+            'import (',
+            ' "strings"',
+            ' "slices"',
+            ')',
+            'func keep(s string) string { return s }',
+            'func run(s string, xs ...string) bool {',
+            ' return slices.Contains(xs, keep(strings.TrimSpace(s)))',
+            '}', '',
+        ].join('\n');
+        const guard = code.replace('import (', 'import (\n "mime"').replace(' return slices.',
+            ' _, m, err := mime.ParseMediaType(s)\n if err == nil { return slices.Contains(xs, strings.ToLower(m["key"])) }\n return slices.');
+        checkPairs([
+            ['map', code, guard, true],
+            ['wrong key', code, guard.replace('"key"', '1'), false],
+            ['wrong map', code, guard.replace('m["key"]', 'm'), false],
+            ['unused', code, guard.replace('m["key"]', 's'), false],
+            ['argument', code, guard.replace('ParseMediaType(s)', 'ParseMediaType(xs)'), false],
+            ['import conflict', code, guard, false, 'var mime = 42'],
+            ['captured nil', code, guard, false, 'var nil = 42'],
+            ['illegal binding', code, guard.replaceAll('err', 's.err'), false],
+            ['joiner', code, guard.replaceAll('err', 'e\u200drr'), false],
+        ]);
+    });
+
+    it('fix #746: checks pointer comparisons, assertion scope, layout and panic format', () => {
+        const method = [
+            'package proof',
+            'import "fmt"',
+            'type Node struct { link *int; items []int }',
+            'func sink(s string) {}',
+            'func (n *Node) run(s string, v any) {',
+            '    if v == nil { panic(fmt.Sprintf("%s", s)) }',
+            '    a, ok := v.(*Node)',
+            '    if ok { _ = a }',
+            '    sink(s)',
+            '}', '',
+        ].join('\n');
+        const guard = method.replace('    if ok {',
+            '    if ok && a.link == n.link { panic(fmt.Sprintf("recursive %s", s)) }\n    if ok {');
+        const shadow = s => s.replace('    a,', '    type Node = string\n    a,');
+        checkPairs([
+            ['pointer', method, guard, true],
+            ['slice', method, guard.replaceAll('.link', '.items'), false],
+            ['format', method, guard.replace('recursive %s', 'recursive %d'), false],
+            ['newline', method, guard.replace('n.link {', 'n.link\n {'), false],
+            ['shadow', shadow(method), shadow(guard), false],
+            ['reassigned', method.replace('v any', 'v, a any'), guard.replace('v any', 'v, a any'), false],
+        ]);
     });
 
     it('fix #736: validates complete changes to guards, formatted writes and record tables', () => {
@@ -356,7 +437,7 @@ describe('fix #700: Go header compatibility under retained consumers', () => {
 
 describe('fix #714: only complete substitutions preserve Go outgoing calls and local results', () => {
     const { materialize, answersFor, detailOf } = require('../eval/run-check-matrix');
-    function pair(before, after, ready, other) {
+    function pair(before, after, ready, other, subject = 'run') {
         const source = code => 'package p\n' + code + '\n';
         const input = {
             lang: 'go',
@@ -372,7 +453,8 @@ describe('fix #714: only complete substitutions preserve Go outgoing calls and l
             const { worktree, staged } = answersFor(input, dir);
             assert.strictEqual(detailOf(worktree), detailOf(staged));
             for (const result of [worktree, staged]) {
-                const item = result.changed.find(c => c.name === 'run');
+                const item = result.changed.find(c => c.name === subject);
+                assert.ok(item, detailOf(result));
                 assert.strictEqual(item?.verdict === 'ready', ready, detailOf(result));
                 if (!ready) assert.notStrictEqual(result.trust.status, 'READY_FOR_TOOLCHAIN');
             }
@@ -440,6 +522,26 @@ describe('fix #714: only complete substitutions preserve Go outgoing calls and l
         pair(src, src.replaceAll('key', 'alias').replace('"x"', '22'), false);
         const shadow = src.replace('run(', 'run(alias int, ').replace('println(err)', 'println(err,alias)');
         pair(shadow, shadow.replaceAll('key', 'alias'), false);
+    });
+
+    it('fix #746: a private rename accounts for every constant and every use', () => {
+        const code = [
+            'const (',
+            ' oldKey = "k"',
+            ' oldValue = "z"',
+            ')',
+            'func send(s string, t string) {}',
+            'func run(m map[string]string) { send(oldKey, m[oldValue]) }',
+        ].join('\n');
+        const renamed = code.replaceAll('oldKey', 'newKey').replaceAll('oldValue', 'newValue');
+        pair(code, renamed, true, null, 'oldKey');
+        pair(code, renamed, true, null, 'oldValue');
+        pair(code, renamed.replaceAll('newKey', 'new\u0301Key'), false, null, 'oldKey');
+        pair(code, renamed, false, 'import newKey "time"\nvar _ newKey.Time', 'oldKey');
+        pair(code, renamed, false, 'var m = map[string]int{oldKey: 3}', 'oldKey');
+        pair(code, renamed.replace('m[newValue]', 'm[newKey]'), false, null, 'oldKey');
+        const shadow = s => s.replace('run(m', 'run(newKey int, m');
+        pair(shadow(code), shadow(renamed), false, null, 'oldKey');
     });
 
     it('checks delegation to a real embedded method and preserves package uses', () => {

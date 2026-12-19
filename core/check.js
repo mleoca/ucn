@@ -1212,8 +1212,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 item.reasons = ['contract-unreadable'];
             } else if (fn._kind === 'deleted') {
                 // Kinds the dead-code rule does not audit (fields, constants,
-                // aliases) are never cleared: what remains is the name's
-                // other occurrences, each a candidate.
+                // aliases) need independent proof even without a remaining use.
                 const definite = byJudge(judge, definiteDependentsOf(index, {
                     name: fn.name, file: fn.filePath, relativePath: filePath, className: fn.className,
                 }, fn._baseFileEntry), goneName(fn.name));
@@ -1221,6 +1220,13 @@ function checkTarget(index, options, repoRoot, inventory) {
                 item.reasons = definite.checked.length > 0 ? ['still-referenced']
                     : definite.unchecked.length > 0 ? ['site-not-checked']
                         : [(fn.remainingReferences || []).length > 0 ? 'name-still-used' : 'declaration-removed'];
+                if (valueDeclaration && item.reasons[0] === 'declaration-removed' &&
+                    langTraits(index.files.get(fn.filePath)?.language)?.callExpressionSyntax === 'go' &&
+                    require('./go-local-edit').privateConstants(index, fn.filePath, baseSources.get(fn.filePath))
+                        .has(fn.name + '\0' + item.line)) {
+                    item.verdict = 'ready';
+                    item.reasons = [];
+                }
                 if (definite.checked.length + definite.unchecked.length > 0) {
                     item.sites = [...definite.checked, ...definite.unchecked];
                 }
