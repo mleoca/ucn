@@ -2027,7 +2027,7 @@ for (const [file, expect] of [['outside/util.rs', 'clean'], ['util/mod.rs', 'bre
 }
 
 // Matched clean controls for replaced calls on a shared declaration line.
-// The check cannot settle these overloads, even when the new call compiles.
+// These edits preserve the selected overload, argument range or local ref.
 for (const [id, from, to] of [
     ['outgoing-review2-cs-byte-range', 'compute(300)', 'compute(128)'],
     ['outgoing-review2-cs-ref-modifier-removed', 'int value = 1; compute(1)', 'int other = 1; compute(ref other)'],
@@ -2041,7 +2041,7 @@ for (const [id, from, to] of [
     if (!source.includes(from)) throw new Error('Missing call in ' + id);
     CASES.push({
         id: id + '-valid', lang, base, after: { [file]: source.replace(from, to) },
-        expect: 'clean', answer: 'REVIEW_REQUIRED', detail: 'changed:modified=review(outgoing-call-unverified)',
+        expect: 'clean', answer: 'READY_FOR_TOOLCHAIN', detail: 'changed:modified=ready',
     });
 }
 
@@ -2144,5 +2144,19 @@ writtenPair('written-ts-empty-default', 'ts', auditString.replace('k?: string', 
     '  audit(k);', '  if (k) audit(k);');
 writtenPair('written-ts-union-constant', 'ts', auditString,
     '  const v: string | undefined = undefined; audit(v);', '  const v: string | undefined = "ok"; audit(v);');
+
+// Adversarial controls beyond the fixed review cohort (fix #653).
+{
+    const source = CASES.find(row => row.id === 'outgoing-review2-cs-byte-range-valid');
+    const signed = files => Object.fromEntries(Object.entries(files).map(([file, text]) =>
+        [file, text.replace('compute(byte', 'compute(sbyte')]));
+    CASES.push({ ...source, id: 'cs-signed-byte-overflow', base: signed(source.base), after: signed(source.after),
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'changed:modified=review(outgoing-call-unverified)' });
+
+    const edit = CASES.find(row => row.id === 'written-java-throwing-call-replaced-with-its-handler');
+    const shadow = files => ({ 'Lib.java': files['Lib.java'] + 'class RuntimeException extends Exception {}\n' });
+    CASES.push({ ...edit, id: 'java-shadowed-unchecked-exception', base: shadow(edit.base), after: shadow(edit.after),
+        expect: 'break', answer: 'REVIEW_REQUIRED', detail: 'run:modified=review(outgoing-call-unverified)' });
+}
 
 module.exports = { CASES };

@@ -678,8 +678,8 @@ module.exports = [
             "Lib.java": "import java.io.IOException;\n\npublic class Lib {\n    static void risky() throws IOException {\n    }\n\n    static void safe() {\n    }\n\n    static int run() {\n        try {\n            safe();\n            return 1;\n        } catch (RuntimeException e) {\n            return 0;\n        }\n    }\n}\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "run:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
     },
     {
         "id": "written-java-call-added-in-try",
@@ -691,8 +691,8 @@ module.exports = [
             "Lib.java": "import java.io.IOException;\n\npublic class Lib {\n    static void risky() throws IOException {\n    }\n\n    static void safe() {\n    }\n\n    static int run() {\n        try {\n            risky();\n            safe();\n            return 1;\n        } catch (IOException e) {\n            return 0;\n        }\n    }\n}\n"
         },
         "expect": "clean",
-        "answer": "REVIEW_REQUIRED",
-        "detail": "run:modified=review(outgoing-call-unverified)"
+        "answer": "READY_FOR_TOOLCHAIN",
+        "detail": "run:modified=ready"
     },
     {
         "id": "written-cs-out-variable-declared-above-a-declaration",

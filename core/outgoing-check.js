@@ -6,6 +6,13 @@ const { verifyCallSites } = require('./verify');
 const { langTraits } = require('../languages');
 const { unsettledReason, plainOwner, callNodeAt, calleeIdentifierAt, resultReach } = require('./call-fit');
 
+// Even a complete local expression proof cannot clear missing names,
+// explicit mismatches, suppressions or unrelated checks of the body.
+const expressionQuestions = new Set([
+    'call-interface-unverified', 'call-requirements-unverified',
+    'argument-compatibility-unverified', 'result-use-unverified',
+]);
+
 const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
 /**
@@ -253,6 +260,11 @@ function outgoingChecker(index, judge, addedLinesByFile) {
                     uncertain({ line: record.line, column: record.callSite?.column }, record.name, 'unresolved-callee', record);
                 }
             }
+        }
+        if (!added && change?.callExpressionNodes && !mismatches.length && unsettled.length &&
+            unsettled.every(issue => expressionQuestions.has(issue.reason)) &&
+            require('./preserved-method-call').preservedMethodCall(index, change, langTraits(language).callExpressionSyntax)) {
+            return { mismatches, unsettled: [] };
         }
         const unique = rows => [...new Map(rows.map(row => [JSON.stringify(row), row])).values()]
             .sort((a, b) => a.line - b.line || (a.column || 0) - (b.column || 0) ||

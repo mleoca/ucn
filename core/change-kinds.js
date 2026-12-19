@@ -1525,7 +1525,7 @@ function callableContract(root, language, symbol, context = null) {
     Object.defineProperties(contract, {
         outgoingCalls: { value: outgoingCalls }, invocationContext: { value: invocationContext },
         contextText: { value: contextText },
-        callContextNode: { value: traits.equivalentCallContext ? node : null },
+        callContextNode: { value: traits.equivalentCallContext || traits.callExpressionSyntax ? node : null },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
         restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
@@ -1606,6 +1606,11 @@ function classifyChange(before, after, language) {
     // its checks intact, even across statements sharing the same names.
     if (!reasons.length && changedCalls.length &&
         traits.equivalentCallContext?.(before.callContextNode, after.callContextNode)) changedCalls.length = 0;
+    if (!reasons.length && changedCalls.length && traits.callExpressionSyntax) {
+        Object.defineProperty(change, 'callExpressionNodes', {
+            value: [before.callContextNode, after.callContextNode],
+        });
+    }
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
     if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
         value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),

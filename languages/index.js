@@ -584,6 +584,7 @@ const STRUCTURAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    callExpressionSyntax: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
     typedLiteralMembers: null,
@@ -956,6 +957,7 @@ const NOMINAL_TRAITS = {
     // name, line) => { role: 'instance' | 'optional' | 'static', hidden }
     // | null`; hidden: private, protected or `#`.
     classMemberRole: null,
+    callExpressionSyntax: null,
     // Members of an object literal declared as a type, read from syntax:
     // `(root, line) => { names, open } | null` (languages/javascript.js).
     typedLiteralMembers: null,
@@ -1209,6 +1211,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').typescript,
         traits: {
             ...STRUCTURAL_TRAITS,
+            callExpressionSyntax: 'typescript',
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
@@ -1256,6 +1259,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-typescript').tsx,
         traits: {
             ...STRUCTURAL_TRAITS,
+            callExpressionSyntax: 'typescript',
             writtenCallRisk: context => require('./javascript').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['number'], string: ['string'], boolean: ['boolean'] },
             untypedParameters: { defaultTypes: { integer: 'number', float: 'number', string: 'string', boolean: 'boolean' },
@@ -1303,6 +1307,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-python'),
         traits: {
             ...STRUCTURAL_TRAITS,
+            callExpressionSyntax: 'python',
             writtenCallRisk: context => require('../core/python-call-risk').writtenCallRisk(context),
             checkLiteralArguments: { smallInteger: ['int', 'float'], string: ['str'], boolean: ['bool'] },
             // An unannotated parameter takes its type from a literal default
@@ -1460,6 +1465,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-go'),
         traits: {
             ...NOMINAL_TRAITS,
+            callExpressionSyntax: 'go',
             // The compiler ends a path at `panic` alone (`os.Exit` before
             // the end of a function with a result is still a missing
             // return), and `go vet` rejects unreachable code.
@@ -1509,6 +1515,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-rust'),
         traits: {
             ...NOMINAL_TRAITS,
+            callExpressionSyntax: 'rust',
             checkLiteralArguments: { smallInteger: ['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize'], string: ['&str'], boolean: ['bool'] },
             // A value handed to a call is moved unless borrowed or of a type
             // that copies; a `let` with no written type takes its type from
@@ -1625,6 +1632,7 @@ const LANGUAGES = {
         parseRecovery: () => require('./java').recoverTypeAnnotatedVarargs,
         traits: {
             ...NOMINAL_TRAITS,
+            callExpressionSyntax: 'java',
             // No call ends a path for javac (`System.exit` before the end
             // of an `int` method is still a missing return); a statement
             // that cannot be reached is an error.
@@ -1774,6 +1782,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-cpp'),
         traits: {
             ...NOMINAL_TRAITS,
+            callExpressionSyntax: 'cpp',
             // `auto` / `decltype(auto)` return types are deduced from the body.
             // 'instantiated': a template's body is checked against each
             // caller's arguments.
@@ -1851,6 +1860,7 @@ const LANGUAGES = {
         treeSitterModule: () => require('tree-sitter-c-sharp'),
         traits: {
             ...NOMINAL_TRAITS,
+            callExpressionSyntax: 'csharp',
             // `M(out var x)` declares `x` in the block that holds the call.
             callEffects: { argumentDeclarations: ['declaration_expression'] },
             // No call ends a path for the compiler. No unit type is listed:

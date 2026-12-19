@@ -26,10 +26,9 @@ module.exports = [
         detail: 'run:modified=ready',
         base: { 'Lib.java': java('            pause();', '            Thread.sleep(1);') },
         after: { 'Lib.java': java('            Thread.sleep(1);') } },
-    // The remaining call keeps the handler reachable. The outgoing review
-    // still checks its changed context when two identical calls become one.
-    { id: 'body-effect-java-keep-identical-call', lang: 'java', expect: 'clean', answer: 'REVIEW_REQUIRED',
-        detail: 'run:modified=review(outgoing-call-unverified)',
+    // The remaining call keeps the handler reachable.
+    { id: 'body-effect-java-keep-identical-call', lang: 'java', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'run:modified=ready',
         base: { 'Lib.java': java('            pause();', '            pause();') },
         after: { 'Lib.java': java('            pause();') } },
 ];
