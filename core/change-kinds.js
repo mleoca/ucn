@@ -1744,6 +1744,12 @@ function classifyChange(before, after, language) {
             value: [before.callContextNode, after.callContextNode],
         });
     }
+    if (traits.callExpressionSyntax && before.callContextNode && after.callContextNode) {
+        Object.defineProperty(change, 'retainedUses', {
+            value: (written, index, file) => require('./retained-use').retainedUses(before.callContextNode,
+                after.callContextNode, traits.callExpressionSyntax, written, index, file),
+        });
+    }
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
     if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
         value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),

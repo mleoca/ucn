@@ -99,3 +99,47 @@ describe('fix #675: Python inferred results and fixed tuple inputs', () => {
         }
     });
 });
+
+describe('fix #684: changes reaching existing reads', () => {
+    const { retainedUses } = require('../core/retained-use');
+    function inspect(lang, before, after, lines = [2]) {
+        const owner = code => parseRevision(code, lang).descendantsOfType([
+            'function_definition', 'function_item', 'method_declaration', 'function_declaration',
+        ])[0];
+        return retainedUses(owner(before), owner(after), lang, new Set(lines));
+    }
+
+    it('points to a later use across changes of inferred type, binding and availability', () => {
+        for (const [language, code, from, to, target] of [
+            ['python', 'def f(m: dict[str, str]):\n    name = m["a"]\n    return name.strip()', 'm["a"]', 'm.get("a")', 'name'],
+            ['go', 'package p\nfunc Get(s any) string {\n v := s.(Item)\n return v.Name\n}', 's.(Item)', 's.(interface{ Name() string })', 'v'],
+            ['rust', 'fn f(s: &str) -> bool {\n let key = s.trim();\n key == "test"\n}', 's.trim()', 's.to_lowercase().trim()', 'key'],
+            ['java', 'class A { int get(boolean b) {\n int n = 0;\n return n;\n}}', 'int n = 0;', 'if(b){int n = 0;}', 'n'],
+            ['cpp', 'int main(){\n char t[] = "a";\n t[0] = 66;\n}', 'char t[]', 'auto t', 't'],
+            ['csharp', 'class A { int Size(object tag) {\n if(tag is not string text) return 0;\n return text.Length;\n}}',
+                'is not', 'is', 'text'],
+            ['typescript', 'function f(m: Map<string, string>) {\n const label = "ok";\n return label.trim();\n}',
+                '"ok"', 'm.get("ok")', 'label'],
+        ]) {
+            const go = language === 'go';
+            const sites = inspect(language, code, code.replace(from, to), [go ? 3 : 2]);
+            assert.deepStrictEqual(sites.map(s => [s.name, s.line]), [[target, go ? 4 : 3]], language);
+        }
+    });
+
+    it('keeps sibling scopes, neighboring declarators and implicit lambda arguments independent', () => {
+        for (const [language, code, from, to] of [
+            ['typescript', 'function f(p:number){\n {const x=p;}\n const x=1;\n return x;}', '=p;', '=p+1;'],
+            ['typescript', 'function f(){\n const a=1,b=2;\n return b;}', 'a=1', 'a=3'],
+            ['csharp', 'class A { Func<int,int> F(){\n return x =>\n x + 1;\n}}', 'return x', 'return static x'],
+            ['rust', 'fn f() -> u32 {\n let x = 1u32;\n let x = 3;\n x\n}', '1u32', '1u8'],
+        ]) assert.deepStrictEqual(inspect(language, code, code.replace(from, to)), [], language);
+    });
+
+    it('follows a Rust read inside the initializer and past a nested shadow', () => {
+        for (const [middle, line] of [[' let x = x + 1;', 3], [' { let x = 2; }', 4]]) {
+            const code = 'fn f() -> u32 {\n let x = 1u32;\n' + middle + '\n x\n}';
+            assert.strictEqual(inspect('rust', code, code.replace('1u32', '1u8'))[0]?.line, line);
+        }
+    });
+});

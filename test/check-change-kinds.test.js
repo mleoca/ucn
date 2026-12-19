@@ -1310,8 +1310,13 @@ describe('check: a new member that every value of the type must have', () => {
             // The requirement and the literal's member arrive together.
             write(dir, 'main.ts', 'interface Shape {\n    area(): number;\n    perimeter(): number;\n}\nexport const unit: Shape = { area: () => 1, perimeter: () => 4 };\n');
             const item = checked(dir).changed.find(entry => entry.name === 'perimeter' && entry.symbolType !== 'function');
-            assert.strictEqual(item.verdict, 'review');
-            assert.ok(item.reasons.includes('new-requirement') && !item.reasons.includes('literal-lacks-new-member'));
+            assert.strictEqual(item.verdict, 'ready');
+            assert.deepStrictEqual(item.reasons, []);
+            // An importer can still observe the structural requirement.
+            write(dir, 'reader.ts', 'import { unit } from "./main";\nexport const ref = unit;\n');
+            const exposed = checked(dir).changed.find(entry => entry.name === 'perimeter' && entry.symbolType !== 'function');
+            assert.strictEqual(exposed.verdict, 'review');
+            assert.ok(exposed.reasons.includes('new-requirement') && !exposed.reasons.includes('literal-lacks-new-member'));
             // An optional member is owed by nothing.
             write(dir, 'main.ts', 'interface Shape {\n    area(): number;\n    hint?(): string;\n}\nexport const unit: Shape = { area: () => 1 };\n');
             const optional = checked(dir).changed.find(entry => entry.name === 'hint');

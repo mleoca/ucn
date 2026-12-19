@@ -80,6 +80,9 @@ const BODY_TEXT = Object.freeze({
     'try-call-removed': 'check whether the catch can still receive this exception',
     'field-initialization-removed': 'check that the constructor still initializes the field on every path',
     'literal-type-changed': 'check this use after a literal binding changed type',
+    'local-source-changed': 'check the type and availability of this retained read after its local binding changed',
+    'capture-context-changed': 'check that the new closure can still capture this name',
+    'borrow-use-changed': 'check whether the earlier move or borrow permits this use',
     'guard-changed': 'check which values can reach this use after the guard changed',
     'returned-callable-changed': 'check the returned function against the declared result type',
     'path-end-changed': 'where a path through its body ends changed (a return, a raise or throw, a break, an assertion, a call that may not return): ' +
@@ -1059,6 +1062,19 @@ function checkTarget(index, options, repoRoot, inventory) {
     const newMembers = new Set(allChanged.filter(fn => fn._kind === 'added' && fn.className).map(fn => fn.filePath));
     const memberProofs = new Map();
     const withOutgoing = (item, fn) => {
+        const result = settleCalls(item, fn);
+        if (result.verdict === 'ready' && fn._kind === 'modified' && fn.change?.retainedUses) {
+            const sites = fn.change.retainedUses(addedLinesByFile.get(item.file), index, fn.filePath);
+            if (sites.length) {
+                result.verdict = 'review';
+                delete result.noDependents;
+                result.bodyReview = sites;
+                result.reasons.push(...new Set(sites.map(s => s.reason)));
+            }
+        }
+        return result;
+    };
+    const settleCalls = (item, fn) => {
         if (fn._kind === 'deleted') return item;
         // A structural addition may also change the declaration of the
         // owner and its constructed values. Settle only the specific rows
