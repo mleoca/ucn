@@ -2045,4 +2045,19 @@ for (const [id, from, to] of [
     });
 }
 
+// The inline module ends on the same line as the file-based declaration.
+// The index can resolve util relative to helper or have no target at all.
+for (const stub of [false, true]) {
+    CASES.push({
+        id: 'rs-mod-shared-line-' + (stub ? 'other-target' : 'unresolved'), lang: 'rs',
+        base: {
+            'lib.rs': L('mod helper {} mod util;'), 'util.rs': L('pub fn first() {}'),
+            ...(stub && { 'helper/util.rs': L('// stub') }),
+        },
+        after: { 'util/mod.rs': L('pub fn fresh() {}') },
+        expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'fresh:added=ready (module):module=review(module-name-in-use)',
+    });
+}
+
 module.exports = { CASES };

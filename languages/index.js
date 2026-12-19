@@ -1573,8 +1573,15 @@ const LANGUAGES = {
             // A file-based mod declaration searches specific layouts. Test
             // the new path alone so a competing foo/mod.rs is visible even
             // when the resolver finds the original foo.rs first.
-            competesForModuleFile: (file, entry, detail, added) => detail.type !== 'mod' ||
-                require('../core/imports').rustModDeclarationFiles(file, entry, candidate => candidate === added).has(detail.module),
+            competesForModuleFile(file, entry, detail, added) {
+                if (detail.type !== 'mod') return null;
+                const { rustInlineModules, rustModDeclarationFiles } = require('../core/imports');
+                const inline = rustInlineModules(entry);
+                // A line-only scope cannot distinguish a sibling declaration
+                // from a child on the same line as an opening or closing brace.
+                if (inline.some(mod => mod.startLine === detail.line || mod.endLine === detail.line)) return true;
+                return rustModDeclarationFiles(file, entry, candidate => candidate === added, inline).has(detail.module);
+            },
             // Names every module sees without a `use` (the std prelude of
             // editions 2015-2024 and the primitive types): a name no `use`,
             // glob or item binds must be one of them, or come from a macro

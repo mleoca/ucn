@@ -782,10 +782,13 @@ function importsThatCanMean(index, added, addedLinesByFile) {
             const composed = (detail.names || []).map(name => (spelled.endsWith('.') ? spelled + name : `${spelled}.${name}`));
             const forms = specifierForms(entry, detail);
             const taken = resolved[spelled] === added || composed.some(name => resolved[name] === added);
-            let beside = !!resolved[spelled] && resolved[spelled] !== added && forms.loose.some(landsLoosely);
-            if (beside) {
+            let beside = false;
+            if (!taken && forms.loose.some(landsLoosely)) {
                 const competes = langTraits(entry.language)?.competesForModuleFile;
-                if (competes) beside = competes(path.join(index.root, entry.relativePath), entry, detail, path.join(index.root, added));
+                // A declaration can have an ambiguous inline scope and no
+                // resolved path at all. Give its resolver the match first.
+                beside = competes?.(path.join(index.root, entry.relativePath), entry, detail, path.join(index.root, added))
+                    ?? !!resolved[spelled];
             }
             if (taken || beside || forms.exact.some(lands)) {
                 sites.push({ file: entry.relativePath, line: detail.line, kind: 'import' });
