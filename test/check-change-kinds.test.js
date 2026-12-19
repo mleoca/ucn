@@ -2877,3 +2877,28 @@ describe('fix #660: TypeScript class shape only scans modules that can matter', 
         } finally { rm(dir); }
     });
 });
+
+describe('fix #665: merged call signatures can narrow the required arrow result', () => {
+    const headers = [
+        ['export interface H { (): number; }', 'H', 'H', 'return 1;'],
+        ['export interface H { (): number; }', 'H', 'H', 'const n = 1; return n;'],
+        ['interface Base { (): number; }\nexport interface H extends Base {}', 'H', 'H', 'return 1;'],
+        ['export interface H<T> { (): T; }', 'H<number>', 'H<T>', 'return 1;'],
+        ['export interface H { (): number; (x: number): number; }', 'H', 'H', 'return 1;'],
+    ];
+    for (const [declaration, type, merge, body] of headers) it(declaration + ' ' + body, () => {
+        const source = declaration + '\nexport const f: ' + type + ' = () => {\n' + body + '\n};\n';
+        const dir = repo({ 'lib.ts': source,
+            'extra.ts': 'import "./lib";\ndeclare module "./lib" { interface ' + merge + ' { (): 1; } }\n' });
+        try {
+            edit(dir, 'lib.ts', body, body.replace('1', '2'));
+            const live = checked(dir);
+            git(dir, 'add', '-A');
+            write(dir, 'lib.ts', source);
+            const staged = checked(dir, { staged: true, forceStagedSnapshot: true });
+            assert.deepStrictEqual(verdicts(live), verdicts(staged));
+            assert.strictEqual(live.trust.status, 'REVIEW_REQUIRED');
+            assert.ok(live.changed.some(c => c.name === 'f' && c.reasons.includes('inferred-return-contract')));
+        } finally { rm(dir); }
+    });
+});

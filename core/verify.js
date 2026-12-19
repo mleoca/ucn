@@ -1146,6 +1146,10 @@ function boundReturnType(index, file, written) {
     if (!rules || !written || !rules.keywordTypes) return null;
     const read = writtenTypeReader(index, rules).signaturesOf(written, file);
     if (read.unknown || read.signatures.length !== 1) return null;
+    // A module augmentation may merge an extra call into the interface
+    // without changing the declaration that this file imports.
+    if (read.signatures[0].node.type === 'call_signature' &&
+        !require('./typed-call-edit').closedModules(index)) return null;
     let returned = read.signatures[0].node.childForFieldName('return_type');
     if (returned && returned.type === rules.annotation) returned = returned.namedChild(0);
     return returned && rules.keywordTypes.includes(returned.type) ? returned.text : null;

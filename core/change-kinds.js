@@ -1598,6 +1598,7 @@ function callableContract(root, language, symbol, context = null) {
         callContextNode: { value: traits.equivalentCallContext || traits.callExpressionSyntax ? node : null },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
+        closedTypeContext: { value: context?.closedTypeContext },
         arrowResult: { value: traits.bindingCallInterface && context?.bindingDeclaration
             ? () => stableArrowResult(node, context, !!returnedCallable) : null },
         restrictedGaps: { value: traits.restrictedLineBreaks ? restrictedGaps(node) : null },
@@ -1630,7 +1631,9 @@ function classifyChange(before, after, language) {
     const sameArrowResult = () => {
         if (before.header !== after.header || !before.arrowResult || !after.arrowResult) return false;
         const key = before.arrowResult();
-        return key !== null && key === after.arrowResult();
+        // A separate module can merge a narrower overload into any of
+        // the named signatures or their inputs. Check only for a match.
+        return key !== null && key === after.arrowResult() && after.closedTypeContext?.();
     };
     if ((before.inferred || after.inferred) && before.derivation !== after.derivation &&
         !boundResultsFit(before, after) && !sameArrowResult()) {

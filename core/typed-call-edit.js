@@ -61,11 +61,12 @@ function closedModules(index) {
         if (textOnly.length || opaque.length) return false;
         for (const [file, entry] of index.files) {
             const traits = langTraits(entry.language);
-            if (traits?.callExpressionSyntax !== 'typescript' ||
-                (index.files.size > 1 && !entry.exports?.length)) return false;
+            if (traits?.callExpressionSyntax !== 'typescript') return false;
             const source = index._readFile(file);
             const root = index._getParsedTree(file, source, entry.language)?.rootNode || parseRevision(source, entry.language);
-            if (!root || root.hasError || root.descendantsOfType('ambient_declaration').length ||
+            if (!root || root.hasError ||
+                (index.files.size > 1 && !root.namedChildren.some(n => ['export_statement', 'import_statement'].includes(n.type))) ||
+                root.descendantsOfType('ambient_declaration').length ||
                 root.descendantsOfType('comment').some(n => traits.checkDirectiveComment(n.text) ||
                     n.text.startsWith('///'))) return false;
         }
