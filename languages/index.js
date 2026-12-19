@@ -164,16 +164,25 @@ function tsResultFits(node, keyword) {
     }
 }
 
-// An initializer before a required slot still needs a positional
-// argument. After trimming the optional tail, TypeScript permits omitting
-// trailing void parameters too. A tuple or generic rest may require slots.
+// An initializer before a required slot still needs a position. Only
+// strengthen that lower bound for known required types. A named or
+// compound type could include void, and a rest type may require slots
+// even when its spelling ends in [] (e.g. [number] & number[]).
+const TS_REQUIRED_TYPES = new Set(['number', 'string', 'boolean', 'bigint', 'symbol', 'object',
+    'never', 'null', 'undefined']);
+const TS_ARRAY_RESTS = new Set(['number[]', 'string[]', 'boolean[]', 'bigint[]', 'symbol[]',
+    'object[]', 'unknown[]', 'any[]', 'never[]', 'null[]', 'undefined[]', 'void[]']);
+
 function tsMinimumArguments(parameters, rest) {
+    const required = p => !p.optional && p.default === undefined;
     let count = parameters.length;
-    while (count && (parameters[count - 1].optional || parameters[count - 1].default !== undefined)) count--;
-    if (!rest || (typeof rest.type === 'string' && rest.type.endsWith('[]'))) {
+    while (count && !required(parameters[count - 1])) count--;
+    if (!count) return 0;
+    if (parameters[count - 1].type === 'void' && (!rest || TS_ARRAY_RESTS.has(rest.type))) {
         while (count && parameters[count - 1].type === 'void') count--;
     }
-    return count;
+    if (!count || TS_REQUIRED_TYPES.has(parameters[count - 1].type)) return count;
+    return Math.min(count, parameters.filter(required).length);
 }
 
 const STRUCTURAL_TRAITS = {

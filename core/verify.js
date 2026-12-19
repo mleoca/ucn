@@ -1012,9 +1012,9 @@ function extractArrowTypesFromVarDecl(index, def) {
  * (trait `bindingCallInterface`): `const run: Runner = async (a, b, c) => ..`
  * is called as `Runner` says, with the parameters `Runner` makes optional,
  * whatever list the arrow itself writes. The type is read where the project
- * declares it: an interface's call signatures, an alias of a function type
- * or of another such type. An inline function type is read by
- * `extractArrowTypesFromVarDecl`.
+ * declares it, including inline function types. Signature rendering can
+ * enrich the implementation parameters from the binding, but its defaults
+ * and annotations do not determine the arguments callers must supply.
  *
  * @returns {{lists: object[][]}|{unknown: string}|null} null when the
  *   binding writes no type of that kind; `unknown` names a written type
@@ -1034,11 +1034,17 @@ function bindingCallInterface(index, def) {
     if (!holder || !value || !rules.callables.includes(value.type)) return null;
     const annotation = holder.namedChildren.find(child => child.type === rules.annotation);
     const written = annotation?.namedChild(0);
-    if (!written || rules.functionTypes.includes(written.type)) return null;
+    if (!written) return null;
     const read = reader.signaturesOf(written, def.file);
     if (read.unknown) return read;
-    return { lists: read.signatures.map(signature =>
-        parseStructuredParams(signature.node.childForFieldName('parameters'), index.languageOf(signature.file)) || []) };
+    const lists = read.signatures.map(signature =>
+        parseStructuredParams(signature.node.childForFieldName('parameters'), index.languageOf(signature.file)) || []);
+    // A rest on the inline signature may be a required tuple. Its slots
+    // are not supplied by an implementation that ignores the arguments.
+    if (rules.functionTypes.includes(written.type) && lists.some(list => list.some(p => p.rest))) {
+        return { unknown: written.text };
+    }
+    return { lists };
 }
 
 /**

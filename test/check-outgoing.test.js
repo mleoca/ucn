@@ -1480,3 +1480,57 @@ describe('fix #669: a trailing TypeScript void does not make an argument mandato
         } finally { rm(dir); }
     });
 });
+
+describe('fix #670: TypeScript argument counts follow the exposed call signature', () => {
+    function verifyEdits(cases, source) {
+        const base = { 'app.ts': source(2) };
+        const dir = tmp(base);
+        try {
+            git(dir, 'init', '-q'); git(dir, 'add', '-A'); git(dir, 'commit', '-qm', 'base');
+            write(dir, { 'app.ts': source(3) });
+            const live = check(dir);
+            git(dir, 'add', '-A');
+            write(dir, base);
+            for (const result of [live, check(dir, { staged: true, forceStagedSnapshot: true })]) {
+                for (const [name, , , , verdict] of cases) {
+                    const item = result.changed.find(c => c.name === name);
+                    assert.ok(item, name);
+                    if (verdict) assert.strictEqual(item.verdict, verdict, name);
+                    else assert.notStrictEqual(item.verdict, 'blocked', name);
+                }
+            }
+        } finally { rm(dir); }
+    }
+
+    it('never decides the minimum from an unknown type or an array suffix', () => {
+        const cases = [
+            ['unionArg', 'a = 1, b: void | string', '1, undefined', '1'],
+            ['aliasArg', 'a = 1, b: Nothing', '1, undefined', '1'],
+            ['optionalTuple', 'a = 1, b: void, ...xs: [number?]', '1, undefined', '1'],
+            ['arrayArg', 'b: void, ...xs: number[]', 'undefined, 1', ''],
+            ['requiredTuple', 'b: void, ...xs: [number] & number[]', 'undefined, 1', '', 'blocked'],
+            ['fixedLength', 'b: void, ...xs: { length: 1 } & number[]', 'undefined, 1', '', 'blocked'],
+        ];
+        const source = side => 'type Nothing = void;\n' + cases.map(row => {
+            const [name, params] = row;
+            return 'function use' + name + '(' + params + '): void {}\n' +
+                'export function ' + name + '(): void {\n    use' + name + '(' + row[side] + ');\n}\n';
+        }).join('\n');
+        verifyEdits(cases, source);
+    });
+
+    it('does not let implementation defaults, void or an unused rest erase a requirement', () => {
+        const cases = [
+            ['marker', '(x: undefined) => void = (x: void): void => {}', 'undefined', '', 'blocked'],
+            ['defaults', '(x: void, y: number) => void = (x, y = 1) => {}', 'undefined, 1', '', 'blocked'],
+            ['tuple', '(...args: [number]) => void = () => {}', '1', '', 'review'],
+            ['permitted', '(x?: number) => void = (y = 1) => {}', '1', '', 'ready'],
+        ];
+        const source = side => cases.map(row => {
+            const [name, value] = row;
+            return 'const use' + name + ': ' + value + ';\n' +
+                'export function ' + name + '(): void {\n    use' + name + '(' + row[side] + ');\n}\n';
+        }).join('\n');
+        verifyEdits(cases, source);
+    });
+});
