@@ -51,6 +51,14 @@ describe('fix #671: prove a structural addition together with its typed literals
         compare({ before: api, after: implement(api, member).replace('run: () => 1', 'run: () => "one"'), ready: false });
     });
 
+    it('keeps declarations that interrupt an overload group in review', () => {
+        const before = 'export class Api {\n  run(x:number):number;\n  // implementation\n  run(x:number){return x;}\n}\n';
+        for (const field of ['score?: number;', 'static flag = 1;']) {
+            const after = before.replace('  run(x:number){', '  ' + field + '\n  run(x:number){');
+            compare({ before, after, ready: false });
+        }
+    });
+
     it('an importer can observe an optional member through the exported value', () => {
         compare({ before: api, after: insert(api, 'rate?(): number;'), ready: false,
             extra: { 'use.ts': 'import { item } from "./lib";\n' + mapped } });

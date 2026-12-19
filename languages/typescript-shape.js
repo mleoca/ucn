@@ -281,6 +281,13 @@ function addedMember(previous, current) {
     const member = insertion(field(old, 'body'), field(owner, 'body'));
     const name = field(member, 'name');
     if (!name || name.text.includes('\\')) return null;
+    // A concrete overload group must be contiguous. Even an optional
+    // field breaks it if inserted before the implementation.
+    if (owner.type === 'class_declaration') {
+        let prior = member.previousNamedSibling;
+        while (prior?.type === 'comment') prior = prior.previousNamedSibling;
+        if (prior?.type === 'method_signature' || prior?.type === 'decorator') return null;
+    }
     const key = name.text;
     const isPrivate = name.type === 'private_property_identifier';
     if (isPrivate) {
