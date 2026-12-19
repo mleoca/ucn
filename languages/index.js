@@ -523,6 +523,7 @@ const STRUCTURAL_TRAITS = {
     // Effects a retained line depends on in a changed body (core/body-effects.js).
     unusedLocalCheck: false,
     localCallRisks: null,
+    equivalentCallContext: null,
     checkedCatchCheck: null,
     // What a call-shaped expression is when its callee names a declaration
     // that has no parameter list of its own, or null when the language
@@ -926,6 +927,7 @@ const NOMINAL_TRAITS = {
     pathEnds: null,
     unusedLocalCheck: false,
     localCallRisks: null,
+    equivalentCallContext: null,
     checkedCatchCheck: null,
     calledDeclarations: null,
     bindingCallInterface: null,
@@ -1458,6 +1460,7 @@ const LANGUAGES = {
             // return), and `go vet` rejects unreachable code.
             pathEnds: { calls: 'named', neverCallables: ['panic'], unitTypes: [], unitWhenUnwritten: true, unreachableRejected: true },
             unusedLocalCheck: true,
+            equivalentCallContext: (before, after) => require('../core/go-call-context').equivalentCallContext(before, after),
             localCallRisks: (body, calls) => require('../core/go-local-call').localCallRisks(body, calls),
             // `T(x)` converts a value to a named type, an alias included.
             calledDeclarations: { conversions: { type: [1, 1], struct: [1, 1], interface: [1, 1] } },

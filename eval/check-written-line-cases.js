@@ -21,6 +21,29 @@
 'use strict';
 
 module.exports = [
+    // Keep an unchanged call that shares an input with the edit. The
+    // formatting operation must account for *all* checking changes (#638).
+    ...[
+        ['wording', '"helo %s", name', '"hello %s", name', 'clean'],
+        ['raw', '`old %-8[1]s %%`, name', '`new %-8[1]s`, name', 'clean'],
+        ['verb', '"hi %s", name', '"hi %d", name', 'break'],
+        ['encoded', '"hi %s", name', '"hi \\x25d", name', 'break'],
+        ['argument', '"hi %s", name', '"bye %s", 1', 'break'],
+        ['spread', '"ok %%", args...', '"ok", args...', 'break'],
+    ].map(([id, before, after, expect]) => {
+        const source = args => [
+            'package m', 'import ("fmt"; "io")', 'func keep(w io.Writer) {}',
+            'func f(w io.Writer, name string, args ...any) {', '  keep(w)',
+            '  fmt.Fprintf(w, ' + args + ')', '}', '',
+        ].join('\n');
+        return {
+            id: 'written-go-format-' + id, lang: 'go', expect,
+            base: { 'go.mod': 'module example.com/m\n\ngo 1.21\n', 'a.go': source(before) },
+            after: { 'a.go': source(after) },
+            answer: expect === 'break' ? 'REVIEW_REQUIRED' : 'READY_FOR_TOOLCHAIN',
+            detail: expect === 'break' ? 'f:modified=review(outgoing-call-unverified)' : 'f:modified=ready',
+        };
+    }),
     // The local callback hides the package function with the same name.
     // Its call does not always have a project callee record (#636).
     ...[

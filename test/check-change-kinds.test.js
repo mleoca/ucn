@@ -2556,3 +2556,50 @@ describe('fix #602: imports of deleted module bindings stay with their owner', (
         });
     }
 });
+
+describe('fix #638: edits to constant Go formats', () => {
+    const file = (statement, extra = '') => [
+        'package m', 'import "fmt"', 'func f(s string) error {', '  keep(s)',
+        '  ' + extra + statement, '}', '',
+    ].join('\n');
+    const changed = (a, b) => {
+        const read = text => callableContract(parseRevision(text, 'go'), 'go',
+            { startLine: 3, endLine: text.split('\n').length });
+        return classifyChange(read(a), read(b), 'go').changedCalls;
+    };
+
+    it('keeps directive order and all surrounding code, including Unicode offsets', () => {
+        for (const statement of [
+            'return fmt.Errorf("héllo %s", s)',
+            'write(s, fmt.Sprintf("héllo %-4[1]s %%", s)); return nil',
+            'fmt.Printf("héllo %q\\n", s); return nil',
+        ]) {
+            const a = file(statement, '/*🚀*/ ');
+            const b = a.replace('héllo', 'hello 🐋');
+            assert.deepStrictEqual(changed(a, b), [], statement);
+            assert.ok(changed(a, b.replace('keep(s)', 'keep(1)')).length, statement);
+        }
+    });
+
+    it('keeps review when formatting, scope, other arguments or checks can change', () => {
+        const original = 'fmt.Printf("hi %s", s); return nil';
+        for (const [statement, replacement, extra] of [
+            [original, 'bad %d'], [original, 'hi \\x25d'], [original, 'hi \\045d'],
+            [original, 'hi \\u0025d'], [original, 'hi \\U00000025d'], [original, 'hi %s\ufffd'],
+            [original, 'hi %[2]s'], [original, 'hi %s %s'], [original, 'hi %'],
+            [original, 'hi %s!', 'fmt := printer; '],
+            ['fmt.Printf("hi %s" + "!", s); return nil', 'typo %s'],
+            ['fmt.Printf("hi %s", "hi %s"); return nil', 'bye %s'],
+            ['fmt.Println("hi %s", s); return nil', 'bye %s'],
+            ['return convert("hi %s", s)', 'hey %s'],
+        ]) {
+            const a = file(statement, extra);
+            const b = a.replaceAll('hi %s', replacement);
+            assert.ok(changed(a, b)?.length, b);
+        }
+        const a = file(original);
+        const b = a.replace('hi %s', 'bye %s');
+        assert.ok(changed(a, b.replace('import "fmt"', 'import fmt "other"')).length);
+        assert.ok(changed(a, b.replace('", s)', '", 1)')).length);
+    });
+});

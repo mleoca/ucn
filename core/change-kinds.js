@@ -1519,6 +1519,7 @@ function callableContract(root, language, symbol, context = null) {
     Object.defineProperties(contract, {
         outgoingCalls: { value: outgoingCalls }, invocationContext: { value: invocationContext },
         contextText: { value: contextText },
+        callContextNode: { value: traits.equivalentCallContext ? node : null },
         pathEnds: { value: pathEnds }, unitReturn: { value: unitReturn }, boundReturn: { value: boundReturn },
         returnedCallable: { value: returnedCallable },
         effects: { value: bodyEffects(body, traits) },
@@ -1594,6 +1595,10 @@ function classifyChange(before, after, language) {
         call.stableInvocation = sameContext && preserved.has(call.invocationKey);
         return true;
     });
+    // A language can prove that the only edit leaves every call and
+    // its checks intact, even across statements sharing the same names.
+    if (!reasons.length && changedCalls.length &&
+        traits.equivalentCallContext?.(before.callContextNode, after.callContextNode)) changedCalls.length = 0;
     Object.defineProperty(change, 'changedCalls', { value: changedCalls });
     if (traits.localCallRisks) Object.defineProperty(change, 'localCallRisks', {
         value: changedCalls.map(call => call.localRisk).filter(Boolean),
