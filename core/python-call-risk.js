@@ -3,7 +3,7 @@
 'use strict';
 
 const { sameNode } = require('../languages/utils');
-const { referenceScopeNode, pythonBindingSites } = require('../languages/lexical-scope');
+const { referenceScopeNode } = require('../languages/lexical-scope');
 const { pythonScopeBindings } = require('./python-binding-identity');
 const { ownerRefOf, findDeclaringClass } = require('./class-identity');
 
@@ -24,6 +24,14 @@ function declaration(index, def) {
     return found;
 }
 
+function referenceScope(index, node, name) {
+    // Lexical memo keys are offsets, so never reuse them between files.
+    const scopes = index._opMemo?.('pythonCallScopes', () => new WeakMap());
+    let memo = scopes?.get(node.tree);
+    if (!memo) { memo = new Map(); scopes?.set(node.tree, memo); }
+    return referenceScopeNode(node, name, memo);
+}
+
 // An annotation sees the declaration's enclosing scope. A method, nested
 // def or import in a different scope cannot hide the builtin (fix #616).
 function builtin(index, def, name) {
@@ -31,18 +39,25 @@ function builtin(index, def, name) {
     if (index.files.get(def.file)?.importDetails?.some(detail => detail.names?.includes('*'))) return null;
     const node = declaration(index, def);
     if (!node) return null;
-    // Lexical memo keys are offsets, so never reuse them between files.
-    const scopes = index._opMemo?.('pythonCallScopes', () => new WeakMap());
-    let memo = scopes?.get(node.tree);
-    if (!memo) { memo = new Map(); scopes?.set(node.tree, memo); }
-    const scope = referenceScopeNode(node.childForFieldName('parameters'), name, memo);
+    const scope = referenceScope(index, node.childForFieldName('parameters'), name);
     return scope?.type === 'module' && !pythonScopeBindings(scope).has(name) ? name : null;
 }
 
+function signedOperand(node) {
+    return node?.type === 'unary_operator' && ['+', '-'].includes(node.childForFieldName('operator')?.type)
+        ? unwrapped(node.childForFieldName('argument')) : null;
+}
+
 function literal(node) {
-    if (node?.type === 'unary_operator' && ['+', '-'].includes(node.childForFieldName('operator')?.type)) {
-        node = unwrapped(node.childForFieldName('argument'));
+    const operand = signedOperand(node);
+    if (operand) {
+        node = operand;
         if (node?.type !== 'integer' && node?.type !== 'float') return null;
+    }
+    if (node?.type === 'none') return 'None';
+    if (node?.type === 'concatenated_string') {
+        const parts = node.namedChildren.filter(n => n.type !== 'comment').map(literal);
+        return parts.length && parts.every(type => type === parts[0]) ? parts[0] : null;
     }
     if (node?.type === 'integer' || node?.type === 'float') return node.text.toLowerCase().endsWith('j') ? null
         : node.type === 'integer' ? 'int' : 'float';
@@ -99,6 +114,58 @@ function inheritedMethod(index, def) {
         !base.decorators?.length && base.paramsStructured?.length === def.paramsStructured.length ? base : null;
 }
 
+// A direct isinstance test narrows an otherwise conflicting parameter
+// (fix #622). Never trust a test or a type supplied by a local binding.
+function guardOf(index, test) {
+    test = unwrapped(test);
+    if (test?.type !== 'call') return null;
+    const fn = test.childForFieldName('function');
+    if (fn?.type !== 'identifier' || fn.text !== 'isinstance') return null;
+    const args = test.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
+    if (args?.length !== 2 || !args.every(n => n.type === 'identifier')) return null;
+    for (const token of [fn, args[1]]) {
+        const scope = referenceScope(index, token, token.text);
+        if (scope?.type !== 'module' || pythonScopeBindings(scope).has(token.text)) return null;
+    }
+    return args[0].text + ':' + args[1].text;
+}
+
+// Only called for parameters with a single binding, so a successful
+// assertion or an early exit stays valid for the rest of that block.
+function narrowed(index, file, callable, arg, expected) {
+    const wanted = arg.text + ':' + expected;
+    const memo = index._opMemo?.('pythonArgumentGuards', () => new Map());
+    for (let block = arg.parent; block && !sameNode(block, callable); block = block.parent) {
+        if (block.type !== 'block') continue;
+        const key = file + '\0' + block.startIndex;
+        let guards = memo?.get(key);
+        if (!guards) {
+            guards = new Map();
+            const parent = block.parent;
+            if (['if_statement', 'elif_clause'].includes(parent?.type) && sameNode(block, parent.childForFieldName('consequence'))) {
+                const guard = guardOf(index, parent.childForFieldName('condition'));
+                if (guard) guards.set(guard, block.startIndex);
+            }
+            for (const stmt of block.namedChildren) {
+                let guard;
+                if (stmt.type === 'assert_statement') guard = guardOf(index, stmt.firstNamedChild);
+                if (stmt.type === 'if_statement') {
+                    const test = unwrapped(stmt.childForFieldName('condition'));
+                    if (test?.type !== 'not_operator') continue;
+                    const body = stmt.childForFieldName('consequence')?.firstNamedChild;
+                    if (body?.type === 'return_statement' || body?.type === 'raise_statement') {
+                        guard = guardOf(index, test.childForFieldName('argument'));
+                    }
+                }
+                if (guard && !guards.has(guard)) guards.set(guard, stmt.endIndex);
+            }
+            memo?.set(key, guards);
+        }
+        if (guards.get(wanted) <= arg.startIndex) return true;
+    }
+    return false;
+}
+
 function argumentRisk({ index, call, definition, callable, record }, def) {
     const member = !!def.className;
     if (member && !(def.type === 'method' && definition.type === 'method' &&
@@ -114,17 +181,23 @@ function argumentRisk({ index, call, definition, callable, record }, def) {
         const expected = inherited ? builtin(index, base, base.paramsStructured[i].type) : builtin(index, def, param.type);
         if (!expected) continue;
         let actual = literal(arg);
-        if (arg.type === 'identifier' && callable) {
-            const own = definition.paramsStructured?.find(p => p.name === arg.text && !p.rest);
+        const value = signedOperand(arg) || arg;
+        if (value.type === 'identifier' && callable) {
+            const own = definition.paramsStructured?.find(p => p.name === value.text && !p.rest);
             actual = builtin(index, definition, own?.type);
+            if (arg.type === 'unary_operator') {
+                if (!NUMERIC.includes(actual)) continue;
+                if (actual === 'bool') actual = 'int';
+            }
         }
         // bool fits int and both fit float.
         if (!actual || actual === expected ||
             (NUMERIC.includes(actual) && NUMERIC.indexOf(actual) <= NUMERIC.indexOf(expected))) continue;
         // Walk the caller's scope only for a potential conflict.
-        if (arg.type === 'identifier' && (!sameNode(referenceScopeNode(arg, arg.text), callable) ||
-            pythonBindingSites(callable, arg.text).length !== 1)) continue;
-        if (member && pythonBindingSites(callable, record.receiver).length !== 1) return null;
+        if (value.type === 'identifier' && (!sameNode(referenceScope(index, value, value.text), callable) ||
+            pythonScopeBindings(callable).get(value.text)?.length !== 1 ||
+            (arg.type === 'identifier' && narrowed(index, definition.file, callable, value, expected)))) continue;
+        if (member && pythonScopeBindings(callable).get(record.receiver)?.length !== 1) return null;
         return inherited ? 'inherited-argument-type-conflict' : 'argument-type-conflict';
     }
     return null;
@@ -175,7 +248,7 @@ function operatorRisk({ index, call, callees }, def, value) {
     if (!other) return null;
     const own = resultFamily(index, call, def);
     const family = type => NUMERIC.includes(type) ? 'number' : type;
-    return own && family(own) !== family(other) ? 'operator-type-conflict' : null;
+    return own && (own === 'None' || family(own) !== family(other)) ? 'operator-type-conflict' : null;
 }
 
 function writtenCallRisk(context) {

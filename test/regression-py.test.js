@@ -11970,4 +11970,27 @@ describe('fix #610: Python call risks on inserted lines', () => {
             inserted(prefix, '    save(fr"{n}")\n    count(-2)\n', []);
         });
     });
+
+    describe('fix #622: Python argument expressions and guarded forwards', () => {
+        const lib = 'def truth(v: bool): pass\ndef save(v: str): pass\ndef count(v: int): pass\n';
+        function edit(statements, lines, prefix = '') {
+            const source = body => ({ 'lib.py': prefix + lib + 'def update(n: int):\n' + body + '    return 1\n' });
+            assertRisks(source(''), source(statements.map(text => '    ' + text + '\n').join('')),
+                lines.map(line => [line, 'argument-type-conflict']));
+        }
+        it('distinguishes signed parameters, adjacent strings, bytes and None', () => {
+            edit(['save(-n)', 'count("a" f"{n}")', 'save(b"a" b"b")', 'save(None)'], [5, 6, 7, 8]);
+            edit(['count(+n)', 'save("a" f"{n}")'], []);
+        });
+        it('uses a matching isinstance branch, assertion or early exit only where it dominates', () => {
+            edit(['if isinstance(n, bool): truth(n)', 'truth(n)'], [6]);
+            edit(['if not isinstance(n, bool): return 1', 'truth(n)'], []);
+            edit(['truth(n)', 'assert isinstance(n, bool)', 'truth(n)'], [5]);
+            edit(['if isinstance(n, int): truth(n)'], [5]);
+        });
+        it('does not trust a shadowed isinstance or guard a different argument', () => {
+            edit(['if isinstance(n, bool): truth(n)'], [6], 'def isinstance(x, y): return True\n');
+            edit(['if isinstance(1, bool): truth(n)'], [5]);
+        });
+    });
 });
