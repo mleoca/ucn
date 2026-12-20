@@ -16,6 +16,48 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #977: a forwarded Python module can hide a function call or reference', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const base = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4',
+    };
+    const plan = dir => execute(idx(dir), 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+    it('holds untouched module references and calls across aliases and forwarded namespaces', () => {
+        for (const [source, consumer] of [
+            ['import api as svc', 'from relay import svc\ncallbacks = (svc.choose,)'],
+            ['import api as svc', 'import relay\ndef run(): return relay.svc.choose(4)'],
+            ['import api as svc', 'import relay, api\ncallbacks = (api.choose, relay.svc.choose)'],
+            ['from bridge import proxy as svc', 'from relay import svc as proxy\ndef run(f=proxy.choose): return f(4)'],
+            ['import bridge as mod', 'import relay as r\ncallback = r.mod.proxy.choose'],
+            ['import api\nsvc = api', 'import relay\ncallback = relay.svc.choose'],
+            ['import api, other\nsvc = api if flag else other', 'from relay import svc\ncallback = svc.choose'],
+            ['from api import *', 'from relay import choose\ncallback = choose'],
+            ['from api import choose\n__all__ = ["choose"]', 'from relay import *\ncallback = choose'],
+        ]) {
+            const dir = tmp({ ...base, 'bridge.py': 'import api as proxy', 'relay.py': source, 'app.py': consumer });
+            try {
+                const result = plan(dir);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), consumer);
+                assert.ok(result.changes.every(c => !c.newExpression), consumer);
+            } finally { rm(dir); }
+        }
+    });
+    it('distinguishes another provider and preserves proven direct users', () => {
+        const dir = tmp({ ...base,
+            'relay.py': 'import other as svc, api as mod',
+            'app.py': 'import relay, api\ncallbacks = (api.choose, relay.svc.choose)',
+        });
+        try {
+            const { contents } = applyRenamePlan(dir, plan(dir));
+            assert.ok(contents['app.py'].includes('callbacks = (api.deliver, relay.svc.choose)'));
+            assert.ok(contents['api.py'].includes('def deliver'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #992: Python callable imports with competing local bindings', () => {
     const { applyRenamePlan } = require('./helpers');
     const base = {

@@ -1453,6 +1453,6 @@ function pythonNameUnbound(identifier, index = null, ambientCallables = null) {
 
 module.exports = { pythonScopeBindings: scopeBindings, pythonIdentity, pythonPossibleIdentities, pythonResolvedOrigins, pythonRuntimeOwners, pythonBoundValue, pythonNameUnbound,
     pythonDecoratorsRegisterNothing, pythonDecoratorsInert,
-    pythonSourceName, pythonNormalizedNames, pythonProjectIdentityAffected, registrationUnknown,
+    pythonImportedIdentity: importedIdentity, pythonSourceName, pythonNormalizedNames, pythonProjectIdentityAffected, registrationUnknown,
     pythonPatchApi, pythonPatchSpelling, pythonPatchOwner, pythonPossibleValues, pythonContainerNodes: containerNodes,
     fileNormalizedNames, fileNamespaceEffects };

@@ -3861,10 +3861,9 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
 // happens to share a line with an entry. Use the same ordered list reader
 // as api. A dynamic list can hide the spelling entirely (escapes, calls,
 // aliases), so it cannot support a partial automatic rename.
-function planPythonExportEdits(index, def, name, renameTo, changes) {
+function planPythonExportEdits(index, def, name, renameTo, changes, files, starsUsed) {
     const { pythonApiScope } = require('./graph');
     const { pythonExportNameSites } = require('../languages/python');
-    const files = new Set();
     const pin = index.files.get(def.file);
     if (pin && !pythonApiScope(pin).local.has(def.nameLine || def.startLine)) files.add(def.file);
     for (const change of changes) {
@@ -3902,6 +3901,7 @@ function planPythonExportEdits(index, def, name, renameTo, changes) {
                 return entry.relativePath + ':' + star.line;
             }
             files.add(next);
+            starsUsed.add(next);
         }
     }
     for (const file of files) {
@@ -4270,7 +4270,7 @@ function plan(index, name, options = {}) {
     // configuration alternatives (fix #419).
     const renameClosure = [def];
     let rustTraitSlot;
-    let unresolvedPythonExports;
+    let unresolvedPythonExports, pythonProviders, pythonStars;
     let unresolvedPythonImport;
     // Contract membership (fix #360): project slot roots the rename closed
     // over, and Go satisfaction sites the closure could not complete.
@@ -4987,7 +4987,9 @@ function plan(index, name, options = {}) {
         }
 
         if (planLang === 'python' && !def.className) {
-            unresolvedPythonExports = planPythonExportEdits(index, def, name, options.renameTo, changes);
+            pythonProviders = new Set();
+            pythonStars = new Set();
+            unresolvedPythonExports = planPythonExportEdits(index, def, name, options.renameTo, changes, pythonProviders, pythonStars);
         }
 
         // Overload signatures and their implementation are ONE callable
@@ -7316,7 +7318,9 @@ function plan(index, name, options = {}) {
     const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
-        require('./python-rename').pythonReceiverRenameRisk(index, def, changes);
+        (require('./python-rename').pythonReceiverRenameRisk(index, def, changes) ||
+        (pythonProviders && !unresolvedPythonExports && require('./python-rename').uneditedPythonReceiver(
+            index, def, readPlanUsages(), changes, pythonProviders, pythonStars)));
     const esmPin = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className;
     let esmRisk = esmPin && require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
             const edit = change._edit;

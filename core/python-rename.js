@@ -212,4 +212,128 @@ function pythonReceiverRenameRisk(index, def, changes) {
     return null;
 }
 
-module.exports = { pythonAlternativeImports, pythonReceiverRenameRisk };
+// A module can pass through several imports before a consumer reads its
+// attribute (fix #977). Resolve only paths actually observed on a receiver.
+// These origins include alternatives: they may withdraw an edit, never
+// grant one. Keep the operation cache free of syntax nodes.
+function moduleReceiverChecker(index, providers) {
+    const { pythonScopeBindings, pythonResolvedOrigins, pythonImportedIdentity } = require('./python-binding-identity');
+    const { referenceScopeNode } = require('../languages/lexical-scope');
+    // Most spelling collisions are ordinary instance calls. Only an
+    // import or an alias of an imported module can supply this receiver.
+    // Avoid the full Python origin walk for lexical imports and parameters.
+    function origins(node, memo) {
+        let root = node, tail = '';
+        while (root?.type === 'attribute' || root?.type === 'parenthesized_expression') {
+            if (root.type === 'attribute') {
+                tail = '.' + root.childForFieldName('attribute')?.text + tail;
+                root = root.childForFieldName('object');
+            } else root = root.namedChild(0);
+        }
+        if (root?.type !== 'identifier') return [];
+        const scope = referenceScopeNode(root, root.text, memo);
+        if (!scope) return pythonResolvedOrigins(node, memo);
+        const sites = pythonScopeBindings(scope).get(root.text) || [];
+        if (sites.length && sites.every(site => site.kind === 'import')) {
+            return sites.map(site => pythonImportedIdentity(site.node)).filter(Boolean).map(spec => spec + tail);
+        }
+        if (sites.length && sites.every(site => ['parameters', 'typed_parameter'].includes(site.node.parent?.type))) return [];
+        return pythonResolvedOrigins(node, memo);
+    }
+    const forwarded = new Map();
+    function memberOrigins(file, name) {
+        const key = file + '\0' + name;
+        if (forwarded.has(key)) return forwarded.get(key);
+        const entry = index.files.get(file);
+        const tree = entry && fileTree(index, file, entry);
+        const origins = new Set();
+        if (tree) {
+            const memo = new Map();
+            for (const { kind, node } of pythonScopeBindings(tree.rootNode).get(name) || []) {
+                if (kind === 'import') {
+                    const origin = pythonImportedIdentity(node);
+                    if (origin) origins.add(origin);
+                    continue;
+                }
+                const value = node.parent?.type === 'assignment'
+                    ? node.parent.childForFieldName('right') : null;
+                if (!value) continue;
+                for (const origin of pythonResolvedOrigins(value, memo)) origins.add(origin);
+            }
+        }
+        forwarded.set(key, origins);
+        return origins;
+    }
+    function reaches(file, origin, seen) {
+        const key = file + '\0' + origin;
+        if (seen.has(key) || seen.size >= 64) return false;
+        seen.add(key);
+        const resolved = index.files.get(file)?.moduleResolved;
+        if (!resolved) return false;
+        // Prefer a concrete submodule to interpreting its name as an
+        // attribute. Otherwise follow the binding exported by the package.
+        let spec = origin;
+        while (spec) {
+            const relative = resolved[spec];
+            if (typeof relative === 'string') {
+                const owner = path.resolve(index.root, relative);
+                if (spec === origin) return providers.has(owner);
+                const rest = origin.slice(spec.length + 1);
+                const [name] = rest.split('.');
+                for (const next of memberOrigins(owner, name)) {
+                    if (reaches(owner, next + rest.slice(name.length), seen)) return true;
+                }
+                return false;
+            }
+            const dot = spec.lastIndexOf('.');
+            if (dot <= 0) break;
+            spec = spec.slice(0, dot);
+        }
+        return false;
+    }
+    return (file, node, memo) => origins(node, memo).some(origin => reaches(file, origin, new Set()));
+}
+
+function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
+    if (!providers.size) return null;
+    const reaches = moduleReceiverChecker(index, providers);
+    const edits = new Map();
+    for (const change of changes) {
+        if (change.needsReview && change.editKind === 'reference' && stars.size) {
+            const file = path.resolve(index.root, change.file);
+            const entry = index.files.get(file);
+            if (stars.has(file) || entry?.importBindings?.some(binding => {
+                const rel = entry.moduleResolved?.[binding.module];
+                return binding.name === def.name && rel && stars.has(path.resolve(index.root, rel));
+            })) return change;
+        }
+        if (!change.newExpression || !change._edit) continue;
+        edits.set(change.file + ':' + change.line, change._edit.columns);
+    }
+    // The usages pass already collected UTF-16 columns for every spelling,
+    // including the remaining tokens on a line. Avoid another file walk.
+    let previousFile, tree, memo;
+    for (const usage of usages) {
+        const { file, line } = usage;
+        const entry = index.files.get(file);
+        if (!entry?.moduleResolved || !langTraits(entry.language)?.assignmentDeclaresLocal) continue;
+        const edited = edits.get(entry.relativePath + ':' + line);
+        for (const token of usage.sameLine ? [usage, ...usage.sameLine] : [usage]) {
+            if (!Number.isInteger(token.column) || edited?.includes(token.column) ||
+                !['call', 'reference'].includes(token.usageType)) continue;
+            if (previousFile !== file) {
+                previousFile = file;
+                tree = fileTree(index, file, entry);
+                memo = new Map();
+            }
+            const node = tree?.rootNode.descendantForPosition({ row: line - 1, column: token.column });
+            if (node?.parent?.type !== 'attribute' || node.text !== def.name ||
+                !sameNode(node.parent.childForFieldName('attribute'), node)) continue;
+            const object = node.parent.childForFieldName('object');
+            if (reaches(file, object, memo)) return { file: entry.relativePath, line };
+        }
+    }
+    return null;
+}
+
+module.exports = { pythonAlternativeImports, pythonReceiverRenameRisk, uneditedPythonReceiver };
