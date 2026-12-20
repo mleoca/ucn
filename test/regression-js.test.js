@@ -17408,3 +17408,75 @@ describe('fix #970: ESM source spellings and same-line references', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #981: namespace callback and adapter ownership follows the imported binding', () => {
+    const source = 'export function load(s) {return 2}\nexport function other(s) {return 6}';
+    const files = ext => ({
+        'source.js': source,
+        'barrel.js': 'export * from "./source.js"; export {other as load} from "./source.js";',
+        ['consumer.' + ext]: [
+            'import * as fx from "./barrel.js";',
+            'export function direct(){return fx.load(1)}',
+            'export function callback(){return [1].map(fx.load)}',
+            'export function argument(){return consume(fx.load)}',
+            'export function bound(){return fx.load.call(null,1)}',
+            'export function apply(){return fx.load.apply(null,[1])}',
+            'export function bind(){return fx.load.bind(null,1)()}',
+            'export function computed(){return fx["load"].call(null,1)}',
+            'export function parameter(fx){return [1].map(fx.load)}',
+            'export function pattern(x){const {fx}=x;return consume(fx.load)}',
+            'export function variable(){var fx=fake;return [1].map(fx.load)}',
+            'export function nested(){const f\\u0078=fake;return fx.load.call(null,1)}',
+            'export function caught(){try{work()}catch(fx){return consume(fx.load)}}',
+        ].join('\n'),
+    });
+    function verify(index, file) {
+        const callers = name => {
+            const result = execute(index, 'context', { name }).result;
+            assert.ok(result.meta.account.conserved);
+            return result.callers.filter(c => c.relativePath === file).map(c => c.line);
+        };
+        assert.deepStrictEqual(callers('source.js:1:load'), []);
+        assert.deepStrictEqual(callers('source.js:2:other'), [2, 3, 4, 5, 6, 7, 8]);
+        for (const def of index.files.get(path.join(index.root, file)).symbols.filter(d => d.type === 'function')) {
+            const callees = index.findCallees(def, { collectAccount: true, includeMethods: true });
+            assert.deepStrictEqual(callees.filter(c => c.relativePath === 'source.js').map(c => c.name),
+                def.startLine <= 8 ? ['other'] : [], def.name);
+        }
+    }
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' checks namespace adapters in both directions', () => {
+        const dir = tmp(files(ext));
+        try { verify(idx(dir), 'consumer.' + ext); } finally { rm(dir); }
+    });
+
+    it('applies the same owner check after re-exporting the namespace', () => {
+        const dir = tmp({
+            'source.js': source,
+            'barrel.js': 'export {other as load} from "./source.js";',
+            'public.js': 'export * as api from "./barrel.js";',
+            'consumer.js': 'import * as outer from "./public.js";\nexport function run(){return outer.api.load(1)}',
+        });
+        try {
+            const index = idx(dir);
+            const calls = execute(index, 'context', { name: 'source.js:1:load' }).result;
+            assert.ok(calls.meta.account.conserved);
+            assert.ok(!calls.callers.some(c => c.relativePath === 'consumer.js'));
+        } finally { rm(dir); }
+    });
+
+    it('retains the receiver binding through worker and cache reloads', () => {
+        const bundle = files('ts');
+        for (let i = 0; i < 101; i++) bundle['pad/' + i + '.js'] = 'function fn' + i + '(){}';
+        const dir = tmp(bundle);
+        try {
+            const worker = new ProjectIndex(dir), loaded = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(worker.lastBuildWorkerCount, 2);
+            verify(worker, 'consumer.ts');
+            worker.saveCache();
+            assert.ok(loaded.loadCache());
+            verify(loaded, 'consumer.ts');
+        } finally { rm(dir); }
+    });
+});

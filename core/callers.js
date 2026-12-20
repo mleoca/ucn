@@ -4796,7 +4796,7 @@ function findCallers(index, name, options = {}) {
                     (call.receiver || call.receiverRoot) &&
                     structuralLanguage)
                     ? _importedNamespaceMemberOwnership(
-                        index, fileEntry, call, moduleNameTargetFiles())
+                        index, fileEntry, call, moduleNameTargetFiles(), name)
                     : null;
 
                 // Go package-owned value receiver (`io.Discard.Write`). The
@@ -16286,7 +16286,7 @@ function _cjsMemberOwnershipAmbiguous(index, file, memberName) {
  */
 function _namespaceExportMemberReaches(
     index, startAbs, exportedName, memberName, targetFiles, maxDepth = 4,
-    visited = new Set(), memberPath = []
+    visited = new Set(), memberPath = [], targetName = null
 ) {
     if (maxDepth < 0) return { verdict: 'unknown' };
     const stateKey = `${startAbs}\x00${exportedName}\x00${memberPath.join('.')}\x00${memberName}`;
@@ -16308,13 +16308,13 @@ function _namespaceExportMemberReaches(
         if (memberPath.length > 0) {
             const nested = _namespaceExportMemberReaches(
                 index, nextAbs, memberPath[0], memberName, targetFiles,
-                maxDepth - 1, new Set(visited), memberPath.slice(1));
+                maxDepth - 1, new Set(visited), memberPath.slice(1), targetName);
             // The outer value is proven to be a namespace, but its requested
             // field is an ordinary/unmodeled value rather than another proven
             // namespace. That is uncertainty, never exclusion evidence.
             return nested?.verdict || 'unknown';
         }
-        return _nameBindingReaches(index, nextAbs, memberName, targetFiles, maxDepth - 1);
+        return _nameBindingReaches(index, nextAbs, memberName, targetFiles, maxDepth - 1, { targetName });
     };
     const absorb = verdict => {
         if (verdict === 'yes') return true;
@@ -16346,7 +16346,7 @@ function _namespaceExportMemberReaches(
             }
             const nested = _namespaceExportMemberReaches(
                 index, path.join(index.root, rel), exp.name, memberName,
-                targetFiles, maxDepth - 1, new Set(visited), memberPath);
+                targetFiles, maxDepth - 1, new Set(visited), memberPath, targetName);
             if (nested) {
                 recognized = true;
                 if (nested.verdict === 'yes') return { verdict: 'yes' };
@@ -16383,7 +16383,7 @@ function _namespaceExportMemberReaches(
             }
             const nested = _namespaceExportMemberReaches(
                 index, path.join(index.root, rel), exportedName, memberName,
-                targetFiles, maxDepth - 1, new Set(visited), memberPath);
+                targetFiles, maxDepth - 1, new Set(visited), memberPath, targetName);
             if (!nested) continue;
             recognized = true;
             starVerdicts.push(nested.verdict);
@@ -16409,7 +16409,10 @@ function _namespaceExportMemberReaches(
  * can reach the pinned target files. Multiple live bindings must agree before
  * a negative becomes exclusion-grade.
  */
-function _importedNamespaceMemberOwnership(index, fileEntry, call, targetFiles) {
+function _importedNamespaceMemberOwnership(index, fileEntry, call, targetFiles, targetName = call.name) {
+    // The exported spelling can denote another declaration in the very
+    // same file. Carry the queried symbol through each ESM namespace hop.
+    if (langTraits(fileEntry.language)?.nameReferenceFamily !== 'js') targetName = null;
     if (call.receiverLocalBinding) return null;
     const receiver = call.receiver || call.receiverRoot;
     const memberPath = call.receiver
@@ -16430,13 +16433,13 @@ function _importedNamespaceMemberOwnership(index, fileEntry, call, targetFiles) 
             result = memberPath.length > 0
                 ? _namespaceExportMemberReaches(
                     index, startAbs, memberPath[0], call.name, targetFiles,
-                    4, new Set(), memberPath.slice(1))
-                : { verdict: _nameBindingReaches(index, startAbs, call.name, targetFiles) };
+                    4, new Set(), memberPath.slice(1), targetName)
+                : { verdict: _nameBindingReaches(index, startAbs, call.name, targetFiles, 4, { targetName }) };
         } else {
             const exportedName = binding.kind === 'default' ? 'default' : binding.name;
             result = _namespaceExportMemberReaches(
                 index, startAbs, exportedName, call.name, targetFiles,
-                4, new Set(), memberPath);
+                4, new Set(), memberPath, targetName);
         }
         if (!result) continue;
         recognized++;

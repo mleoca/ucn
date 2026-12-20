@@ -1071,7 +1071,8 @@ function clearAllCaches() {
 // v407 (fix #968): Preserve split export declarations and default interface identity.
 // v408 (fix #983): Parse event handler bodies and preserve token positions through HTML references.
 // v409 (fix #970): Retain escaped identifier facts and resolve literal ESM source values.
-const CACHE_FORMAT_VERSION = 409;
+// v410 (fix #981): Carry module and local bindings into JavaScript callback and adapter references.
+const CACHE_FORMAT_VERSION = 410;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

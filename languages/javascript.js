@@ -4263,6 +4263,16 @@ function findCallsInCode(code, parser, options = {}) {
         return alias.node;
     };
 
+    // Passing ns.f as a callback or invoking ns.f.call must use the same
+    // namespace binding as ns.f(). A same-spelled local or type import
+    // cannot borrow module evidence merely because the file imports ns.
+    const referenceReceiverFacts = (node, key) => {
+        if (node?.type !== 'identifier' || !importAliases.has(node.text)) return null;
+        const alias = receiverAliasAt(node, key);
+        if (alias === 'local') return { receiverLocalBinding: true };
+        return alias === 'module' && !localVarTypes.has(node.text) ? { receiverIsModule: true } : null;
+    };
+
     // Receiver facts of a member access `objNode.propName` (the receiver
     // half of a method-call record). Shared by method calls and by bare
     // calls of names destructured from an object (fix #397), which read the
@@ -5383,6 +5393,7 @@ function findCallsInCode(code, parser, options = {}) {
                                     isMethod: true,
                                     boundCall: true, ...reference,
                                     receiver: boundReceiver,
+                                    ...referenceReceiverFacts(innerObj, innerName),
                                     ...((innerObj?.type === 'member_expression' ||
                                         innerObj?.type === 'identifier' && localFieldAliases.has(innerObj.text)) &&
                                         ['call', 'apply', 'bind'].includes(innerName) && hasDeclaredMethod(innerObj, innerName) &&
@@ -5533,6 +5544,7 @@ function findCallsInCode(code, parser, options = {}) {
                                         callStart: propNode.startIndex, callEnd: propNode.endIndex,
                                         isMethod: true,
                                         receiver: hofRecv,
+                                        ...referenceReceiverFacts(objNode, propNode.text),
                                         ...(hofRecvType && { receiverType: hofRecvType, ...localVarTypes.fields(hofRecv, hofRecvType) }),
                                         isFunctionReference: true,
                                         referenceUse: callbackPosition,
@@ -5594,6 +5606,7 @@ function findCallsInCode(code, parser, options = {}) {
                                     callStart: mvProp.startIndex, callEnd: mvProp.endIndex,
                                     isMethod: true,
                                     receiver: mvObj.text,
+                                    ...referenceReceiverFacts(mvObj, mvProp.text),
                                     ...(mvType && { receiverType: mvType, ...localVarTypes.fields(mvObj.text, mvType) }),
                                     isFunctionReference: true,
                                     referenceUse,
