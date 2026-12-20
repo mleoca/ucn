@@ -2,6 +2,31 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.9.0 - 2026-12-20
+
+### Finding the right code and tests
+
+- Start with `ucn repo` to see entry files and the dependencies they share. If several unresolved calls go through the same factory, `show` can suggest a declaration to inspect. Those calls remain unverified.
+- `tests` ranks files by how directly their tests reach the target within each evidence tier. It labels indirect links and shares repeated routes across tests. UCN withholds ambiguous runner commands. Check `selectorWithheld` and `runWithheld` when automating test selection.
+- Use `*` and `?` in quoted names with `find` and structural `search`. UCN also indexes TypeScript `.mts` and `.cts` files.
+
+### Caller accuracy and change review
+
+- Restore Python callers that 5.8.1 could lose through renamed imports of overloaded functions. Ambiguous imports and reassignments stay visible for review. A required parameter added to the implementation can now block a change at the affected alias calls.
+- Follow JavaScript and TypeScript re-exports to their declarations. Resolve receiver types with their lexical scope and preserve uncertainty when assignments change the binding.
+- `check` distinguishes more changes inside a function from changes to its public signature and outgoing calls. `impact` keeps totals independent of how many rows fit.
+- Show warnings about skipped external symlinks on scoped misses and project inventories. CLI line records stay on stdout, with warnings on stderr.
+
+### Updating scripts
+
+- Expect a one-time index rebuild after upgrading. Refresh stale `path:line:name` handles with `find`.
+- `show --sections=callers` and `show --sections=callees` skip the other lookup. JSON clients that need both sets of counts should request both directions or use the default view.
+- When entry files share a dependency, the default `repo` view can defer the HOT ranking. Use `ucn repo --top=8` to request it explicitly.
+- Use `--exclude=tests/` for the directory. A bare word can also match delimited parts of a filename. Search still omits tests by default. Pass `--include-tests` to include them.
+- MCP rejects unsupported `raw` and `lines` modes. For `plan`, omit unused `rename_to`, `add_param` and `remove_param` arguments. Empty strings now return an error.
+
+[Full comparison with 5.8.1](https://github.com/mleoca/ucn/compare/v5.8.1...v5.9.0)
+
 ## 5.8.1 - 2026-12-18
 
 ### Fixes
