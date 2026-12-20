@@ -12,7 +12,7 @@ const path = require('path');
 const { codeUnitCompare } = require('./shared');
 const { extractImports, resolveImport, rustModDeclarationFiles, isUnresolvedExpression } = require('./imports');
 const { langTraits } = require('../languages');
-const { esmApi, inJsNamespace } = require('./esm-api');
+const { esmApi, inJsNamespace, esmDeclarationFilter } = require('./esm-api');
 const { isTestFile } = require('./discovery');
 
 function importDeferralFields(imp, fileEntry) {
@@ -226,6 +226,15 @@ function symbolIsExported(symbol, fileEntry, exportedNames) {
     }
     if (symbol.className) return false;
     return exportedNames.has(symbol.name);
+}
+
+// A broad structural search checks every symbol. Construct each file's
+// export set once instead of once per candidate.
+function exportedDeclarationFilter(entry) {
+    const esm = esmDeclarationFilter(entry);
+    if (esm) return esm;
+    const names = new Set(entry.exports);
+    return symbol => symbolIsExported(symbol, entry, names);
 }
 
 /**
@@ -1131,5 +1140,5 @@ function circularDeps(index, options = {}) {
 
 module.exports = {
     imports, exporters, fileExports, api, graph, circularDeps,
-    symbolIsExported, pythonApiScope,
+    symbolIsExported, exportedDeclarationFilter, pythonApiScope,
 };

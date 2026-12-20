@@ -18,6 +18,75 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #958: structural search matches the local exported declaration', () => {
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it('distinguishes local aliases and forwarded names in .' + ext, () => {
+        const file = 'view.' + ext;
+        const dir = tmp({
+            ['source.' + ext]: 'export function chosen(){}',
+            [file]: [
+                'function chosen(privateArg){}; export {chosen as shared} from "./source"',
+                'function local(arg){}; export {local as api}',
+                'function outer(){function local(shadow){};return local()}',
+                'class Thing{}; export default Thing',
+                'function hidden(){}',
+                ...(ext.startsWith('t') ? ['export namespace Public { export function hidden(){} }'] : []),
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const search = () => execute(index, 'search', { file, exported: true }).result.results
+                .map(r => [r.name, r.line]);
+            const expected = [['local', 2], ['Thing', 4], ...(ext.startsWith('t') ? [['Public', 6]] : [])];
+            assert.deepStrictEqual(search(), expected);
+            assert.deepStrictEqual(search(), expected);
+            // The public-name inventory describes the module's outward spelling.
+            const names = execute(index, 'api', { file, all: true }).result
+                .map(r => r.isDefault ? 'default' : r.name).sort();
+            assert.deepStrictEqual(names, [...(ext.startsWith('t') ? ['Public'] : []), 'api', 'default', 'shared']);
+        } finally { rm(dir); }
+    });
+
+    it('keeps callable aliases and filters inner named expressions out of both inventories', () => {
+        const dir = tmp({ 'view.ts': [
+            'class Factory { static create(x:number): Factory {return new Factory()} }',
+            'const make=Factory.create;',
+            'export {make as build};',
+            'export const handler=(x:number)=>{',
+            '  return function handler(y:string){return y}',
+            '};',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.structuralSearch({ exported: true, type: 'function' }).results
+                .map(r => [r.name, r.line]), [['make', 2], ['build', 3], ['handler', 4]]);
+            assert.deepStrictEqual(index.fileExports('view.ts').map(r => [r.name, r.startLine, r.params]),
+                [['build', 3, 'x:number'], ['handler', 4, 'x:number']]);
+        } finally { rm(dir); }
+    });
+
+    it('recomputes local ownership on a cached change from an alias to a re-export', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const file = 'view.ts';
+        const prefix = 'function pick(){};export {pick as selected}';
+        const dir = tmp({ [file]: prefix, 'source.ts': 'export function pick(){}' });
+        const hits = index => index.structuralSearch({ exported: true, file }).results.map(r => r.name);
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(hits(index), ['pick']);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(hits(cached), ['pick']);
+            for (const code of [prefix + ' from "./source"', prefix]) {
+                fs.writeFileSync(path.join(dir, file), code);
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(hits(cached), code === prefix ? ['pick'] : []);
+                assert.deepStrictEqual(hits(cached), hits(idx(dir)));
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #951: API bindings in patterns and TypeScript namespaces', () => {
     const api = (index, file) => execute(index, 'api', { file, all: true }).result;
     const keys = result => result.map(r => r.isDefault ? 'default' : r.name).sort();

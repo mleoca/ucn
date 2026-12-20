@@ -765,6 +765,7 @@ function structuralSearch(index, options = {}) {
         const results = [];
         const skippedTestFiles = new Set();
         const unknownExports = new Set();
+        const exportFilters = exported && new Map();
 
         // Validate type if provided
         if (type && !STRUCTURAL_TYPES.has(type)) {
@@ -913,10 +914,13 @@ function structuralSearch(index, options = {}) {
                             unknownExports.add(fileEntry.relativePath);
                             continue;
                         }
-                        const { symbolIsExported } = require('./graph');
-                        const isExp = fileEntry && symbolIsExported(
-                            def, fileEntry, new Set(fileEntry.exports || []));
-                        if (!isExp) continue;
+                        if (!fileEntry) continue;
+                        let matches = exportFilters.get(fileEntry);
+                        if (!matches) {
+                            matches = require('./graph').exportedDeclarationFilter(fileEntry);
+                            exportFilters.set(fileEntry, matches);
+                        }
+                        if (!matches(def)) continue;
                     }
 
                     // Unused filter (expensive — last check)

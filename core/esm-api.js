@@ -60,13 +60,46 @@ function isEsm(entry) {
     });
 }
 
+function moduleBinding(entry, symbol) {
+    return !symbol.className && !symbol.isMethod && symbol.lexicalScopeStartLine == null &&
+        !symbol.bodyScopedName && !inJsNamespace(entry, symbol);
+}
+
+// Structural search returns declarations at their original names. A
+// re-export names another module's binding, never a private homonym here.
+// Build one filter for the file, including the assignment form shared
+// with the API inventory.
+function esmDeclarationFilter(entry) {
+    if (!isEsm(entry)) return null;
+    const assigned = entry.exportDetails.find(e => e.exportAssignment && !e.namespaceMember)?.name;
+    const names = new Set(), aliases = new Set();
+    for (const exp of entry.exportDetails) {
+        if (exp.source || (exp.namespaceMember && exp.namespaceMember !== assigned)) continue;
+        names.add(spelling(exp.name));
+        if (exp.type === 'default') aliases.add('default');
+        else if (exp.alias) aliases.add(spelling(exp.alias));
+    }
+    // The IR also gives a captured static method an explicit callable
+    // symbol under its exported alias. It has no local binding there.
+    return symbol => moduleBinding(entry, symbol) &&
+        (symbol.exportedAlias ? aliases.has(spelling(symbol.name)) :
+            names.has(spelling(symbol.name)) || (entry.parseRecovery && symbol.modifiers?.includes('export')));
+}
+
 function collect(index, entry, eligible) {
     const declarations = new Map(), imports = new Map();
     for (const sym of entry.symbols) {
-        if (sym.className || sym.isMethod || sym.lexicalScopeStartLine != null || inJsNamespace(entry, sym)) continue;
+        if (sym.exportedAlias || !moduleBinding(entry, sym)) continue;
         const name = spelling(sym.name);
         if (!declarations.has(name)) declarations.set(name, []);
         declarations.get(name).push(sym);
+    }
+    // A captured static method has both a state record and a callable
+    // record at the same declaration. Show its signature only once.
+    for (const [name, defs] of declarations) {
+        if (defs.length < 2) continue;
+        const captured = defs.find(d => d.callableAlias);
+        if (captured) declarations.set(name, defs.filter(d => d.type !== 'state' || d.startLine !== captured.startLine));
     }
     for (const imp of entry.importBindings || []) {
         const name = spelling(imp.alias || imp.name);
@@ -272,4 +305,4 @@ function esmApi(index) {
     };
 }
 
-module.exports = { esmApi, inJsNamespace };
+module.exports = { esmApi, inJsNamespace, esmDeclarationFilter };
