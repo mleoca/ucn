@@ -17,6 +17,64 @@ const JS_TYPES = new Set([
     ''
 ]);
 
+// An empty type is an ordinary classic script. A null result means
+// external source, a non-JavaScript script type or no start tag.
+function inlineScriptType(node) {
+    const startTag = node.childForFieldName('start_tag') || node.children.find(c => c.type === 'start_tag');
+    if (!startTag) return null;
+    let type = '';
+    for (const attr of startTag.namedChildren) {
+        if (attr.type !== 'attribute') continue;
+        const name = attr.children.find(c => c.type === 'attribute_name')?.text.toLowerCase();
+        if (name === 'src') return null;
+        if (name !== 'type') continue;
+        const value = attr.children.find(c => c.type === 'quoted_attribute_value' || c.type === 'attribute_value');
+        const text = value?.type === 'quoted_attribute_value'
+            ? value.children.find(c => c.type === 'attribute_value') : value;
+        type = text?.text.toLowerCase().trim() || '';
+    }
+    return JS_TYPES.has(type) ? type : null;
+}
+
+// HTML reports an entire inline script as raw_text. Parse just the
+// matching region, once per search, without letting neighboring scripts
+// or handler attributes change its token boundaries.
+function createSearchTokenClassifier() {
+    const { safeParse, getParseOptions } = require('./index');
+    const { getTokenTypeAtPosition } = require('./utils');
+    const region = node => {
+        if (node.type === 'raw_text') {
+            if (node.parent?.type !== 'script_element' || inlineScriptType(node.parent) == null) return null;
+        } else {
+            const parent = node.parent;
+            const attr = parent?.type === 'quoted_attribute_value' ? parent.parent : parent;
+            const name = attr?.children.find(c => c.type === 'attribute_name')?.text.toLowerCase();
+            if (!name?.startsWith('on')) return 'string';
+        }
+        const text = node.text;
+        const tree = safeParse(getParser('javascript'), text, undefined, getParseOptions(text.length));
+        // A recovered tree may have interpreted a quoted attribute
+        // entity as source. Keep possible code visible in that case.
+        return tree && !tree.rootNode.hasError ? { tree, start: node.startPosition } : null;
+    };
+    // Matches arrive in source order. Retain only the current region,
+    // even for a generated page with thousands of script elements.
+    let previous, match;
+    return (node, line, column) => {
+        if (node.type !== 'raw_text' && node.type !== 'attribute_value') {
+            return node.parent?.type === 'quoted_attribute_value' ? 'string' : null;
+        }
+        if (node.id !== previous) {
+            previous = node.id;
+            match = region(node);
+        }
+        if (!match || match === 'string') return match;
+        const relative = line - match.start.row;
+        const offset = relative === 1 ? match.start.column : 0;
+        return getTokenTypeAtPosition(match.tree.rootNode, relative, column - offset, true);
+    };
+}
+
 /**
  * Extract inline script blocks from HTML using tree-sitter-html AST.
  * Skips external scripts (src=...) and non-JS types (application/json, importmap, etc.).
@@ -33,50 +91,10 @@ function extractScriptBlocks(htmlContent, htmlParser, { includeScopes = false } 
     // Walk the AST looking for script_element nodes
     const visit = (node) => {
         if (node.type === 'script_element') {
-            const startTag = node.childForFieldName('start_tag') ||
-                node.children.find(c => c.type === 'start_tag');
             const rawText = node.children.find(c => c.type === 'raw_text');
-
-            if (!startTag || !rawText || !rawText.text) return;
-
-            // Check attributes on start_tag
-            let hasSrc = false;
-            let typeValue = null;
-
-            for (let i = 0; i < startTag.childCount; i++) {
-                const attr = startTag.child(i);
-                if (attr.type !== 'attribute') continue;
-
-                const nameNode = attr.children.find(c => c.type === 'attribute_name');
-                if (!nameNode) continue;
-                const attrName = nameNode.text.toLowerCase();
-
-                if (attrName === 'src') {
-                    hasSrc = true;
-                    break;
-                }
-
-                if (attrName === 'type') {
-                    const valueNode = attr.children.find(c =>
-                        c.type === 'quoted_attribute_value' || c.type === 'attribute_value'
-                    );
-                    if (valueNode) {
-                        // Extract value text - strip quotes if quoted_attribute_value
-                        const innerValue = valueNode.type === 'quoted_attribute_value'
-                            ? valueNode.children.find(c => c.type === 'attribute_value')
-                            : valueNode;
-                        typeValue = innerValue ? innerValue.text.toLowerCase().trim() : '';
-                    } else {
-                        typeValue = '';
-                    }
-                }
-            }
-
-            // Skip external scripts
-            if (hasSrc) return;
-
-            // Skip non-JS types
-            if (typeValue !== null && !JS_TYPES.has(typeValue)) return;
+            if (!rawText?.text) return;
+            const typeValue = inlineScriptType(node);
+            if (typeValue == null) return;
 
             blocks.push({
                 text: rawText.text,
@@ -359,6 +377,7 @@ module.exports = {
     getEntryPointKind,
     // Exported for testing
     extractScriptBlocks,
+    createSearchTokenClassifier,
     buildVirtualJSContent,
     extractEventHandlerCalls
 };

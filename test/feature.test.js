@@ -1549,6 +1549,58 @@ describe('fix #542: search disclosures follow the requested file scope', () => {
     });
 });
 
+describe('fix #961: code-only search classifies individual HTML script and handler regions', () => {
+    const { execute } = require('../core/execute');
+    const page = [
+        '<!-- needle -->',
+        '<div data-title="needle"></div>',
+        '<div>😀</div><script>const text = "needle";</script>',
+        '<script>// needle</script>',
+        '<script>"needle"</script><script>needle()</script>',
+        '<script>needle()</script><script>"needle"</script>',
+        '<script>// needle</script><script>needle()</script>',
+        '<script type="module">',
+        '  /* needle */',
+        '  const value = `needle`;',
+        '  const escaped = `${"needle"}`;',
+        '  const mixed = `needle ${needle}`;',
+        '</script>',
+        '<SCRIPT TYPE="TEXT/JAVASCRIPT">// needle</SCRIPT>',
+        '<button onclick="use(\'needle\')">Go</button>',
+        '<button ONCLICK="use(\'needle\'); needle()">Go</button>',
+        '<button onchange="/* needle */ return',
+        '  needle()">Go</button>',
+        '<input title="needle" onchange="return needle()">',
+        '<script src="needle"></script>',
+    ].join('\n');
+    for (const regex of [false, true]) it(regex ? 'regex' : 'literal', () => {
+        const dir = tmp({ 'view.html': page });
+        try {
+            const index = idx(dir);
+            const params = { term: regex ? 'n[e]+dle' : 'needle', regex, codeOnly: true };
+            const response = execute(index, 'search', params);
+            assert.deepStrictEqual(response.result[0].matches.map(m => m.line), [5, 6, 7, 12, 16, 18, 19]);
+            const limited = execute(index, 'search', { ...params, limit: 2, context: 1 }).result;
+            assert.strictEqual(limited.meta.totalMatches, 7);
+            assert.deepStrictEqual(limited[0].matches[0].before, ['<script>// needle</script>']);
+            assert.strictEqual(execute(index, 'search', { ...params, codeOnly: false }).result.meta.totalMatches, 18);
+        } finally { rm(dir); }
+    });
+
+    it('does not use a recovered or inapplicable JavaScript parse to suppress a hit', () => {
+        const dir = tmp({ 'view.htm': [
+            '<script src="remote.js">// needle</script>',
+            '<script type="application/json">{"key":"needle"}</script>',
+            '<button onclick="use(&quot;needle&quot;)">Go</button>',
+            '<script>function broken( { /* needle */</script>',
+        ].join('\n') });
+        try {
+            const result = execute(idx(dir), 'search', { term: 'needle', codeOnly: true }).result;
+            assert.deepStrictEqual(result[0].matches.map(m => m.line), [1, 2, 3, 4]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #960: code-only search distinguishes interpolation expressions from format text', () => {
     const { execute } = require('../core/execute');
     const js = [

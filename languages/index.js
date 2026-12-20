@@ -2057,10 +2057,14 @@ const LANGUAGES = {
             physicalCallTokenSyntax: false,
             // The script source with its rows and columns kept, parsed in its
             // own language where an edit reads tokens (fix #419).
-            embeddedSyntax: { language: 'javascript', source: (content, parser) => {
-                const html = require('./html');
-                return html.buildVirtualJSContent(content, html.extractScriptBlocks(content, parser));
-            } },
+            embeddedSyntax: {
+                language: 'javascript',
+                source: (content, parser) => {
+                    const html = require('./html');
+                    return html.buildVirtualJSContent(content, html.extractScriptBlocks(content, parser));
+                },
+                searchToken: () => require('./html').createSearchTokenClassifier(),
+            },
             constructorInheritance: { ...STRUCTURAL_TRAITS.constructorInheritance, syntaxLanguage: 'javascript',
                 source: (content, parser) => {
                     const html = require('./html');

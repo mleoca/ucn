@@ -680,6 +680,7 @@ function search(index, term, options = {}) {
                         const { findMatchesWithASTFilter } = require('../languages/utils');
                         findMatchesWithASTFilter(content, term, parser, {
                             codeOnly: true,
+                            embeddedSyntax: langTraits(language)?.embeddedSyntax,
                             regex: useRegex,
                             caseSensitive: options.caseSensitive,
                             compiledRegex: linearRegex,

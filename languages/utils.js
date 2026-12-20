@@ -678,15 +678,18 @@ function buildTypeAnnotations(paramsStructured, nativeReturnType, codeOrLines, s
  * @param {number} line - 1-indexed line number
  * @param {number} column - 0-indexed column number
  * @param {boolean} textSearch - distinguish literal and expression regions of format strings
+ * @param {Function} [embeddedToken] - optional host-language search classifier
  * @returns {string} Token type: 'comment', 'string', or 'code'
  */
-function getTokenTypeAtPosition(rootNode, line, column, textSearch = false) {
+function getTokenTypeAtPosition(rootNode, line, column, textSearch = false, embeddedToken) {
     // Convert to 0-indexed row for tree-sitter
     const row = line - 1;
 
     // Find the smallest node at this position
     const node = rootNode.descendantForPosition({ row, column });
     if (!node) return 'code';
+    const embeddedType = embeddedToken?.(node, line, column);
+    if (embeddedType) return embeddedType;
     // A comment in an aliased rule can be wrapped with the alias type,
     // depending on which traversal read it first (fix #420): an extra's
     // grammar type is stable.
@@ -781,7 +784,9 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
     const { safeParse } = require('./index');
     const tree = safeParse(parser, content);
     const lines = options.lines || content.split('\n');
-    const isCode = (line, column) => getTokenTypeAtPosition(tree.rootNode, line, column, true) === 'code';
+    const embeddedToken = options.embeddedSyntax?.searchToken?.();
+    const isCode = (line, column) =>
+        getTokenTypeAtPosition(tree.rootNode, line, column, true, embeddedToken) === 'code';
     const matches = [];
     const emit = options.onMatch || ((line, column) => {
         matches.push({ line, content: lines[line - 1], column });
