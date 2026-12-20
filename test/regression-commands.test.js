@@ -8793,6 +8793,34 @@ describe('fix #1004: find and structural search share the same name wildcards', 
 });
 
 
+describe('fix #1020: a V8 anonymous eval location must end the frame', () => {
+    it('keeps an embedded anonymous location in the path with or without real eval wrappers', () => {
+        const dir = tmp({
+            'src/run.cjs': 'function capture() { return "source"; }',
+            'another/run.cjs': 'function capture() { return "copy"; }',
+        });
+        try {
+            const index = idx(dir);
+            for (const suffix of ['1', '1:2']) {
+                const file = '/deploy/build (eval at x), <anonymous>:' + suffix + '/src/run.cjs';
+                const origin = 'capture (' + file + ':1:25)';
+                for (const text of [
+                    'at ' + origin,
+                    'at eval (eval at ' + origin + ', <anonymous>:' + suffix + ')',
+                    'at eval (eval at <anonymous> (eval at ' + origin + '), <anonymous>:' + suffix + ')',
+                ]) {
+                    const [frame] = index.parseStackTrace(text).frames;
+                    assert.strictEqual(frame?.file, file, text);
+                    assert.strictEqual(frame.function, 'capture');
+                    assert.strictEqual(frame.resolvedFile, 'src/run.cjs');
+                    assert.strictEqual(frame.verifiedFunction, true);
+                    assert.strictEqual(frame.column, 25);
+                }
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1003: V8 computed method names and nested eval origins', () => {
     it('does not turn parts of a computed name into a source path', () => {
         const dir = tmp({

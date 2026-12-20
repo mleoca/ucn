@@ -366,9 +366,10 @@ function atPosition(text) {
     if (!body.endsWith(')')) return runtimePosition(body);
     // Each nested eval adds one closing parenthesis before the anonymous
     // position. Unwrap exactly that many origins. A path can itself
-    // contain "), " or "(eval at " (fix #1003).
+    // contain "), ", "(eval at " or even an entire anonymous position
+    // before its final path component (fixes #1003, #1020).
     let call = body;
-    let end = body.lastIndexOf('), <anonymous>:');
+    let end = /\), <anonymous>:\d+(?::\d+)?\)$/.exec(body)?.index;
     if (end > 0) {
         const marker = '(eval at ';
         let start = body.indexOf(marker);
