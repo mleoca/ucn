@@ -16,6 +16,67 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #809: local module receivers belong to their own scopes', () => {
+    const defs = { 'api.js': 'export function probe(){}', 'real.js': 'export function probe(){}' };
+    const one = "function run(){\n const name='./real';\n const plug=require(name);\n plug.probe();\n}\n";
+    const two = "function run2(){\n const plug=require('./api');\n plug.probe();\n}\n";
+    function check(index, api, real, uncertain = []) {
+        for (const [file, lines] of [['api.js', api], ['real.js', real]]) {
+            const result = index.context('probe', { file });
+            assert.ok(result.meta.account.conserved);
+            assert.deepStrictEqual(result.callers.map(c => c.line), lines, file);
+            assert.deepStrictEqual(result.unverifiedCallers.map(c => c.line), uncertain, file);
+        }
+    }
+
+    it('agrees in both directions after a cache load, a path swap and two calls on one line', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const dir = tmp({ ...defs, 'app.ts': one + two });
+        const verify = (index, swapped, sameLine = false) => {
+            const a = swapped ? 4 : 8, b = swapped ? 8 : 4;
+            check(index, [sameLine ? 1 : a], [sameLine ? 1 : b]);
+            for (const [name, file] of [['run', swapped ? 'api.js' : 'real.js'], ['run2', swapped ? 'real.js' : 'api.js']]) {
+                const calls = index.findCallees(index.symbols.get(name)[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(calls.filter(c => c.name === 'probe' && c.tier === 'confirmed')
+                    .map(c => c.relativePath), [file]);
+            }
+        };
+        try {
+            const fresh = idx(dir);
+            verify(fresh, false);
+            fresh.saveCache();
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache());
+            verify(loaded, false);
+            const swapped = one.replace('require(name)', "require(/*path*/ './api')") + two.replace('./api', './real');
+            for (const sameLine of [false, true]) {
+                fs.writeFileSync(path.join(dir, 'app.ts'), sameLine ? swapped.replaceAll('\n', ' ') : swapped);
+                loaded.build(null, { quiet: true, workers: 0 });
+                verify(loaded, true, sameLine);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('never borrows a sibling binding for unresolved, shadowed or mutated receivers', () => {
+        for (const [source, api, real, uncertain] of [
+            ["import * as plug from './api';\nplug.probe();\n" + one, [2], [6], []],
+            [one + two + 'function third(plug){\n return plug.probe();\n}', [8], [4], [11]],
+            ['function run(name){\n const plug=require(name);\n plug.probe();\n}\n' + two, [7], [], [3]],
+            [one.replace('run()', 'run(require)') + two, [8], [], [4]],
+            [one.replace('plug.probe();', 'plug.probe = custom;\n plug.probe();') + two, [9], [], [5]],
+            [one.replace('const plug=', 'const {plug}=') + two, [8], [], [4]],
+        ]) {
+            const dir = tmp({ ...defs, 'app.js': source });
+            try { check(idx(dir), api, real, uncertain); } finally { rm(dir); }
+        }
+    });
+
+    it('keeps calls unverified where embedded scripts lack a lexical module reader', () => {
+        const dir = tmp({ ...defs, 'app.html': '<script>\n' + one + two + '</script>' });
+        try { check(idx(dir), [], [], [5, 9]); } finally { rm(dir); }
+    });
+});
+
 describe('fix #799: an expression in a load is not a module specifier', () => {
     const ts = {
         'tsconfig.json': '{"compilerOptions":{"baseUrl":".","paths":{"name":["src/api.ts"]}}}',

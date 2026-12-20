@@ -61,30 +61,49 @@ const WILD = null;
 function loadedModuleOfReceiver(index, filePath, call) {
     if (!call || !call.isMethod || !call.receiver || call.receiverField || call.receiverModuleSpecifier) return null;
     const entry = index.files.get(filePath);
-    // A module receiver the import graph placed is an import, not a load:
-    // only one whose every import of the name is a load the graph could
-    // not read (`const m = require(P)`) is read here (fix #513).
-    if (call.receiverIsModule && !unplacedLoadBinding(entry, call.receiver)) return null;
+    // A graph-placed receiver normally stays on the import path. Distinct
+    // require bindings of its name need the scope of this particular site.
+    const mode = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver);
+    if (call.receiverIsModule && !mode) return null;
     const reader = entry && langTraits(entry.language)?.loadedModule;
-    if (!reader) return null;
+    if (!reader && mode !== 'mixed') return null;
     const memo = index._opMemo?.('loadedModuleOfReceiver') || null;
     const key = `${filePath}\0${call.callSite?.start ?? call.callStart ?? ''}\0${call.line}\0${call.receiver}`;
     if (memo?.has(key)) return memo.get(key);
     let answer;
     try {
-        answer = reader(index, filePath, call) || null;
+        answer = reader?.(index, filePath, call) || null;
     } catch {
         answer = null;
     }
+    // Never let an unavailable or inconclusive reader fall back to a
+    // file-wide match. It could confirm a different scope's binding.
+    if (!answer && mode === 'mixed') answer = { kind: 'unread', via: 'require()' };
     memo?.set(key, answer);
     return answer;
 }
 
-/** Are the file's imports of `name` all loads the import graph did not place? */
-function unplacedLoadBinding(entry, name) {
-    const bindings = (entry?.importBindings || []).filter(binding => (binding.alias || binding.name) === name);
-    return bindings.length > 0 && bindings.every(binding => binding.dynamic === true &&
-        !entry.moduleResolved?.[binding.module]);
+/** When a module name needs a read of the value at the call site. */
+function receiverLoadMode(index, entry, name) {
+    const memo = index._opMemo?.('receiverLoadMode');
+    let modes = memo?.get(entry);
+    if (!modes) {
+        modes = new Map();
+        memo?.set(entry, modes);
+    }
+    if (!modes.has(name)) {
+        const bindings = (entry?.importBindings || []).filter(b => (b.alias || b.name) === name);
+        const first = bindings[0];
+        let mode = null;
+        if (first && bindings.every(b => b.dynamic && !entry.moduleResolved?.[b.module])) {
+            mode = 'dynamic';
+        } else if (bindings.length > 1 && bindings.some(b => b.kind === 'require' && b.defaultLike) &&
+            bindings.some(b => b.module !== first.module)) {
+            mode = 'mixed';
+        }
+        modes.set(name, mode);
+    }
+    return modes.get(name);
 }
 
 // ---------------------------------------------------------------------------
@@ -832,9 +851,8 @@ function javascriptLoadedModule(index, filePath, call) {
     let content;
     try { content = index._readFile(filePath); } catch { return null; }
     const entry = index.files.get(filePath);
-    // A load is written in the file: a `require` the import graph recorded
-    // as dynamic under the receiver's name, or an `import(..)` call. Asked
-    // once per file.
+    // A dynamic binding, several competing module bindings, or an
+    // import(..) call can need the value held by the receiver here.
     const named = index._opMemo?.('loadedModuleWordsJs') || null;
     let loads = named?.get(filePath);
     if (loads === undefined) {
@@ -845,7 +863,8 @@ function javascriptLoadedModule(index, filePath, call) {
         };
         named?.set(filePath, loads);
     }
-    if (!loads.importCall && !loads.names.has(call.receiver)) return null;
+    const mixed = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver) === 'mixed';
+    if (!mixed && !loads.importCall && !loads.names.has(call.receiver)) return null;
     return withTree(index, filePath, content, entry.language, tree => {
         const receiver = jsReceiverNode(tree, call);
         if (!receiver) return null;
@@ -853,8 +872,15 @@ function javascriptLoadedModule(index, filePath, call) {
         if (!sites) { sites = new Map(); JS_SCOPE_SITES.set(tree, sites); }
         const ctx = { index, filePath, entry, tree, sites };
         const value = jsBoundValue(receiver, ctx);
-        if (!value) return null;
-        const loaded = jsModuleOf(value, ctx, 0);
+        if (!value && mixed) {
+            // An unshadowed namespace import can share this name with
+            // a require local to a different function.
+            const imported = jsImportBinding(receiver, ctx, true);
+            if (imported) {
+                return jsPlace({ kind: 'module', module: imported.module, via: 'import *' }, ctx);
+            }
+        }
+        const loaded = value && jsModuleOf(value, ctx, 0);
         return loaded ? jsPlace(loaded, ctx) : null;
     });
 }
@@ -897,7 +923,7 @@ function jsEnclosingScope(node) {
  * bindings).
  */
 function jsScopeSites(scope, name, ctx) {
-    const key = `${scope.startIndex}:${scope.endIndex}\0${name}`;
+    const key = `${scope.type}:${scope.startIndex}:${scope.endIndex}\0${name}`;
     if (ctx.sites.has(key)) return ctx.sites.get(key);
     const sites = [];
     const patternNames = (pattern, out) => {
@@ -1115,7 +1141,7 @@ function jsUnbound(identifier, ctx) {
 }
 
 /** The import record that binds a name the program binds only by that import. */
-function jsImportBinding(identifier, ctx) {
+function jsImportBinding(identifier, ctx, namespace = false) {
     const program = ctx.tree.rootNode;
     if (jsWrittenNames(ctx.tree).has(identifier.text)) return null;
     for (let scope = jsEnclosingScope(identifier); scope && !sameNode(scope, program); scope = jsEnclosingScope(scope)) {
@@ -1123,7 +1149,8 @@ function jsImportBinding(identifier, ctx) {
     }
     const sites = jsScopeSites(program, identifier.text, ctx);
     if (sites.length !== 1 || sites[0].kind !== 'import') return null;
-    const bindings = (ctx.entry?.importBindings || []).filter(binding => (binding.alias || binding.name) === identifier.text);
+    const bindings = (ctx.entry?.importBindings || []).filter(binding =>
+        (binding.alias || binding.name) === identifier.text && (!namespace || binding.kind === 'namespace'));
     return bindings.length === 1 ? bindings[0] : null;
 }
 
@@ -1189,7 +1216,9 @@ function jsModuleOf(expression, ctx, depth) {
         const callee = jsUnwrap(node.childForFieldName('function'));
         if (callee?.type !== 'identifier' || callee.text !== 'require' || !jsUnbound(callee, ctx)) return null;
     }
-    const args = call.childForFieldName('arguments')?.namedChildren || [];
+    const argumentList = call.childForFieldName('arguments');
+    if (argumentList?.type !== 'arguments') return null;
+    const args = argumentList.namedChildren.filter(arg => arg.type !== 'comment');
     // `import(p, options)` takes import attributes; a spread is not read.
     if (args.length === 0 || args.some(arg => arg.type === 'spread_element') ||
         (via === 'require()' && args.length !== 1)) return { kind: 'unread', via };
