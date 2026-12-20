@@ -1140,6 +1140,7 @@ function _processClass(node, types, processedRanges, lines, code) {
         const implInfo = extractImplInfo(node);
         const docstring = extractRustDocstring(lines, startLine);
         const derefTarget = extractDerefTarget(node, implInfo.traitName);
+        const projections = implInfo.traitName && associatedTypeNames(node);
         const implSelfTypeNode = node.childForFieldName('type');
         const implSelfRef = implSelfTypeNode?.type === 'reference_type'
             ? (implSelfTypeNode.namedChildren.some(child => child.type === 'mutable_specifier')
@@ -1163,6 +1164,7 @@ function _processClass(node, types, processedRanges, lines, code) {
             ...(implSelfRef && { implSelfRef }),
             ...(blanketSelfBounds && { blanketSelfBounds }),
             ...(derefTarget && { derefTarget }),
+            ...(projections && { associatedTypeNames: projections }),
             ...(docstring && { docstring })
         });
         return true;  // matched
@@ -1327,6 +1329,22 @@ function _postProcessTraitImpls(types) {
             if (targets?.size === 1) t.derefTarget = [...targets][0];
         }
     }
+}
+
+// An external generic wrapper can dereference to an associated type a
+// project impl supplies. Keep direct names, with [] for an opaque shape.
+function associatedTypeNames(impl) {
+    const body = impl.childForFieldName('body');
+    let names = null;
+    for (let i = 0; i < (body?.namedChildCount || 0); i++) {
+        const item = body.namedChild(i);
+        if (item.type === 'macro_invocation' || item.type === 'expression_statement') return [];
+        if (item.type !== 'type_item') continue;
+        const type = item.childForFieldName('type');
+        if (type?.type !== 'type_identifier' && type?.type !== 'primitive_type') return [];
+        if (type.text !== 'Self') (names || (names = new Set())).add(type.text);
+    }
+    return names ? [...names].sort() : null;
 }
 
 function extractDerefTarget(implNode, traitName) {
@@ -1507,14 +1525,37 @@ function rustRawPointerTypeOf(typeNode) {
 const primitiveTypeInfoCache = new (require('../core/source-memo').BoundedMap)({ maxEntries: 256 });
 const derefTypeInfoCache = new (require('../core/source-memo').BoundedMap)({ maxEntries: 256 });
 
+function typeFragment(text, parser) {
+    const tree = parseTree(parser, `type __ucn_type = ${text};`);
+    const items = tree.rootNode.namedChildren.filter(node => !node.type.endsWith('comment'));
+    const item = items.length === 1 && items[0].type === 'type_item' ? items[0] : null;
+    return !tree.rootNode.hasError && item?.childForFieldName('type');
+}
+
+// A generic library type can expose a project type via Deref, even when
+// the library source is unavailable. Only simple arguments can be ruled
+// out by their own bindings. Opaque arguments stay open.
+function getAliasTypeArguments(text, parser) {
+    if (!text.includes('<')) return [];
+    let declared = typeFragment(text, parser);
+    while (declared?.type === 'reference_type') declared = declared.childForFieldName('type');
+    if (declared?.type !== 'generic_type') return null;
+    const args = declared.childForFieldName('type_arguments');
+    if (!args) return null;
+    const result = [];
+    for (const arg of args.namedChildren) {
+        if (arg.type === 'lifetime' || arg.type.endsWith('comment')) continue;
+        if (arg.type !== 'primitive_type' && arg.type !== 'type_identifier') return null;
+        result.push({ name: arg.text, primitive: arg.type === 'primitive_type' });
+    }
+    return result;
+}
+
 /** Source-only target of a written deref wrapper; core verifies its binding. */
 function getDerefTypeInfo(text, parser) {
     if (typeof text !== 'string' || !text.includes('<')) return null;
     if (derefTypeInfoCache.has(text)) return derefTypeInfoCache.get(text);
-    const tree = parseTree(parser, `type __ucn_type = ${text};`);
-    const items = tree.rootNode.namedChildren.filter(node => !node.type.endsWith('comment'));
-    const item = items.length === 1 && items[0].type === 'type_item' ? items[0] : null;
-    const declared = !tree.rootNode.hasError && item?.childForFieldName('type');
+    const declared = typeFragment(text, parser);
     const chain = declared && rustStdDerefChain(declared);
     const info = chain ? Object.freeze({
         via: Object.freeze([...chain.via]), innerText: chain.inner.text,
@@ -1527,10 +1568,7 @@ function getDerefTypeInfo(text, parser) {
 function getPrimitiveTypeInfo(text, parser) {
     if (typeof text !== 'string' || (!text.includes('[') && !text.includes('*'))) return null;
     if (primitiveTypeInfoCache.has(text)) return primitiveTypeInfoCache.get(text);
-    const tree = parseTree(parser, `type __ucn_type = ${text};`);
-    const items = tree.rootNode.namedChildren.filter(node => !node.type.endsWith('comment'));
-    const item = items.length === 1 && items[0].type === 'type_item' ? items[0] : null;
-    const declared = !tree.rootNode.hasError && item?.childForFieldName('type');
+    const declared = typeFragment(text, parser);
     const deref = declared && rustDerefTypedName(declared);
     const inner = deref?.inner || declared;
     const type = rustSliceTypeOf(inner) || rustRawPointerTypeOf(inner);
@@ -6733,6 +6771,7 @@ module.exports = {
     typePathScopeBinding: (node, written) => rustReceiverScopeBindingField(node, written)?.receiverScopeBinding || null,
     getPrimitiveTypeInfo,
     getDerefTypeInfo,
+    getAliasTypeArguments,
     primeDeclarationTrees,
     DECLARATION_NODE_TYPES,
     rustExpandedItemRecovery,

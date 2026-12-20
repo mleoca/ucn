@@ -1362,6 +1362,7 @@ function expandPlanned(state, filePath, content, item, rec) {
     return {
         start: node.startIndex, end: node.endIndex, startLine, endLine,
         macro: id.name, definition: defKey(def), ambiguous: site.ambiguous, ancestors,
+        opaque: !!(site.ambiguous || site.nestedBlind.length),
         node, layout: layout(body, startLine, node.startPosition.column, endLine),
     };
 }
@@ -1813,12 +1814,34 @@ function nameMarkOf(root, region, record) {
 function generatedSymbols(filePath, parsed, { regions, mapper, generated }) {
     const { createFileIR } = require('./ir');
     const ir = createFileIR({ language: 'rust', file: filePath, parsed, calls: [] });
+    // Physical trait impls can acquire an associated type from any
+    // direct member expansion. Trust an expanded owner only when its
+    // included ranges cover every member invocation (fix #882).
+    const complete = new Map();
+    const starts = new Set(regions.filter(region => !region.opaque).map(region => region.start));
+    for (const region of regions) {
+        const parent = region.node.parent;
+        const body = parent?.type === 'expression_statement' ? parent.parent : parent;
+        const owner = body?.type === 'declaration_list' && body.parent;
+        if (owner?.type !== 'impl_item' || complete.has(owner.startIndex)) continue;
+        complete.set(owner.startIndex, body.namedChildren.every(member => {
+            const node = member.type === 'expression_statement' ? member.namedChild(0) : member;
+            return node?.type !== 'macro_invocation' || starts.has(node.startIndex);
+        }));
+    }
+    const projections = [];
     const symbols = [];
     let ordinal = 0;
     for (const item of ir.symbols) {
         const span = item.sourceSpan;
         const origin = span && generated.get(`${span.start}\0${span.end}\0${item.name}`);
-        if (!origin) continue;
+        if (!origin) {
+            if (complete.size && span && item.kind === 'impl' && item.traitName) {
+                const start = mapper.map(span.start, false);
+                if (complete.get(start)) projections.push({ start, names: item.associatedTypeNames });
+            }
+            continue;
+        }
         const symbol = { ...item };
         remapOffsets(symbol, mapper);
         symbol.macroExpansion = macroFact(origin.region, origin.origin);
@@ -1828,8 +1851,9 @@ function generatedSymbols(filePath, parsed, { regions, mapper, generated }) {
     }
     return {
         symbols,
+        ...(projections.length && { projections }),
         spans: regions.map(region => ({
-            start: region.start, end: region.end,
+            start: region.start, end: region.end, opaque: region.opaque,
             startLine: region.startLine, endLine: region.endLine, ancestors: [...region.ancestors],
         })),
     };
@@ -1861,8 +1885,20 @@ function applyGeneratedSymbols(index, filePath, result) {
         }
         return !span.ancestors.has(`${symbol.startLine}\0${symbol.name}`);
     });
+    if (fileEntry.itemMacros?.length) {
+        const expanded = new Set(spans.filter(span => !span.opaque).map(span => span.start));
+        for (const macro of fileEntry.itemMacros) {
+            if (expanded.has(macro.statementStart)) macro.expanded = true;
+        }
+    }
+    const projections = new Map(result.projections?.map(item => [item.start, item.names]));
     for (const symbol of previous) {
         if (insideSpan(symbol)) continue;
+        if (symbol.type === 'impl' && projections.has(symbol.sourceSpan?.start)) {
+            const names = projections.get(symbol.sourceSpan.start);
+            if (names) symbol.associatedTypeNames = names;
+            else delete symbol.associatedTypeNames;
+        }
         fileEntry.symbols.push(symbol);
         if (!index.symbols.has(symbol.name)) index.symbols.set(symbol.name, []);
         index.symbols.get(symbol.name).push(symbol);

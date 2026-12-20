@@ -195,7 +195,7 @@ const OPTIONAL_SYMBOL_FIELDS = Object.freeze([
     'sourceSpan', 'returnedFunctionResult', 'isFunctionVariable', 'paramTypes', 'isAsync',
     'isGenerator', 'generics', 'ownerGenerics', 'genericBounds', 'typeParameterConstraints', 'extends', 'implements', 'indent', 'isNested',
     'enclosingType', 'isMethod', 'receiver', 'memberType', 'fieldType', 'embedded',
-    'aliasOf', 'aliasQualifier', 'aliasMembers', 'aliasTypeText', 'aliasTypeParameters', 'aliasTypeDefaults', 'derefTarget', 'decorators', 'decoratorsWithArgs',
+    'aliasOf', 'aliasQualifier', 'aliasMembers', 'aliasTypeText', 'aliasTypeParameters', 'aliasTypeDefaults', 'derefTarget', 'associatedTypeNames', 'decorators', 'decoratorsWithArgs',
     'annotationsWithArgs', 'attributesWithArgs', 'registrationUnknown', 'runtimeOwnerPath', 'nameLine', 'traitImpl',
     'traitName', 'isSignature', 'memberAssigned', 'assignedReceiver', 'assignedObject', 'selfNamed', 'bodyScopedName',
     'registryMember', 'registryContainer', 'registryContainerType', 'objectLiteralLine', 'namespace', 'isConstructor',
@@ -237,7 +237,8 @@ function materializeSymbol(fileEntry, item) {
     };
     for (const field of OPTIONAL_SYMBOL_FIELDS) {
         if (item[field] === undefined || item[field] === null) continue;
-        if (Array.isArray(item[field]) && item[field].length === 0) continue;
+        // [] means an unresolved associated type, distinct from no projection.
+        if (Array.isArray(item[field]) && item[field].length === 0 && field !== 'associatedTypeNames') continue;
         // Most false feature flags are omitted for compactness, but
         // functionLike=false is the semantic distinction between an
         // object-like macro and a callable macro (UCN5-170).

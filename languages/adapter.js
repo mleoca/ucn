@@ -30,6 +30,7 @@ const OPTIONAL_HELPERS = Object.freeze([
     'getBuiltinFieldType',
     'getPrimitiveTypeInfo',
     'getDerefTypeInfo',
+    'getAliasTypeArguments',
     'findPytestFunctions',
     'findPythonModuleEvidence',
     'findScopeAlternativeBindings',

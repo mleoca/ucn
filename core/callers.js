@@ -4555,9 +4555,16 @@ function findCallers(index, name, options = {}) {
                     // project type's name (fix #371): no project member of
                     // that type is reachable; impls on the external type are.
                     if (!fieldHopType && hopInfo.externalType &&
-                        externalReceiverVerdict(index, fileEntry.language,
-                            options.targetDefinitions || definitions, hopInfo.externalType) === 'exclude') {
+                        _fieldReceiverVerdict(index, fileEntry.language,
+                            options.targetDefinitions || definitions, hopInfo) === 'exclude') {
                         recordExcluded(filePath, call.line, 'external-receiver');
+                        continue;
+                    }
+                    if (!fieldHopType && hopInfo.externalAlias) {
+                        routeUnverified(filePath, fileEntry, call,
+                            hopInfo.externalType ? 'possible-dispatch' : 'ambiguous-binding', calledAs, {
+                                dispatchVia: 'ambiguous-receiver-alias',
+                            });
                         continue;
                     }
                     if (!fieldHopType && hopInfo.externalVia && !call.receiverExternalFlow) {
@@ -10430,12 +10437,16 @@ function findCallees(index, definition, options = {}) {
                     // fieldHopType: the declared type of a one-hop field
                     // receiver (fix #231 — tm.service.Save() resolves Save
                     // through the `service *DataService` declaration)
+                    if (!call.receiverType && !fieldHopType && fieldHopInfo?.externalAlias && !fieldHopInfo.externalType) {
+                        noteUnverified(siteId, call, 'ambiguous-binding');
+                        continue;
+                    }
                     if (!call.receiverType && !fieldHopType && fieldHopInfo?.externalType &&
-                        externalReceiverVerdict(index, language,
+                        _fieldReceiverVerdict(index, language,
                             (index.symbols.get(call.name) || []).filter(candidate =>
                                 !NON_CALLABLE_TYPES.has(candidate.type) &&
                                 _calleeLanguageCompatible(index, candidate, language)),
-                            fieldHopInfo.externalType) === 'exclude') {
+                            fieldHopInfo) === 'exclude') {
                         noteSite(siteId, 'external', null, call);
                         continue;
                     }
@@ -21545,6 +21556,170 @@ function _declaredFieldType(
     return known.type;
 }
 
+// A trait impl on a type alias or import can still provide the member
+// of an external type. Its project-owned spelling is no exclusion proof.
+function _fieldReceiverVerdict(index, language, targets, info) {
+    const verdict = externalReceiverVerdict(index, language, targets, info.externalType);
+    if (!info.externalAlias || verdict !== 'exclude') return verdict;
+    if (targets.some(d => info.projected?.includes(d.className))) return 'dispatch';
+    const { resolveRustName } = require('./rust-names');
+    const unresolved = def => {
+        if (!def.traitImpl) return false;
+        const binding = resolveRustName(index, def.file, def.startLine, def.className, 'type',
+            null, { startIndex: def.sourceSpan?.start });
+        return !binding?.defs?.every(owner => ['struct', 'enum', 'union'].includes(owner.type));
+    };
+    for (const target of targets) {
+        if (unresolved(target)) return 'dispatch';
+        if (!target.traitImpl && target.className && (index.symbols.get(target.name) || []).some(impl =>
+            impl.traitImpl && _rustTraitBase(impl.traitName) === target.className && unresolved(impl))) return 'dispatch';
+    }
+    return verdict;
+}
+
+// A wrapper can expose <T as Trait>::Item rather than T itself. When
+// ruling this out, consider *all* spellings an impl of T could use, even
+// aliases introduced in another module. Excess candidates can only hold
+// an exclusion, never justify a binding.
+function _rustProjectionImpls(index, type) {
+    const memo = index._rustScopeMemo || (index._rustScopeMemo = new Map());
+    const tree = require('./rust-modules').moduleTree(index);
+    let known = memo.get('projectionAliases');
+    if (!known) {
+        const aliases = new Map();
+        const opaque = new Map();
+        const add = (from, to) => {
+            if (!aliases.has(from)) aliases.set(from, new Set());
+            aliases.get(from).add(to);
+        };
+        for (const [file, entry] of index.files) {
+            if (entry.language !== 'rust') continue;
+            for (const alias of entry.symbols) if (alias.aliasOf) add(alias.aliasOf, alias.name);
+            for (const use of entry.importBindings || []) if (use.alias) add(use.name, use.alias);
+            // An unexpanded item macro given T may supply a trait impl
+            // for T in its crate.
+            for (const m of entry.itemMacros || []) {
+                if (m.expanded) continue;
+                for (const { root } of tree.placementsOf(file)) {
+                    if (!opaque.has(root)) opaque.set(root, new Set());
+                    for (const word of m.words || []) opaque.get(root).add(word);
+                }
+            }
+        }
+        known = { aliases, opaque };
+        memo.set('projectionAliases', known);
+    }
+    const { aliases, opaque } = known;
+    const placements = tree.placementsOf(type.file);
+    const names = new Set([type.name]);
+    const impls = [];
+    for (const candidate of names) {
+        if (names.size > 32 || placements.some(({ root }) => opaque.get(root)?.has(candidate))) return null;
+        for (const alias of aliases.get(candidate) || []) names.add(alias);
+        for (const d of index.symbols.get(candidate) || []) {
+            if (d.type === 'impl' && (d.derefTarget || d.associatedTypeNames)) impls.push(d);
+        }
+    }
+    return impls;
+}
+
+// An alias can preserve a project's type *spelling* while changing its
+// owner. Resolve each hop in its declaration's scope, including every cfg
+// alternative, before stripping the qualifiers (fix #882).
+function _rustFieldAliasDenotation(index, fields, head, base) {
+    if (!(index.symbols.get(base) || []).some(d =>
+        ['struct', 'enum', 'union'].includes(d.type) && index.files.get(d.file)?.language === 'rust')) return null;
+    const { resolveRustName, resolveRustPathQualifier, rustExternalUses } = require('./rust-names');
+    const { rustItemEncloses } = require('./rust-modules');
+    const paths = new Set();
+    const seen = new Map();
+    const adapter = getLanguageAdapter('rust');
+    const parser = getParser('rust');
+    const checked = new Set();
+    const projected = new Set();
+    function disjoint(site, name, primitive = false) {
+        if (name === base) return false;
+        const { file, startLine } = site;
+        const startIndex = site.sourceSpan?.start;
+        const value = resolveRustName(index, file, startLine, name, 'type', null, { startIndex });
+        if (value?.unbound) return primitive;
+        if (value?.external) {
+            const imports = rustExternalUses(index, file, startLine, name, startIndex);
+            return imports.length && imports.every(use => use.path.split('::').at(-1) !== base);
+        }
+        if (!value?.defs?.length) return false;
+        for (const d of value.defs) {
+            if (d.name === base || !['struct', 'enum', 'union'].includes(d.type) || d.derefTarget) return false;
+            if (checked.has(d)) continue;
+            if (checked.size >= 16) return false;
+            checked.add(d);
+            projected.add(d.name);
+            const impls = _rustProjectionImpls(index, d);
+            if (!impls) return false;
+            for (const impl of impls) {
+                if (impl.derefTarget || !impl.associatedTypeNames?.length ||
+                    !impl.associatedTypeNames.every(target => disjoint(impl, target))) return false;
+            }
+        }
+        return true;
+    }
+    function follow(site, text, expected, depth) {
+        if (depth > 4 || !text || !expected || index.files.get(site.file)?.language !== 'rust') return false;
+        const parsed = _returnTypeNameNominal(text, 'rust');
+        if (parsed?.name !== expected || adapter.getDerefTypeInfo(text, parser)) return false;
+        const { file, startLine } = site;
+        const startIndex = site.sourceSpan?.start;
+        const { name, qualifier } = parsed;
+        const local = segment => resolveRustName(index, file, startLine, segment, 'type', null, { startIndex });
+        const named = qualifier
+            ? resolveRustPathQualifier(index, file, startLine, qualifier + '::' + name, null, startIndex)
+            : local(name);
+        if (!named?.defs?.length) {
+            if (!depth || name !== base) return false;
+            const segments = qualifier ? qualifier.split('::').concat(name) : [name];
+            const uses = rustExternalUses(index, file, startLine, segments[0], startIndex);
+            if (!uses.length && (!qualifier || !named?.external || local(segments[0]))) return false;
+            const spelled = uses.length ? uses.map(use => ({
+                file: use.file, line: use.line, parts: use.path.split('::').concat(segments.slice(1)),
+            })) : [{ file, line: startLine, parts: segments }];
+            for (const item of spelled) {
+                if (item.parts.pop() !== base || !item.parts.length) return false;
+                const external = externalTypeDenotation(index, item.file, base, item.parts.join('::'), item.line);
+                if (!external || external.certain === false) return false;
+                paths.add(external.via);
+            }
+            // Even a qualified external::Container<Local> may dereference
+            // to Local. A different spelling can be an alias or import.
+            const args = adapter.getAliasTypeArguments(text, parser);
+            return !!args && args.every(arg => disjoint(site, arg.name, arg.primitive));
+        }
+        let complete = true;
+        for (const alias of named.defs) {
+            if (!seen.has(alias)) {
+                seen.set(alias, false);
+                if (alias.type === 'type' && alias.aliasOf) {
+                    const external = follow(alias, alias.aliasTypeText, alias.aliasOf, depth + 1);
+                    // An open argument can itself supply a project type
+                    // through deref. Keep that possibility unverified.
+                    seen.set(alias, external && !alias.aliasTypeParameters?.some(Boolean));
+                }
+            }
+            if (!seen.get(alias)) complete = false;
+        }
+        return complete;
+    }
+    let complete = true;
+    for (const field of fields) {
+        // A function-local struct can see a different alias than its
+        // module. Require the module's actual item to own this field.
+        const owner = resolveRustName(index, field.file, field.startLine, field.className, 'type',
+            null, { startIndex: field.sourceSpan?.start });
+        if (!owner?.defs?.some(d => d.file === field.file && rustItemEncloses(d, field)) ||
+            _rustGenericNames(field.ownerGenerics).has(head) || !follow(field, field.fieldType, head, 0)) complete = false;
+    }
+    return paths.size ? { via: [...paths].sort(codeUnitCompare).join(' | '), complete, projected: [...projected] } : null;
+}
+
 function _declaredFieldTypeUncached(index, rootType, fieldName, language, info, rootNamespace, rootArity, useFile) {
     const defs = index.symbols.get(fieldName) || [];
     if (defs.length === 0 && language !== 'python') return null;
@@ -21741,6 +21916,18 @@ function _declaredFieldTypeUncached(index, rootType, fieldName, language, info, 
     // exclusion-grade; a project-class base validates normally). Mixed or
     // disagreeing alias names stay as-is and fail the trust gate downstream.
     const aliasBase = completedForward ? null : _pureAliasBase(index, typeName);
+    if (aliasBase && langTraits(language)?.itemScopeResolution) {
+        const denotation = _rustFieldAliasDenotation(index, onType, typeName, aliasBase);
+        if (denotation) {
+            if (info) {
+                info.externalVia = denotation.via;
+                info.externalAlias = true;
+                if (denotation.complete) info.externalType = aliasBase;
+                if (denotation.projected.length) info.projected = denotation.projected;
+            }
+            return null;
+        }
+    }
     if (aliasBase) typeName = aliasBase;
     if (info) {
         if (onType.length === 1 && onType[0].fieldOrigin) Object.assign(info, onType[0].fieldOrigin);
@@ -21857,7 +22044,12 @@ function _declaredFieldPathType(
         currentType = _declaredFieldType(
             index, currentType, fieldNames[i], language, hopInfo,
             i === 0 ? rootNamespace : undefined, currentArity, useFile);
-        if (!currentType) return null;
+        if (!currentType) {
+            // The owner of a middle field does not identify the type
+            // reached by the rest of the chain.
+            if (hopInfo?.externalAlias && i + 1 < fieldNames.length) delete hopInfo.externalType;
+            return null;
+        }
         currentArity = hopInfo && Number.isInteger(hopInfo.typeArgs) ? hopInfo.typeArgs : null;
     }
     return currentType;

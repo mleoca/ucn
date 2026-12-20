@@ -1040,7 +1040,8 @@ function clearAllCaches() {
 // v376 (fix #871): Rust macro definitions carry exact lexical scope offsets.
 // v377 (fix #881): Track assignments to mutable JavaScript aliases.
 // v378 (fix #894): Reassess open Rust calls whose sole stored read is discarded.
-const CACHE_FORMAT_VERSION = 378;
+// v379 (fix #882): Retain Rust associated type projections and item macro coverage.
+const CACHE_FORMAT_VERSION = 379;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

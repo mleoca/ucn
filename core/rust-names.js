@@ -1012,4 +1012,21 @@ function rustPathFunction(index, file, call, { followRenames = false } = {}) {
     return null;
 }
 
-module.exports = { resolveRustName, resolveRustPathQualifier, resolveRustUsePath, rustPathFunction, rustUseBindingPath };
+// Exact use paths naming a module or type at an alias declaration.
+// Only explicit bindings qualify. A glob or unplaceable import leaves
+// the terminal name and its owner unknown.
+function rustExternalUses(index, file, line, name, startIndex) {
+    const tree = moduleTree(index);
+    const mod = moduleAt(index, file, line, startIndex);
+    if (!mod || !isProperCrateRoot(index, mod.root) || tree.placementsOf(file).length !== 1) return [];
+    const named = lookupInModule(index, tree, mod, name, 'type', null, 0);
+    if (!named.external || named.open || named.cut || named.widened || named.conditional) return [];
+    const content = moduleContent(index, tree, mod);
+    // An explicit binding wins over glob imports and names that are
+    // merely tokens in an invocation, as in lookupInModule.
+    return content.opaque ? [] : content.uses.get(name) || [];
+}
+
+module.exports = {
+    resolveRustName, resolveRustPathQualifier, resolveRustUsePath, rustPathFunction, rustUseBindingPath, rustExternalUses,
+};

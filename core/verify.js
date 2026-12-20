@@ -7147,12 +7147,16 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const ambiguousAlias = options.renameTo && planUnverified.find(site => site.dispatchVia === 'ambiguous-receiver-alias');
     const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
     if (ambiguousPath) unresolvedUse ||= ambiguousPath.file + ':' + ambiguousPath.line;
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
         site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module' ||
         site.dispatchVia === 'conditional-import');
-    if (conditionalPath) {
+    if (ambiguousAlias) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
+    } else if (conditionalPath) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'configuration-alternative',
             'Check which item this path reaches in each build at ' + conditionalPath.file + ':' + conditionalPath.line + '.');
     } else if (privatePass?.conflict) {

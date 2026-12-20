@@ -11805,3 +11805,179 @@ describe('fix #871: Rust macro visibility follows declaration and scope offsets'
         } finally { rm(dir); }
     });
 });
+
+describe('fix #882: Rust field aliases retain external owner identity', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const cargo = '[package]\nname="alias_fields"\nversion="1.0.0"\nedition="2021"\n';
+    const vec = (declarations, type = 'Storage') => declarations + '\nstruct Vec {data:' + type + '}\n' +
+        'impl Vec { fn pop(&mut self)->Option<i32> {\n self.data.pop()\n} }\n' +
+        'fn main(){let mut v=Vec{data:vec![4]};println!("{}",v.pop().unwrap());}';
+
+    function fixture(code, run, dependencies = '') {
+        const dir = tmp({ 'Cargo.toml': cargo + dependencies, 'src/main.rs': code });
+        try { run(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function query(index, command, name = 'pop') {
+        const response = execute(index, command, { name: 'src/main.rs:3:' + name,
+            ...(command === 'plan' && { renameTo: 'replacement' }) });
+        assert.ok(response.ok, response.error);
+        assert.ok((response.result.account || response.result.meta?.account).conserved);
+        return response.result;
+    }
+
+    function external(code, name = 'pop', dependencies) {
+        fixture(code, (index, dir) => {
+            const context = query(index, 'context', name);
+            assert.deepStrictEqual(context.callers.map(c => c.line), [6]);
+            assert.strictEqual(context.callees.length, 0);
+            assert.deepStrictEqual(context.meta.calleeAccount.external.sample, [{ name, line: 4 }]);
+            assert.ok(context.meta.calleeAccount.conserved);
+            assert.strictEqual(query(index, 'impact', name).totalCallSites, 1);
+            assert.strictEqual(query(index, 'verify', name).totalCalls, 1);
+            const plan = query(index, 'plan', name);
+            assert.deepStrictEqual(plan.account.excluded.byReason['external-receiver'].sample,
+                [{ file: 'src/main.rs', line: 4 }]);
+            assert.deepStrictEqual(plan.changes.map(c => c.line), [3, 6]);
+            const { contents, reviews } = applyRenamePlan(dir, plan);
+            assert.deepStrictEqual(reviews, []);
+            const expected = code.split('\n').map((line, i) => i === 2 || i === 5
+                ? line.replace(name, 'replacement') : line).join('\n');
+            assert.strictEqual(contents['src/main.rs'], expected);
+        }, dependencies);
+    }
+
+    it('checks both cfg arms of a wrapper with the same name as its library member', () => {
+        const declarations = 'use std::collections::btree_map;' +
+            '#[cfg(not(feature="other"))]type Storage<\'a>=btree_map::OccupiedEntry<\'a,i32,i32>;' +
+            '#[cfg(feature="other")]type Storage<\'a>=backend::map::OccupiedEntry<\'a,i32,i32>;';
+        const code = declarations + '\nstruct OccupiedEntry<\'a>{occupied:Storage<\'a>}\n' +
+            'impl<\'a> OccupiedEntry<\'a>{fn into_mut(self)->&\'a mut i32 {\n self.occupied.into_mut()\n}}\n' +
+            'fn main(){let mut m=std::collections::BTreeMap::new();m.insert(1,2);' +
+            'if let btree_map::Entry::Occupied(occupied)=m.entry(1){let e=OccupiedEntry{occupied};let _=e.into_mut();}}';
+        external(code, 'into_mut', '[dependencies]\nbackend="1"\n');
+    });
+
+    for (const [label, declaration, field] of [
+        ['standard type', 'type Storage=std::vec::Vec<i32>;'],
+        ['type alias chain', 'type Backing=std::vec::Vec<i32>;type Storage=Backing;'],
+        ['module use', 'use std::vec;type Storage=vec::Vec<i32>;'],
+        ['type imported in a sibling module', 'mod inner{use std::vec::Vec;pub type Storage=Vec<i32>;}use inner::Storage;'],
+        ['qualified alias', 'mod inner{pub type Storage=std::vec::Vec<i32>;}', 'crate::inner::Storage'],
+        ['transitive qualified alias', 'mod inner{pub type Backing=std::vec::Vec<i32>;} type Storage=inner::Backing;'],
+    ]) it('keeps only the wrapper call through a ' + label, () => external(vec(declaration, field)));
+
+    for (const [label, declaration, type] of [
+        ['project alias', 'type Storage=Vec;', 'Vec'],
+        ['project path', 'type Storage=crate::Vec;', 'Vec'],
+        ['project shadow of a standard module', 'mod std{pub mod vec{pub use crate::Vec;}} type Storage=std::vec::Vec;', 'Vec'],
+        ['deref wrapper', 'type Storage=std::rc::Rc<Rc>;', 'Rc'],
+    ]) it('keeps a reachable local member through a ' + label, () => {
+        const code = declaration + '\npub struct ' + type + ';\nimpl ' + type + ' {fn pop(&self){}}\n' +
+            'struct Holder{data:Storage}\nimpl Holder {fn wrapper(&self){\n self.data.pop();\n}}\nfn main(){}';
+        fixture(code, index => {
+            const plan = query(index, 'plan');
+            assert.deepStrictEqual(plan.changes.map(c => c.line), [3, 6]);
+            assert.strictEqual(plan.changeSummary.reviewRequired, 0);
+            assert.strictEqual(plan.account.excluded.total, 0);
+        });
+    });
+
+    it('holds both the use and declaration when only some builds reach the project type', () => {
+        const code = '#[cfg(feature="alternate")] type Storage=std::vec::Vec<i32>;' +
+            '#[cfg(not(feature="alternate"))] type Storage=Vec;\nstruct Vec;\n' +
+            'impl Vec{fn pop(&self)->Option<i32>{Some(4)}}\nstruct Holder{data:Storage}\n' +
+            'impl Holder {fn wrapper(&mut self)->Option<i32>{\n self.data.pop()\n}}\nfn main(){}';
+        fixture(code, index => {
+            const plan = query(index, 'plan');
+            assert.deepStrictEqual(plan.unverifiedSites.map(s => [s.line, s.reason]), [[6, 'ambiguous-binding']]);
+            assert.ok(plan.changes.length);
+            assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+            const calls = index.findCallees(index.symbols.get('wrapper')[0], { collectAccount: true, includeMethods: true });
+            assert.ok(calls.calleeAccount.conserved);
+            assert.deepStrictEqual(calls.unverifiedCallees.map(c => c.reason), ['ambiguous-binding']);
+        });
+    });
+
+    const outside = '[dependencies]\noutside="1"\n';
+    function projection(declarations, owner = 'Entry') {
+        return declarations + '\nstruct Entry;\nimpl ' + owner + ' {fn touch(&self){}}\n' +
+            'struct Holder{data:Storage}\nimpl Holder {fn wrapper(&self){\n self.data.touch();\n}}\nfn main(){}';
+    }
+
+    function held(index, reason = 'ambiguous-binding', name = 'touch') {
+        const plan = query(index, 'plan', name);
+        assert.strictEqual(plan.account.excluded.total, 0);
+        assert.deepStrictEqual(plan.unverifiedSites.map(s => [s.line, s.reason]), [[6, reason]]);
+        assert.ok(plan.changes.length);
+        assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+        assert.match(plan.changes[0].suggestion, /src\/main.rs:6/);
+        const context = query(index, 'context', name);
+        assert.strictEqual(context.callers.length, 0);
+        const calls = index.findCallees(index.symbols.get('wrapper')[0], { collectAccount: true, includeMethods: true });
+        assert.ok(calls.calleeAccount.conserved);
+        assert.deepStrictEqual(calls.unverifiedCallees.map(c => c.reason), [reason]);
+    }
+
+    for (const [label, declarations, type] of [
+        ['direct type argument', '', 'Entry'],
+        ['type argument alias', 'type Local=Entry;', 'Local'],
+        ['nested type', '', 'Box<Entry>'],
+        ['Deref impl', 'struct Inner(Entry);impl std::ops::Deref for Inner{type Target=Entry;' +
+            'fn deref(&self)->&Entry{&self.0}}', 'Inner'],
+        ['associated type', 'struct Inner;impl outside::Select for Inner{type Target=Entry;}', 'Inner'],
+        ['qualified impl alias', 'struct Inner;mod owners{pub(super) use crate::Inner as X;pub type O=X;}' +
+            'impl outside::Select for owners::O{type Target=Entry;}', 'Inner'],
+        ['generated impl', 'struct Inner;macro_rules! gen{()=>{impl outside::Select for Inner{type Target=Entry;}}}' +
+            'gen!();', 'Inner'],
+        ['unknown item expansion', 'struct Inner;outside::select!(Inner, Entry);', 'Inner'],
+        ['unknown item expansion on an alias beside a local expansion', 'struct Inner;type A=Inner;' +
+            'macro_rules! select{()=>{fn extra(){}}}select!();outside::select!(A, Entry);', 'Inner'],
+        ['unknown member expansion', 'struct Inner;impl outside::Select for Inner{outside::fill!();}', 'Inner'],
+        ['partially expanded impl', 'struct Inner;macro_rules! member{()=>{fn extra(){}}}' +
+            'impl outside::Select for Inner{outside::fill!();member!();}', 'Inner'],
+    ]) it('keeps possible dispatch visible for ' + label, () => {
+        const code = projection(declarations + 'type Storage=outside::Entry<' + type + '>;');
+        fixture(code, index => held(index), outside);
+    });
+
+    it('does not exclude a different project type reached by a projection', () => {
+        const code = projection('struct Inner;struct Different;impl outside::Select for Inner{type Target=Different;}' +
+            'type Storage=outside::Entry<Inner>;', 'Different');
+        fixture(code, index => held(index, 'possible-dispatch'), outside);
+    });
+
+    it('does not exclude a trait impl on a library alias', () => {
+        const code = 'type Storage=std::vec::Vec<i32>;struct Vec;\ntrait Read {fn touch(&self);}\n' +
+            'impl Read for Storage{fn touch(&self){}}\nstruct Holder{data:Storage}\n' +
+            'impl Holder {fn wrapper(&self){\n self.data.touch();\n}}\nfn main(){}';
+        fixture(code, index => held(index, 'possible-dispatch'));
+    });
+
+    it('keeps generated associated types across workers, cache and macro changes', () => {
+        const file = 'src/main.rs';
+        const code = projection('#[macro_use]mod macros;struct Inner;impl outside::Select for Inner{select!();}' +
+            'type Storage=outside::Entry<Inner>;');
+        const make = target => 'macro_rules! select {()=>{type Target=' + target + ';}}';
+        const dir = tmp({ 'Cargo.toml': cargo + outside, [file]: code, 'src/macros.rs': make('Entry') });
+        try {
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            held(worker);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            held(cached);
+            fs.writeFileSync(path.join(dir, 'src/macros.rs'), make('Inner'));
+            cached.build(null, { quiet: true, workers: 0 });
+            for (const index of [cached, idx(dir)]) {
+                const plan = query(index, 'plan', 'touch');
+                assert.deepStrictEqual(plan.account.excluded.byReason['external-receiver'].sample, [{ file, line: 6 }]);
+                assert.deepStrictEqual(plan.changes.map(c => c.line), [3]);
+            }
+            fs.writeFileSync(path.join(dir, 'src/macros.rs'), make('Entry'));
+            cached.build(null, { quiet: true, workers: 0 });
+            held(cached);
+        } finally { rm(dir); }
+    });
+});
