@@ -170,8 +170,10 @@ function argumentType(node, params) {
 
 // A declaration can be illegal in strict mode even if it parsed.
 function validBinding(token) {
-    return id(token) && !['eval', 'arguments', 'await', 'yield', 'let', 'implements', 'interface', 'package',
-        'private', 'protected', 'public', 'static', 'enum'].includes(token.text);
+    // The grammar accepts some reserved words as identifier nodes even in
+    // binding positions. Check the language keywords and strict-mode rules.
+    return id(token) && !require('./verify').isReservedWord('typescript', token.text) &&
+        !['eval', 'arguments', 'implements', 'interface', 'package', 'private', 'protected', 'public'].includes(token.text);
 }
 
 // Only a newly introduced local tuple immediately returned via the

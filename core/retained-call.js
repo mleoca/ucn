@@ -96,7 +96,8 @@ function parameter(owner, name, type) {
     const body = field(owner, 'body');
     for (const n of body.descendantsOfType(['variable_declarator', 'assignment_expression', 'augmented_assignment_expression',
         'required_parameter', 'optional_parameter', 'catch_clause', 'for_in_statement', 'function_declaration',
-        'arrow_function', 'function_expression', 'class_declaration', 'enum_declaration', 'generator_function_declaration'])) {
+        'arrow_function', 'function_expression', 'class_declaration', 'abstract_class_declaration',
+        'enum_declaration', 'generator_function_declaration'])) {
         const target = field(n, 'name') || field(n, 'left') || field(n, 'pattern') || field(n, 'parameter');
         if (target?.text === name || target?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
             .some(t => t.text === name)) return null;

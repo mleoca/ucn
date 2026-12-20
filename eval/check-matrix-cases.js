@@ -2341,4 +2341,31 @@ for (const ext of ['mts', 'cts']) {
     }
 }
 
+// Tree-sitter can report an identifier in a binding position where the
+// compiler still requires a different name.
+for (const name of ['const', 'return', 'value']) {
+    const text = L('import { pick } from "./lib";', 'export function read(): number { return pick(1); }');
+    const valid = name === 'value';
+    const body = 'const ' + name + ': [number] = [2]; return pick(...' + name + ');';
+    CASES.push({ id: 'ts-binding-tuple-' + name, lang: 'ts', expect: valid ? 'clean' : 'break',
+        answer: valid ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+        detail: valid ? 'read:modified=ready' : 'read:modified=review(outgoing-call-unverified)',
+        base: { 'main.ts': text, 'lib.ts': L('export function pick(n: number): number { return n; }') },
+        after: { 'main.ts': text.replace('return pick(1);', body) } });
+}
+{
+    const text = L('function read(x: string): string { return x; }',
+        'export function show(amount: number, digits?: number): string {',
+        '    if (digits !== 0) return "";',
+        '    {',
+        '        abstract class amount { static toFixed(n: 2) { return ""; } }',
+        '        const value = amount.toFixed(digits || 2);',
+        '        return read(value);',
+        '    }',
+        '}');
+    CASES.push({ id: 'ts-binding-abstract-class', lang: 'ts', expect: 'break',
+        answer: 'REVIEW_REQUIRED', detail: 'show:modified=review(outgoing-call-unverified)',
+        base: { 'lib.ts': text }, after: { 'lib.ts': text.replace('digits || 2', 'digits ?? 2') } });
+}
+
 module.exports = { CASES };
