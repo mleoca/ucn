@@ -2300,4 +2300,16 @@ for (const [kind, type] of [['clean', 'number'], ['break', 'string']]) {
         after: { 'view.tsx': show(type).replace('return units;', 'return (units);') } });
 }
 
+// Emitted .mjs/.cjs spellings must reach the actual typed source (#810).
+for (const ext of ['mts', 'cts']) {
+    const file = 'lib.' + ext;
+    const text = L('export function cost(value: number, bonus: number = 1): number {', '    return value + bonus;', '}');
+    const base = { [file]: text, ['main.' + ext]: L('import { cost } from "./lib.' + ext[0] + 'js";',
+        'export function read() { return cost(1); }') };
+    CASES.push({ id: 'typed-root-' + ext + '-required', lang: 'ts', expect: 'break', answer: 'BLOCKED',
+        detail: 'cost:modified=blocked(signature-mismatch,header)', base, after: { [file]: text.replace(' = 1', '') } });
+    CASES.push({ id: 'typed-root-' + ext + '-body', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'cost:modified=ready', base, after: { [file]: text.replace('+ bonus', '- bonus') } });
+}
+
 module.exports = { CASES };

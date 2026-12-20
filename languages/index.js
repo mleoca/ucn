@@ -1238,7 +1238,7 @@ const LANGUAGES = {
     },
     typescript: {
         name: 'typescript',
-        extensions: ['.ts'],
+        extensions: ['.ts', '.mts', '.cts'],
         treeSitterLang: 'typescript',
         module: () => require('./javascript'),  // Same module, different parser
         treeSitterModule: () => require('tree-sitter-typescript').typescript,

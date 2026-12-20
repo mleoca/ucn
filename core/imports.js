@@ -1219,7 +1219,7 @@ function _workspaceSourceEntry(pkg, extensions) {
     for (const entry of [pkg.source, pkg.module, pkg.types]) {
         if (typeof entry !== 'string') continue;
         const hit = resolveFilePath(path.resolve(pkg.dir, entry), extensions);
-        if (hit && !hit.endsWith('.d.ts')) return hit;
+        if (hit && !/\.d\.[cm]?ts$/.test(hit)) return hit;
     }
     return resolveFilePath(path.resolve(pkg.dir, 'src', 'index'), extensions);
 }

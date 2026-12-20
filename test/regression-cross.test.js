@@ -18,6 +18,59 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #810: discover TypeScript module sources and their declarations', () => {
+    const { LANGUAGES } = require('../languages');
+    const { ALL_SUPPORTED_EXTENSIONS, detectManifestHints, isTestFile } = require('../core/discovery');
+    const { clearProjectCache } = require('../core/cache');
+    const { detectEntrypoints } = require('../core/entrypoints');
+
+    it('keeps the project scan in sync with all registered language extensions', () => {
+        const registered = Object.values(LANGUAGES).flatMap(lang => lang.extensions.map(ext => ext.slice(1)));
+        assert.deepStrictEqual([...ALL_SUPPORTED_EXTENSIONS].sort(), [...new Set(registered)].sort());
+    });
+
+    for (const ext of ['mts', 'cts']) {
+        it('indexes .' + ext + ' in workers and resolves emitted paths across cache histories', () => {
+            const file = 'lib.' + ext, app = 'main.' + ext, test = 'fee.test.' + ext;
+            const spec = './lib.' + ext[0] + 'js';
+            const load = 'import { cost } from "' + spec + '";\n';
+            const dir = tmp({
+                'package.json': '{}',
+                [file]: 'export function cost(n: number): number { return n; }\ninterface Hidden { tag: number }',
+                [app]: load + 'function start(){ return cost(1); }\nstart();',
+                [test]: load + 'function use(){ return cost(3); }',
+                ['extern.d.' + ext]: 'interface External { tag: number }',
+                'types.pyi': 'def service(value: int) -> int: ...\n',
+            });
+            try {
+                assert.ok(detectManifestHints(dir).includes(ext));
+                assert.ok(isTestFile(test, 'typescript'));
+                assert.ok(!isTestFile('contest.' + ext, 'typescript'));
+                const fresh = new ProjectIndex(dir), parallel = new ProjectIndex(dir);
+                fresh.build(null, { quiet: true, workers: 0 });
+                parallel.build(null, { quiet: true, workers: 2 });
+                parallel.saveCache();
+                const loaded = new ProjectIndex(dir);
+                assert.ok(loaded.loadCache());
+                for (const index of [fresh, parallel, loaded]) {
+                    assert.strictEqual(index.files.get(path.join(dir, file)).language, 'typescript');
+                    assert.strictEqual(index.imports(app)[0].resolved, file);
+                    assert.deepStrictEqual(index.exporters(file).map(site => site.file), [test, app]);
+                    const impact = index.impact('cost', { file, includeTests: true });
+                    assert.ok(impact.account.conserved);
+                    assert.deepStrictEqual(impact.byFile.map(group => group.file), [test, app]);
+                    assert.deepStrictEqual(index.deadcode({ includeExported: true }).map(row => row.name), ['Hidden']);
+                    assert.deepStrictEqual(detectEntrypoints(index).map(row => [row.file, row.type]),
+                        [[test, 'test'], [app, 'runtime']]);
+                }
+                fs.writeFileSync(path.join(dir, app), load + 'export function start(){ return 0; }');
+                loaded.build(null, { quiet: true });
+                assert.deepStrictEqual(loaded.context('cost', { file, includeTests: true }).callers.map(c => c.relativePath), [test]);
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+    }
+});
+
 describe('fix #791: detailed imports agree with graph resolution', () => {
     function check(files, file, expected, graphTargets) {
         const dir = tmp(files);

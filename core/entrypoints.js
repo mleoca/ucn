@@ -509,7 +509,7 @@ const FRAMEWORK_PATTERNS = [
         detection: 'filePath',
         // Match files under bin/ (any depth), or top-level index/main/cli/server in any directory.
         // The matcher is run against the project-relative path with forward slashes.
-        pathPattern: /(^|\/)bin\/[^/]+\.(js|ts|mjs|cjs)$|(^|\/)(main|cli|server)\.(js|ts|mjs|cjs)$/,
+        pathPattern: /(^|\/)bin\/[^/]+\.(js|ts|mjs|cjs|mts|cts)$|(^|\/)(main|cli|server)\.(js|ts|mjs|cjs|mts|cts)$/,
     },
 
     // Node shebang entry: any file whose first bytes are `#!/usr/bin/env node`
@@ -531,7 +531,7 @@ const FRAMEWORK_PATTERNS = [
         type: 'test',
         framework: 'jest',
         detection: 'filePath',
-        pathPattern: /(^|\/)(__tests__|tests?)\/|\.(test|spec)\.(js|ts|jsx|tsx|mjs|cjs)$/,
+        pathPattern: /(^|\/)(__tests__|tests?)\/|\.(test|spec)\.(js|ts|jsx|tsx|mjs|cjs|mts|cts)$/,
     },
 
     // Next.js pages/routes: default-exported functions from files under

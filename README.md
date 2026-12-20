@@ -38,8 +38,8 @@ a language server. The CLI runs on demand and reuses an incremental index;
 MCP keeps a process available for repeated queries. No project configuration
 is required, and the cache lives outside the repository.
 
-Supports JavaScript, TypeScript, JSX/TSX, Python, Go, Rust, Java, C, C++, C#,
-and HTML inline scripts.
+Supports JavaScript, TypeScript (including `.mts` and `.cts`), JSX/TSX,
+Python, Go, Rust, Java, C, C++, C#, and HTML inline scripts.
 
 ## Install
 

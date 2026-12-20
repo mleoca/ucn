@@ -110,17 +110,17 @@ const PROJECT_MARKERS = [
 // Test file patterns by language
 const TEST_PATTERNS = {
     javascript: [
-        /\.test\.(js|jsx|ts|tsx|mjs|cjs)$/,
-        /\.spec\.(js|jsx|ts|tsx|mjs|cjs)$/,
-        /(^|\/)(test|spec)\.(js|jsx|ts|tsx|mjs|cjs)$/,
+        /\.test\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$/,
+        /\.spec\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$/,
+        /(^|\/)(test|spec)\.(js|jsx|ts|tsx|mjs|cjs|mts|cts)$/,
         /__tests__\//,
         /(^|\/)tests?\//,
         /\.test$/
     ],
     typescript: [
-        /\.test\.(ts|tsx)$/,
-        /\.spec\.(ts|tsx)$/,
-        /(^|\/)(test|spec)\.(ts|tsx)$/,
+        /\.test\.(ts|tsx|mts|cts)$/,
+        /\.spec\.(ts|tsx|mts|cts)$/,
+        /(^|\/)(test|spec)\.(ts|tsx|mts|cts)$/,
         /__tests__\//,
         /(^|\/)tests?\//
     ],
@@ -909,7 +909,7 @@ function findProjectRoot(startDir) {
 // All file extensions UCN analyzes. When manifests cannot identify the
 // project, extension-based discovery remains the source of truth.
 const ALL_SUPPORTED_EXTENSIONS = [
-    'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'py', 'pyi', 'go', 'java', 'rs',
+    'js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'py', 'pyi', 'go', 'java', 'rs',
     'c', 'h', 'cc', 'cpp', 'cxx', 'c++', 'hpp', 'hh', 'hxx', 'h++',
     'cs', 'csx', 'html', 'htm',
 ];
@@ -951,7 +951,7 @@ function classifyUnsupportedSourceFile(filePath) {
 // regardless of whether sources are visible at the time of scan. Used as hints, not gates —
 // any source file extension is included whether or not its manifest is present.
 const MANIFEST_HINTS = {
-    'package.json':      ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'html', 'htm'],
+    'package.json':      ['js', 'jsx', 'ts', 'tsx', 'mjs', 'cjs', 'mts', 'cts', 'html', 'htm'],
     'pyproject.toml':    ['py'],
     'setup.py':          ['py'],
     'requirements.txt':  ['py'],

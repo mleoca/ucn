@@ -1681,10 +1681,9 @@ function deadcode(index, options = {}) {
 
             // Ambient declaration files are never dead CODE (fix #267,
             // zustand-measured: `interface ImportMeta` in src/types.d.ts —
-            // global lib merging UCN cannot see): .d.ts content is erased at
-            // compile time and describes external/global shapes — nothing in
-            // it is deletable code, so nothing in it is claimable.
-            if (symbol.relativePath.endsWith('.d.ts')) {
+            // global lib merging UCN cannot see). TypeScript declaration
+            // files and Python stubs describe other implementations.
+            if (langTraits(lang)?.declarationFilePattern?.test(symbol.relativePath)) {
                 withhold(symbol, 'ambient-declaration');
                 continue;
             }
