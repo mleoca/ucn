@@ -3823,6 +3823,71 @@ describe('Feature B: Python awaited flag + audit-async', () => {
 // endpoints command — Python (Flask + FastAPI)
 // ============================================================================
 
+describe('fix #919: constructor aliases and lexical scopes preserve router mount prefixes', () => {
+    it('does not combine same-named local routers from separate installations', () => {
+        const dir = tmp({ 'api.py': [
+            'from fastapi import APIRouter as Routes, FastAPI as Site',
+            'from flask import Blueprint as Section, Flask as App',
+            'fast = Site()',
+            'classic = App(__name__)',
+            'shop = Routes(prefix="/api")',
+            'news = Section("news", __name__, url_prefix="/news")',
+            '@shop.get("/items")',
+            'def browse(): pass',
+            '@news.get("/latest")',
+            'def latest(): pass',
+            'fast.include_router(shop, prefix="/v2")',
+            'classic.register_blueprint(news)',
+            'def first():',
+            '    from fastapi import APIRouter as Group',
+            '    sub = Group(prefix="/catalog")',
+            '    @sub.get("/items")',
+            '    def list_catalog(): pass',
+            '    fast.include_router(sub, prefix="/first")',
+            'def second():',
+            '    import fastapi as fa',
+            '    sub = fa.APIRouter(prefix="/orders")',
+            '    @sub.get("/items")',
+            '    def list_orders(): pass',
+            '    fast.include_router(sub, prefix="/second")',
+            'def third():',
+            '    from flask import Blueprint as Group',
+            '    sub = Group("users", __name__, url_prefix="/users")',
+            '    @sub.post("/add")',
+            '    def add(): pass',
+            '    classic.register_blueprint(sub, url_prefix="/membership")',
+            'first(); second(); third()',
+        ].join('\n') });
+        try {
+            const result = execute(idx(dir), 'endpoints', {}).result;
+            assert.deepStrictEqual(result.routes.map(r => [r.handler, r.path]), [
+                ['browse', '/v2/api/items'], ['latest', '/news/latest'],
+                ['list_catalog', '/first/catalog/items'], ['list_orders', '/second/orders/items'],
+                ['add', '/membership/add'],
+            ]);
+        } finally { rm(dir); }
+    });
+
+    it('finds a standalone aliased constructor but rejects a parameter of the same name', () => {
+        const dir = tmp({ 'api.py': [
+            'from fastapi import APIRouter as Routes',
+            'api = Routes(prefix="/public")',
+            '@api.get("/list")',
+            'def browse(): pass',
+            'def register(Routes):',
+            '    private = Routes(prefix="/private")',
+            '    @private.get("/unknown")',
+            '    def unknown(): pass',
+        ].join('\n') });
+        try {
+            const result = execute(idx(dir), 'endpoints', {}).result;
+            assert.deepStrictEqual(result.routes.map(r => [r.handler, r.path]), [
+                ['browse', '/public/list'], ['unknown', '/unknown'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #859: Python route decorators follow their local Flask or FastAPI constructor', () => {
     it('agrees across both surfaces for factory aliases, local imports and nonstandard receiver names', () => {
         const dir = tmp({ 'api.py': [

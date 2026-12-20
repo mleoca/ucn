@@ -2051,6 +2051,7 @@ module.exports = {
     buildRouteGraph,
     locateSpan,
     pythonRouteBindings,
+    PY_ROUTE_FACTORIES,
     registrationReader,
     registrationHandler,
     aspNetMethods,

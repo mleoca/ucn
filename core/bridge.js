@@ -744,13 +744,11 @@ function extractServerRoutes(index) {
                 for (const r of declRoutes) {
                     // fix #282: FastAPI/Flask routers serve under their composed
                     // mount prefixes (APIRouter(prefix=) + include_router(prefix=)).
-                    let prefixes = (lang === 'python' && r.receiver &&
-                        pythonMounts.get(`${sym.file}:${r.receiver}`)) || [''];
-                    const appKeys = lang === 'python' && r.receiver
-                        ? servingAppKeys(pythonMounts.edges,
-                            pythonDecoratorReceiverKey(index, sess, sym, r.receiver) || `${sym.file}:${r.receiver}`,
-                            appKeyMemo)
+                    const receiverKey = lang === 'python' && r.receiver
+                        ? pythonDecoratorReceiverKey(index, sess, sym, r.receiver) || `${sym.file}:${r.receiver}`
                         : null;
+                    let prefixes = (receiverKey && pythonMounts.get(receiverKey)) || [''];
+                    const appKeys = receiverKey ? servingAppKeys(pythonMounts.edges, receiverKey, appKeyMemo) : null;
                     if (r.framework === 'nestjs' && nestGlobalPrefixes.length > 0) {
                         prefixes = nestGlobalPrefixes;
                     }
@@ -1871,9 +1869,12 @@ function pythonMountFiles(index) {
     for (const [filePath, entry] of index.files) {
         if (entry.language !== 'python') continue;
         const calls = getCachedCalls(index, filePath) || [];
-        if (calls.some(c => (PY_APP_FACTORIES.has(c.name) && c.assignedTo) ||
+        const aliases = new Set((entry.importBindings || [])
+            .filter(b => b.alias && routeGraph.PY_ROUTE_FACTORIES.has(`${b.module}.${b.name}`))
+            .map(b => b.alias));
+        if (calls.some(c => ((PY_APP_FACTORIES.has(c.name) || aliases.has(c.name)) && c.assignedTo) ||
             PY_INCLUDE_METHODS.has(c.name) || (c.name === 'mount' && c.isMethod))) {
-            relevant.push([filePath, entry]);
+            relevant.push([filePath, entry, aliases]);
         }
     }
     return relevant;
@@ -1884,13 +1885,13 @@ function collectPythonRouterMounts(index, sess, routeLists = null, relevant = py
     if (relevant.length === 0 && listEdges.length === 0) return new Map();
 
     const state = { ctorPrefixes: new Map(), edges: new Map(), routerVars: new Set(), mounts: [] };
-    for (const [filePath, entry] of relevant) {
+    for (const [filePath, entry, aliases] of relevant) {
         const root = sess.root(filePath);
         if (!root) continue;
         const stack = [root];
         while (stack.length > 0) {
             const node = stack.pop();
-            if (node.type === 'call') visitPyRouterCall(sess, node, filePath, entry, index, state);
+            if (node.type === 'call') visitPyRouterCall(sess, node, filePath, entry, index, state, aliases);
             for (let i = node.namedChildCount - 1; i >= 0; i--) stack.push(node.namedChild(i));
         }
     }
@@ -2027,16 +2028,21 @@ function pyRouterRefKey(sess, index, filePath, entry, refNode) {
     if (refNode.type === 'identifier') {
         // Bare name: a local router variable, else an imported one.
         const decl = routeGraph.findDecl(sess, filePath, refNode.text, refNode);
-        if (decl) return `${filePath}:${refNode.text}`;
+        if (decl) return pythonContainerKey(index, sess, filePath, refNode);
         return pyChaseRouterKey(sess, index, filePath, refNode.text);
     }
     return null;
 }
 
-function visitPyRouterCall(sess, callNode, filePath, entry, index, state) {
+function visitPyRouterCall(sess, callNode, filePath, entry, index, state, aliases) {
     const fn = callNode.childForFieldName('function');
     if (!fn) return;
-    const calleeName = pyCalleeName(fn);
+    let calleeName = pyCalleeName(fn);
+    if (fn.type === 'identifier' && aliases?.has(calleeName)) {
+        const identity = require('./python-binding-identity').pythonIdentity(fn);
+        if (!routeGraph.PY_ROUTE_FACTORIES.has(identity)) return;
+        calleeName = identity.split('.').at(-1);
+    }
 
     // `<var> = APIRouter(prefix=...)` / `<var> = FastAPI()` - router value,
     // with its constructor prefix.
@@ -2045,7 +2051,8 @@ function visitPyRouterCall(sess, callNode, filePath, entry, index, state) {
         if (!parent || parent.type !== 'assignment') return;
         const left = parent.childForFieldName('left');
         if (!left || left.type !== 'identifier') return;
-        const key = `${filePath}:${left.text}`;
+        const key = pythonContainerKey(index, sess, filePath, left);
+        if (!key) return;
         state.routerVars.add(key);
         if (PY_ROUTER_FACTORIES.has(calleeName)) {
             const prefix = pyPrefixKwarg(sess, filePath, callNode.childForFieldName('arguments'));
@@ -2062,8 +2069,7 @@ function visitPyRouterCall(sess, callNode, filePath, entry, index, state) {
     const recvNode = fn.childForFieldName('object');
     // Non-identifier receivers (self.app, factories) can't be keyed — treat
     // as a root mounter so the edge prefix still applies.
-    const mounterKey = recvNode && recvNode.type === 'identifier'
-        ? `${filePath}:${recvNode.text}` : null;
+    const mounterKey = pythonContainerKey(index, sess, filePath, recvNode);
     const argsNode = callNode.childForFieldName('arguments');
     if (!argsNode) return;
     const positional = [];
