@@ -3850,6 +3850,44 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
     return first.def;
 }
 
+// A missed dot call can still compile after the rename: a different
+// impl may take the old spelling. Check the entire renamed trait slot,
+// including a provided method inherited without a written impl member.
+function rustMethodRenameRisk(index, definitions, closure, slot, unverified, accountParts) {
+    if (slot) {
+        const via = unverified.find(site => site.reason === 'possible-dispatch' &&
+            site.dispatchVia === slot.trait.name && !site.externalContract);
+        if (via) return via;
+    }
+    const { rustMethodCompetitors, getCachedCallsBearing } = require('./callers');
+    const renamed = new Set([...closure, ...(slot?.members || [])]);
+    const conflict = rustMethodCompetitors(index, definitions, renamed, slot?.trait);
+    if (!conflict) return null;
+    const { missing, overlap, hidden, root } = conflict;
+    if (missing) return { file: missing.relativePath, line: missing.nameLine || missing.startLine };
+    const uncertain = unverified.find(site => (!site.slotMember || overlap.has(site.slotMember)) &&
+        ['overload-ambiguous', 'method-ambiguous', 'autoref-dispatch', 'provenance-incomplete',
+            'uncertain-receiver', 'single-owner', 'possible-dispatch'].includes(site.reason));
+    if (uncertain || !hidden.size) return uncertain;
+    // A type spelling can conceal a competing impl, even on a call
+    // currently attributed to a single owner or excluded by type.
+    // Qualified paths (Type::method) do not use dot-call probing.
+    const name = closure[0].name;
+    const dotLines = new Map();
+    const competing = e => {
+        const receiver = e.provenance?.facts?.receiverType;
+        if (receiver && !hidden.has(root(receiver))) return false;
+        if (!dotLines.has(e.file)) {
+            const calls = getCachedCallsBearing(index, e.file, name) || [];
+            dotLines.set(e.file, new Set(calls.filter(c =>
+                c.name === name && c.isMethod && !c.isPathCall).map(c => c.line)));
+        }
+        return dotLines.get(e.file).has(e.line);
+    };
+    const site = accountParts?.confirmedEntries.find(competing) || accountParts?.excludedEntries.find(competing);
+    return site ? { file: path.relative(index.root, site.file), line: site.line } : null;
+}
+
 /**
  * Private keys have no import or dispatch surface. Resolve every use in
  * the declaring class, including callback values and `#key in value`, and
@@ -4048,6 +4086,7 @@ function plan(index, name, options = {}) {
     // The declarations a rename changes together: the pin and its
     // configuration alternatives (fix #419).
     const renameClosure = [def];
+    let rustTraitSlot;
     // Contract membership (fix #360): project slot roots the rename closed
     // over, and Go satisfaction sites the closure could not complete.
     const contractRootDefs = [];
@@ -5299,6 +5338,7 @@ function plan(index, name, options = {}) {
             }
             if (pinTraitDefs.length === 1) {
                 const pinTrait = pinTraitDefs[0];
+                rustTraitSlot = { trait: pinTrait, members: slotMemberDefs };
                 for (const member of index.symbols.get(name) || []) {
                     if (member.file === def.file && member.startLine === def.startLine) continue;
                     if (NON_CALLABLE_TYPES.has(member.type)) continue;
@@ -7147,6 +7187,9 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
+        def.className && changes.some(change => change.newExpression) &&
+        rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
     const ambiguousAlias = options.renameTo && planUnverified.find(site => site.dispatchVia === 'ambiguous-receiver-alias');
     const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
     if (ambiguousPath) unresolvedUse ||= ambiguousPath.file + ':' + ambiguousPath.line;
@@ -7156,6 +7199,10 @@ function plan(index, name, options = {}) {
     if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
+    } else if (dispatchRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Confirm which implementation of "' + name + '" applies at ' + dispatchRisk.file + ':' + dispatchRisk.line +
+            ' before renaming. Partial edits can select a different trait or inherent method.');
     } else if (conditionalPath) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'configuration-alternative',
             'Check which item this path reaches in each build at ' + conditionalPath.file + ':' + conditionalPath.line + '.');

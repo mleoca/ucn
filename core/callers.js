@@ -21581,7 +21581,7 @@ function _fieldReceiverVerdict(index, language, targets, info) {
 // ruling this out, consider *all* spellings an impl of T could use, even
 // aliases introduced in another module. Excess candidates can only hold
 // an exclusion, never justify a binding.
-function _rustProjectionImpls(index, type) {
+function _rustProjectionAliases(index) {
     const memo = index._rustScopeMemo || (index._rustScopeMemo = new Map());
     const tree = require('./rust-modules').moduleTree(index);
     let known = memo.get('projectionAliases');
@@ -21609,8 +21609,12 @@ function _rustProjectionImpls(index, type) {
         known = { aliases, opaque };
         memo.set('projectionAliases', known);
     }
-    const { aliases, opaque } = known;
-    const placements = tree.placementsOf(type.file);
+    return known;
+}
+
+function _rustProjectionImpls(index, type) {
+    const { aliases, opaque } = _rustProjectionAliases(index);
+    const placements = require('./rust-modules').moduleTree(index).placementsOf(type.file);
     const names = new Set([type.name]);
     const impls = [];
     for (const candidate of names) {
@@ -23163,6 +23167,154 @@ function _rustProvidedMethodPossible(index, name, members) {
             _rustTraitBase(impl.traitName) === traitDef.name)) return true;
     }
     return false;
+}
+
+// A project impl can use the spelling of a type or trait imported under
+// another name. Treat those spellings as *possible* matches in either
+// direction, never as positive identity. Build the connected sets once.
+function _rustCompetingOwners(index) {
+    const memo = index._rustScopeMemo || (index._rustScopeMemo = new Map());
+    const cached = memo.get('competingOwners');
+    if (cached) return cached;
+    const plain = name => name?.startsWith('r#') ? name.slice(2) : name;
+    const adjacent = new Map();
+    const add = (from, to) => {
+        if (!adjacent.has(from)) adjacent.set(from, new Set());
+        adjacent.get(from).add(to);
+    };
+    for (const [name, aliases] of _rustProjectionAliases(index).aliases) {
+        for (const alias of aliases) {
+            add(plain(name), plain(alias));
+            add(plain(alias), plain(name));
+        }
+    }
+    const impls = [];
+    for (const symbols of index.symbols.values()) {
+        for (const impl of symbols) if (impl.type === 'impl' && impl.traitName) impls.push(impl);
+    }
+    const roots = new Map();
+    for (const key of adjacent.keys()) {
+        if (roots.has(key)) continue;
+        const names = new Set([key]);
+        for (const spelling of names) {
+            roots.set(spelling, key);
+            for (const next of adjacent.get(spelling) || []) names.add(next);
+        }
+    }
+    const root = name => roots.get(plain(name)) || plain(name);
+    const byTrait = new Map();
+    for (const impl of impls) {
+        const trait = root(_rustTraitBase(impl.traitName));
+        if (!byTrait.has(trait)) byTrait.set(trait, []);
+        byTrait.get(trait).push(impl);
+    }
+    const result = { root, byTrait };
+    memo.set('competingOwners', result);
+    return result;
+}
+
+function _rustWrittenImpl(index, site) {
+    // A member expansion inside a written impl has a fractional
+    // span rooted at its invocation. A generated impl has no header
+    // here and supplies no proof.
+    const start = site.sourceSpan?.start;
+    if (!Number.isInteger(start) && !(site.macroExpansion && Number.isFinite(start))) return null;
+    let tree;
+    try { tree = index._getParsedTree(site.file, index._readFile(site.file), 'rust'); }
+    catch { return null; }
+    let node = tree?.rootNode.descendantForIndex(Math.floor(start));
+    while (node && node.type !== 'impl_item') node = node.parent;
+    return node;
+}
+
+// A forwarding impl for &T requiring T: SameTrait depends on a separate
+// impl for T. It cannot itself supply that impl. Compare full AST paths
+// in the same header: names alone would conflate other::SameTrait.
+function _rustForwardingImpl(index, site, name) {
+    if (!site.implSelfRef || !site.traitName) return false;
+    const impl = _rustWrittenImpl(index, site);
+    if (impl?.childForFieldName('type')?.childForFieldName('type')?.text !== name) return false;
+    const trait = impl.childForFieldName('trait')?.text;
+    return trait === site.traitName && impl.namedChildren.some(list =>
+        (list.type === 'type_parameters' || list.type === 'where_clause') && list.namedChildren.some(p =>
+            p.childForFieldName('left')?.text === name &&
+            p.childForFieldName('bounds')?.namedChildren.some(bound => bound.text === trait)));
+}
+
+// Which project receivers might have same-named methods both inside and
+// outside a rename? A blanket impl can apply to any concrete type, and
+// an impl inheriting a default has no method record under its type name.
+function rustMethodCompetitors(index, definitions, renamed, trait) {
+    const members = definitions.filter(d => d.className && d.type === 'method' &&
+        index.files.get(d.file)?.language === 'rust');
+    if (members.length < 2 || members.every(d => renamed.has(d))) return null;
+    const { root, byTrait } = _rustCompetingOwners(index);
+    const { rustProjectTraits } = require('./contract-membership');
+    const mayImplement = (impl, declaration) => {
+        const base = _rustTraitBase(impl.traitName);
+        if (!base || root(base) !== root(declaration.name)) return false;
+        const candidates = rustProjectTraits(index, impl.traitName, impl.file, impl.startLine);
+        return !candidates.length || candidates.includes(declaration);
+    };
+    const owners = new Map();
+    const blankets = [];
+    const add = (name, member, blanket, impl) => {
+        const key = root(name);
+        const info = { name, inside: renamed.has(member), site: impl || member, hidden: blanket || !!impl };
+        if (blanket) {
+            if (!_rustForwardingImpl(index, info.site, name)) blankets.push(info);
+        } else {
+            if (!owners.has(key)) owners.set(key, []);
+            owners.get(key).push(info);
+        }
+    };
+    for (const member of members) {
+        if (trait && !renamed.has(member) && mayImplement(member, trait)) return { missing: member };
+        const declaration = !member.traitImpl && ownerRefOf(index, member)?.def;
+        if (declaration?.type !== 'trait') {
+            add(member.className, member, _definitionHasGenericOwner(member));
+            continue;
+        }
+        if (trait === declaration && !renamed.has(member)) return { missing: member };
+        if (member.requiredMember) continue;
+        for (const impl of byTrait.get(root(declaration.name)) || []) {
+            if (!mayImplement(impl, declaration)) continue;
+            const overridden = members.some(d => d.traitName === impl.traitName &&
+                d.className === impl.name && d.file === impl.file &&
+                d.startLine >= impl.startLine && d.startLine <= impl.endLine);
+            if (!overridden) add(impl.name, member, _genericParamNames(impl.generics)?.has(impl.name), impl);
+        }
+    }
+    const overlap = new Set();
+    const hidden = new Set();
+    const sameOwner = entries => {
+        const seen = new Map();
+        for (const { name, site, inside } of entries) {
+            if (site.macroExpansion) return true;
+            const node = _rustWrittenImpl(index, site);
+            if (node?.childForFieldName('type')?.type !== 'type_identifier') return true;
+            const binding = require('./rust-names').resolveRustName(index, site.file, site.startLine, name,
+                'type', null, { startIndex: site.sourceSpan.start, alternatives: true });
+            if (binding?.defs?.length !== 1 || !['struct', 'enum', 'union'].includes(binding.defs[0].type)) return true;
+            const owner = binding.defs[0];
+            if (seen.has(owner) && seen.get(owner) !== inside) return true;
+            seen.set(owner, inside);
+        }
+        return false;
+    };
+    for (const entries of owners.values()) {
+        const all = entries.concat(blankets);
+        if (!all.some(m => m.inside) || !all.some(m => !m.inside)) continue;
+        // An unrelated alias in another module cannot merge two
+        // independently resolved concrete type definitions.
+        if (!blankets.length && entries.some(m => m.name !== entries[0].name) && !sameOwner(entries)) continue;
+        const concealed = all.some(m => m.hidden || m.name !== entries[0].name);
+        for (const m of all) {
+            overlap.add(m.name);
+            if (concealed) hidden.add(root(m.name));
+        }
+    }
+    return overlap.size ? { overlap, hidden, root } : null;
 }
 
 /**
@@ -33877,4 +34029,4 @@ function findCallbackUsages(index, name) {
 
 module.exports = { callableReferenceUse, argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
     _isConfigurationAlternative, _isCrossFileConfigurationMember, _configurationAlternativeFiles, _sameOwnerPath,
-    _goFileConstraint, _typeQueryRecords };
+    _goFileConstraint, _typeQueryRecords, rustMethodCompetitors };

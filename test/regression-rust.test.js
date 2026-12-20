@@ -11981,3 +11981,119 @@ describe('fix #882: Rust field aliases retain external owner identity', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #863: Rust method renames cannot silently switch implementations', () => {
+    const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
+    const file = 'src/lib.rs';
+    function fixture(source, fn) {
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: source });
+        try { fn(idx(dir), dir); } finally { rm(dir); }
+    }
+    function plan(index, line = 2, className) {
+        const q = execute(index, 'plan', { name: file + ':' + line + ':choose', className, renameTo: 'select' });
+        assert.ok(q.ok, q.error);
+        assert.ok(q.result.account.conserved);
+        return q.result;
+    }
+    function held(p, line) {
+        assert.ok(p.changes.length);
+        assert.strictEqual(p.changeSummary.reviewRequired, p.changes.length);
+        assert.ok(p.changes.every(c => c.needsReview && !c.newExpression));
+        assert.ok(p.changes.some(c => c.reviewReason === 'ambiguous-binding' &&
+            c.suggestion.includes(file + ':' + line)), JSON.stringify(p.changes));
+    }
+    const token = '#[derive(Clone,Copy)]struct Token;\n';
+    const inherent = 'impl Token{fn choose(&self)->u8{1}}\n';
+    const required = 'trait Select:Sized {fn choose(self)->u8;}\n';
+    const provided = 'trait Select:Sized {fn choose(self)->u8{2}}\n';
+    const body = ' {fn choose(self)->u8{2}}\n';
+    const run = 'pub fn run()->u8{let v:Token=Token;v.choose()}';
+
+    it('never edits an inherent declaration alone while a macro argument would switch to the trait', () => {
+        const src = token + inherent + 'trait Select{fn choose(&self)->u8;}\n' +
+            'impl Select for Token {fn choose(&self)->u8{2}}\n' +
+            'struct Holder<T>{data:T}\n' +
+            'impl<T:Select> Holder<T>{fn call(&self)->u8{self.data.choose()}}\n' +
+            'pub fn run()->String{let h=Holder{data:Token};format!("{}",h.call()+Token.choose())}';
+        fixture(src, index => {
+            const query = () => execute(index, 'verify', { name: file + ':2:choose' }).result;
+            const before = query();
+            const p = plan(index);
+            if (p.changeSummary.reviewRequired) held(p, 7);
+            else assert.deepStrictEqual(p.changes.filter(c => c.newExpression).map(c => c.line), [2, 7]);
+            assert.deepStrictEqual(query(), before);
+            assert.ok(before.account.conserved);
+            for (const pin of [3, 4]) held(plan(index, pin), 6);
+        });
+    });
+
+    for (const [label, prelude, impl] of [
+        ['local type alias', 'type Alias=Token;', 'impl Select for Alias'],
+        ['qualified type alias', 'mod inner{pub(super) type Alias=super::Token;}', 'impl Select for inner::Alias'],
+        ['re-export', 'mod inner{pub(super) use super::Token as Alias;}', 'impl Select for inner::Alias'],
+        ['blanket impl', '', 'impl<T> Select for T'],
+        ['bounded blanket impl', 'trait Tag{} impl Tag for Token{}', 'impl<T:Tag> Select for T'],
+    ]) {
+        for (const [variant, trait, suffix] of [['override', required, body], ['default', provided, ' {}\n']]) {
+            it('holds both sides of a hidden ' + variant + ' through a ' + label, () => {
+                const src = token + inherent + trait + prelude + '\n' + impl + suffix + run;
+                fixture(src, index => {
+                    for (const pin of variant === 'override' ? [2, 3, 5] : [2, 3]) held(plan(index, pin), 6);
+                });
+            });
+        }
+    }
+
+    it('distinguishes a same-named external bound from a forwarding impl', () => {
+        const src = token + 'impl Token{fn choose(&mut self)->u8{1}}\n' + required +
+            'mod other{pub trait Select{}} impl other::Select for Token{}\n' +
+            'impl<T:other::Select> Select for &T' + body + run.replace('let v', 'let mut v');
+        fixture(src, index => held(plan(index), 6));
+    });
+
+    it('holds a declaration and impl on the same line if only one token was claimed', () => {
+        const src = token + required.trim() + ' impl Select for Token' + body;
+        fixture(src, index => {
+            held(plan(index, 2, 'Select'), 2);
+            held(plan(index, 2, 'Token'), 2);
+        });
+    });
+
+    for (const [label, declaration, impl] of [
+        ['imported trait', 'use self::Select as Alt;', 'impl Alt for Token'],
+        ['raw identifier', '', 'impl r#Select for r#Token'],
+    ]) it('holds the declaration if its ' + label + ' impl was not joined', () => {
+        fixture(token + inherent + required + declaration + '\n' + impl + body,
+            index => held(plan(index, 3), 5));
+    });
+
+    for (const [label, extra] of [
+        ['unrelated import alias', 'mod m{use super::Token as Other;}'],
+        ['unrelated type alias', 'mod m{type Other=super::Token;}'],
+        ['forwarding impl', 'impl<T:Select> Select for &T {}'],
+        ['where-bound forwarding impl', 'impl<T> Select for &mut T where T:Select {}'],
+    ]) it('keeps distinct owners editable with ' + label, () => {
+        const src = token + inherent + provided + 'struct Other;impl Select for Other{}\n' + extra + '\n' + run;
+        fixture(src, index => {
+            const p = plan(index);
+            assert.deepStrictEqual(p.changes.filter(c => c.newExpression).map(c => c.line), [2, 6]);
+        });
+    });
+
+    it('recomputes alias overlap when an incremental rebuild moves a receiver', () => {
+        const src = token + inherent + required + 'struct Other; type Alias=Token;\nimpl Select for Alias' + body + run;
+        fixture(src, (index, dir) => {
+            held(plan(index), 6);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            held(plan(cached), 6);
+            fs.writeFileSync(path.join(dir, file), src.replace('Alias=Token', 'Alias=Other'));
+            cached.build(null, { quiet: true, workers: 0 });
+            for (const current of [index, cached, idx(dir)]) {
+                if (current === index) current.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(plan(current).changes.filter(c => c.newExpression).map(c => c.line), [2, 6]);
+            }
+        });
+    });
+});
