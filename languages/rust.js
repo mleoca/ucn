@@ -6910,6 +6910,7 @@ module.exports = {
     isStdExpressionMacro: name => RUST_EXPRESSION_MACROS.has(name),
     walkRustUseTree,
     rustBlockUsePath,
+    rustPlainPathText,
     rustBlockScopeBinding,
     // Query-time type lookup uses the same lexical ribs as call extraction.
     typePathScopeBinding: (node, written) => rustReceiverScopeBindingField(node, written)?.receiverScopeBinding || null,

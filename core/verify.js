@@ -6035,9 +6035,13 @@ function plan(index, name, options = {}) {
                 }
                 // A path value naming a member (`let f = T::method;`, fix
                 // #422) names what its qualifier resolves to by item scopes.
-                if (def.className && ref.receiver && ref.scopedReference &&
+                if (ref.receiver && ref.scopedReference &&
                     langTraits(index.files.get(ref.file)?.language)?.itemScopeResolution) {
-                    return rustPathValueVerdict(index, ref, def);
+                    if (def.className) return rustPathValueVerdict(index, ref, def);
+                    if (rustUseFiles) {
+                        const target = require('./rust-rename').rustFunctionValueTarget(index, ref, name);
+                        return target && pinIdentity.has(target) ? 'edit' : null;
+                    }
                 }
                 // A function declared in a function body (a C# local
                 // function, a nested def) is in scope only in its block:

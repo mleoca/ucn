@@ -6221,6 +6221,40 @@ describe('fix #357: same-name items renamed from different modules pair with the
     });
 });
 
+describe('fix #1008: Rust free-function paths used as values follow the selected item', () => {
+    function check(prefix, body, left, right) {
+        const dir = tmp({
+            'main.rs': ['mod left; mod right;', prefix, 'fn invoke()->i32{' + body + '}',
+                'fn main(){std::process::exit(invoke());}'].join('\n'),
+            'left.rs': 'pub fn choose(_:i32)->i32{11}',
+            'right.rs': 'pub fn choose(_:i32)->i32{22}',
+        });
+        try {
+            const index = idx(dir);
+            for (const [file, expected] of [['left.rs', left], ['right.rs', right]]) {
+                const plan = execute(index, 'plan', { file, line: 1, name: 'choose', renameTo: 'deliver' }).result;
+                const change = plan.changes.find(c => c.file === 'main.rs' && c.line === 3);
+                assert.strictEqual(change?.newExpression, expected && 'fn invoke()->i32{' + expected + '}', body);
+                assert.ok(plan.changes.some(c => c.file === file && c.newExpression?.includes('fn deliver')));
+            }
+        } finally { rm(dir); }
+    }
+    it('edits only the matching value and direct call on a shared row', () => {
+        check('', 'let _=right::choose(3);let x=crate::left::choose;let y=right::choose;x(3)+y(3)',
+            'let _=right::choose(3);let x=crate::left::deliver;let y=right::choose;x(3)+y(3)',
+            'let _=right::deliver(3);let x=crate::left::choose;let y=right::deliver;x(3)+y(3)');
+        check('use left::choose;', 'let choose=right::choose;choose(3)', undefined,
+            'let choose=right::deliver;choose(3)');
+    });
+    it('honors re-exports, block-local module aliases and intervening type aliases', () => {
+        check('mod api{pub use crate::left::choose;}', 'let f=api::choose;f(3)', 'let f=api::deliver;f(3)');
+        check('use left as api;', 'let f={use crate::right as api;api::choose};f(3)', undefined,
+            'let f={use crate::right as api;api::deliver};f(3)');
+        check('use left as api;', 'struct Other;impl Other{fn choose(_:i32)->i32{33}}type api=Other;let f=api::choose;f(3)');
+        check('mod api{pub use crate::other as choose;}pub fn other(_:i32)->i32{33}', 'let f=api::choose;f(3)');
+    });
+});
+
 describe('fix #360: Rust contract membership and macro templates in plan --rename-to', () => {
     const files = {
         'Cargo.toml': '[package]\nname = "f360"\nversion = "0.1.0"\nedition = "2021"\n',

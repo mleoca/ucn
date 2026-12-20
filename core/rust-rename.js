@@ -3,9 +3,31 @@
 const { getParser, safeParse, langTraits } = require('../languages');
 const { sameNode } = require('../languages/utils');
 const { declarationIdentity, sameDeclaration } = require('./provenance');
-const { walkRustUseTree, rustBlockUsePath, rustBlockScopeBinding } = require('../languages/rust');
-const { resolveRustUsePath, rustUseBindingPath, resolveRustName } = require('./rust-names');
+const { walkRustUseTree, rustBlockUsePath, rustBlockScopeBinding, rustPlainPathText, typePathScopeBinding } = require('../languages/rust');
+const { resolveRustUsePath, rustUseBindingPath, resolveRustName, rustPathFunction } = require('./rust-names');
 const { rustPathModule, rustModuleItems, rustModulePathAt } = require('./rust-modules');
+
+// A path in value position can denote a free function rather than a
+// member. Resolve the entire path at this token, including block imports.
+// A path exposed only through a renamed re-export keeps its local spelling.
+function rustFunctionValueTarget(index, ref, name) {
+    if (!Number.isInteger(ref.column)) return null;
+    const source = index._readFile(ref.file);
+    const language = index.files.get(ref.file).language;
+    const tree = index._getParsedTree(ref.file, source, language) || safeParse(getParser(language), source);
+    const node = tree?.rootNode.descendantForPosition({ row: ref.line - 1, column: ref.column });
+    const path = node?.parent;
+    if (path?.type !== 'scoped_identifier' || path.hasError || !sameNode(path.childForFieldName('name'), node) ||
+        node.text !== name || path.parent?.type === 'scoped_identifier') return null;
+    const receiver = rustPlainPathText(path.childForFieldName('path'));
+    if (!receiver) return null;
+    const resolved = rustPathFunction(index, ref.file, {
+        name, receiver, line: ref.line, callStart: path.startIndex,
+        receiverScopeBinding: typePathScopeBinding(path, receiver),
+    }, { followRenames: true });
+    return resolved && !resolved.renamed && !resolved.conditional && resolved.items.length === 1
+        ? resolved.items[0] : null;
+}
 
 // Rust binds each terminal use-tree leaf separately. The module path and a
 // distinct local alias stay unchanged, even if they contain the old name.
@@ -156,4 +178,4 @@ function rustUseRenameSites(index, file, name, closure, changes) {
         conflict: conflictingUse(index, file, tree, leaves, name, changes, entry.relativePath, matches) };
 }
 
-module.exports = { rustUseRenameSites };
+module.exports = { rustUseRenameSites, rustFunctionValueTarget };
