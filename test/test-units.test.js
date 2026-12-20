@@ -697,6 +697,64 @@ describe('test units: a runner bound under another name is still the runner', ()
     });
 });
 
+describe('fix #988: runner paths select the intended test and file', () => {
+    const source = 'def test_price():\n    pass\n';
+    const python = file => answerFor({ 'pytest.ini': '[pytest]\n', [file]: source }, file);
+
+    it('distinguishes pytest node ID separators from literal punctuation', () => {
+        for (const file of ['tests/test_a::b.py', 'tests/test_a[b].py', '[v1]/test_price.py', 'test_[.py', 'a\u202e/test_a.py']) {
+            const { facts, units } = python(file);
+            assert.strictEqual(facts.tests, 1);
+            assert.strictEqual(facts.runWithheld, 'path-not-selectable', file);
+            assert.strictEqual(units[0].selectorWithheld, 'path-not-selectable', file);
+        }
+        for (const file of ['tests/test_a]b.py', 'tests/test_a:b.py', 'tests/test_a b.py', 'tests/@team/test_a.py']) {
+            const { facts, units } = python(file);
+            const quote = file.includes(' ') || file.includes(']') ? "'" : '';
+            assert.strictEqual(selectorText(facts.run), 'pytest ' + quote + file + quote);
+            assert.strictEqual(selectorText(units[0].selector), 'pytest ' + quote + file + '::test_price' + quote);
+        }
+    });
+
+    it('protects paths that would become pytest options or argument files in a joined command', () => {
+        const dir = tmp({
+            '-pkg/pytest.ini': '[pytest]\n',
+            '-pkg/-team/test_a.py': source, '-pkg/@team/test_b.py': source, '-pkg/a::b/test_c.py': source,
+        });
+        try {
+            const index = idx(dir);
+            const model = createTestModel(index);
+            const files = ['-team/test_a.py', '@team/test_b.py', 'a::b/test_c.py'].map(file => path.join(dir, '-pkg', file));
+            for (const [i, arg] of ['./-team/test_a.py', './@team/test_b.py'].entries()) {
+                const unit = model.unitsOf(files[i]).units[0];
+                assert.strictEqual(selectorText(model.selectorOf(files[i], unit).selector),
+                    '(cd ./-pkg && pytest ' + arg + '::test_price)');
+            }
+            assert.deepStrictEqual(commandsFor(model, files), ['(cd ./-pkg && pytest ./-team/test_a.py ./@team/test_b.py)']);
+        } finally { rm(dir); }
+    });
+
+    it('does not pass an option in place of a JavaScript test path', () => {
+        for (const runner of ['node --test', 'mocha', 'jest', 'vitest']) {
+            const file = '-team/price.test.js';
+            const prelude = runner === 'node --test' ? "const test = require('node:test');\n" : '';
+            const { facts, units } = answerFor({
+                'package.json': JSON.stringify({ scripts: { test: runner } }),
+                [file]: prelude + (runner === 'mocha' ? 'it' : 'test') + "('price', () => {});\n",
+            }, file);
+            if (runner === 'node --test') {
+                assert.strictEqual(facts.runWithheld, 'path-not-selectable');
+                assert.strictEqual(units[0].selectorWithheld, 'path-not-selectable');
+                continue;
+            }
+            for (const command of [facts.run, units[0].selector]) {
+                assert.ok(selectorText(command).includes(' ./-team/price.test.js'), runner);
+            }
+        }
+    });
+});
+
+
 describe('fix #771: unique selectors use each runner’s view of a title', () => {
     it('checks a linked test against unlinked tests in the same file only', () => {
         const dir = tmp({

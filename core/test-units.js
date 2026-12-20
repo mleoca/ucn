@@ -57,6 +57,12 @@ function shellWord(value) {
     return `'${text.replace(/'/g, `'\\''`)}'`;
 }
 
+// Shell quoting alone cannot stop a runner or cd from reading the path
+// as an option. pytest also expands @file into arguments (fix #988).
+function positionalPath(file, runner) {
+    return /^[+-]/.test(file) || (runner === 'pytest' && file.startsWith('@')) ? './' + file : file;
+}
+
 function regexLiteral(text) {
     return String(text).replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
@@ -1474,12 +1480,19 @@ const SELECTORS = {
         const options = runner.collection && runner.collection.options;
         if (options && options.unread) return withheld('runner-options-not-read');
         if (unit && unit.deselected) return withheld('deselected-by-options');
-        if (!unit) return command(runner, ['pytest', shellWord(file)]);
-        return command(runner, ['pytest', shellWord([file, ...unit.suite, unit.name].join('::'))]);
+        // A node ID begins at :: and a parameter ID at the first [.
+        // Neither delimiter can be escaped in pytest's path component.
+        if (file.includes('::') || file.includes('[')) return withheld('path-not-selectable');
+        const arg = positionalPath(file, runner.id);
+        const id = unit ? [arg, ...unit.suite, unit.name].join('::') : arg;
+        return command(runner, ['pytest', shellWord(id)]);
     },
     'node-test'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        // Node normalizes ./ away when spawning its per-file process.
+        // Even -- in the parent leaves the child reading a leading option.
+        if (file.startsWith('-')) return withheld('path-not-selectable');
         const script = nodeTestScript(runner.script);
         // Reporting options, source maps and warning flags are not loaders.
         // Native stripping covers .[cm]ts but cannot execute JSX.
@@ -1502,7 +1515,7 @@ const SELECTORS = {
             return withheld('runner-config-not-read');
         }
         // A bare path is a pattern jest tries on every test file's path.
-        const words = ['npx', 'jest', '--runTestsByPath', shellWord(file)];
+        const words = ['npx', 'jest', '--runTestsByPath', shellWord(positionalPath(file))];
         if (unit) words.push('-t', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
@@ -1520,7 +1533,7 @@ const SELECTORS = {
         // vitest refuses a focused test where CI is set unless told to
         // allow it (measured).
         const focus = model.declared(filePath)?.focus ? ['--allowOnly'] : [];
-        const words = ['npx', 'vitest', 'run', ...focus, shellWord(file)];
+        const words = ['npx', 'vitest', 'run', ...focus, shellWord(positionalPath(file))];
         if (unit) words.push('-t', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
@@ -1536,7 +1549,7 @@ const SELECTORS = {
         // configuration registers.
         const registers = loading.length > 0 || ['require', 'loader', 'import', 'node-option'].some(key => config.keys && config.keys.has(key));
         if (/\.[cm]?tsx?$/.test(file) && !registers) return withheld('loader-unknown');
-        const words = ['npx', 'mocha', ...loading.map(shellWord), shellWord(file)];
+        const words = ['npx', 'mocha', ...loading.map(shellWord), shellWord(positionalPath(file))];
         if (unit) words.push('--grep', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
@@ -3457,6 +3470,7 @@ function createTestModel(index, options = {}) {
         if (!runner.id) return withheld(runner.reason || 'no-runner-evidence');
         const build = SELECTORS[runner.id];
         if (!build) return withheld('runner-not-modeled');
+        if (UNSAFE_TITLE.test(fileEntry.relativePath)) return withheld('path-not-selectable');
         if (unit && unit.kind !== 'test') return withheld('not-a-test');
         if (unit && unit.name == null) return withheld('name-not-literal');
         if (unit && unit.dynamic) return withheld(unit.dynamic);
@@ -3790,7 +3804,7 @@ function globMatches(glob, name) {
 /** A selector as one shell line. */
 function selectorText(selector) {
     if (!selector) return null;
-    return selector.cwd ? `(cd ${shellWord(selector.cwd)} && ${selector.command})` : selector.command;
+    return selector.cwd ? `(cd ${shellWord(positionalPath(selector.cwd))} && ${selector.command})` : selector.command;
 }
 
 // Declarations whose names at run time are not the written one, or that
