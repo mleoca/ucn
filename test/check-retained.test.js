@@ -85,10 +85,29 @@ describe('fix #674: only unrelated calls survive a proved local substitution', (
     });
 
     it('requires a number default in the same argument position', () => {
-        const code = value => 'function f(x: number, precision?: number) { keep(x); const a = x.toFixed(' + value + '); }';
+        const code = value => 'function f(x: number, precision?: number) { const a = x.toFixed(' + value + '); keep(a); }';
         assert.ok(paired(code('precision || 2'), code('precision ?? 2'), 'typescript'));
         assert.ok(!paired(code('precision || 2'), code('precision ?? "2"'), 'typescript'));
         assert.ok(!paired(code('precision || 2'), code('precision ?? 3'), 'typescript'));
+    });
+
+    it('fix #822: requires an unshadowed primitive at the numeric default', () => {
+        const pairedDefault = (type, prefix, guard = false) => {
+            const body = 'const a = x.toFixed(precision || 2);';
+            const source = 'function f(x: ' + type + ', precision?: number) { ' + prefix +
+                (guard ? 'if (typeof x === "number") { ' + body + ' }' : body) + ' keep(1); }';
+            return paired(source, source.replace('||', '??'), 'typescript');
+        };
+        assert.ok(pairedDefault('number | string | undefined', '', true));
+        for (const type of ['Branded', 'number & {toFixed(n: 2): "two"}', 'unknown', 'any']) {
+            assert.ok(!pairedDefault(type, '', true), type);
+        }
+        for (const guarded of [true, false]) {
+            for (const prefix of ['keep(x);', 'if (!valid(x)) return;', 'const { \\u0078 } = model;',
+                'const { precisi\\u006fn } = model;', 'const box = {x};']) {
+                assert.ok(!pairedDefault('number', prefix, guarded), prefix);
+            }
+        }
     });
 });
 

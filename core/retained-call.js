@@ -96,12 +96,30 @@ function parameter(owner, name, type) {
     const body = field(owner, 'body');
     for (const n of body.descendantsOfType(['variable_declarator', 'assignment_expression', 'augmented_assignment_expression',
         'required_parameter', 'optional_parameter', 'catch_clause', 'for_in_statement', 'function_declaration',
-        'arrow_function', 'function_expression', 'class_declaration'])) {
+        'arrow_function', 'function_expression', 'class_declaration', 'enum_declaration', 'generator_function_declaration'])) {
         const target = field(n, 'name') || field(n, 'left') || field(n, 'pattern') || field(n, 'parameter');
         if (target?.text === name || target?.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
             .some(t => t.text === name)) return null;
     }
     return param;
+}
+
+// A typeof check can leave a subtype with its own overloads. Only a
+// union written entirely in primitives rules out those refinements.
+function primitiveAlternatives(owner, name) {
+    const formal = field(owner, 'parameters')?.namedChildren.find(p => field(p, 'pattern')?.text === name);
+    const annotation = field(formal, 'type');
+    const type = annotation?.lastNamedChild;
+    if (!type || !parameter(owner, name, type.text)) return null;
+    const alternatives = new Set();
+    function collect(node) {
+        if (node.type === 'union_type') return node.namedChildren.every(collect);
+        if (!['predefined_type', 'literal_type'].includes(node.type) ||
+            !['number', 'boolean', 'bigint', 'string', 'symbol', 'null', 'undefined'].includes(node.text)) return false;
+        alternatives.add(node.text);
+        return true;
+    }
+    return collect(type) ? alternatives : null;
 }
 
 function numberDefault(owner, a, b) {
@@ -118,7 +136,16 @@ function numberDefault(owner, a, b) {
         parent.parent?.parent?.startIndex && field(test, 'operator')?.text === '===' &&
         field(test, 'left')?.firstChild?.type === 'typeof' && field(field(test, 'left'), 'argument')?.text === object.text &&
         ["'number'", '"number"'].includes(field(test, 'right')?.text);
-    if (!narrowed && parameter(owner, object.text, 'number')?.type !== 'required_parameter') return false;
+    if (narrowed ? !primitiveAlternatives(owner, object.text)?.has('number') :
+        parameter(owner, object.text, 'number')?.type !== 'required_parameter') return false;
+    // An earlier assertion or predicate, including an imported one, can
+    // refine number to an intersection with a literal-only toFixed overload.
+    // Accept the primitive guard above as the only prior receiver read.
+    const guard = narrowed && field(field(test, 'left'), 'argument');
+    for (const use of field(owner, 'body').descendantsOfType(['identifier', 'shorthand_property_identifier'])) {
+        if (use.startIndex >= object.startIndex) break;
+        if (use.text === object.text && !sameNode(use, guard)) return false;
+    }
     return parameter(owner, left.text, 'number')?.type === 'optional_parameter' &&
         b.parent.type === 'arguments' && args(parent).length === 1 && property(parent) === 'toFixed' &&
         sameNode(field(parent?.parent, 'value'), parent) && parent.parent.type === 'variable_declarator' &&
@@ -222,7 +249,8 @@ function retainedCalls(before, after, syntax, issues, index, revision, file) {
     }
     // Spelled identifiers and their escaped forms bind to the same name.
     // Avoid reasoning about shadowing from raw names in that case.
-    if (after.tree.rootNode.descendantsOfType(['identifier', 'type_identifier', 'property_identifier'])
+    if (after.tree.rootNode.descendantsOfType(['identifier', 'type_identifier', 'property_identifier',
+        'shorthand_property_identifier', 'shorthand_property_identifier_pattern'])
         .some(n => n.text.includes('\\'))) return false;
     // Ambient declarations may add a predicate overload in another module.
     if (index) {
