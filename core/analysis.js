@@ -3901,29 +3901,43 @@ function auditAsync(index, options = {}) {
                     'anonymous_method_expression', 'lambda_expression']),
             }[language] || new Set();
 
+            // Function names and parameters may literally be called async.
+            // Only the keyword token or a C# modifier marks the function.
             function isAsyncFnNode(node) {
-                if (!node) return false;
-                // Python: async_function_definition is the explicit marker.
                 if (node.type === 'async_function_definition') return true;
-                // JS/TS arrow_function / function_expression / function_declaration:
-                // the `async` keyword is a child of the node OR appears as
-                // first token in node text.
-                const t = node.text || '';
-                if (t.trimStart().startsWith('async ')) return true;
-                // method_definition: scan first child for 'async' identifier.
-                for (let i = 0; i < node.namedChildCount; i++) {
-                    const c = node.namedChild(i);
-                    if (c.type === 'async' || (c.type === 'modifier' && c.text === 'async')) {
-                        return true;
-                    }
+                for (let i = 0; i < node.childCount; i++) {
+                    const child = node.child(i);
+                    if (child.type === 'async' || child.type === 'modifier' && child.text === 'async') return true;
                 }
                 return false;
             }
 
-            // Find the nearest enclosing function symbol whose name matches
-            // a top-level async fn. Returns the symbol when the call's
-            // immediate enclosing fn-node is async (so callbacks inside an
-            // async fn aren't misclassified as async themselves).
+            // Declarations can share a line or put the initializer on a
+            // different line. Match the function itself, never a line peer.
+            const asyncByStart = new Map();
+            for (const fn of asyncFns) {
+                const start = fn.sourceSpan?.start;
+                if (Number.isInteger(start) && (!asyncByStart.has(start) || asyncByStart.get(start).bodyScopedName)) {
+                    asyncByStart.set(start, fn);
+                }
+            }
+            const byFunction = new Map();
+            function asyncOwner(node) {
+                if (byFunction.has(node.id)) return byFunction.get(node.id);
+                let owner = null;
+                if (isAsyncFnNode(node)) {
+                    // A callable property can be indexed at the pair's key.
+                    const pair = node.parent?.type === 'pair' ? node.parent : null;
+                    owner = asyncByStart.get(node.startIndex) || (pair && asyncByStart.get(pair.startIndex)) || {
+                        name: node.childForFieldName('name')?.text || '<anonymous>',
+                        startLine: node.startPosition.row + 1,
+                        endLine: node.endPosition.row + 1,
+                    };
+                }
+                byFunction.set(node.id, owner);
+                return owner;
+            }
+
             function nearestAsyncEnclosing(callNode) {
                 // Python creates a dormant coroutine even in a synchronous
                 // scope. A discarded expression never runs; returning or
@@ -3934,19 +3948,8 @@ function auditAsync(index, options = {}) {
                 let cur = callNode.parent;
                 while (cur) {
                     if (FN_NODE_TYPES.has(cur.type)) {
-                        if (isAsyncFnNode(cur)) {
-                            // Match against asyncFns to get caller name.
-                            const startLine = cur.startPosition.row + 1;
-                            for (const fn of asyncFns) {
-                                if (fn.startLine === startLine) return fn;
-                            }
-                            // Anonymous async fn — return a synthetic record.
-                            return {
-                                name: '<anonymous>',
-                                startLine,
-                                endLine: cur.endPosition.row + 1,
-                            };
-                        }
+                        const owner = asyncOwner(cur);
+                        if (owner) return owner;
                         if (discardedPython || langTraits(language)?.storedCoroutines) return {
                             name: cur.childForFieldName('name')?.text || '<anonymous>',
                             startLine: cur.startPosition.row + 1,

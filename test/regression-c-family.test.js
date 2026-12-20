@@ -4611,6 +4611,23 @@ describe('fix #362: token-pasting macro dispatch', () => {
     });
 });
 
+describe('fix #843: a C# async lambda has its own caller identity', () => {
+    it('does not borrow a same-line async method name', () => {
+        const dir = tmp({ 'Worker.cs': [
+            'using System.Threading.Tasks;',
+            'class Worker {',
+            '  static async Task Work(){await Task.Yield();}',
+            '  static async Task Outer(){Work();} static Task Run()=>Task.Run(async()=>{Work();});',
+            '}',
+        ].join('\n') });
+        try {
+            const result = idx(dir).auditAsync({});
+            assert.deepStrictEqual(result.issues.map(r => [r.line, r.callerName, r.calleeName]),
+                [[4, '<anonymous>', 'Work'], [4, 'Outer', 'Work']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #364: audit-async classifies C# async producers by what a call returns', () => {
     it('async iterators feed await foreach, async void has nothing to await, Task calls must be awaited', () => {
         const dir = tmp({

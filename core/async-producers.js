@@ -250,6 +250,7 @@ function pythonScopeBindings(scope) {
 }
 
 function jsScopeBindings(scope) {
+    const { unwrapValueExpression } = require('../languages/static-js');
     const map = new Map();
     if (JS_FUNCTIONS.has(scope.type)) {
         const params = scope.childForFieldName('parameters') || scope.childForFieldName('parameter');
@@ -292,9 +293,9 @@ function jsScopeBindings(scope) {
                 for (const decl of statement.namedChildren) {
                     if (decl.type !== 'variable_declarator') continue;
                     const nameNode = decl.childForFieldName('name');
-                    const value = decl.childForFieldName('value');
-                    if (nameNode?.type === 'identifier' && value && JS_FUNCTION_VALUES.has(value.type)) {
-                        addBinding(map, nameNode.text, { kind: 'def', node: decl });
+                    const value = unwrapValueExpression(decl.childForFieldName('value'), true);
+                    if (nameNode?.type === 'identifier' && JS_FUNCTION_VALUES.has(value?.type)) {
+                        addBinding(map, nameNode.text, { kind: 'def', node: value });
                     } else {
                         const names = [];
                         collectPatternNames(nameNode, names, []);
@@ -346,6 +347,13 @@ function callableSymbolsByName(fileEntry) {
     return byName;
 }
 
+// A declaration's line may also contain a different, synchronous
+// definition of the same name. The indexed span belongs to the function.
+function jsSymbolAt(symbolsByName, name, node) {
+    return (symbolsByName.get(name) || []).find(symbol =>
+        symbol.sourceSpan?.start === node.startIndex && symbol.sourceSpan.end === node.endIndex);
+}
+
 /** The indexed symbol of a definition whose name token is on `line`. */
 function symbolAtLine(symbolsByName, name, line) {
     let best = null;
@@ -381,6 +389,7 @@ function createLexicalResolver(fileEntry, language) {
     };
     const symbolsByName = callableSymbolsByName(fileEntry);
     const symbolFor = (entry, name) => {
+        if (family === 'js') return jsSymbolAt(symbolsByName, name, entry.node);
         const nameNode = entry.node.childForFieldName('name');
         return symbolAtLine(symbolsByName, name, (nameNode || entry.node).startPosition.row + 1);
     };
@@ -503,8 +512,7 @@ function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen,
         const bound = jsProgramScope(index, file, entry, memo)?.get(detail.name);
         if (!bound || bound.some(binding => binding.kind !== 'def')) return null;
         for (const def of bound) {
-            const nameNode = def.node.childForFieldName('name');
-            const symbol = symbolAtLine(symbols, detail.name, (nameNode || def.node).startPosition.row + 1);
+            const symbol = jsSymbolAt(symbols, detail.name, def.node);
             if (!symbol || symbol.className) return null;
             defs.push(symbol);
         }

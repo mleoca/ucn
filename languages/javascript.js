@@ -80,7 +80,6 @@ function hasAsyncToken(node) {
     for (let i = 0; i < (node?.childCount || 0); i++) {
         const child = node.child(i);
         if (child.type === 'async') return true;
-        if (child.isNamed) return false;
     }
     return false;
 }
@@ -557,7 +556,7 @@ function appendObjectFunctionMembers(objectNode, functions, lines, extraFields =
  * leaking fake exports into api/fileExports and corrupting isAsync).
  * Accepts the declaration or its export_statement wrapper.
  */
-function extractModifiers(node) {
+function extractModifiers(node, callable) {
     const mods = [];
     if (!node) return mods;
     let decl = node;
@@ -565,18 +564,9 @@ function extractModifiers(node) {
         mods.push('export');
         decl = node.childForFieldName('declaration') || node;
     }
-    // Resolve to the actual function-shaped node: `const x = async () => {}`
-    // keeps its async token on the arrow, not the declaration.
-    if (decl.type === 'lexical_declaration' || decl.type === 'variable_declaration') {
-        const declarator = decl.namedChildren.find(c => c.type === 'variable_declarator');
-        const value = declarator && declarator.childForFieldName('value');
-        if (value) decl = value;
-    }
-    let isAsync = false;
-    for (let i = 0; i < decl.childCount; i++) {
-        if (decl.child(i).type === 'async') { isAsync = true; break; }
-    }
-    if (isAsync) mods.push('async');
+    // Comma-separated declarations can mix synchronous and async values.
+    // Read the token on the actual function, including wrapped initializers.
+    if (hasAsyncToken(callable || decl)) mods.push('async');
     if (node.type === 'export_statement') {
         for (let i = 0; i < node.childCount; i++) {
             if (node.child(i).type === 'default') { mods.push('default'); break; }
@@ -946,7 +936,7 @@ function _processFunction(node, functions, processedRanges, lines) {
                 indent,
                 isArrow: false,
                 isGenerator: isGenerator(node),
-                isAsync: node.text.trimStart().startsWith('async '),
+                isAsync: hasAsyncToken(node),
                 modifiers: [],
                 // ECMA-262: a FunctionExpression's BindingIdentifier is in
                 // scope only within its own body — the name creates no
@@ -1032,15 +1022,9 @@ function _processFunction(node, functions, processedRanges, lines) {
                         const paramsStructured = parseStructuredParams(paramsNode, 'javascript');
                         const typeAnno = buildTypeAnnotations(paramsStructured, returnType, lines, startLine, true);
                         // Check parent for export status (lexical_declaration inside export_statement)
-                        const modifiers = node.parent && node.parent.type === 'export_statement'
-                            ? extractModifiers(node.parent)
-                            : extractModifiers(node);
-                        // Feature B: detect async — for arrow/fn-expressions the `async`
-                        // keyword precedes the parameter list on the value node, NOT on
-                        // the lexical_declaration text. extractModifiers walked the full
-                        // declaration text, so we double-check the value node directly.
-                        const valueIsAsync = valueNode.text.trimStart().startsWith('async ');
-                        const isAsync = valueIsAsync || modifiers.includes('async');
+                        const modifiers = extractModifiers(
+                            node.parent?.type === 'export_statement' ? node.parent : node, valueNode);
+                        const isAsync = modifiers.includes('async');
                         const returnedCall = returnedArrowCallSpan(valueNode);
 
                         functions.push({
@@ -1795,7 +1779,7 @@ function extractClassMembers(classNode, codeOrLines) {
                     memberType = 'override';
                 }
 
-                const isAsync = text.match(/^\s*(?:(?:public|private|protected)\s+)?(?:static\s+)?(?:override\s+)?async\s/) !== null;
+                const isAsync = hasAsyncToken(child);
                 const returnType = extractReturnType(child) ||
                     (returnsReceiverSelf(child) ? 'this' : null);
                 const returnedReceiverPath = !returnType

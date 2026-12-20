@@ -13334,6 +13334,64 @@ describe('fix #400: namespace-import type references and tests through export-al
     });
 });
 
+describe('fix #843: async identity belongs to the callable token and span', () => {
+    const audit = (source, ext) => {
+        const code = ext === 'html' ? '<script>' + source + '</script>' : source;
+        const dir = tmp({ ['app.' + ext]: code });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            const flags = new Map([...index.symbols].filter(([, defs]) => defs.length === 1)
+                .map(([name, [def]]) => [name, !!def.isAsync || !!def.modifiers?.includes('async')]));
+            return { flags, issues: result.issues.map(r => [r.line, r.callerName, r.calleeName]) };
+        } finally { rm(dir); }
+    };
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) {
+        it(ext + ' reads async tokens without treating a parameter or method name as a keyword', () => {
+            const { flags, issues } = audit([
+                'async function helper(){ return 1; }',
+                'const param = async => { helper(); };',
+                'class C { async (){ helper(); } static async run(){ helper(); } }',
+                'const first = async()=>{}, second = async()=>{helper();};',
+                'const wrapped =',
+                '  (async/*ok*/()=>{helper();});',
+                'async\tfunction spaced(){helper();}',
+                'const o = { async before(){}, key: async()=>{helper();} };',
+                'async function outer(){ register(async()=>{helper();}); }',
+            ].join('\n'), ext);
+            assert.strictEqual(flags.get('param'), false);
+            assert.strictEqual(flags.get('async'), false);
+            assert.strictEqual(flags.get('wrapped'), true);
+            assert.deepStrictEqual(issues, [
+                [3, 'run', 'helper'], [4, 'second', 'helper'], [6, 'wrapped', 'helper'],
+                [7, 'spaced', 'helper'], [8, 'key', 'helper'], [9, '<anonymous>', 'helper'],
+            ]);
+        });
+
+        it(ext + ' keeps same-line producers separate through parentheses and inner declarations', () => {
+            const { flags, issues } = audit([
+                'const a=async()=>1, b=()=>2, c=(/*ok*/async()=>3);',
+                'const d=()=>4, e=async()=>5, f=async =>6;',
+                'async function run(){ a(); b(); c(); d(); e(); f(); }',
+                'const sync=async()=>1; async function other(){const sync=()=>1;sync();}',
+                'function job(){} async function local(){async function job(){} job();}',
+            ].join('\n'), ext);
+            assert.deepStrictEqual(['a', 'b', 'c', 'd', 'e', 'f'].map(name => flags.get(name)),
+                [true, false, true, false, true, false]);
+            assert.deepStrictEqual(issues, [[3, 'run', 'a'], [3, 'run', 'c'], [3, 'run', 'e'], [5, 'local', 'job']]);
+        });
+    }
+
+    it('recognizes a typed wrapper and a TypeScript method with several modifiers', () => {
+        const { issues } = audit([
+            'const work = (async()=>7) satisfies (()=>Promise<number>);',
+            'class Service { public static async run(){work();} }',
+        ].join('\n'), 'ts');
+        assert.deepStrictEqual(issues, [[2, 'run', 'work']]);
+    });
+});
+
 describe('fix #402: audit-async import chains and typed receivers, default imports, mocha contexts, project globals', () => {
     const flagged = index => index.auditAsync({}).issues.map(i => `${i.file}:${i.line}:${i.calleeName}`).sort();
 
