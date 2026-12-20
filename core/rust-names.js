@@ -38,7 +38,7 @@
 'use strict';
 
 const path = require('path');
-const { moduleTree } = require('./rust-modules');
+const { moduleTree, rustItemEncloses } = require('./rust-modules');
 const { rustInlineChainAt, findCargoRoot, workspaceCrateRegistry } = require('./imports');
 
 const FUNCTION_KINDS = new Set(['function', 'method', 'constructor', 'static']);
@@ -74,10 +74,10 @@ function moduleObject(tree, root, segs) {
 }
 
 /** The module a source position belongs to. */
-function moduleAt(index, file, line) {
+function moduleAt(index, file, line, startIndex) {
     const tree = moduleTree(index);
     const own = tree.moduleOf(file);
-    return moduleObject(tree, own.root, [...own.segs, ...rustInlineChainAt(tree.inlineByFile.get(file) || [], line)]);
+    return moduleObject(tree, own.root, [...own.segs, ...rustInlineChainAt(tree.inlineByFile.get(file) || [], line, startIndex)]);
 }
 
 /**
@@ -187,7 +187,7 @@ function moduleContent(index, tree, mod) {
         const fileEntry = index.files.get(entry.file);
         if (!fileEntry) { opaque = true; continue; }
         const inline = tree.inlineByFile.get(entry.file) || [];
-        const inModule = line => sameChain(rustInlineChainAt(inline, line), entry.chain);
+        const inModule = (line, start) => sameChain(rustInlineChainAt(inline, line, start), entry.chain);
         // A parse error may hide items, unless it lies inside a function
         // body (`&raw const x` an older grammar cannot read).
         if ((fileEntry.parseErrorRegions || []).some(([start, end]) => !(fileEntry.symbols || []).some(symbol =>
@@ -195,9 +195,9 @@ function moduleContent(index, tree, mod) {
         for (const detail of fileEntry.importDetails || []) {
             if (detail.lexicalScopeStartLine != null || detail.line == null) continue;
             if (detail.type !== 'use' && detail.type !== 'use-glob' && detail.type !== 'include') continue;
-            if (!inModule(detail.line)) continue;
+            if (!inModule(detail.line, detail.statementStart)) continue;
             if (detail.type === 'include') { opaque = true; continue; }
-            const site = { path: detail.module, file: entry.file, line: detail.line,
+            const site = { path: detail.module, file: entry.file, line: detail.line, startIndex: detail.statementStart,
                 visibility: detail.visibility || null, isUse: true,
                 conditions: detail.conditions || null };
             if (detail.type === 'use-glob') { globs.push(site); continue; }
@@ -207,7 +207,7 @@ function moduleContent(index, tree, mod) {
             }
         }
         for (const macro of fileEntry.itemMacros || []) {
-            if (!inModule(macro.line)) continue;
+            if (!inModule(macro.line, macro.statementStart)) continue;
             for (const word of macro.words || []) macroWords.add(word);
         }
     }
@@ -224,33 +224,19 @@ function moduleItems(index, tree, mod, name, ns) {
         const entry = mod.entries.find(candidate => candidate.file === def.file);
         if (!entry) continue;
         const inline = tree.inlineByFile.get(def.file) || [];
-        let chain = rustInlineChainAt(inline, def.startLine);
+        let chain = rustInlineChainAt(inline, def.startLine, def.sourceSpan?.start);
         // An inline module's own lines lie inside it.
-        if (def.type === 'module' && inline.some(mod2 => mod2.name === def.name && mod2.startLine === def.startLine)) {
+        if (def.type === 'module' && inline.some(mod2 => mod2.name === def.name &&
+            mod2.startLine === def.startLine && (mod2.start == null || mod2.start === def.sourceSpan?.start))) {
             chain = chain.slice(0, -1);
         }
         if (!sameChain(chain, entry.chain)) continue;
         const fileEntry = index.files.get(def.file);
         if ((fileEntry?.symbols || []).some(symbol => symbol !== def && FUNCTION_KINDS.has(symbol.type) &&
-            encloses(symbol, def))) continue;
+            rustItemEncloses(symbol, def))) continue;
         out.push(def);
     }
     return out;
-}
-
-/**
- * Does function `outer` enclose item `inner`? By source spans (byte offsets;
- * generated items carry ordered fractional offsets within their expansion),
- * else by lines.
- */
-function encloses(outer, inner) {
-    const a = outer.sourceSpan;
-    const b = inner.sourceSpan;
-    if (Number.isFinite(a?.start) && Number.isFinite(a?.end) && Number.isFinite(b?.start) && Number.isFinite(b?.end)) {
-        return a.start <= b.start && a.end >= b.end && (a.start !== b.start || a.end !== b.end);
-    }
-    return outer.startLine <= inner.startLine && outer.endLine >= inner.endLine &&
-        !(outer.startLine === inner.startLine && outer.name === inner.name);
 }
 
 function childModuleOf(tree, mod, def) {
@@ -258,15 +244,15 @@ function childModuleOf(tree, mod, def) {
 }
 
 /** Can a glob in `site` (module position) import an item with `modifiers` declared at (file, line)? */
-function visibleFrom(index, visibility, file, line, siteFile, siteLine) {
+function visibleFrom(index, visibility, file, line, startIndex, site) {
     const { rustItemAccessible } = require('./rust-modules');
     const mods = Array.isArray(visibility) ? visibility : visibility ? [visibility] : [];
     const normalized = mods.map(m => String(m).replace(/\s+/g, ''));
     if (normalized.some(m => m.startsWith('pub(in'))) return null;
-    return rustItemAccessible(index, normalized, file, line, siteFile, siteLine);
+    return rustItemAccessible(index, normalized, file, line, site.file, site.line, startIndex, site.startIndex);
 }
 
-const defKey = item => `${item.def.file}\0${item.def.startLine}\0${item.def.type}\0${item.def.name}`;
+const defKey = item => `${item.def.file}\0${item.def.startLine}\0${item.def.type}\0${item.def.name}\0${item.def.bindingId ?? ''}`;
 
 function merge(results) {
     const defs = new Map();
@@ -463,7 +449,7 @@ function finish(state, key, result) {
 function lookupInModule(index, tree, mod, name, ns, site, depth) {
     const state = stateOf(index);
     if (!isProperCrateRoot(index, mod.root)) return UNKNOWN;
-    const key = `${mod.key}\0${name}\0${ns}\0${site ? `${site.file}\0${site.line}` : ''}`;
+    const key = `${mod.key}\0${name}\0${ns}\0${site ? `${site.file}\0${site.line}\0${site.startIndex ?? ''}` : ''}`;
     const memo = state.lookups.get(key);
     if (memo) return memo;
     if (state.inProgress.has(key)) return { absent: true, cut: true };
@@ -474,7 +460,7 @@ function lookupInModule(index, tree, mod, name, ns, site, depth) {
         const explicit = [];
         for (const def of moduleItems(index, tree, mod, name, ns)) {
             if (site) {
-                const visible = visibleFrom(index, def.modifiers, def.file, def.startLine, site.file, site.line);
+                const visible = visibleFrom(index, def.modifiers, def.file, def.startLine, def.sourceSpan?.start, site);
                 if (visible === null) { explicit.push({ result: UNKNOWN }); continue; }
                 if (!visible) continue;
             }
@@ -482,7 +468,7 @@ function lookupInModule(index, tree, mod, name, ns, site, depth) {
         }
         for (const use of content.uses.get(name) || []) {
             if (site) {
-                const visible = visibleFrom(index, use.visibility, use.file, use.line, site.file, site.line);
+                const visible = visibleFrom(index, use.visibility, use.file, use.line, use.startIndex, site);
                 if (visible === null) { explicit.push({ result: UNKNOWN }); continue; }
                 if (!visible) continue;
             }
@@ -503,7 +489,7 @@ function lookupInModule(index, tree, mod, name, ns, site, depth) {
                 // An outer glob reaches this module's glob imports only where
                 // the `use` is visible to it.
                 if (site) {
-                    const visible = visibleFrom(index, glob.visibility, glob.file, glob.line, site.file, site.line);
+                    const visible = visibleFrom(index, glob.visibility, glob.file, glob.line, glob.startIndex, site);
                     if (visible === null) { globUnknown = true; continue; }
                     if (!visible) continue;
                 }
@@ -547,7 +533,7 @@ function resolveGlob(index, tree, mod, glob, name, ns, depth) {
     const cut = !!target.cut;
     if (target.unknown) return cut ? { unknown: true, cut } : UNKNOWN;
     if (target.external) return cut ? { external: true, cut } : EXTERNAL;
-    const site = { file: glob.file, line: glob.line };
+    const site = { file: glob.file, line: glob.line, startIndex: glob.startIndex };
     if (target.module) {
         const result = lookupInModule(index, tree, target.module, name, ns, site, depth);
         return cut && !result.cut ? { ...result, cut } : result;
@@ -708,8 +694,9 @@ function publicResult(result, alternatives = false) {
  */
 function resolveRustName(index, file, line, name, ns, scopeBinding = null, options = null) {
     const alternatives = !!options?.alternatives;
-    return answer(index, `n\0${file}\0${line}\0${name}\0${ns}\0${bindingKey(scopeBinding)}\0${alternatives ? 'a' : ''}`,
-        () => resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives));
+    const startIndex = options?.startIndex;
+    return answer(index, `n\0${file}\0${line}\0${startIndex ?? ''}\0${name}\0${ns}\0${bindingKey(scopeBinding)}\0${alternatives ? 'a' : ''}`,
+        () => resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives, startIndex));
 }
 
 /**
@@ -732,16 +719,16 @@ function bindingKey(binding) {
         `${(binding.conditions || []).join('\x03')}\x02${(binding.alternatives || []).map(bindingKey).join('\x04')}`;
 }
 
-function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives) {
+function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives, startIndex) {
     const entry = index.files.get(file);
     if (entry?.language !== 'rust' || !name) return null;
     const tree = moduleTree(index);
-    const mod = moduleAt(index, file, line);
+    const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
     // What a block's `use` or item binds, as a lookup result.
     const blockBinding = binding => {
         if (binding.kind === 'use') {
-            return resolveUsePath(index, tree, mod, { path: binding.path, file, line: binding.line, isUse: true }, ns, 0);
+            return resolveUsePath(index, tree, mod, { path: binding.path, file, line: binding.line, startIndex, isUse: true }, ns, 0);
         }
         const defs = (index.symbols.get(name) || []).filter(def => def.file === file &&
             def.startLine === binding.line && inNamespace(def, ns));
@@ -772,7 +759,7 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
         }
         if (scopeBinding.kind === 'globs') {
             const results = scopeBinding.paths.map(globPath =>
-                resolveGlob(index, tree, mod, { path: globPath, file, line, isUse: true }, name, ns, 0));
+                resolveGlob(index, tree, mod, { path: globPath, file, line, startIndex, isUse: true }, name, ns, 0));
             const found = results.filter(result => result.defs?.length > 0);
             if (found.length > 0) return publicResult(merge(found), alternatives);
             if (results.some(result => result.unknown)) return null;
@@ -795,25 +782,25 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
  * null. `receiverScopeBinding` is the parser's block binding of its first
  * segment.
  */
-function resolveRustPathQualifier(index, file, line, qualifier, receiverScopeBinding = null) {
-    return answer(index, `q\0${file}\0${line}\0${qualifier}\0${bindingKey(receiverScopeBinding)}`,
-        () => resolveRustPathQualifierUncached(index, file, line, qualifier, receiverScopeBinding));
+function resolveRustPathQualifier(index, file, line, qualifier, receiverScopeBinding = null, startIndex) {
+    return answer(index, `q\0${file}\0${line}\0${startIndex ?? ''}\0${qualifier}\0${bindingKey(receiverScopeBinding)}`,
+        () => resolveRustPathQualifierUncached(index, file, line, qualifier, receiverScopeBinding, startIndex));
 }
 
-function resolveRustPathQualifierUncached(index, file, line, qualifier, receiverScopeBinding) {
+function resolveRustPathQualifierUncached(index, file, line, qualifier, receiverScopeBinding, startIndex) {
     const entry = index.files.get(file);
     if (entry?.language !== 'rust' || !qualifier) return null;
     const segments = String(qualifier).split('::');
     if (segments.some(segment => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(segment) && segment !== '$crate')) return null;
     const tree = moduleTree(index);
-    const mod = moduleAt(index, file, line);
+    const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
     if (segments.length === 1) {
         if (['Self', 'self', 'super', 'crate'].includes(segments[0])) return null;
-        return resolveRustName(index, file, line, segments[0], 'type', receiverScopeBinding);
+        return resolveRustName(index, file, line, segments[0], 'type', receiverScopeBinding, { startIndex });
     }
     if (receiverScopeBinding) return null;
-    const use = { path: qualifier, file, line };
+    const use = { path: qualifier, file, line, startIndex };
     const result = resolveUsePath(index, tree, mod, use, 'type', 0);
     if (result.absent) return null;
     return publicResult(result);
@@ -823,17 +810,17 @@ function resolveRustPathQualifierUncached(index, file, line, qualifier, receiver
  * What a module-level `use` path written in `file` at `line` binds in `ns`
  * (fix #422): `{ defs }`, `{ external: true }`, or null.
  */
-function resolveRustUsePath(index, file, line, usePath, ns) {
-    return answer(index, `u\0${file}\0${line}\0${usePath}\0${ns}`,
-        () => resolveRustUsePathUncached(index, file, line, usePath, ns));
+function resolveRustUsePath(index, file, line, usePath, ns, startIndex) {
+    return answer(index, `u\0${file}\0${line}\0${startIndex ?? ''}\0${usePath}\0${ns}`,
+        () => resolveRustUsePathUncached(index, file, line, usePath, ns, startIndex));
 }
 
-function resolveRustUsePathUncached(index, file, line, usePath, ns) {
+function resolveRustUsePathUncached(index, file, line, usePath, ns, startIndex) {
     if (index.files.get(file)?.language !== 'rust' || !usePath) return null;
     const tree = moduleTree(index);
-    const mod = moduleAt(index, file, line);
+    const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
-    const result = resolveUsePath(index, tree, mod, { path: usePath, file, line, isUse: true }, ns, 0);
+    const result = resolveUsePath(index, tree, mod, { path: usePath, file, line, startIndex, isUse: true }, ns, 0);
     if (result.absent) return null;
     return publicResult(result);
 }
@@ -851,11 +838,11 @@ function rustPathFunction(index, file, call) {
     const free = def => def.type === 'function' && !def.className && !def.receiver;
     if (!index.symbols.get(call.name)?.some(free)) return null;
     const tree = moduleTree(index);
-    const mod = moduleAt(index, file, call.line);
+    const mod = moduleAt(index, file, call.line, call.callStart);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
     const name = call.name;
     const segments = call.receiver.split('::');
-    const scope = resolvePathPrefix(index, tree, mod, { file, line: call.line }, segments, 0);
+    const scope = resolvePathPrefix(index, tree, mod, { file, line: call.line, startIndex: call.callStart }, segments, 0);
     if (scope.cut) return null;
     let current = scope.module;
     // A one-segment `use m as local` can name a module in this scope,
@@ -880,8 +867,11 @@ function rustPathFunction(index, file, call) {
         const content = moduleContent(index, tree, current);
         const explicit = content.uses.get(name);
         const paths = explicit || content.globs;
-        if (paths.length !== 1 || content.opaque || content.macroWords.has(name)) return null;
+        // Mutually exclusive inline modules can expose the same binding
+        // through identical paths. Only follow a single, agreed spelling.
         const [use] = paths;
+        if (!use || content.opaque || content.macroWords.has(name) ||
+            paths.some(other => other.path !== use.path || other.file !== use.file)) return null;
         const prefix = use.path.split('::');
         if (explicit && prefix.pop() !== name) return null;
         current = resolvePathPrefix(index, tree, current, use, prefix, 0).module;

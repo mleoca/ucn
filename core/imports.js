@@ -1571,27 +1571,35 @@ function stripJsonComments(content) {
 
 /**
  * The inline `mod NAME { ... }` blocks of a Rust file (module symbols that
- * are not `mod NAME;` declarations), as { name, startLine, endLine }.
+ * are not `mod NAME;` declarations), including their source spans.
  */
 function rustInlineModules(fileEntry) {
     const declared = new Set();
     for (const detail of fileEntry.importDetails || []) {
-        if (detail.type === 'mod' && detail.module) declared.add(`${detail.module}\0${detail.line}`);
+        if (detail.type === 'mod' && detail.module) {
+            declared.add(`${detail.module}\0${detail.line}\0${detail.statementStart ?? ''}`);
+        }
     }
     const inline = [];
     for (const symbol of fileEntry.symbols || []) {
-        if (symbol.type !== 'module' || declared.has(`${symbol.name}\0${symbol.startLine}`)) continue;
-        inline.push({ name: symbol.name, startLine: symbol.startLine, endLine: symbol.endLine });
+        if (symbol.type !== 'module') continue;
+        const key = `${symbol.name}\0${symbol.startLine}\0`;
+        const { start, end } = symbol.sourceSpan || {};
+        if (declared.has(key) || declared.has(key + start)) continue;
+        inline.push({ name: symbol.name, startLine: symbol.startLine, endLine: symbol.endLine, start, end });
     }
-    inline.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine);
+    inline.sort((a, b) => a.startLine - b.startLine || b.endLine - a.endLine || a.start - b.start);
     return inline;
 }
 
-/** Names of the inline modules enclosing `line`, outermost first. */
-function rustInlineChainAt(inlineModules, line) {
+/** Modules enclosing a position, outermost first. The same row can
+ * contain the end of one module, a root item and the start of another. */
+function rustInlineChainAt(inlineModules, line, startIndex) {
     const chain = [];
     for (const mod of inlineModules) {
-        if (mod.startLine <= line && mod.endLine >= line) chain.push(mod.name);
+        if (mod.startLine > line || mod.endLine < line) continue;
+        if (Number.isFinite(startIndex) && (startIndex < mod.start || startIndex >= mod.end)) continue;
+        chain.push(mod.name);
     }
     return chain;
 }
@@ -1616,20 +1624,23 @@ function rustModDeclarationFiles(filePath, fileEntry, exists, inlineModules = nu
     const inline = inlineModules || rustInlineModules(fileEntry);
     const moduleSymbols = new Map();
     for (const symbol of fileEntry.symbols || []) {
-        if (symbol.type === 'module') moduleSymbols.set(`${symbol.name}\0${symbol.startLine}`, symbol);
+        if (symbol.type !== 'module') continue;
+        const key = `${symbol.name}\0${symbol.startLine}\0`;
+        moduleSymbols.set(key, symbol);
+        if (symbol.sourceSpan) moduleSymbols.set(key + symbol.sourceSpan.start, symbol);
     }
     const dir = path.dirname(filePath);
     const base = path.basename(filePath);
     const modRs = base === 'mod.rs' || base === 'lib.rs' || base === 'main.rs';
     const layouts = modRs ? [dir] : [path.join(dir, path.basename(filePath, '.rs')), dir];
     for (const detail of details) {
-        const decl = moduleSymbols.get(`${detail.module}\0${detail.line}`);
+        const decl = moduleSymbols.get(`${detail.module}\0${detail.line}\0${detail.statementStart ?? ''}`);
         let pathAttr = null;
         for (const modifier of decl?.modifiers || []) {
             const match = /^path\s*=\s*"([^"]*)"$/.exec(String(modifier).trim());
             if (match) pathAttr = match[1];
         }
-        const chain = rustInlineChainAt(inline, detail.line);
+        const chain = rustInlineChainAt(inline, detail.line, detail.statementStart);
         let hit = null;
         for (const layout of layouts) {
             const moduleDir = path.join(layout, ...chain);

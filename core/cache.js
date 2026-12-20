@@ -1026,7 +1026,8 @@ function clearAllCaches() {
 // v362 (fix #829): indirect call locations follow the callable token.
 // v363 (fix #839): disjoint declarations retain distinct symbol records on one line.
 // v364 (fix #819): module receivers require evidence reaching their own binding.
-const CACHE_FORMAT_VERSION = 364;
+// v365 (fix #813): Rust imports and inline modules carry exact lexical positions.
+const CACHE_FORMAT_VERSION = 365;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

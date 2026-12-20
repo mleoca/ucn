@@ -136,7 +136,8 @@ function moduleParents(state) {
             const child = path.join(index.root, rel);
             if (child === file || parents.has(child)) continue;
             const decl = (entry.symbols || []).find(symbol => symbol.type === 'module' &&
-                symbol.name === detail.module && symbol.startLine === detail.line);
+                symbol.name === detail.module && symbol.startLine === detail.line &&
+                (detail.statementStart == null || symbol.sourceSpan?.start === detail.statementStart));
             parents.set(child, {
                 file, line: detail.line,
                 macroUse: !!decl?.modifiers?.includes('macro_use'),
@@ -2321,6 +2322,7 @@ function workerSnapshot(index, workload, inventory, fullCalls = false) {
                 (full && (symbol.type === 'impl' || symbol.type === 'trait')))
                 .map(symbol => ({
                     name: symbol.name, type: symbol.type, startLine: symbol.startLine, endLine: symbol.endLine,
+                    ...(symbol.type === 'module' && symbol.sourceSpan && { sourceSpan: symbol.sourceSpan }),
                     modifiers: symbol.modifiers || [],
                 })),
         };

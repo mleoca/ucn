@@ -40,20 +40,16 @@ function moduleTree(index) {
         if (!isRustEntry(entry)) continue;
         const inline = rustInlineModules(entry);
         inlineByFile.set(file, inline);
-        const declared = rustModDeclarationFiles(file, entry, exists, inline);
-        if (declared.size === 0) continue;
-        for (const detail of entry.importDetails || []) {
-            if (detail.type !== 'mod' || !declared.has(detail.module)) continue;
-            const chain = rustInlineChainAt(inline, detail.line);
-            for (const child of declared.get(detail.module)) {
-                if (child === file) continue;
-                const declarations = parents.get(child);
-                if (!declarations) parents.set(child, [{ file, chain, name: detail.module }]);
-                else if (!declarations.some(parent => parent.file === file)) {
-                    declarations.push({ file, chain, name: detail.module });
-                }
+        rustModDeclarationFiles(file, entry, exists, inline, (detail, child) => {
+            const chain = rustInlineChainAt(inline, detail.line, detail.statementStart);
+            const declarations = parents.get(child);
+            const placement = { file, chain, name: detail.module };
+            if (!declarations) parents.set(child, [placement]);
+            else if (!declarations.some(parent => parent.file === file && parent.name === detail.module &&
+                parent.chain.length === chain.length && parent.chain.every((part, i) => part === chain[i]))) {
+                declarations.push(placement);
             }
-        }
+        });
     }
     const fileModules = new Map(); // file -> { root, segs }
     const moduleOf = (file, seen = new Set()) => {
@@ -106,7 +102,7 @@ function moduleTree(index) {
         for (const own of placementsOf(file)) {
             add(own.root, own.segs, file, []);
             for (const mod of inline) {
-                const chain = rustInlineChainAt(inline, mod.startLine);
+                const chain = rustInlineChainAt(inline, mod.startLine, mod.start);
                 add(own.root, [...own.segs, ...chain], file, chain);
             }
         }
@@ -121,7 +117,7 @@ function moduleTree(index) {
  * the qualifier is not provably a module path of this crate.
  * @returns {{ root: string, segs: string[], entries: Array<{file: string, chain: string[]}> }|null}
  */
-function rustPathModule(index, filePath, line, qualifier) {
+function rustPathModule(index, filePath, line, qualifier, startIndex) {
     if (!isRustEntry(index.files.get(filePath)) || !qualifier) return null;
     const tree = moduleTree(index);
     const inline = tree.inlineByFile.get(filePath) || [];
@@ -131,21 +127,21 @@ function rustPathModule(index, filePath, line, qualifier) {
     const memo = tree.pathMemo || (tree.pathMemo = new Map());
     let byFile = memo.get(filePath);
     if (!byFile) memo.set(filePath, byFile = new Map());
-    const chain = inline.length > 0 ? rustInlineChainAt(inline, line) : null;
+    const chain = inline.length > 0 ? rustInlineChainAt(inline, line, startIndex) : null;
     const key = chain?.length > 0 ? `${chain.join('::')}\0${qualifier}` : qualifier;
     let resolved = byFile.get(key);
     if (resolved === undefined) {
-        resolved = resolvePathModule(tree, filePath, line, qualifier, inline);
+        resolved = resolvePathModule(tree, filePath, qualifier, chain);
         byFile.set(key, resolved);
     }
     return resolved;
 }
 
-function resolvePathModule(tree, filePath, line, qualifier, inline) {
+function resolvePathModule(tree, filePath, qualifier, chain) {
     const segments = String(qualifier).split('::');
     if (segments.some(segment => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(segment))) return null;
     const own = tree.moduleOf(filePath);
-    const current = [...own.segs, ...rustInlineChainAt(inline, line)];
+    const current = [...own.segs, ...(chain || [])];
     const has = segs => tree.entries.has(`${own.root}\0${segs.join('::')}`);
     let segs;
     let i = 0;
@@ -174,6 +170,21 @@ function resolvePathModule(tree, filePath, line, qualifier, inline) {
 }
 
 /**
+ * Does function `outer` enclose item `inner`? By source spans (byte offsets;
+ * generated items carry ordered fractional offsets within their expansion),
+ * else by lines.
+ */
+function rustItemEncloses(outer, inner) {
+    const a = outer.sourceSpan;
+    const b = inner.sourceSpan;
+    if (Number.isFinite(a?.start) && Number.isFinite(a?.end) && Number.isFinite(b?.start) && Number.isFinite(b?.end)) {
+        return a.start <= b.start && a.end >= b.end && (a.start !== b.start || a.end !== b.end);
+    }
+    return outer.startLine <= inner.startLine && outer.endLine >= inner.endLine &&
+        !(outer.startLine === inner.startLine && outer.name === inner.name);
+}
+
+/**
  * Definitions of `name` declared as items directly in the resolved module
  * (not inside an impl, trait, nested inline module, or function body).
  */
@@ -186,12 +197,11 @@ function rustModuleItems(index, resolved, name) {
             def.type === 'macro' || def.type === 'impl') continue;
         const entry = resolved.entries.find(candidate => candidate.file === def.file);
         if (!entry) continue;
-        const chain = rustInlineChainAt(tree.inlineByFile.get(def.file) || [], def.startLine);
+        const chain = rustInlineChainAt(tree.inlineByFile.get(def.file) || [], def.startLine, def.sourceSpan?.start);
         if (chain.length !== entry.chain.length || chain.some((part, k) => part !== entry.chain[k])) continue;
         const fileEntry = index.files.get(def.file);
         const nested = (fileEntry?.symbols || []).some(symbol => symbol !== def &&
-            FUNCTION_KINDS.has(symbol.type) && symbol.startLine <= def.startLine &&
-            symbol.endLine >= def.endLine && !(symbol.startLine === def.startLine && symbol.name === def.name));
+            FUNCTION_KINDS.has(symbol.type) && rustItemEncloses(symbol, def));
         if (nested) continue;
         out.push(def);
     }
@@ -203,11 +213,11 @@ function rustModuleItems(index, resolved, name) {
  * for a file that is not Rust.
  * @returns {{ root: string, segs: string[] }|null}
  */
-function rustModulePathAt(index, filePath, line) {
+function rustModulePathAt(index, filePath, line, startIndex) {
     if (!isRustEntry(index.files.get(filePath))) return null;
     const tree = moduleTree(index);
     const own = tree.moduleOf(filePath);
-    return { root: own.root, segs: [...own.segs, ...rustInlineChainAt(tree.inlineByFile.get(filePath) || [], line)] };
+    return { root: own.root, segs: [...own.segs, ...rustInlineChainAt(tree.inlineByFile.get(filePath) || [], line, startIndex)] };
 }
 
 /**
@@ -217,18 +227,18 @@ function rustModulePathAt(index, filePath, line) {
  * the module tree under their module (or its parent). `pub(in path)` and
  * unknown layouts are not provable (false).
  */
-function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine) {
+function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine, startIndex, siteIndex) {
     const mods = (modifiers || []).map(m => String(m).replace(/\s+/g, ''));
     if (mods.includes('pub')) return true;
-    let item = rustModulePathAt(index, file, line);
-    let site = rustModulePathAt(index, siteFile, siteLine);
+    let item = rustModulePathAt(index, file, line, startIndex);
+    let site = rustModulePathAt(index, siteFile, siteLine, siteIndex);
     if (!item || !site) return false;
     if (item.root !== site.root) {
         // A file several crates load is a module of each (fix #525): the
         // item and the site are read in a crate that holds both.
         const tree = moduleTree(index);
-        const at = (placement, path, position) => ({ root: placement.root, segs: [...placement.segs,
-            ...rustInlineChainAt(tree.inlineByFile.get(path) || [], position)] });
+        const at = (placement, path, position, offset) => ({ root: placement.root, segs: [...placement.segs,
+            ...rustInlineChainAt(tree.inlineByFile.get(path) || [], position, offset)] });
         const sites = tree.placementsOf(siteFile);
         let shared = null;
         for (const placed of tree.placementsOf(file)) {
@@ -236,8 +246,8 @@ function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine) {
             if (other) { shared = [placed, other]; break; }
         }
         if (!shared) return false;
-        item = at(shared[0], file, line);
-        site = at(shared[1], siteFile, siteLine);
+        item = at(shared[0], file, line, startIndex);
+        site = at(shared[1], siteFile, siteLine, siteIndex);
     }
     if (mods.includes('pub(crate)')) return true;
     let scope = item.segs;
@@ -250,4 +260,4 @@ function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine) {
     return scope.length <= site.segs.length && scope.every((seg, i) => site.segs[i] === seg);
 }
 
-module.exports = { rustPathModule, rustModuleItems, rustModulePathAt, rustItemAccessible, moduleTree };
+module.exports = { rustPathModule, rustModuleItems, rustModulePathAt, rustItemAccessible, rustItemEncloses, moduleTree };

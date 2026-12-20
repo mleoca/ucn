@@ -211,7 +211,7 @@ function partialTypeParts(index, definition) {
 function rustNameDisagrees(index, file, call, declaration, ns) {
     if (!langTraits(index.files.get(file)?.language)?.itemScopeResolution || call.isMethod || call.receiver) return false;
     const named = require('./rust-names').resolveRustName(index, file, call.line, call.resolvedName || call.name, ns,
-        call.scopeBinding || null);
+        call.scopeBinding || null, { startIndex: call.callStart });
     if (!named?.defs?.length) return !!named?.external;
     return !named.defs.includes(declaration);
 }
@@ -503,7 +503,7 @@ function confirmationFacts(index, file, call, targets, options = {}) {
                 // function-local struct) belongs to that type.
                 (!!ownerDefinition && langTraits(language)?.itemScopeResolution &&
                     !require('./class-identity').ownerDefinitionOf(index, d) &&
-                    !!require('./rust-names').resolveRustName(index, d.file, d.startLine, owner.name, 'type')
+                    !!require('./rust-names').resolveRustName(index, d.file, d.startLine, owner.name, 'type', null, { startIndex: d.sourceSpan?.start })
                         ?.defs?.includes(ownerDefinition));
         });
         // A super lookup passes over the enclosing class's own members.

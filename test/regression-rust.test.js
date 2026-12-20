@@ -10896,3 +10896,165 @@ describe('fix #832: calls through Rust function re-exports follow the terminal b
         });
     });
 });
+
+describe('fix #813: Rust module ownership follows exact source positions', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const cargo = '[package]\nname="adjacent"\nversion="1.0.0"\nedition="2021"\n';
+    const roots = 'mod one {pub fn compute()->i32{1}}\nmod two {pub fn compute()->i32{2}}\n';
+    function fixture(source, run, extra = {}) {
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/main.rs': source, ...extra });
+        try { run(dir, idx(dir)); }
+        finally { rm(dir); }
+    }
+
+    function query(index, command, name, options) {
+        const done = execute(index, command, { name, ...options });
+        assert.ok(done.ok, done.error);
+        assert.ok((done.result.account || done.result.meta.account).conserved);
+        return done.result;
+    }
+
+    function rename(index, name) {
+        const plan = query(index, 'plan', name, { renameTo: 'finish' });
+        assert.strictEqual(plan.changeSummary.reviewRequired, 0);
+        assert.strictEqual(plan.unverifiedCount, 0);
+        return applyRenamePlan(index.root, plan).contents;
+    }
+
+    const names = ['src/main.rs:1:compute', 'src/main.rs:2:compute'];
+    for (const [label, body] of [
+        ['explicit imports', 'use super::ROOT::compute;pub fn WRAP()->i32{compute()}'],
+        ['globs', 'use crate::ROOT::*;pub fn WRAP()->i32{compute()}'],
+        ['module aliases', 'use crate::ROOT as chosen;pub fn WRAP()->i32{chosen::compute()}'],
+        ['block imports', 'pub fn WRAP()->i32{use crate::ROOT::compute;compute()}'],
+        ['block globs', 'pub fn WRAP()->i32{use crate::ROOT::*;compute()}'],
+        ['UTF-16 offsets', 'use crate::ROOT::compute;pub fn WRAP()->i32{let _="🎯";compute()}'],
+        ['self', 'pub use crate::ROOT::compute;pub fn WRAP()->i32{self::compute()}'],
+        ['super', 'pub use crate::ROOT::compute;pub mod sub {pub fn WRAP()->i32{super::compute()}}'],
+        ['nested homonyms', 'pub mod item {pub use crate::ROOT::compute;} pub fn WRAP()->i32{item::compute()}'],
+    ]) it('separates adjacent siblings with ' + label + ' in both directions', () => {
+        const modules = ['one', 'two'].map((root, i) => 'mod m' + i + ' {' +
+            body.replace('ROOT', root).replace('WRAP', 'run' + i) + '}');
+        const row = modules.join(' ');
+        fixture(roots + row + '\nfn main(){}', (dir, index) => {
+            for (const [i, name] of names.entries()) {
+                const context = query(index, 'context', name);
+                assert.deepStrictEqual(context.callers.map(c => [c.line, c.callerName]), [[3, 'run' + i]]);
+                assert.deepStrictEqual(context.unverifiedCallers, []);
+                const wrapper = query(index, 'context', 'src/main.rs:3:run' + i);
+                assert.deepStrictEqual(wrapper.callees.filter(c => c.name === 'compute').map(c => c.startLine), [i + 1]);
+                assert.strictEqual(query(index, 'verify', name).totalCalls, 1);
+                const edited = rename(index, name)['src/main.rs'].split('\n')[2];
+                assert.strictEqual(edited, modules.map((m, j) => i === j ? m.replaceAll('compute', 'finish') : m).join(' '));
+            }
+        });
+    });
+
+    it('keeps a root import outside the preceding inline module', () => {
+        const source = roots.trimEnd() + ' use one::compute; fn main(){let _=compute();}';
+        fixture(source, (dir, index) => {
+            const edit = rename(index, names[0])['src/main.rs'];
+            assert.strictEqual(edit, 'mod one {pub fn finish()->i32{1}}\n' +
+                'mod two {pub fn compute()->i32{2}} use one::finish; fn main(){let _=finish();}');
+            assert.deepStrictEqual(query(index, 'context', names[1]).callers, []);
+        });
+    });
+
+    for (const attr of [false, true]) it('places same-name child files under the right parents' + (attr ? ' with #[path]' : ''), () => {
+        const files = attr ? ['src/one/t.rs', 'src/two/u.rs'] : ['src/one/sub.rs', 'src/two/sub.rs'];
+        const modules = attr
+            ? 'mod one {#[path="t.rs"] pub mod sub;} mod two {#[path="u.rs"] pub mod sub;}'
+            : 'mod one {pub mod sub;} mod two {pub mod sub;}';
+        const source = modules + '\nuse two::sub::compute;\nfn main(){let _=one::sub::compute()+compute();}';
+        fixture(source, (dir, index) => {
+            for (const [i, file] of files.entries()) {
+                const target = file + ':1:compute';
+                const edit = rename(index, target)['src/main.rs'];
+                assert.strictEqual(edit, modules + (i === 0
+                    ? '\nuse two::sub::compute;\nfn main(){let _=one::sub::finish()+compute();}'
+                    : '\nuse two::sub::finish;\nfn main(){let _=one::sub::compute()+finish();}'));
+            }
+        }, { [files[0]]: 'pub fn compute()->i32{1}', [files[1]]: 'pub fn compute()->i32{2}' });
+    });
+
+    it('does not confuse an external child with an adjacent inline namesake', () => {
+        const modules = 'mod one {pub mod sub {pub fn compute()->i32{1}}} mod two {pub mod sub;}';
+        fixture(modules + '\nuse two::sub::compute;\nfn main(){let _=one::sub::compute()+compute();}', (dir, index) => {
+            const edit = rename(index, 'src/two/sub.rs:1:compute')['src/main.rs'];
+            assert.strictEqual(edit, modules + '\nuse two::sub::finish;\nfn main(){let _=one::sub::compute()+finish();}');
+        }, { 'src/two/sub.rs': 'pub fn compute()->i32{2}' });
+    });
+
+    it('separates conditional alternatives from identical re-export paths', () => {
+        const arms = '#[cfg(unix)] mod api {pub use crate::one::compute;} ' +
+            '#[cfg(not(unix))] mod api {pub use crate::two::compute;}\nfn main(){let _=api::compute();}';
+        fixture(roots + arms, (dir, index) => {
+            for (const name of names) {
+                const plan = query(index, 'plan', name, { renameTo: 'finish' });
+                assert.ok(plan.changes.length);
+                assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+            }
+        });
+        const same = arms.replace('two', 'one');
+        fixture(roots + same, (dir, index) => {
+            const edit = rename(index, names[0])['src/main.rs'];
+            assert.strictEqual(edit, roots.replace('compute', 'finish') + same.replaceAll('compute', 'finish'));
+        });
+    });
+
+    it('withholds partial plans across alternative #[path] files', () => {
+        const source = '#[cfg(unix)] #[path="a.rs"] mod api; #[cfg(not(unix))] #[path="b.rs"] mod api;\n' +
+            'fn main(){let _=api::compute();}';
+        fixture(source, (dir, index) => {
+            for (const file of ['a', 'b']) {
+                const target = 'src/' + file + '.rs:1:compute';
+                const plan = query(index, 'plan', target, { renameTo: 'finish' });
+                assert.deepStrictEqual(plan.unverifiedSites.map(s => s.reason), ['configuration-alternative']);
+                assert.ok(plan.changes.length);
+                assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+            }
+        }, { 'src/a.rs': 'pub fn compute()->i32{1}', 'src/b.rs': 'pub fn compute()->i32{2}' });
+    });
+
+    it('keeps opaque macro and include declarations in the module that contains them', () => {
+        const { resolveRustName } = require('../core/rust-names');
+        for (const statement of ['shadow!(compute);', 'include!("extra.rs");']) {
+            const row = 'mod a {use crate::one::*; ' + statement + ' pub fn x(){compute();}} ' +
+                'mod b {use crate::one::*; pub fn y(){compute();}}';
+            fixture(roots + row, (dir, index) => {
+                const file = path.join(dir, 'src/main.rs');
+                const lookup = startIndex => resolveRustName(index, file, 3, 'compute', 'value', null, { startIndex });
+                assert.strictEqual(lookup(roots.length + row.indexOf('compute()')), null);
+                assert.deepStrictEqual(lookup(roots.length + row.lastIndexOf('compute()')).defs.map(d => d.startLine), [1]);
+            }, { 'src/extra.rs': 'pub fn other(){}' });
+        }
+    });
+
+    it('keeps offsets through workers, cache and in-place import changes', () => {
+        const line = 'mod a {use crate::one::compute; pub fn run0(){compute();}} ' +
+            'mod b {use crate::two::compute;pub fn run1(){compute();}}';
+        const swapped = line.replace('one', 'tmp').replace('two', 'one').replace('tmp', 'two');
+        const snapshot = index => names.map(name => ({
+            callers: query(index, 'context', name).callers.map(c => c.callerName),
+            edits: rename(index, name)['src/main.rs'],
+        }));
+        fixture(roots + line, (dir, index) => {
+            const expected = snapshot(index);
+            assert.deepStrictEqual(expected.map(s => s.callers), [['run0'], ['run1']]);
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(snapshot(worker), expected);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(snapshot(cached), expected);
+            for (const row of [swapped, line]) {
+                fs.writeFileSync(path.join(dir, 'src/main.rs'), roots + row);
+                cached.build(null, { quiet: true, workers: 0 });
+                const actual = snapshot(cached);
+                assert.deepStrictEqual(actual.map(s => s.callers), row === swapped ? [['run1'], ['run0']] : [['run0'], ['run1']]);
+                assert.deepStrictEqual(actual, snapshot(idx(dir)));
+            }
+        }, { 'src/unused.rs': 'fn unrelated(){}' });
+    });
+});

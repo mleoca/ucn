@@ -2244,7 +2244,7 @@ function rustModuleItemMacros(root) {
                     if (child.type !== 'token_tree') continue;
                     for (const token of child.descendantsOfType('identifier')) words.add(token.text);
                 }
-                out.push({ name, line: item.startPosition.row + 1, words: [...words].sort() });
+                out.push({ name, line: item.startPosition.row + 1, statementStart: item.startIndex, words: [...words].sort() });
                 continue;
             }
             if (item.type === 'mod_item') {
@@ -5839,8 +5839,10 @@ function findImportsInCode(code, parser) {
             // A `use` under `#[cfg(..)]` binds its names only where the
             // predicates hold (fix #525).
             const conditions = rustCfgPredicates(node);
-            const recordScope = scope.lexicalScopeStartLine != null || visibility || conditions
-                ? { ...scope, ...(visibility && { visibility }), ...(conditions && { conditions }) } : null;
+            // The declaration's line may also hold a neighboring inline
+            // module. Every leaf shares the statement's lexical position.
+            const recordScope = { ...scope, statementStart: node.startIndex,
+                ...(visibility && { visibility }), ...(conditions && { conditions }) };
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 collectUseTree(child, line, recordScope);
@@ -5857,7 +5859,7 @@ function findImportsInCode(code, parser) {
             if (nameNode && aliasNode && aliasNode.text !== nameNode.text) {
                 const local = aliasNode.text;
                 addLeaf(nameNode.text, local, 'use', false, node.startPosition.row + 1,
-                    { original: nameNode.text, local });
+                    { original: nameNode.text, local }, { statementStart: node.startIndex });
                 if (!imports.aliases) imports.aliases = [];
                 imports.aliases.push({ original: nameNode.text, local });
             }
@@ -5878,6 +5880,7 @@ function findImportsInCode(code, parser) {
                     names: [nameNode.text],
                     type: 'mod',
                     dynamic: false,
+                    statementStart: node.startIndex,
                     line
                 });
             }
@@ -5902,6 +5905,7 @@ function findImportsInCode(code, parser) {
                         names: [],
                         type: 'include',
                         dynamic,
+                        statementStart: node.startIndex,
                         line: node.startPosition.row + 1
                     });
                 }

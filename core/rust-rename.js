@@ -2,6 +2,7 @@
 
 const { getParser, safeParse, langTraits } = require('../languages');
 const { sameNode } = require('../languages/utils');
+const { declarationIdentity, sameDeclaration } = require('./provenance');
 const { walkRustUseTree } = require('../languages/rust');
 const { resolveRustUsePath } = require('./rust-names');
 const { rustPathModule, rustModuleItems, rustModulePathAt } = require('./rust-modules');
@@ -40,8 +41,8 @@ function visibleImports(leaves, node, name) {
     return [];
 }
 
-function sameModule(index, file, line, target) {
-    const source = rustModulePathAt(index, file, line);
+function sameModule(index, file, leaf, target) {
+    const source = rustModulePathAt(index, file, leaf.line, leaf.statement.startIndex);
     return source && target && source.root === target.root &&
         source.segs.length === target.segs.length && source.segs.every((segment, i) => segment === target.segs[i]);
 }
@@ -64,13 +65,13 @@ function directItems(index, file, leaf, leaves, seen = new Set()) {
         seen.add(site);
         parts.splice(0, 1, ...site.path.split('::'));
     }
-    const module = rustPathModule(index, file, site.line, parts.join('::'));
+    const module = rustPathModule(index, file, site.line, parts.join('::'), site.statement.startIndex);
     if (!module) return [];
     const items = rustModuleItems(index, module, name);
     if (items.length) return items;
     // A module may re-export a sibling's item instead of declaring it.
     const reexports = leaves.filter(other => other.local === name &&
-        other.statement.parent.type !== 'block' && sameModule(index, file, other.line, module));
+        other.statement.parent.type !== 'block' && sameModule(index, file, other, module));
     return reexports.length === 1 ? directItems(index, file, reexports[0], leaves, seen) : [];
 }
 
@@ -97,8 +98,8 @@ function rustUseRenameSites(index, file, name, closure, changes) {
     const tree = index._getParsedTree(file, content, entry.language) || safeParse(getParser(entry.language), content);
     if (!tree) return { sites: [] };
     const leaves = importsOf(tree);
-    const matches = candidate => closure.some(def => candidate.file === def.file &&
-        candidate.startLine === def.startLine && candidate.name === def.name && candidate.type === def.type);
+    const targets = closure.map(declarationIdentity);
+    const matches = candidate => targets.some(target => sameDeclaration(declarationIdentity(candidate), target));
     const lines = new Map();
     function add(node, review) {
         const line = node.startPosition.row + 1;
@@ -115,12 +116,12 @@ function rustUseRenameSites(index, file, name, closure, changes) {
                 entry.importDetails?.some(detail => detail.line === leaf.line && detail.conditions?.length) &&
                 entry.exportDetails?.some(detail => detail.line === leaf.line && detail.alias === name) &&
                 closure.some(def => def.file === file && def.conditions?.length &&
-                    sameModule(index, file, leaf.line, rustModulePathAt(index, file, def.startLine)))) {
+                    sameModule(index, file, leaf, rustModulePathAt(index, file, def.startLine, def.sourceSpan?.start)))) {
                 add(leaf.node.childForFieldName('alias'), false);
             } else if (leaf.local === name) leaf.other = true;
             continue;
         }
-        const named = resolveRustUsePath(index, file, leaf.line, leaf.path, 'value');
+        const named = resolveRustUsePath(index, file, leaf.line, leaf.path, 'value', leaf.statement.startIndex);
         // resolveRustUsePath is a module-level lookup. A block-local
         // alias can redirect its first segment even in a Cargo target.
         // A disagreement with the call resolver needs review on either

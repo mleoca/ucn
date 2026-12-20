@@ -114,6 +114,7 @@ function createFileEntryFromIR({
             ...(item.global && { global: true }),
             // Go (fix #400): the import writes no local name.
             ...(item.implicitName && { implicitName: true }),
+            ...(item.statementStart != null && { statementStart: item.statementStart }),
             // Rust block `use` (fix #422): visible in its block only; a
             // `use` item's visibility.
             ...(item.lexicalScopeStartLine != null && {

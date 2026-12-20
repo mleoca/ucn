@@ -2060,11 +2060,12 @@ function findCallers(index, name, options = {}) {
                 // qualifier; the item declared there IS the callee.
                 if (macroSyntax === 'marked' && call.isPathCall && call.receiver && !call.isMacro) {
                     const moduleRoute = _rustModulePathRoute(index, filePath, call, name, pinnedLanguageTargets);
-                    if (moduleRoute === 'alternative') {
+                    if (moduleRoute === 'alternative' || moduleRoute === 'module-alternative') {
                         routeUnverified(filePath, fileEntry, call, 'configuration-alternative', calledAs, {
                             uncertaintyClass: 'compile-time-dispatch',
-                            dispatchFamily: `${name} conditional imports`,
-                            dispatchVia: 'conditional-reexport',
+                            dispatchFamily: moduleRoute === 'module-alternative'
+                                ? `${name} conditional modules` : `${name} conditional imports`,
+                            dispatchVia: moduleRoute === 'module-alternative' ? 'conditional-module' : 'conditional-reexport',
                         });
                         continue;
                     }
@@ -10527,7 +10528,7 @@ function findCallees(index, definition, options = {}) {
                         rustReceiverKey = key;
                         if (key && (ref === 'owned' || ref === '&' || ref === '&mut')) {
                             rustTypedProbe = _rustMethodProbeSelect(index, def.file, call.line,
-                                { key, layers: ref === 'owned' ? [] : [ref] }, call.name);
+                                { key, layers: ref === 'owned' ? [] : [ref] }, call.name, call.callStart);
                         }
                         if (rustTypedProbe?.ambiguous) {
                             noteUnverified(siteId, call, 'overload-ambiguous');
@@ -11933,7 +11934,7 @@ function findCallees(index, definition, options = {}) {
                 let rustProbed = null;
                 if (language === 'rust' && call.receiver === 'self' && !parentOnlyReceiver) {
                     const receiver = _rustCallReceiver(index, call, def);
-                    rustProbed = receiver ? _rustMethodProbeSelect(index, def.file, call.line, receiver, call.name) : null;
+                    rustProbed = receiver ? _rustMethodProbeSelect(index, def.file, call.line, receiver, call.name, call.callStart) : null;
                     if (rustProbed?.ambiguous) {
                         noteUnverified(siteId, call, 'overload-ambiguous');
                         continue;
@@ -21951,12 +21952,12 @@ function _itemScopeCandidate(call, targets) {
  */
 function _rustCallName(index, filePath, call) {
     return _rustRecordAnswer(index, '\x01rustCallName', call, () => require('./rust-names')
-        .resolveRustName(index, filePath, call.line, call.name, 'value', call.scopeBinding, { alternatives: true }));
+        .resolveRustName(index, filePath, call.line, call.name, 'value', call.scopeBinding, { alternatives: true, startIndex: call.callStart }));
 }
 
 function _rustCallQualifier(index, filePath, call) {
     return _rustRecordAnswer(index, '\x01rustCallQualifier', call, () => require('./rust-names')
-        .resolveRustPathQualifier(index, filePath, call.line, call.receiver, call.receiverScopeBinding));
+        .resolveRustPathQualifier(index, filePath, call.line, call.receiver, call.receiverScopeBinding, call.callStart));
 }
 
 function _rustRecordAnswer(index, slot, call, compute) {
@@ -22067,7 +22068,7 @@ function _rustTraitDeclPathProbe(index, filePath, call, targets) {
     let implementsTarget = false;
     for (const impl of index.symbols.get(typeDef.name) || []) {
         if (impl.type !== 'impl' || !impl.traitName) continue;
-        const self = resolveRustName(index, impl.file, impl.startLine, typeDef.name, 'type');
+        const self = resolveRustName(index, impl.file, impl.startLine, typeDef.name, 'type', null, { startIndex: impl.sourceSpan?.start });
         if (!self?.defs?.some(def => classKeyOf(index, def) === typeKey)) continue;
         const traits = rustProjectTraits(index, impl.traitName, impl.file, impl.startLine);
         if (traits.some(trait => classKeyOf(index, trait) === traitKey)) {
@@ -22130,7 +22131,7 @@ function _rustWrittenValueType(index, filePath, call, callerSymbol) {
             ? (callerSymbol ? ownerRefOf(index, callerSymbol)?.def : null)
             : (() => {
                 const named = resolveRustName(index, filePath, call.line,
-                    String(call.fieldInit.struct).split('::').pop(), 'type');
+                    String(call.fieldInit.struct).split('::').pop(), 'type', null, { startIndex: call.callStart });
                 return named?.defs?.length === 1 ? named.defs[0] : null;
             })();
         if (!struct || struct.type !== 'struct') return 'unknown';
@@ -22139,26 +22140,26 @@ function _rustWrittenValueType(index, filePath, call, callerSymbol) {
             def.startLine >= struct.startLine && def.endLine <= struct.endLine);
         if (fields.length !== 1 || !fields[0].fieldType) return 'unknown';
         written = fields[0].fieldType;
-        writtenAt = { file: fields[0].file, line: fields[0].startLine };
+        writtenAt = { file: fields[0].file, line: fields[0].startLine, startIndex: fields[0].sourceSpan?.start };
     } else if (call.expectedType) {
         written = call.expectedType;
-        writtenAt = { file: filePath, line: call.line };
+        writtenAt = { file: filePath, line: call.line, startIndex: call.callStart };
     } else if (call.returnPosition && callerSymbol?.returnType) {
         written = callerSymbol.returnType;
-        writtenAt = { file: callerSymbol.file || filePath, line: callerSymbol.startLine };
+        writtenAt = { file: callerSymbol.file || filePath, line: callerSymbol.startLine, startIndex: callerSymbol.sourceSpan?.start };
     } else if (call.argumentOf) {
         // An argument of a free function the name resolves to (fix #434):
         // its declared parameter type at the argument's position.
         const segments = String(call.argumentOf.callee).split('::');
         const named = segments.length === 1
-            ? resolveRustName(index, filePath, call.line, segments[0], 'value')
+            ? resolveRustName(index, filePath, call.line, segments[0], 'value', null, { startIndex: call.callStart })
             : null;
         const callee = named?.defs?.length === 1 ? named.defs[0] : null;
         const param = callee && !callee.className && callee.type === 'function' &&
             Array.isArray(callee.paramsStructured) ? callee.paramsStructured[call.argumentOf.index] : null;
         if (!param?.type || callee.generics) return 'unknown';
         written = param.type;
-        writtenAt = { file: callee.file, line: callee.startLine };
+        writtenAt = { file: callee.file, line: callee.startLine, startIndex: callee.sourceSpan?.start };
     }
     if (!written) return 'unknown';
     const typeName = _typeHead(written);
@@ -22166,7 +22167,7 @@ function _rustWrittenValueType(index, filePath, call, callerSymbol) {
     if (typeName === 'Self') {
         typeDef = callerSymbol ? ownerRefOf(index, callerSymbol)?.def : null;
     } else if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(typeName)) {
-        const named = resolveRustName(index, writtenAt.file, writtenAt.line, typeName, 'type');
+        const named = resolveRustName(index, writtenAt.file, writtenAt.line, typeName, 'type', null, { startIndex: writtenAt.startIndex });
         if (named?.external) return { external: true };
         typeDef = named?.defs?.length === 1 ? named.defs[0] : null;
     }
@@ -22233,14 +22234,19 @@ function _rustModulePathBindings(index, filePath, call, name) {
     let known = byRecord.get(call);
     if (!known || known.name !== name) {
         const { rustPathModule, rustModuleItems } = _rustModulesApi || (_rustModulesApi = require('./rust-modules'));
-        const resolved = rustPathModule(index, filePath, call.line, call.receiver);
+        const resolved = rustPathModule(index, filePath, call.line, call.receiver, call.callStart);
         const items = resolved ? rustModuleItems(index, resolved, name) : [];
         // A type in the module can share a name with an imported value.
         const hasValue = items.some(def => def.type === 'function' || def.type === 'state' ||
             def.type === 'struct' && (def.valueShape === 'tuple' || def.valueShape === 'unit'));
         const imported = !hasValue && call.name === name &&
             require('./rust-names').rustPathFunction(index, filePath, call);
-        known = imported ? { name, ...imported } : { name, items };
+        // A cfg-selected #[path] can bind one module path to different
+        // source files. A rename pinned to just one file cannot safely
+        // retarget a call shared by these configurations.
+        const differentFiles = items.length > 1 && items.every(def => def.type === 'function') &&
+            items.some(def => def.file !== items[0].file);
+        known = imported ? { name, ...imported } : { name, items, conditional: differentFiles && 'module' };
         byRecord.set(call, known);
     }
     return known;
@@ -22255,7 +22261,7 @@ function _rustModulePathRoute(index, filePath, call, name, targets) {
     const pinned = items.filter(item => targets.some(target =>
         sameDeclaration(declarationIdentity(item), declarationIdentity(target))));
     if (pinned.length === 0) return 'other';
-    if (conditional) return 'alternative';
+    if (conditional) return conditional === 'module' ? 'module-alternative' : 'alternative';
     return items.length === 1 ? 'target' : null;
 }
 
@@ -22275,7 +22281,7 @@ function _rustTypePathDefinition(index, filePath, call) {
     const receiver = String(call.receiver || '');
     if (!receiver.includes('::')) return null;
     const memo = index._opMemo?.('rustTypePathDefinition', () => new Map());
-    const memoKey = `${filePath}\0${call.line}\0${receiver}`;
+    const memoKey = `${filePath}\0${call.line}\0${call.callStart ?? ''}\0${receiver}`;
     if (memo?.has(memoKey)) return memo.get(memoKey);
     let result = null;
     const segments = receiver.split('::')
@@ -22284,7 +22290,7 @@ function _rustTypePathDefinition(index, filePath, call) {
         const typeName = segments[segments.length - 1];
         const { rustPathModule, rustModuleItems } = require('./rust-modules');
         const qualifier = segments.slice(0, -1).join('::');
-        const resolved = rustPathModule(index, filePath, call.line, qualifier);
+        const resolved = rustPathModule(index, filePath, call.line, qualifier, call.callStart);
         const isType = definition => ['struct', 'enum', 'union'].includes(definition.type);
         let definitions = resolved ? rustModuleItems(index, resolved, typeName).filter(isType) : [];
         const fileEntry = index.files.get(filePath) || {};
@@ -22755,7 +22761,8 @@ function _rustMethodProbeVerdict(index, siteFile, siteLine, call, target, caller
             }
         }
         const applies = _rustImplUnconditional(member) && (inherent
-            ? rustItemAccessible(index, member.modifiers, member.file, member.startLine, siteFile, siteLine)
+            ? rustItemAccessible(index, member.modifiers, member.file, member.startLine,
+                siteFile, siteLine, member.sourceSpan?.start, call.callStart)
             : sameTrait || _rustMemberTraitInScope(index, member, siteFile));
         if (applies) {
             return { exclude: inherent && step === targetStep ? 'inherent-method-first' : 'reference-impl-other' };
@@ -22771,7 +22778,7 @@ function _rustMethodProbeVerdict(index, siteFile, siteLine, call, target, caller
  * decide it. { match, step } when one applicable member holds the first
  * step that holds any; { ambiguous } for two traits at that step.
  */
-function _rustMethodProbeSelect(index, siteFile, siteLine, receiver, name) {
+function _rustMethodProbeSelect(index, siteFile, siteLine, receiver, name, siteStart) {
     const members = _rustProbeMembers(index, name, receiver.key);
     if (members.length === 0) return null;
     const placed = [];
@@ -22797,7 +22804,7 @@ function _rustMethodProbeSelect(index, siteFile, siteLine, receiver, name) {
         const { rustItemAccessible } = require('./rust-modules');
         if (inherent.length !== 1 || !_rustImplUnconditional(inherent[0]) ||
             !rustItemAccessible(index, inherent[0].modifiers, inherent[0].file, inherent[0].startLine,
-                siteFile, siteLine)) return null;
+                siteFile, siteLine, inherent[0].sourceSpan?.start, siteStart)) return null;
         if (first > 0 && unplaced()) return null;
         return { match: inherent[0], step: first, inherent: true };
     }
@@ -23420,7 +23427,7 @@ function _calleeTypeQualifiedReceiver(index, def, fileEntry, call, language) {
     // same-name type of another module.
     if (style === 'path' && traits?.itemScopeResolution && !call.macroScopeUnknown && !call.inMacroDefinition) {
         const named = require('./rust-names').resolveRustPathQualifier(
-            index, def.file, call.line, receiver, call.receiverScopeBinding);
+            index, def.file, call.line, receiver, call.receiverScopeBinding, call.callStart);
         const types = (named?.defs || []).filter(d => ['struct', 'enum', 'union'].includes(d.type));
         const keys = new Set(types.map(d => classKeyOf(index, d)));
         if (types.length > 0 && types.length === named.defs.length && keys.size === 1) {
