@@ -719,29 +719,56 @@ function namespaceWritten(tree) {
     return written;
 }
 
-/**
- * Are members of the name written in the scope (`mod.main = ..`, `del
- * mod.main`, `setattr(mod, ..)`, `mod.__dict__`, `vars(mod)`)? Then a call
- * of a member may not reach what the loaded file binds.
- */
+// A file can import one alias in many functions. Traverse it once for
+// qualified writes, keeping only scope ids and paths on the parsed tree.
+const SCOPED_WRITES = new WeakMap();
 function membersWritten(scope, name, binding = null) {
-    const root = scope;
-    const isName = node => node?.type === 'identifier' && node.text === name &&
-        (!binding || sameNode(referenceScopeNode(node, name, new Map()), binding.scope));
+    if (!binding) return scanMemberWrites(scope, name);
+    let paths = SCOPED_WRITES.get(scope.tree);
+    if (!paths) {
+        paths = new Map();
+        scanMemberWrites(scope, null, paths);
+        SCOPED_WRITES.set(scope.tree, paths);
+    }
+    const written = paths.get(binding.scope.id);
+    if (!written) return false;
     // A write to pkg.api or pkg.api.total invalidates pkg.api.total, but a
     // write to pkg.aux or pkg.api.other does not. Match the root's scope.
+    let path = binding.member;
+    while (path) {
+        if (written.has(path)) return true;
+        const dot = path.lastIndexOf('.');
+        if (dot < 0) break;
+        path = path.slice(0, dot);
+    }
+    return false;
+}
+
+// For unqualified loads, stop at the first possible write to the name.
+// The scope-aware reader records all roots, including indirect mutations.
+function scanMemberWrites(root, name, paths = null) {
+    const isName = node => node?.type === 'identifier' && node.text === name;
+    const memo = new Map();
     const writes = (node, key = null) => {
         let written = key ? '.' + key : '';
         node = unwrap(node);
         while (node?.type === 'attribute' || node?.type === 'subscript') {
-            if (binding && node.type === 'attribute') written = '.' + node.childForFieldName('attribute')?.text + written;
+            if (paths && node.type === 'attribute') written = '.' + node.childForFieldName('attribute')?.text + written;
             node = unwrap(node.childForFieldName(node.type === 'attribute' ? 'object' : 'value'));
         }
-        return (!binding || (binding.member + '.').startsWith(name + written + '.')) && isName(node);
+        if (!paths) return isName(node);
+        if (node?.type === 'identifier') {
+            const scope = referenceScopeNode(node, node.text, memo);
+            if (scope) {
+                if (!paths.has(scope.id)) paths.set(scope.id, new Set());
+                paths.get(scope.id).add(node.text + written);
+            }
+        }
+        return false;
     };
     for (const node of root.descendantsOfType(['assignment', 'augmented_assignment', 'delete_statement', 'attribute', 'call'])) {
         if (node.type === 'attribute') {
-            if (!binding && isName(node.childForFieldName('object')) &&
+            if (!paths && isName(node.childForFieldName('object')) &&
                 ['__dict__', '__setattr__', '__delattr__'].includes(node.childForFieldName('attribute')?.text)) return true;
             continue;
         }
@@ -749,9 +776,9 @@ function membersWritten(scope, name, binding = null) {
             const callee = node.childForFieldName('function');
             if (callee?.type === 'identifier' && ['setattr', 'delattr', 'vars'].includes(callee.text)) {
                 const [owner, key] = node.childForFieldName('arguments')?.namedChildren || [];
-                if (!binding ? isName(owner) : callee.text !== 'vars' && writes(owner, literalString(key))) return true;
+                if (!paths ? isName(owner) : callee.text !== 'vars' && writes(owner, literalString(key))) return true;
             }
-            if (binding && callee?.type === 'attribute' &&
+            if (paths && callee?.type === 'attribute' &&
                 ['__setattr__', '__delattr__'].includes(callee.childForFieldName('attribute')?.text) &&
                 writes(callee.childForFieldName('object'), literalString(node.childForFieldName('arguments')?.namedChild(0)))) return true;
             continue;
@@ -760,7 +787,7 @@ function membersWritten(scope, name, binding = null) {
         const stack = targets.filter(Boolean);
         while (stack.length > 0) {
             const target = stack.pop();
-            if (binding && target.type === 'subscript') {
+            if (paths && target.type === 'subscript') {
                 const value = unwrap(target.childForFieldName('value'));
                 const vars = value?.type === 'call' && value.childForFieldName('function')?.text === 'vars';
                 const dict = value?.type === 'attribute' && value.childForFieldName('attribute')?.text === '__dict__';

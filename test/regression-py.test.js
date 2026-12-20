@@ -13355,6 +13355,39 @@ describe('fix #1027: a Python module receiver follows the import visible at its 
     });
 });
 
+describe('fix #1035: scoped Python member writes share a parsed tree', () => {
+    it('separates siblings and nested scopes, including indirect writes', () => {
+        const { pythonModuleAliasImport } = require('../core/loaded-modules');
+        const source = ['import a as api', 'def outer(): return api.read(1)'];
+        const expected = ['a'];
+        for (const [write, stable] of [
+            ['api.read = stub', false], ['api.other = stub', true],
+            ['setattr(api, "read", stub)', false], ['delattr(api, name)', false],
+            ['vars(api)["read"] = stub', false], ['api.__dict__["read"] = stub', false],
+            ['api.__setattr__("read", stub)', false], ['api.__delattr__("read")', false],
+            ['def nested(api): api.read = stub', true], ['def nested(): api.read = stub', false],
+            ['api.ignored.child = stub', true], ['pass', true],
+        ]) {
+            source.push('def local' + expected.length + '():', '    import b as api',
+                '    ' + write, '    return api.read(1)');
+            expected.push(stable ? 'b' : null);
+        }
+        const dir = tmp({ 'client.py': source.join('\n'), 'a.py': 'def read(x): return x', 'b.py': 'def read(x): return x' });
+        try {
+            const index = idx(dir);
+            const file = path.join(dir, 'client.py');
+            const sites = index.getCachedCalls(file).filter(c => c.receiver === 'api' && c.name === 'read');
+            for (const order of [sites, sites.slice().reverse()]) {
+                index._beginOp();
+                try {
+                    const actual = order.map(call => pythonModuleAliasImport(index, file, call)?.module || null);
+                    assert.deepStrictEqual(actual, order === sites ? expected : expected.slice().reverse());
+                } finally { index._endOp(); }
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1016: Python namespace aliases can expose the dictionary behind a bound method', () => {
     for (const mutation of [
         'get = globals().get\nget.__self__["read"] = fast',
