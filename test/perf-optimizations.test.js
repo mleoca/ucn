@@ -4920,6 +4920,70 @@ describe('fix #538: member writes are collected once per JavaScript scope', () =
     }
 });
 
+describe('fix #897: repeated reference lookups share bounded syntax only', () => {
+    const { typeReferenceSites } = require('../core/type-references');
+    const { SyntaxNode } = require('tree-sitter');
+    function withLookupCount(source, run) {
+        const dir = tmp({ 'lib.rs': source });
+        const file = path.join(dir, 'lib.rs');
+        const original = SyntaxNode.prototype.descendantForIndex;
+        try {
+            const index = idx(dir);
+            let reads = 0;
+            SyntaxNode.prototype.descendantForIndex = function (...args) {
+                if (args[1] - args[0] === 'Token'.length) reads++;
+                return original.apply(this, args);
+            };
+            const query = rows => {
+                reads = 0;
+                index._beginOp();
+                try {
+                    const def = index.symbols.get('Token')[0];
+                    const ground = { perFile: new Map([[file, rows]]) };
+                    const { files } = typeReferenceSites(index, def, def.name, ground);
+                    return { lines: files.get(file).lines, reads };
+                } finally { index._endOp(); }
+            };
+            run(query, index, file);
+        } finally {
+            SyntaxNode.prototype.descendantForIndex = original;
+            rm(dir);
+        }
+    }
+
+    it('reapplies the ground rows of a later query to comments and code, and drops edits on rebuild', () => {
+        const source = 'struct Token;\n/* Token\n   Token */\nfn run() { /* 🧭 */ let _ = Token; }\n';
+        withLookupCount(source, (query, index, file) => {
+            const first = query([2]);
+            assert.ok(first.reads > 0);
+            assert.deepStrictEqual([...first.lines.keys()], [2]);
+            assert.ok(first.lines.get(2).text);
+            const second = query([1, 3, 4]);
+            assert.strictEqual(second.reads, 0);
+            assert.deepStrictEqual([...second.lines.keys()], [1, 3, 4]);
+            assert.ok(second.lines.get(3).text);
+            assert.deepStrictEqual(second.lines.get(4).edits, [source.split('\n')[3].indexOf('Token')]);
+            fs.writeFileSync(file, source.replace('= Token;', '= "Token";'));
+            index.build(null, { quiet: true });
+            const changed = query([4]);
+            assert.ok(changed.reads > 0);
+            assert.ok(changed.lines.get(4).text);
+            assert.deepStrictEqual(changed.lines.get(4).edits, []);
+        });
+    });
+
+    it('streams dense references without retaining a partial answer', () => {
+        const source = 'struct Token;\nfn run() { ' + 'let _ = Token; '.repeat(400) + '}';
+        withLookupCount(source, query => {
+            const first = query([2]);
+            assert.strictEqual(first.lines.get(2).tokens, 400);
+            const second = query([2]);
+            assert.ok(second.reads > 0);
+            assert.deepStrictEqual(second.lines, first.lines);
+        });
+    });
+});
+
 describe('fix #890: reuse Rust invocation rows only while the parsed tree is live', () => {
     it('shares one walk across names, preserves duplicate lines and sees edited invocations', () => {
         const source = [

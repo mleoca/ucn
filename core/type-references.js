@@ -43,7 +43,7 @@ const { sameNode } = require('../languages/utils');
 const { jsPatternTarget } = require('../languages/lexical-scope');
 const { classKeyOf } = require('./class-identity');
 const { projectHas, sharedRead, containingDeclarations } = require('./provenance-overload');
-const { indexedContent } = require('./source-memo');
+const { indexedContent, BoundedMap } = require('./source-memo');
 
 // Modules read lazily (load cycles), each resolved once: a require() per
 // call in hot paths was measurable (fix #436).
@@ -2538,6 +2538,57 @@ function htmlScriptView(content, name) {
     return { script: html.buildVirtualJSContent(content, blocks), handlerRows };
 }
 
+// Keep only the syntax under the name, before filtering against a
+// particular ground set, interpretation of strings, or ownership. Reuse
+// requires the exact input of the immutable tree. In particular a
+// recovered tree can be queried through a differently spelled source.
+const leavesByTree = new WeakMap();
+function visitReferenceLeaves(tree, source, name, visit) {
+    if (!name) return;
+    const reusable = name.length <= 256 && tree.input === source;
+    let memo = reusable && leavesByTree.get(tree);
+    const cached = memo && memo.get(name);
+    if (cached) {
+        for (const leaf of cached) visit(leaf);
+        return;
+    }
+    // A wrapper can retain its ancestors. Charge one token per 256
+    // source characters across the tree, with a small floor and a hard
+    // ceiling. Stream dense names instead of retaining a second index.
+    const limit = Math.max(4, Math.min(768, Math.floor(source.length / 256)));
+    let leaves = reusable ? [] : null;
+    const root = tree.rootNode;
+    const bytes = Buffer.byteLength(name);
+    const seen = new Set();
+    for (let at = source.indexOf(name); at >= 0; at = source.indexOf(name, at + 1)) {
+        const node = root.descendantForIndex(at, at + name.length);
+        if (!node || seen.has(node.id)) continue;
+        seen.add(node.id);
+        // An extra (a comment) inside an aliased rule can carry the
+        // alias as its type, depending on which traversal first wrapped
+        // the node. Its grammar type is stable (fix #420).
+        const type = node.isExtra ? node.grammarType || node.type : node.type;
+        if (TOKEN_TYPES.has(type)) {
+            const length = node.endIndex - node.startIndex;
+            if ((length !== name.length && length !== bytes) || node.text !== name) continue;
+        } else if (type !== 'preproc_arg' && !(type === 'ERROR' && node.namedChildCount === 0)) {
+            if (!TEXT_NODE.test(type) || (node.namedChildCount !== 0 && !type.includes('comment'))) continue;
+        }
+        const leaf = { node, type, start: node.startPosition.row, end: node.endPosition.row };
+        visit(leaf);
+        if (leaves) {
+            if (leaves.length < limit) leaves.push(leaf);
+            else leaves = null;
+        }
+    }
+    if (!leaves) return;
+    if (!memo) {
+        memo = new BoundedMap({ maxEntries: 16, maxWeight: limit, weigh: list => list.length });
+        leavesByTree.set(tree, memo);
+    }
+    memo.set(name, leaves);
+}
+
 function scanFile(index, resolver, file, entry, language, lineNumbers) {
     const name = resolver.name;
     let content;
@@ -2568,74 +2619,40 @@ function scanFile(index, resolver, file, entry, language, lineNumbers) {
         for (const slot of lines.values()) slot.reviews.push({ column: null, reason: 'unparsed-file' });
         return lines;
     }
-    const nameBytes = Buffer.byteLength(name);
     const docComments = [];
-    // The nodes holding each occurrence of the name's text (one native
-    // lookup per occurrence, document order): name tokens on the ground rows,
-    // and the text, macro-body and opaque-error leaves overlapping them.
     const source = htmlView ? htmlView.script : content;
-    const occurrences = [];
-    for (let at = source.indexOf(name); at >= 0; at = source.indexOf(name, at + 1)) occurrences.push(at);
-    const collect = (root, rowList, marks) => {
+    const collect = (view, rowList, marks) => {
         const found = [];
-        const seen = new Set();
-        const overlaps = node => {
-            const start = node.startPosition.row;
-            const end = node.endPosition.row;
+        visitReferenceLeaves(view, source, name, ({ node, type, start, end }) => {
             let lo = 0;
             let hi = rowList.length;
             while (lo < hi) {
                 const mid = (lo + hi) >> 1;
                 if (rowList[mid] < start) lo = mid + 1; else hi = mid;
             }
-            return lo < rowList.length && rowList[lo] <= end;
-        };
-        const mark = (node, field) => {
-            if (!marks) return;
-            for (let row = node.startPosition.row; row <= node.endPosition.row; row++) {
-                if (lines.has(row + 1)) lines.get(row + 1)[field] = true;
-            }
-        };
-        for (const at of occurrences) {
-            let node = root.descendantForIndex(at, at + name.length);
-            // An extra (a comment) inside an aliased rule can carry the
-            // alias as its type, depending on which traversal first wrapped
-            // the node (fix #420: `{ // x }` read as `interface_body` after a
-            // children walk, as `comment` otherwise): its grammar type is
-            // the stable one.
-            const type = node && (node.isExtra ? node.grammarType || node.type : node.type);
-            // The smallest node holding the text: a token, a text or macro
-            // leaf, or (between tokens) a container the walk would not read.
-            if (node && !TOKEN_TYPES.has(type) && !TEXT_NODE.test(type) &&
-                type !== 'preproc_arg' && !(type === 'ERROR' && node.namedChildCount === 0)) {
-                node = null;
-            }
-            if (!node || seen.has(node.id) || !overlaps(node)) continue;
-            seen.add(node.id);
+            if (lo === rowList.length || rowList[lo] > end) return;
             if (TOKEN_TYPES.has(type)) {
-                const length = node.endIndex - node.startIndex;
-                if ((length === name.length || length === nameBytes) && node.text === name) found.push(node);
-                continue;
+                found.push(node);
+                return;
             }
-            if (type === 'preproc_arg' || type === 'ERROR') {
-                mark(node, 'macroBody');
-                continue;
+            const macro = type === 'preproc_arg' || type === 'ERROR';
+            if (marks) {
+                for (let i = lo; i < rowList.length && rowList[i] <= end; i++) {
+                    lines.get(rowList[i] + 1)[macro ? 'macroBody' : 'text'] = true;
+                }
             }
-            // Text: leaves only (a template string's substitutions are
-            // code, read as tokens of their own).
-            if (node.namedChildCount !== 0 && !type.includes('comment')) continue;
-            mark(node, 'text');
+            if (macro) return;
             if (!resolver.valueReferences && resolver.family === 'csharp' && type === 'comment' && marks) docComments.push(node);
             if (resolver.family === 'python' && type === 'string_content' &&
                 ((!resolver.valueReferences && pythonTypeExpressionString(node, entry)) ||
                     pythonDunderAllEntry(node, name))) found.push(node);
-        }
+        });
         return found;
     };
     // C/C++: read the tree the index reads (macro recoveries applied), and
     // fall back to the literal parse for lines a recovery blanked.
     const rows = lineNumbers.map(n => n - 1);
-    let tokens = collect(tree.rootNode, rows, true);
+    let tokens = collect(tree, rows, true);
     // A clean literal parse can still be a misreading the recovery
     // corrected (`API T (name)(..)`, fix #396): a token whose statement holds
     // a persisted blank reads through the recovered tree too.
@@ -2662,7 +2679,7 @@ function scanFile(index, resolver, file, entry, language, lineNumbers) {
             ? module.recoveredTree(content, parser, blanks, tree, entry.recoveryReplay) : null;
         if (recoveredTree) {
             const literal = tokens;
-            tokens = collect(recoveredTree.rootNode, rows, false);
+            tokens = collect(recoveredTree, rows, false);
             // A recovery blanks text it reads as macros; a token it blanked
             // is still a token of the source: keep the literal one.
             const seen = new Set(tokens.map(node => `${node.startPosition.row}:${node.startPosition.column}`));
