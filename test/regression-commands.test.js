@@ -8749,3 +8749,83 @@ describe('fix #433: source <file> --range=N-M', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #840: stacktrace path evidence beats a stale function name', () => {
+    it('uses the exact project path even when another file has the old name', () => {
+        const dir = tmp({
+            'src/a.js': 'function current() { return "source"; }',
+            'copy/src/a.js': 'function stale() { return "copy"; }',
+            'lib/a.js': 'function stale() { return "library"; }',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['src/a.js', './src/a.js', path.join(dir, 'src/a.js')]) {
+                const [frame] = index.parseStackTrace('at stale (' + file + ':1:20)').frames;
+                assert.strictEqual(frame.resolvedFile, 'src/a.js');
+                assert.strictEqual(frame.functionInfo.name, 'current');
+                assert.strictEqual(frame.functionInfo.inferred, true);
+                assert.ok(frame.confidence < 1);
+            }
+            const [ambiguous, unique] = index.parseStackTrace('at stale (a.js:1:20)\nat current (a.js:1:20)').frames;
+            assert.deepStrictEqual(ambiguous.candidates, ['copy/src/a.js', 'lib/a.js']);
+            assert.strictEqual(ambiguous.found, false);
+            assert.strictEqual(ambiguous.code, null);
+            assert.strictEqual(unique.resolvedFile, 'src/a.js');
+            assert.strictEqual(unique.verifiedFunction, true);
+            assert.strictEqual(index.findBestMatchingFile('a.js', 'stale', 1), null);
+        } finally { rm(dir); }
+    });
+
+    it('prefers a real in-project artifact over a same-named source file', () => {
+        const dir = tmp({ 'src/a.js': 'function run() { return "source"; }' });
+        try {
+            const index = idx(dir);
+            fs.mkdirSync(path.join(dir, 'build'));
+            fs.writeFileSync(path.join(dir, 'build/a.js'), 'function run(){return"built"}');
+            const [frame] = index.parseStackTrace('at run (build/a.js:1:20)').frames;
+            assert.strictEqual(frame.resolvedFile, path.join('build', 'a.js'));
+            assert.strictEqual(frame.code, 'function run(){return"built"}');
+            assert.strictEqual(frame.confidence, 0.5);
+        } finally { rm(dir); }
+    });
+
+    it('does not make a partial directory suffix a winner and discloses a bounded tie', () => {
+        const files = ['Z', 'a', 'b', 'backup-src', 'c', 'd', 'e'].map(d => d + '/work.js');
+        const dir = tmp(Object.fromEntries(files.slice().reverse().map(f => [f, 'function run(){ return 1; }'])));
+        try {
+            const index = idx(dir);
+            const params = { stack: 'at run (src/work.js:1:19)' };
+            const response = execute(index, 'stacktrace', params);
+            assert.ok(response.ok, response.error);
+            const frame = response.result.frames[0];
+            assert.strictEqual(frame.candidateCount, 7);
+            assert.deepStrictEqual(frame.candidates, files.slice(0, 5));
+            assert.strictEqual(frame.context, null);
+            assert.deepStrictEqual(JSON.parse(output.formatStackTraceJson(response.result)).frames[0].candidates,
+                frame.candidates);
+            const text = output.formatPublicText('stacktrace', response.result, params, response);
+            assert.match(text, /7 matching files/);
+            assert.match(text, /backup-src\/work.js:1/);
+            assert.match(text, /\(\+2 more\)/);
+            assert.doesNotMatch(text, /file not found|return 1/);
+        } finally { rm(dir); }
+    });
+
+    it('scans file names once per trace and splits repeated source only once per command', () => {
+        const dir = tmp({ 'src/a.js': 'function run() { return 1; }' });
+        try {
+            const index = idx(dir);
+            let reads = 0, scans = 0;
+            const read = index._readFile.bind(index);
+            index._readFile = file => { reads++; return read(file); };
+            const iter = index.files[Symbol.iterator].bind(index.files);
+            index.files[Symbol.iterator] = () => { scans++; return iter(); };
+            const stack = Array(30).fill('at run (/remote/src/a.js:1:5)').join('\n');
+            const frames = execute(index, 'stacktrace', { stack }).result.frames;
+            assert.strictEqual(frames.length, 30);
+            assert.ok(frames.every(frame => frame.code === 'function run() { return 1; }'));
+            assert.strictEqual(reads, 1);
+            assert.strictEqual(scans, 1);
+        } finally { rm(dir); }
+    });
+});

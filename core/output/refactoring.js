@@ -558,6 +558,12 @@ function formatStackTrace(result) {
                     lines.push(`  ⚠ line ${frame.line} is outside this range — nearest same-name definition shown`);
                 }
             }
+        } else if (frame.candidates?.length) {
+            lines.push(`  ${frame.file}:${frame.line} (${frame.candidateCount} matching files)`);
+            for (const candidate of frame.candidates) lines.push(`    ${candidate}:${frame.line}`);
+            const more = frame.candidateCount - frame.candidates.length;
+            if (more > 0) lines.push(`    (+${more} more)`);
+            lines.push('  Supply a longer path to select a file.');
         } else {
             lines.push(`  ${frame.file}:${frame.line} (file not found in project)`);
             lines.push(`  Raw: ${frame.raw}`);
@@ -591,6 +597,7 @@ function formatStackTraceJson(result) {
             file: f.file,
             line: f.line,
             found: !!f.found,
+            ...(f.candidates && { candidateCount: f.candidateCount, candidates: f.candidates }),
             ...(f.confidence !== undefined && { confidence: f.confidence }),
             ...(f.resolvedFile && { resolvedFile: f.resolvedFile }),
             ...(f.context && { context: f.context.map(c => ({

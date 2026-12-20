@@ -7,7 +7,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isPathInsideRoot } = require('./shared');
+const { isPathInsideRoot, codeUnitCompare } = require('./shared');
 
 /**
  * Calculate path similarity score between two file paths
@@ -23,11 +23,6 @@ function calculatePathSimilarity(query, candidate) {
 
     let score = 0;
 
-    // Exact match on full path
-    if (candidate.endsWith(query)) {
-        score += 100;
-    }
-
     // Compare from the end (most important part)
     let matches = 0;
     const minLen = Math.min(queryParts.length, candidateParts.length);
@@ -37,16 +32,15 @@ function calculatePathSimilarity(query, candidate) {
         if (queryPart === candPart) {
             matches++;
             // Earlier parts (closer to filename) score more
-            score += (10 - i) * 5;
+            score += Math.max(1, 10 - i) * 5;
         } else {
             break; // Stop at first mismatch
         }
     }
 
-    // Bonus for matching most of the query path
-    if (matches === queryParts.length) {
-        score += 50;
-    }
+    // Match whole path components. "backup-src/app.js" is no closer to
+    // "src/app.js" than another file that shares only the basename.
+    if (matches === queryParts.length) score += 150;
 
     // Filename match is essential
     const queryFile = queryParts[queryParts.length - 1];
@@ -67,76 +61,67 @@ function calculatePathSimilarity(query, candidate) {
  * @returns {{path: string, relativePath: string, confidence: number}|null}
  */
 function findBestMatchingFile(index, filePath, funcName, lineNum) {
-    const candidates = [];
+    const result = frameLocation(index, filePath, funcName, lineNum, {});
+    return result?.path ? result : null;
+}
 
-    // Collect all potential matches with scores
-    for (const [absPath, fileEntry] of index.files) {
-        const score = calculatePathSimilarity(filePath, absPath);
-        const relScore = calculatePathSimilarity(filePath, fileEntry.relativePath);
-        const bestScore = Math.max(score, relScore);
+// A caller-supplied path can name a non-indexed file. As in #285,
+// never read one unless its real path is inside the project.
+function unindexedLocation(index, exact) {
+    try {
+        if (isPathInsideRoot(index.root, exact) && fs.statSync(exact).isFile()) {
+            return { path: exact, relativePath: path.relative(index.root, exact), confidence: 0.5 };
+        }
+    } catch { /* Missing or inaccessible. */ }
+    return null;
+}
 
-        if (bestScore > 0) {
-            candidates.push({
-                absPath,
-                relativePath: fileEntry.relativePath,
-                score: bestScore,
-                fileEntry
-            });
+// A trace often has hundreds of frames. Build the suffix lookup once,
+// only when the trace includes a path that needs it.
+function frameLocation(index, filePath, funcName, lineNum, lookup) {
+    const written = filePath.replace(/\\/g, '/');
+    const exact = path.resolve(index.root, written);
+    const qualified = written.includes('/');
+    if (qualified) {
+        const entry = index.files.get(exact);
+        if (entry) return { path: exact, relativePath: entry.relativePath, confidence: 0.9 };
+        const fallback = unindexedLocation(index, exact);
+        if (fallback) return fallback;
+    }
+    if (!lookup.names) {
+        lookup.names = new Map();
+        for (const [file, entry] of index.files) {
+            const base = path.basename(file);
+            if (!lookup.names.has(base)) lookup.names.set(base, []);
+            lookup.names.get(base).push({ path: file, relativePath: entry.relativePath });
         }
     }
+    const candidates = lookup.names.get(path.posix.basename(written));
+    if (!candidates) return qualified ? null : unindexedLocation(index, exact);
+    if (candidates.length === 1) return { ...candidates[0], confidence: 0.9 };
 
-    if (candidates.length === 0) {
-        // A frame that matched no indexed file may still point at a real file
-        // inside the project the walker skipped (a build artifact, an ignored
-        // path). Resolve it and show it — but ONLY inside the project root.
-        // The frame path is caller-supplied and untrusted; without this gate
-        // `File "/etc/passwd"` or `../../secret` would exfiltrate arbitrary
-        // files through the tool surface (fix #285 — GHSA/issue #4).
-        const absPath = path.resolve(index.root, filePath);
-        if (isPathInsideRoot(index.root, absPath) && fs.existsSync(absPath)) {
-            return {
-                path: absPath,
-                relativePath: path.relative(index.root, absPath),
-                confidence: 0.5 // Low confidence for unindexed files
-            };
+    // A trace name may be stale or transformed. It can disambiguate the
+    // strongest path matches, never overrule a better path.
+    let score = 0, best = [];
+    for (const candidate of candidates) {
+        const value = calculatePathSimilarity(written, candidate.path);
+        if (value > score) {
+            score = value;
+            best = [];
         }
-        return null;
+        if (value === score) best.push(candidate);
     }
-
-    // Sort by score descending
-    candidates.sort((a, b) => b.score - a.score);
-
-    // If there's a function name, verify it exists at the line
-    if (funcName && candidates.length > 1) {
-        for (const cand of candidates) {
-            const symbols = index.symbols.get(funcName);
-            if (symbols) {
-                const match = symbols.find(s =>
-                    s.file === cand.absPath &&
-                    s.startLine <= lineNum && s.endLine >= lineNum
-                );
-                if (match) {
-                    // This candidate has the function at the right line - strong match
-                    return {
-                        path: cand.absPath,
-                        relativePath: cand.relativePath,
-                        confidence: 1.0,
-                        verifiedFunction: true
-                    };
-                }
-            }
-        }
+    if (best.length === 1) return { ...best[0], confidence: score > 100 ? 0.8 : 0.6 };
+    const symbols = funcName && index.symbols.get(funcName);
+    if (symbols) {
+        const atLine = new Set(symbols.filter(s => s.startLine <= lineNum && lineNum <= s.endLine).map(s => s.file));
+        const owners = best.filter(c => atLine.has(c.path));
+        if (owners.length === 1) return { ...owners[0], confidence: 1, verifiedFunction: true };
+        if (owners.length) best = owners;
     }
-
-    // Return best scoring candidate
-    const best = candidates[0];
-    const confidence = candidates.length === 1 ? 0.9 :
-                      (best.score > 100 ? 0.8 : 0.6);
-
     return {
-        path: best.absPath,
-        relativePath: best.relativePath,
-        confidence
+        candidateCount: best.length,
+        candidates: best.map(c => c.relativePath).sort(codeUnitCompare).slice(0, 5),
     };
 }
 
@@ -150,7 +135,7 @@ function findBestMatchingFile(index, filePath, funcName, lineNum) {
  * @param {string} rawLine - Raw stack trace line
  * @returns {object} Stack frame with code context
  */
-function createStackFrame(index, filePath, lineNum, funcName, col, rawLine) {
+function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, lookup = {}) {
     const frame = {
         file: filePath,
         line: lineNum,
@@ -163,8 +148,16 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine) {
         confidence: 0
     };
 
-    // Find the best matching file using improved algorithm
-    const match = findBestMatchingFile(index, filePath, funcName, lineNum);
+    // Recursion repeats the same (file, function, line) for many frames.
+    // Cache the match only. Containment is checked again for every read.
+    const key = JSON.stringify([filePath, funcName, lineNum]);
+    lookup.matches ??= new Map();
+    if (!lookup.matches.has(key)) {
+        if (lookup.matches.size >= 256) lookup.matches.delete(lookup.matches.keys().next().value);
+        lookup.matches.set(key, frameLocation(index, filePath, funcName, lineNum, lookup));
+    }
+    const match = lookup.matches.get(key);
+    if (match?.candidates) return { ...frame, ...match };
 
     if (match && !isPathInsideRoot(index.root, match.path)) {
         // Defense in depth: never read outside the project root even if a
@@ -186,8 +179,7 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine) {
         }
 
         try {
-            const content = index._readFile(resolvedPath);
-            const lines = content.split('\n');
+            const lines = index._getFileLines(resolvedPath);
 
             // Get the exact line
             if (lineNum > 0 && lineNum <= lines.length) {
@@ -287,6 +279,7 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine) {
  */
 function parseStackTrace(index, stackText) {
     const frames = [];
+    const lookup = {};
     const lines = stackText.split(/\\n|\n/);
 
     // Stack trace patterns for different languages/runtimes
@@ -396,7 +389,8 @@ function parseStackTrace(index, stackText) {
                         extracted.line,
                         extracted.funcName,
                         extracted.col,
-                        trimmed
+                        trimmed,
+                        lookup
                     ));
                     matched = true;
                     break; // Move to next line
