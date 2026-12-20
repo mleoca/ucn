@@ -762,7 +762,9 @@ function _renameSurfaceIndex(index) {
 function _competingModuleBinding(index, fe, name, bindings) {
     return bindings.length !== 1 || (fe.importNames || []).includes('*') ||
         (fe.moduleAssignedNames || []).includes(name) ||
-        _moduleValueBindings(index, fe, fe.path, name, new Set(), true).length > 0;
+        _moduleValueBindings(index, fe, fe.path, name, new Set(), true).length > 0 ||
+        (langTraits(fe.language)?.moduleNamesImportable &&
+            !require('./python-modules').pythonStableImport(index, fe, name));
 }
 
 // The name at the head of a rename chain must itself have one owner.
@@ -1854,14 +1856,30 @@ function findCallers(index, name, options = {}) {
                             if (!call.isMethod && !call.localShadow && collectAccount) {
                                 const named = _scopeImportBindings(fileEntry, fileEntry.importBindings.filter(b =>
                                     (b.alias || b.name) === call.name), call.line);
-                                if (named.length > 1) routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', call.name);
+                                if (named.length > 1 || named.some(b => aliasReachers.get(b.name)?.has(filePath))) {
+                                    routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', call.name);
+                                }
                             }
                             continue;
                         }
                         calledAs = call.name;
                     } else {
                         const reach = aliasReachers.get(call.name);
-                        if (reach && reach.has(filePath)) calledAs = call.name;
+                        if (reach && reach.has(filePath)) {
+                            // __all__ lists a visible spelling, never its owner.
+                            // Require the same unambiguous chain as the implicit
+                            // import surface before confirming the renamed call.
+                            if (moduleAliases.has(name) && langTraits(fileEntry.language)?.moduleNamesImportable &&
+                                !_callsModuleAlias(index, fileEntry, call, moduleAliases)) {
+                                if (!call.localShadow && (call.receiverIsModule ||
+                                    (!call.isMethod && (fileEntry.importBindings || []).some(b =>
+                                        (b.alias || b.name) === call.name)))) {
+                                    routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', call.name);
+                                }
+                                continue;
+                            }
+                            calledAs = call.name;
+                        }
                     }
                     if (!calledAs && moduleAliases.size && aliasNames.has(call.name) &&
                         _callsModuleAlias(index, fileEntry, call, moduleAliases)) calledAs = call.name;

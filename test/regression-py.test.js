@@ -13110,3 +13110,40 @@ describe('fix #1009: Python async producers follow only stable module bindings',
         } finally { rm(dir); }
     });
 });
+
+describe('fix #1010: Python __all__ publishes a spelling without proving its owner', () => {
+    for (const [label, write] of [
+        ['unambiguous alias', ''],
+        ['nested binding', 'def local(read): return read'],
+        ['independent locals', 'def local(): return locals()'],
+        ['competing import', 'from .lib import fast as read'],
+        ['reassignment', 'read: object = fast'],
+        ['star', 'from .sync import *'],
+        ['pattern capture', 'match fast:\n    case read: pass'],
+        ['namespace', 'globals()["read"] = fast'],
+        ['normalized identifier', 'ｒead = fast'],
+        ['self import', 'import pkg\npkg.read = fast'],
+    ]) {
+        it(label, () => {
+            const dir = tmp({
+                'pkg/lib.py': 'async def slow(n): return n\ndef fast(n): return n',
+                'pkg/sync.py': 'from .lib import fast as read\n__all__ = ["read"]',
+                'pkg/__init__.py': ['from .lib import slow as read, fast', write, '__all__ = ["read"]'].join('\n'),
+                'client.py': [
+                    'import pkg', 'from pkg import read', 'from pkg import read as task',
+                    'def run():', '    pkg.read(1)', '    read(2)', '    task(3)',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const context = execute(index, 'context', { name: 'pkg/lib.py:1:slow' }).result;
+                const outgoing = index.findCallees(index.symbols.get('run')[0], { collectAccount: true, includeMethods: true });
+                const stable = !write || write.startsWith('def local(');
+                assert.ok(context.meta.account.conserved && outgoing.calleeAccount.conserved);
+                assert.deepStrictEqual(context.callers.map(c => c.line), stable ? [5, 6, 7] : []);
+                assert.deepStrictEqual(context.unverifiedCallers.map(c => c.line), stable ? [] : [5, 6, 7]);
+                assert.deepStrictEqual(outgoing.map(c => c.name), stable ? ['slow'] : []);
+            } finally { rm(dir); }
+        });
+    }
+});

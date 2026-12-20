@@ -87,6 +87,43 @@ function pythonRuntimeBindings(root) {
     return names;
 }
 
+// The public spelling in __all__ is independent of the binding supplying
+// it. Check the same scope as audit-async, retaining only names across
+// operations, never nodes of the borrowed tree.
+const stableImports = new WeakMap();
+function pythonStableImport(index, entry, name) {
+    if (entry.parseRecovery) return false;
+    let summary = stableImports.get(entry);
+    if (!summary || summary.hash !== entry.hash) {
+        const { getParser, safeParse } = require('../languages');
+        let owned;
+        try {
+            const source = index._readFile(entry.path);
+            const tree = index._getParsedTree(entry.path, source, entry.language) ||
+                (owned = safeParse(getParser(entry.language), source));
+            if (!tree) return false;
+            const bindings = pythonRuntimeBindings(tree.rootNode);
+            const imports = new Set();
+            if (!bindings.has('<dynamic>')) {
+                for (const [local, sites] of bindings) {
+                    const [site] = sites;
+                    if (sites.length === 1 && site.kind === 'external' && site.topLevel) imports.add(local);
+                }
+            }
+            summary = { hash: entry.hash, imports };
+            stableImports.set(entry, summary);
+        } catch { return false; }
+        finally { owned?.delete?.(); }
+    }
+    if (!summary.imports.has(name)) return false;
+    // A module may import itself and write through that alias. Writes
+    // elsewhere require reader-specific evidence at the consumer.
+    const selfWrite = entry.pythonNamespaceSites?.some(site => site.write &&
+        site.modules.some(spec => entry.moduleResolved?.[spec] === entry.relativePath));
+    return !selfWrite || !require('./loaded-modules').pythonModuleMemberWritten(
+        index, entry.relativePath, name, entry.path);
+}
+
 function moduleFile(index, entry, name) {
     const rel = entry.moduleResolved?.[name];
     return rel ? path.isAbsolute(rel) ? rel : path.join(index.root, rel) : null;
@@ -255,4 +292,4 @@ function pythonModuleTypes(index, file, name, definitions) {
         _importReaches(index, file, new Set([row.def.file]))).map(row => row.def);
 }
 
-module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes, pythonRuntimeBindings };
+module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes, pythonRuntimeBindings, pythonStableImport };
