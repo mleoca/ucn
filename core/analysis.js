@@ -19,7 +19,7 @@ const { paramFact } = require('./registry');
 const { parse } = require('./parser');
 const { detectLanguage, langTraits, getParser } = require('../languages');
 const { NON_CALLABLE_TYPES, addTestExclusions,
-    codeUnitCompare, formatSymbolHandle, isValueDefinition } = require('./shared');
+    codeUnitCompare, compareCallees, formatSymbolHandle, isValueDefinition } = require('./shared');
 const { isTestFile } = require('./discovery');
 // Entry-point detection loads on first use (fix #375).
 let entrypointsModule = null;
@@ -531,10 +531,7 @@ function context(index, name, options = {}) {
         filteredByFlag.minConfidence = callerResult.filtered;
     }
 
-    // Stable output ordering: callers by (file, line). Callees retain their
-    // call-count order from findCallees (most-called first) — that's a value
-    // the user expects, not a stability concern, since the secondary sort
-    // by line keeps ties deterministic.
+    // Preserve public ordering after grouping and filtering edges.
     const byFileLine = (a, b) => {
         const fa = a.relativePath || a.file || '';
         const fb = b.relativePath || b.file || '';
@@ -543,16 +540,7 @@ function context(index, name, options = {}) {
     };
     callers = [...callers].sort(byFileLine);
     unverifiedCallers = [...unverifiedCallers].sort(byFileLine);
-    callees = [...callees].sort((a, b) => {
-        // Primary: callCount desc (preserves "most-called first" UX)
-        const ca = a.callCount || 0, cb = b.callCount || 0;
-        if (ca !== cb) return cb - ca;
-        // Tiebreaker: file then line, for determinism
-        const fa = a.relativePath || a.file || '';
-        const fb = b.relativePath || b.file || '';
-        if (fa !== fb) return codeUnitCompare(fa, fb);
-        return (a.startLine || 0) - (b.startLine || 0);
-    });
+    callees = [...callees].sort(compareCallees);
 
     const reachableSet = relationshipReachability(index, options);
     if (reachableSet) {

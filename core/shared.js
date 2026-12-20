@@ -51,6 +51,16 @@ function codeUnitCompare(a, b) {
     return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
+// Rank dependencies by frequency. Break ties at the declaration, not
+// the order of the calls in the caller's body. Shared by trace and show.
+function compareCallees(a, b) {
+    return (b.callCount || 0) - (a.callCount || 0) ||
+        codeUnitCompare(a.relativePath || a.file || '', b.relativePath || b.file || '') ||
+        (a.startLine || 0) - (b.startLine || 0) ||
+        (a.sourceSpan?.start || 0) - (b.sourceSpan?.start || 0) ||
+        codeUnitCompare(a.name || '', b.name || '');
+}
+
 /**
  * Path-based test heuristic — matches the same patterns as `find`'s exclusion
  * logic so that `about` and `find` agree on which files are de-emphasized.
@@ -558,6 +568,7 @@ module.exports = { literalNameRegex,
     addTestExclusions,
     escapeRegExp,
     codeUnitCompare,
+    compareCallees,
     inlineTestRanges,
     lineInRanges,
     classDispatchNames,

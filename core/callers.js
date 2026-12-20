@@ -22,7 +22,7 @@ const crypto = require('crypto');
 const { detectLanguage, getParser, getLanguageAdapter, langTraits } = require('../languages');
 const { genericArityOf, hasParameterizedQualifier, goPathPackageName } = require('../languages/utils');
 const { isTestFile, compareNames } = require('./discovery');
-const { NON_CALLABLE_TYPES, isCallableMember, isOverrideMarked, codeUnitCompare, isTestPath, CALLABLE_SYMBOL_KINDS,
+const { NON_CALLABLE_TYPES, isCallableMember, isOverrideMarked, codeUnitCompare, compareCallees, isTestPath, CALLABLE_SYMBOL_KINDS,
     isMacroNamespaceDefinition } = require('./shared');
 const { _resolveJavaPackageImport, _rustWalkUsePath, splitParentList } = require('./graph-build');
 // JDK contracts used by Java overload and receiver rules (fix #421: language
@@ -12569,7 +12569,7 @@ function findCallees(index, definition, options = {}) {
         }
 
         // Sort by call count (core dependencies first)
-        result.sort((a, b) => b.callCount - a.callCount);
+        result.sort(compareCallees);
 
         if (calleeAccount) {
             const claimed = calleeAccount.confirmed + calleeAccount.unverified +

@@ -9157,3 +9157,30 @@ describe('fix #868: expanding an uncertain caller respects the displayed child c
         } finally { rm(dir); }
     });
 });
+
+describe('fix #866: callee frequency ties break at the declaration', () => {
+    it('agrees across raw, account, context and trace results regardless of call order', () => {
+        for (const body of ['other();h();f();g();g();', 'g();g();f();other();h();']) {
+            const dir = tmp({
+                'lib.js': 'export function f() {}\nexport function g() {}\nexport function h() {}',
+                'other.js': 'export function other(){}',
+                'main.js': [
+                    'import {f,g,h} from "./lib";', 'import {other} from "./other";',
+                    'export function top(){' + body + '}',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const def = index.symbols.get('top')[0];
+                const params = { name: 'top', depth: 1, direction: 'callees' };
+                for (const result of [
+                    index.findCallees(def), index.findCallees(def, { collectAccount: true }),
+                    index.context('top').callees, execute(index, 'trace', params).result.tree.children,
+                ]) {
+                    assert.deepStrictEqual(result.map(c => [c.name, c.callCount]),
+                        [['g', 2], ['f', 1], ['h', 1], ['other', 1]]);
+                }
+            } finally { rm(dir); }
+        }
+    });
+});
