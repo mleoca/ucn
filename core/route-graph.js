@@ -34,6 +34,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getParser, safeParse, langTraits } = require('../languages');
+const { hasTypeKeyword, starExport } = require('../languages/static-js');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const {
     jsImportBinding, jsBoundValue, jsRequiredMember, jsRequiredSpecifier, jsObjectMembersWritten, jsWrittenNames,
@@ -730,12 +731,15 @@ function lookupTopLevel(sess, file, name, depth, dir = null) {
     if (lang === 'go') return lookupGoPackageLevel(sess, dir || path.dirname(file), name, depth, null);
     const root = sess.root(file);
     if (!root) return null;
+    if (JS_LANGS.has(lang)) {
+        // A module object exposes public names, even if a private local
+        // or a renamed import happens to have the queried spelling.
+        const exported = name === 'default' ? resolveJsDefaultExport(sess, file, depth + 1)
+            : resolveJsExport(sess, file, name, depth + 1);
+        return exported?.value || null;
+    }
     const decl = scopeDecls(sess, file, lang, root).get(name);
     if (decl) return declValue(sess, file, decl, depth);
-    if (JS_LANGS.has(lang)) {
-        const exported = resolveJsExport(sess, file, name, depth + 1);
-        if (exported && exported.file !== file) return exported.value;
-    }
     return lookupImport(sess, file, name, depth);
 }
 
@@ -806,33 +810,41 @@ function lookupImport(sess, file, name, depth) {
 // JS module exports (ESM + CommonJS), AST-level
 // ---------------------------------------------------------------------------
 
-// Build the table once per source tree. Keep the first direct match and
-// the number of earlier star exports, so each lookup follows the same
-// paths in source order without scanning the module for every handler.
-// Resolve values only on demand: indirect exports can form cycles.
+// Build the table once per source tree. Runtime names are explicit even
+// when their declarations follow export *. Namespace exports supply one
+// public name, never a flattened set of properties. Resolve values only
+// on demand: indirect exports can form cycles.
 function jsExportBindings(sess, file, root) {
     return sess.once(`jsbindings\0${file}`, null, () => {
         const named = new Map(), stars = [];
         const add = (name, record) => {
-            if (!named.has(name)) named.set(name, { ...record, before: stars.length });
+            if (!named.has(name)) named.set(name, record);
         };
         for (const stmt of namedChildren(root)) {
             if (stmt.type === 'export_statement') {
+                if (hasTypeKeyword(stmt) || stmt.children.some(c => c.type === 'default')) continue;
                 const decl = field(stmt, 'declaration');
                 if (decl) {
+                    if (['type_alias_declaration', 'interface_declaration', 'function_signature',
+                        'ambient_declaration'].includes(decl.type)) continue;
                     for (const name of declaredNames(decl)) add(name, { local: name });
                     continue;
                 }
                 const source = field(stmt, 'source');
-                const clause = namedChildren(stmt).find(c => c.type === 'export_clause');
-                if (clause) {
-                    for (const spec of namedChildren(clause)) {
-                        if (spec.type !== 'export_specifier') continue;
-                        const local = field(spec, 'name')?.text;
-                        if (local) add(field(spec, 'alias')?.text || local, { local, source });
+                const star = source && starExport(stmt);
+                if (star) {
+                    if (star.type === '*') stars.push(source);
+                    else {
+                        const alias = star.namedChildren.find(c => !isComment(c));
+                        if (alias) add(alias.text, { namespace: source });
                     }
-                } else if (source && /\*/.test(stmt.text.slice(0, stmt.text.indexOf('from')))) {
-                    stars.push(source);
+                    continue;
+                }
+                const clause = namedChildren(stmt).find(c => c.type === 'export_clause');
+                for (const spec of namedChildren(clause)) {
+                    if (spec.type !== 'export_specifier' || hasTypeKeyword(spec)) continue;
+                    const local = field(spec, 'name')?.text;
+                    if (local) add(field(spec, 'alias')?.text || local, { local, source });
                 }
             }
             // CommonJS: module.exports = { name }, module.exports.name = X, exports.name = X
@@ -867,15 +879,27 @@ function resolveJsExport(sess, file, name, depth) {
         if (!root) return null;
         const { named, stars } = jsExportBindings(sess, file, root);
         const binding = named.get(name);
-        for (let i = 0; i < (binding?.before ?? stars.length); i++) {
-            const target = resolveJsSpecifier(sess, file, readLiteral(stars[i], () => ''));
-            const hit = target && resolveJsExport(sess, target, name, depth + 1);
-            if (hit) return hit;
+        if (!binding) {
+            if (name === 'default') return null;
+            let resolved = null;
+            for (const source of stars) {
+                const target = resolveJsSpecifier(sess, file, readLiteral(source, () => ''));
+                if (!target) return null;
+                const hit = resolveJsExport(sess, target, name, depth + 1);
+                if (hit && resolved) return null;
+                if (hit) resolved = hit;
+            }
+            return resolved;
         }
-        if (!binding) return null;
+        if (binding.namespace) {
+            const target = resolveJsSpecifier(sess, file, readLiteral(binding.namespace, () => ''));
+            return target ? { file: target, namespace: true, value: { kind: 'module', file: target } } : null;
+        }
         if (binding.source) {
             const target = resolveJsSpecifier(sess, file, readLiteral(binding.source, () => ''));
-            return target ? resolveJsExport(sess, target, binding.local, depth + 1) : null;
+            if (!target) return null;
+            return binding.local === 'default' ? resolveJsDefaultExport(sess, target, depth + 1)
+                : resolveJsExport(sess, target, binding.local, depth + 1);
         }
         if ('value' in binding) return jsValueRecord(sess, file, binding.value, depth);
 
@@ -929,7 +953,7 @@ function resolveJsDefaultExport(sess, file, depth) {
         const root = sess.root(file);
         if (!root) return null;
         for (const stmt of namedChildren(root)) {
-            if (stmt.type === 'export_statement' && /^export\s+default\b/.test(stmt.text)) {
+            if (stmt.type === 'export_statement' && stmt.children.some(c => c.type === 'default')) {
                 const decl = field(stmt, 'declaration');
                 if (decl) {
                     const nm = field(decl, 'name');
@@ -2084,6 +2108,11 @@ function exportedHandler(sess, file, name, depth) {
             const named = new Map();
             let star;
             for (const e of sess.entry(file).exportDetails || []) {
+                if (e.isTypeExport) continue;
+                if (e.type === 're-export-all' && e.alias) {
+                    named.set(e.alias, null);
+                    continue;
+                }
                 const key = e.defaultLike || e.type === 'default' ? 'default' : e.alias || e.name;
                 // Duplicates are ambiguous. A literal name still takes
                 // precedence over any number of re-export-all statements.
@@ -2101,6 +2130,14 @@ function exportedHandler(sess, file, name, depth) {
             return target ? exportedHandler(sess, target, exp.name === '*' ? name : exp.name, depth + 1) : null;
         }
 
+        if (star !== undefined && exp.type === 'named' && name !== 'default') {
+            // Share the caller graph's proof of an explicit local or
+            // imported value that shadows a wildcard. An assignment may
+            // change a live binding after the apparent declaration.
+            const memo = sess.once('http-explicit', null, () => new Map());
+            const defs = require('./async-producers').jsExplicitModuleCallables(sess.index, file, name, memo);
+            return defs?.find(def => !def.isSignature) || null;
+        }
         const record = name === 'default' ? resolveJsDefaultExport(sess, file, depth)
             : resolveJsExport(sess, file, name, depth);
         if (!record || record.file !== file || record.decl?.count > 1 ||

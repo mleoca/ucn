@@ -8,7 +8,7 @@
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
 const { jsMemberName, jsConstValue, decodeJsSpelling, JS_VALUE_WRAPPERS,
-    unwrapValueExpression, hasTypeKeyword } = require('./static-js');
+    unwrapValueExpression, hasTypeKeyword, starExport } = require('./static-js');
 
 
 const {
@@ -2719,17 +2719,6 @@ function loadArgument(args, callee, single = false) {
     }
     const shadowed = callee.type === 'identifier' && !isNodeRequire(callee);
     return { arg: first, spec: shadowed ? null : literalLoadSpecifier(first), shadowed };
-}
-
-// The star is a direct token or part of a namespace export. Comments,
-// module paths and aliased strings can also contain the words "export *".
-function starExport(node) {
-    if (node.hasError) return null;
-    for (let i = 0; i < node.childCount; i++) {
-        const child = node.child(i);
-        if (child.type === '*' || child.type === 'namespace_export') return child;
-    }
-    return null;
 }
 
 // This TS grammar recovers the single 'type' token of 'export type *'.

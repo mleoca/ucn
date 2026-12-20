@@ -2939,6 +2939,98 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #942: route providers respect explicit exports over wildcards', () => {
+    const { execute } = require('../core/execute');
+    const registrations = index => execute(index, 'entrypoints', { type: 'http' }).result;
+
+    for (const ext of ['js', 'ts']) for (const first of [true, false]) {
+        it('resolves public callbacks and mount constants with the wildcard ' +
+            (first ? 'first' : 'last') + ' in .' + ext, () => {
+            const star = 'export /* from */ * from "./source";';
+            const named = [
+                'export function show() {}',
+                'const prefix = "/private";',
+                'const root = "/local";',
+                'import { read as local } from "./owner";',
+                'export { root as prefix, local as fetch };',
+                'export /* export * */ { erase as remove } from "./owner";',
+                'export * /* note */ as /* note */ tools from "./owner";',
+                'export /* note */ default function check() {}',
+            ];
+            const dir = tmp({
+                ['api.' + ext]: (first ? [star, ...named] : [...named, star]).join('\n'),
+                ['source.' + ext]: [
+                    'export function show() {}', 'export function fetch() {}',
+                    'export function remove() {}', 'export function check() {}',
+                    'export const prefix = "/source";',
+                ].join('\n'),
+                ['owner.' + ext]: 'export function read() {}\nexport function erase() {}\nexport function check() {}',
+                ['router.' + ext]: [
+                    'import express from "express";',
+                    'const router = express.Router();',
+                    'router.post("/item", () => {});',
+                    'export default router;',
+                ].join('\n'),
+                ['routes.' + ext]: [
+                    'import * as fx from "./api";',
+                    'import router from "./router";',
+                    'app.get("/show", fx.show);',
+                    'app.get("/get", fx.fetch);',
+                    'app.get("/remove", fx.remove);',
+                    'app.get("/check", fx.check);',
+                    'app.use(fx.prefix, router);',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const entries = registrations(index).filter(e =>
+                    e.registeredAt?.file === 'routes.' + ext && e.registeredAt.line <= 6);
+                assert.deepStrictEqual(entries.map(e => [e.file, e.line, e.name, e.registeredAt.line]), [
+                    ['api.' + ext, first ? 2 : 1, 'show', 3],
+                    ['owner.' + ext, 1, 'read', 4],
+                    ['owner.' + ext, 2, 'erase', 5],
+                    ['source.' + ext, 4, 'check', 6],
+                ]);
+                const routes = execute(index, 'endpoints', {}).result.routes;
+                assert.deepStrictEqual(routes.filter(r => r.method === 'POST').map(r => r.path), ['/local/item']);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not flatten namespaces or follow type-only, default-only or reassigned handlers', () => {
+        const dir = tmp({
+            'owner.ts': 'export function tools() {}\nexport function show() {}\nexport function load() {}',
+            'types.ts': 'export { type show, load } from "./owner";',
+            'namespace.ts': 'export * as tools from "./owner";',
+            'single.ts': 'export default function show() {}',
+            'shadow.ts': [
+                'export function show() {}',
+                'export * from "./owner";',
+                'import { load } from "./owner";',
+                'sh\\u006fw = load;',
+            ].join('\n'),
+            'routes.ts': [
+                'import * as types from "./types";',
+                'import * as ns from "./namespace";',
+                'import * as single from "./single";',
+                'import * as table from "./shadow";',
+                'app.get("/type", types.show);',
+                'app.get("/alias", ns.tools);',
+                'app.get("/hidden", ns.show);',
+                'app.get("/default", single.show);',
+                'app.get("/live", table.show);',
+                'app.get("/value", types.load);',
+            ].join('\n'),
+        });
+        try {
+            const entries = registrations(idx(dir));
+            assert.deepStrictEqual(entries.filter(e => e.name !== '<anonymous>').map(e => [e.file, e.name]),
+                [['owner.ts', 'load']]);
+            assert.deepStrictEqual(entries.filter(e => e.name === '<anonymous>').map(e => e.line), [5, 6, 7, 8, 9]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #932: resolve repeated callback exports in a single AST session', () => {
     const { execute } = require('../core/execute');
     const { AstSession, resolveJsExport } = require('../core/route-graph');

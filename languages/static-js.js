@@ -164,6 +164,17 @@ function varScope(node) {
     return null;
 }
 
+// The star is a direct token or part of a namespace export. Comments,
+// module paths and aliased strings can also contain the words "export *".
+function starExport(node) {
+    if (node.hasError) return null;
+    for (let i = 0; i < node.childCount; i++) {
+        const child = node.child(i);
+        if (child.type === '*' || child.type === 'namespace_export') return child;
+    }
+    return null;
+}
+
 function hasTypeKeyword(node) {
     for (let i = 0; i < node.childCount; i++) {
         if (node.child(i).type === 'type') return true;
@@ -264,5 +275,5 @@ function jsMemberName(member) {
 
 module.exports = {
     decodeJsSpelling, jsString, jsConstValue, jsMayWriteModuleName, jsStaticKey, jsMemberName,
-    JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword,
+    JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword, starExport,
 };
