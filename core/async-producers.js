@@ -1154,7 +1154,8 @@ function storedTokens(root, name, stored) {
     const facts = storedScope(root, stored);
     if (!facts.tokens) {
         facts.tokens = new Map();
-        for (const token of root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])) {
+        for (const token of root.descendantsOfType(
+            ['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern'])) {
             const text = token.text;
             if (!facts.tokens.has(text)) facts.tokens.set(text, []);
             facts.tokens.get(text).push(token);
@@ -1190,6 +1191,17 @@ function visitAllChildren(node, visit) {
     for (const child of node.namedChildren) if (visit(child) === false) break;
 }
 
+// The token list and each sibling list are both in source order.
+function firstAfter(list, after) {
+    let lo = 0, hi = list.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (list[mid].endIndex <= after) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo;
+}
+
 function storedChildren(root, name, stored, after) {
     // The common case stores only one awaitable. Keep that visit direct,
     // preparing the scope index only when another store needs it.
@@ -1204,14 +1216,47 @@ function storedChildren(root, name, stored, after) {
     return (node, visit) => {
         const list = paths.get(node.id);
         if (!list) return;
-        let lo = 0, hi = list.length;
-        while (lo < hi) {
-            const mid = (lo + hi) >>> 1;
-            if (list[mid].endIndex <= after) lo = mid + 1;
-            else hi = mid;
+        for (let i = firstAfter(list, after); i < list.length; i++) {
+            if (visit(list[i]) === false) break;
         }
-        for (let i = lo; i < list.length; i++) if (visit(list[i]) === false) break;
     };
+}
+
+// Object shorthand reads the local binding. A pattern with the same
+// spelling can instead declare or replace it. A later write must not
+// credit an earlier, unread promise just because its name is reused.
+function shorthandReadsStore(node, holder, root, name, stored) {
+    if (node.parent?.type !== 'object') return false;
+    const { jsReachesScope, jsPatternTarget } = require('../languages/lexical-scope');
+    const scopes = storedScope(root, stored).scopes ||= new Map();
+    const declaration = holder.parent;
+    let boundary = declaration?.type === 'lexical_declaration' ? declaration.parent : root;
+    if (holder.type === 'assignment_expression' &&
+        !jsReachesScope(holder.childForFieldName('left'), root, scopes, name)) {
+        boundary = holder.parent;
+        while (boundary && boundary.type !== 'statement_block') boundary = boundary.parent;
+    }
+    if (!jsReachesScope(node, boundary, scopes, name)) return false;
+    if (declaration?.firstChild?.type === 'const') return true;
+    const tokens = storedTokens(root, name, stored);
+    for (let i = firstAfter(tokens, holder.endIndex); i < tokens.length; i++) {
+        const token = tokens[i];
+        if (token.startIndex >= node.startIndex) break;
+        let target = token;
+        if (jsPatternTarget(token) === 'assignment') {
+            while (target.parent && !['assignment_expression', 'for_in_statement'].includes(target.parent.type)) {
+                target = target.parent;
+            }
+        }
+        while (target.parent?.type === 'parenthesized_expression') target = target.parent;
+        const parent = target.parent;
+        if (!parent || !fieldIs(parent, 'left', target)) continue;
+        if (parent.type === 'assignment_expression') {
+            if (parent.endIndex > node.startIndex) continue; // p = {p} reads the old value.
+        } else if (parent.type !== 'for_in_statement' || parent.childForFieldName('kind')) continue;
+        if (jsReachesScope(token, boundary, scopes, name)) return false;
+    }
+    return true;
 }
 
 /**
@@ -1228,17 +1273,26 @@ function storedValueRead(holder, name, functionTypes, stored = new Map()) {
     const searchRoot = root || top;
     const after = holder.endIndex;
     const read = node => {
-        if (node.type !== 'identifier' || node.startIndex < after) return false;
+        if (node.startIndex < after) return false;
+        if (node.type === 'shorthand_property_identifier') {
+            return shorthandReadsStore(node, holder, searchRoot, name, stored);
+        }
+        if (node.type !== 'identifier') return false;
         const parent = node.parent;
         return !parent || !['assignment', 'assignment_expression', 'variable_declarator'].includes(parent.type) ||
             !(fieldIs(parent, 'left', node) || fieldIs(parent, 'name', node));
     };
     const facts = storedScope(searchRoot, stored);
-    if (facts.read || facts.tokens) return !!storedTokens(searchRoot, name, stored).findLast(read);
+    if (facts.read || facts.tokens) {
+        const tokens = storedTokens(searchRoot, name, stored);
+        for (let i = firstAfter(tokens, after); i < tokens.length; i++) if (read(tokens[i])) return true;
+        return false;
+    }
     facts.read = true;
     const visit = node => {
         if (node.endIndex <= after) return false;
-        if (node.type === 'identifier' && node.text === name && read(node)) return true;
+        if ((node.type === 'identifier' || node.type === 'shorthand_property_identifier') &&
+            node.text === name && read(node)) return true;
         for (let i = 0; i < node.namedChildCount; i++) if (visit(node.namedChild(i))) return true;
         return false;
     };

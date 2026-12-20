@@ -16886,6 +16886,41 @@ describe('fix #889: audit-async assigns receiver calls to their enclosing source
     });
 });
 
+describe('fix #950: JavaScript object shorthand hands on the stored promise', () => {
+    const audit = (ext, rows) => {
+        const text = rows.join('\n');
+        const dir = tmp({ ['app.' + ext]: ext === 'html' ? '<script>' + text + '</script>' : text });
+        try {
+            const index = idx(dir);
+            const issues = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), issues);
+            return issues.issues.map(r => [r.line, r.calleeName, r.reason]);
+        } finally { rm(dir); }
+    };
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' reads only the visible binding at the use', () => {
+        const actual = audit(ext, [
+            'async function load(){return 1}',
+            'async function direct(){const p=load(); return {p}}',
+            'async function nested(){const p=load(); return ()=>({job:{p}})}',
+            'async function key(){const p=load(); return {p:42}}',
+            'async function shadow(){const p=load(); { const p=1; return {p}; }}',
+            'async function pattern(){const p=load(); { const {p}=other; return {p}; }}',
+            'async function before(){let p; const old={p}; p=load();return old}',
+            'async function after(){let p; p=load(); return {p}}',
+            'async function many(){',
+            '  let p=load(); consume({p});',
+            '  p=load(); p=other; consume({p});',
+            '  p=load(); ({p}=other); consume({p});',
+            '  p=load(); p={p};',
+            '  const a=load(), b=load();',
+            '  return {a, nested:{b}};',
+            '}',
+        ]);
+        assert.deepStrictEqual(actual, [4, 5, 6, 7, 11, 12].map(line => [line, 'load', undefined]));
+    });
+});
+
 describe('fix #855: stored awaitable evidence stays local to each scope and assignment', () => {
     const audit = (ext, rows) => {
         const dir = tmp({ ['app.' + ext]: rows.join('\n') });
