@@ -18,6 +18,75 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #951: API bindings in patterns and TypeScript namespaces', () => {
+    const api = (index, file) => execute(index, 'api', { file, all: true }).result;
+    const keys = result => result.map(r => r.isDefault ? 'default' : r.name).sort();
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) it('lists only binding targets in .' + ext, () => {
+        const code = [
+            'export const { source: alias = other(), nested: {item}, ...rest } = input;',
+            'export const [one,,two] = list;export /* note */ default {}',
+        ].join('\n');
+        const file = 'view.' + ext;
+        const dir = tmp({ [file]: ext === 'html' ? '<script type="module">' + code + '</script>' : code });
+        try {
+            const rows = api(idx(dir), file);
+            assert.deepStrictEqual(keys(rows), ['alias', 'default', 'item', 'one', 'rest', 'two']);
+            assert.strictEqual(rows.find(r => r.name === 'two').startLine, 2);
+            assert.strictEqual(rows.find(r => r.name === 'alias').signature, 'const alias');
+        } finally { rm(dir); }
+    });
+
+    for (const ext of ['ts', 'tsx']) it('separates module exports from namespace members in .' + ext, () => {
+        const file = 'view.' + ext;
+        const dir = tmp({
+            [file]: [
+                'export namespace Api { export type Label=string;export function handle(inner:string){} }',
+                'export function handle(x:string){};namespace Hidden{export const local=3;}',
+                'export namespace Abc.Thing{export class A{}}',
+                'export declare namespace Public{export const value:number;}',
+            ].join(' '),
+            ['forward.' + ext]: 'export * from "./view"',
+            ['assign.' + ext]: 'namespace Api { export type Key=string }\nexport = Api',
+        });
+        try {
+            const index = idx(dir);
+            const rows = api(index, file);
+            assert.deepStrictEqual(keys(rows), ['Abc', 'Api', 'Public', 'handle']);
+            assert.strictEqual(rows.find(r => r.name === 'handle').params, 'x:string');
+            assert.deepStrictEqual(keys(api(index, 'forward.' + ext)), keys(rows));
+            assert.deepStrictEqual(keys(api(index, 'assign.' + ext)), ['Key', 'default']);
+        } finally { rm(dir); }
+    });
+
+    it('rechecks the assignment form and excludes deeper namespaces on worker, cache and edit', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const file = 'lib.ts';
+        const declarations = [
+            'namespace Misc { export namespace Thing { export type Hidden=number } }',
+            'declare namespace Thing { export type Token=number; export namespace Group { export type Name=string } }',
+        ].join('\n') + '\n';
+        const code = declarations + 'export = Thing';
+        const dir = tmp({ [file]: code, 'other.ts': 'export const value=1' });
+        try {
+            const expected = ['Group', 'Token', 'default'];
+            const index = new ProjectIndex(dir);
+            index.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(keys(api(index, file)), expected);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(keys(api(cached, file)), expected);
+            for (const source of [declarations + 'export default Thing', code]) {
+                fs.writeFileSync(path.join(dir, file), source);
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(keys(api(cached, file)), source === code ? expected : ['default']);
+                assert.deepStrictEqual(api(cached, file), api(idx(dir), file));
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #945: public names across ESM forwarders and competing stars', () => {
     const { clearProjectCache } = require('../core/cache');
     const api = (index, file) => execute(index, 'api', { file, all: true }).result;

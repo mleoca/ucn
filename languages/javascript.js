@@ -6336,6 +6336,21 @@ function findExportsInCode(code, parser) {
         if (node.type === 'export_statement') {
             const line = node.startPosition.row + 1;
             let source = null;
+            // Keep nested declarations for namespace analysis. They do
+            // not introduce independent names on the enclosing module.
+            const scope = node.parent?.type === 'statement_block' && node.parent.parent;
+            let namespaceMember;
+            if (['internal_module', 'module', 'ambient_declaration'].includes(scope?.type)) {
+                let owner = scope.parent;
+                while (['ambient_declaration', 'export_statement', 'expression_statement'].includes(owner?.type)) {
+                    owner = owner.parent;
+                }
+                // Only immediate members of a top-level namespace can
+                // surface through an assignment such as "export = Ns".
+                namespaceMember = (owner?.type === 'program' && scope.childForFieldName('name')?.text) || true;
+            }
+            const before = exports.length;
+            const expose = detail => exports.push(namespaceMember ? { ...detail, namespaceMember } : detail);
 
             // Check for re-export source
             for (let i = 0; i < node.namedChildCount; i++) {
@@ -6352,7 +6367,7 @@ function findExportsInCode(code, parser) {
                 // names from the source (#218). Comments can surround 'as'.
                 const alias = star.type === 'namespace_export' &&
                     star.namedChildren.find(child => child.type !== 'comment')?.text;
-                exports.push({ name: '*', type: 're-export-all', line, source,
+                expose({ name: '*', type: 're-export-all', line, source,
                     ...(alias && { alias }), ...(hasTypeKeyword(node) && { isTypeExport: true }) });
                 return true;
             }
@@ -6372,7 +6387,7 @@ function findExportsInCode(code, parser) {
                             const aliasNode = specifier.childForFieldName('alias');
                             if (nameNode) {
                                 const exportType = source ? 're-export' : 'named';
-                                exports.push({
+                                expose({
                                     name: nameNode.text, type: exportType, line,
                                     ...(!node.hasError && (typeOnly || hasTypeKeyword(specifier)) && { isTypeExport: true }),
                                     ...(source && { source }),
@@ -6396,7 +6411,7 @@ function findExportsInCode(code, parser) {
                 if (child.type === 'function_declaration' || child.type === 'generator_function_declaration') {
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: isDefaultExport ? 'default' : 'named', line });
+                        expose({ name: nameNode.text, type: isDefaultExport ? 'default' : 'named', line });
                     }
                 } else if (child.type === 'class_declaration' || child.type === 'abstract_class_declaration') {
                     // tree-sitter-typescript emits abstract_class_declaration
@@ -6405,7 +6420,7 @@ function findExportsInCode(code, parser) {
                     // #245: the class was never recorded as an export).
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: isDefaultExport ? 'default' : 'named', line });
+                        expose({ name: nameNode.text, type: isDefaultExport ? 'default' : 'named', line });
                     }
                 } else if (child.type === 'ambient_declaration') {
                     // export declare function/class/const X — the ambient
@@ -6414,13 +6429,13 @@ function findExportsInCode(code, parser) {
                         const inner = child.namedChild(j);
                         const nameNode = inner.childForFieldName?.('name');
                         if (nameNode) {
-                            exports.push({ name: nameNode.text, type: 'named', line });
+                            expose({ name: nameNode.text, type: 'named', line });
                         } else if (inner.type === 'lexical_declaration' || inner.type === 'variable_declaration') {
                             for (let k = 0; k < inner.namedChildCount; k++) {
                                 const d = inner.namedChild(k);
                                 const n = d.type === 'variable_declarator' && d.childForFieldName('name');
                                 if (n && n.type === 'identifier') {
-                                    exports.push({ name: n.text, type: 'named', line, isVariable: true, declKind: 'declare' });
+                                    expose({ name: n.text, type: 'named', line, isVariable: true, declKind: 'declare' });
                                 }
                             }
                         }
@@ -6432,25 +6447,25 @@ function findExportsInCode(code, parser) {
                     // none of them importable).
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: 'named', line });
+                        expose({ name: nameNode.text, type: 'named', line });
                     }
                 } else if (child.type === 'type_alias_declaration') {
                     // export type X = ...
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: 'named', line, isTypeExport: true });
+                        expose({ name: nameNode.text, type: 'named', line, isTypeExport: true });
                     }
                 } else if (child.type === 'interface_declaration') {
                     // export interface X { ... }
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: 'named', line, isTypeExport: true });
+                        expose({ name: nameNode.text, type: 'named', line, isTypeExport: true });
                     }
                 } else if (child.type === 'enum_declaration') {
                     // export enum X { ... }
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        exports.push({ name: nameNode.text, type: 'named', line });
+                        expose({ name: nameNode.text, type: 'named', line });
                     }
                 } else if (child.type === 'lexical_declaration' || child.type === 'variable_declaration') {
                     // Determine declaration kind from AST (const/let/var)
@@ -6467,7 +6482,16 @@ function findExportsInCode(code, parser) {
                                 // Extract type annotation from AST (TypeScript)
                                 const typeNode = declarator.childForFieldName('type');
                                 const typeAnnotation = typeNode ? typeNode.text.replace(/^\s*:\s*/, '') : null;
-                                exports.push({ name: nameNode.text, type: 'named', line, isVariable: true, declKind, typeAnnotation });
+                                expose({ name: nameNode.text, type: 'named', line, isVariable: true, declKind, typeAnnotation });
+                            } else if (['array_pattern', 'object_pattern'].includes(nameNode?.type) && !nameNode.hasError) {
+                                // Only the binding targets are exported. Keys,
+                                // defaults and a whole-pattern type are not.
+                                const targets = [];
+                                collectPatternNames(nameNode, targets, true);
+                                for (const target of targets) {
+                                    expose({ name: target.text, type: 'named', line: target.startPosition.row + 1,
+                                        isVariable: true, declKind, typeAnnotation: null });
+                                }
                             }
                         }
                     }
@@ -6475,13 +6499,14 @@ function findExportsInCode(code, parser) {
                            child.type === 'class' || child.type === 'identifier') {
                     // export default ...
                     const name = child.type === 'identifier' ? child.text : 'default';
-                    exports.push({ name, type: 'default', line });
+                    const assignment = !isDefaultExport && node.children.some(c => c.type === '=');
+                    expose({ name, type: 'default', line, ...(assignment && { exportAssignment: true }) });
                 }
             }
 
             // Check for export default with no declaration child found
-            if (node.text.startsWith('export default') && exports.filter(e => e.line === line).length === 0) {
-                exports.push({ name: 'default', type: 'default', line });
+            if (isDefaultExport && exports.length === before) {
+                expose({ name: 'default', type: 'default', line });
             }
 
             return true;

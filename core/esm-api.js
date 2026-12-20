@@ -17,6 +17,38 @@ function spelling(name) {
     return decodeJsSpelling(quoted ? name.slice(1, -1) : name, quoted) ?? name;
 }
 
+// TS namespace bodies have their own export tables. Compare token
+// offsets, since a private namespace and a public homonym can share a
+// single line. Only outer intervals are needed for module-level lookup.
+const namespaces = new WeakMap();
+function inJsNamespace(entry, symbol) {
+    let spans = namespaces.get(entry);
+    if (!spans) {
+        spans = [];
+        const assigned = entry.exportDetails?.find(e => e.exportAssignment && !e.namespaceMember)?.name;
+        let outerEnd = -1;
+        for (const ns of (entry.symbols || []).filter(s => s.type === 'namespace' && s.sourceSpan)
+            .sort((a, b) => a.sourceSpan.start - b.sourceSpan.start)) {
+            const range = ns.sourceSpan;
+            if (range.start >= outerEnd) {
+                outerEnd = range.end;
+                if (ns.name === assigned) continue;
+            }
+            if (!spans.length || spans.at(-1).end <= range.start) spans.push(range);
+        }
+        namespaces.set(entry, spans);
+    }
+    if (!spans.length || !symbol.sourceSpan) return false;
+    const start = symbol.sourceSpan.start;
+    let lo = 0, hi = spans.length;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (spans[mid].start < start) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 && start < spans[lo - 1].end;
+}
+
 function isEsm(entry) {
     if (!entry?.exportDetails?.length || langTraits(entry.language)?.nameReferenceFamily !== 'js') return false;
     return entry.exportDetails.every(e => {
@@ -31,7 +63,7 @@ function isEsm(entry) {
 function collect(index, entry, eligible) {
     const declarations = new Map(), imports = new Map();
     for (const sym of entry.symbols) {
-        if (sym.className || sym.isMethod || sym.lexicalScopeStartLine != null) continue;
+        if (sym.className || sym.isMethod || sym.lexicalScopeStartLine != null || inJsNamespace(entry, sym)) continue;
         const name = spelling(sym.name);
         if (!declarations.has(name)) declarations.set(name, []);
         declarations.get(name).push(sym);
@@ -42,10 +74,15 @@ function collect(index, entry, eligible) {
     }
     const explicit = new Map(), stars = [], members = new Map();
     let open = false;
+    // TypeScript's export assignment exposes the merged namespace's
+    // members. An ordinary default export exposes only the default.
+    const assigned = entry.exportDetails.find(e => e.exportAssignment && !e.namespaceMember)?.name;
     for (const [order, exp] of entry.exportDetails.entries()) {
+        if (exp.namespaceMember && exp.namespaceMember !== assigned) continue;
         const local = spelling(exp.name);
-        const key = exp.type === 'default' ? 'default' : spelling(exp.alias || exp.name);
         const symbols = !exp.source && declarations.get(local);
+        const key = exp.type === 'default' ? 'default' :
+            !exp.alias && symbols?.[0]?.type === 'namespace' ? local.split('.')[0] : spelling(exp.alias || exp.name);
         const binding = !exp.source && !symbols && imports.get(local);
         const spec = exp.source || binding?.module;
         const rel = spec && entry.moduleResolved?.[spec];
@@ -235,4 +272,4 @@ function esmApi(index) {
     };
 }
 
-module.exports = { esmApi };
+module.exports = { esmApi, inJsNamespace };

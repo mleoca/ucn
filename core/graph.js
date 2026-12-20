@@ -12,7 +12,7 @@ const path = require('path');
 const { codeUnitCompare } = require('./shared');
 const { extractImports, resolveImport, rustModDeclarationFiles, isUnresolvedExpression } = require('./imports');
 const { langTraits } = require('../languages');
-const { esmApi } = require('./esm-api');
+const { esmApi, inJsNamespace } = require('./esm-api');
 const { isTestFile } = require('./discovery');
 
 function importDeferralFields(imp, fileEntry) {
@@ -178,6 +178,7 @@ function pythonApiScope(entry) {
  */
 function symbolIsExported(symbol, fileEntry, exportedNames) {
     const modifiers = symbol.modifiers || [];
+    if (langTraits(fileEntry.language)?.nameReferenceFamily === 'js' && inJsNamespace(fileEntry, symbol)) return false;
     if (fileEntry.language === 'python') {
         if (symbol.className || symbol.isMethod || !symbol.name) return false;
         const api = pythonApiScope(fileEntry);
