@@ -7,7 +7,7 @@ const { sameNode, visitNameNodes } = require('../languages/utils');
 const { referenceScope } = require('../languages/lexical-scope');
 const { csharpLocalBinding } = require('../languages/csharp-scope');
 const { referenceRole, referenceBindingScope, referenceTypeParameterScope } = require('./type-references');
-const { ownerRefOf, distinctOwnerDefinitions, relationToTargets } = require('./class-identity');
+const { ownerRefOf, distinctOwnerDefinitions, relationToTargets, parentRefsOf } = require('./class-identity');
 const { codeUnitCompare, isCallableMember } = require('./shared');
 
 // A rename changes lookup in both directions. An edited occurrence can
@@ -272,13 +272,37 @@ function fileConflict(index, file, changes, def, name, renameTo) {
 // A JavaScript member is indexed under its written spelling. Quoted,
 // escaped and stable computed keys can all occupy an identifier's slot.
 // Only inspect a computed declaration after its owner could conflict.
-function jsMemberCandidates(index, exact) {
-    const alternates = [];
-    for (const [name, defs] of index.symbols) {
-        if (name[0] !== '[' && name[0] !== '"' && name[0] !== "'" && !name.includes('\\')) continue;
-        for (const def of defs) if (def.className) alternates.push(def);
+const jsAlternateMembers = new WeakMap();
+function jsMemberCandidates(index, exact, owner) {
+    // The owner memo belongs to one built index, including its import and
+    // inheritance graphs. A rebuild, incremental edit or load replaces it.
+    const generation = !index.isProvenanceFactIndex && index._classIdentity;
+    let groups = generation && jsAlternateMembers.get(generation);
+    const order = (a, b) => codeUnitCompare(a.file, b.file) || a.startLine - b.startLine;
+    if (!groups) {
+        const all = [], derived = [], roots = new Map();
+        for (const [name, defs] of index.symbols) {
+            if (name[0] !== '[' && name[0] !== '"' && name[0] !== "'" && !name.includes('\\')) continue;
+            for (const def of defs) {
+                if (!def.className || langTraits(index.files.get(def.file)?.language)?.nameReferenceFamily !== 'js') continue;
+                all.push(def);
+                const ref = ownerRefOf(index, def);
+                if (!ref?.key || parentRefsOf(index, ref).length) derived.push(def);
+                else {
+                    if (!roots.has(ref.key)) roots.set(ref.key, []);
+                    roots.get(ref.key).push(def);
+                }
+            }
+        }
+        groups = { all: all.sort(order), derived: derived.sort(order), roots };
+        if (generation) jsAlternateMembers.set(generation, groups);
     }
-    return exact.concat(alternates.sort((a, b) => codeUnitCompare(a.file, b.file) || a.startLine - b.startLine));
+    // Two distinct roots cannot be ancestors of each other. Keep all
+    // candidates when the destination itself has a parent or is ambiguous.
+    if (!groups.all.length) return exact;
+    if (!owner.key || parentRefsOf(index, owner).length) return exact.concat(groups.all);
+    const own = groups.roots.get(owner.key);
+    return exact.concat(own ? groups.derived.concat(own).sort(order) : groups.derived);
 }
 
 function jsMemberSyntax(index) {
@@ -330,7 +354,7 @@ function declarationConflict(index, def, renameTo) {
         }
     }
     const exact = index.symbols.get(renameTo) || [];
-    const candidates = jsMember ? jsMemberCandidates(index, exact) : exact;
+    const candidates = jsMember ? jsMemberCandidates(index, exact, owner) : exact;
     let syntax;
     for (const other of candidates) {
         const entry = index.files.get(other.file);

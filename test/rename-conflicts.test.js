@@ -38,6 +38,36 @@ function editable(plan) {
     assert.ok(!plan.changes.some(change => change.reviewReason?.startsWith('rename-target-')), text);
 }
 
+describe('fix #877: computed member candidates follow the current inheritance graph', () => {
+    it('rechecks a changed class and its bases after a cache load or incremental build', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const { ProjectIndex } = require('../core/project');
+        const source = base => 'import {A} from "./api.js";\nexport class B' + base + ' { ["run"]() {} }';
+        const dir = tmp({ 'api.js': 'export class A { compute(){} }', 'other.js': source('') });
+        const plan = index => execute(index, 'plan', { name: 'compute', renameTo: 'run' }).result;
+        const build = index => index.build(null, { quiet: true, workers: 1 });
+        try {
+            const live = idx(dir);
+            editable(plan(live));
+            live.saveCache();
+            const loaded = new ProjectIndex(dir);
+            assert.ok(loaded.loadCache());
+            editable(plan(loaded));
+            fs.writeFileSync(path.join(dir, 'other.js'), source(' extends A'));
+            for (const index of [live, loaded]) {
+                build(index);
+                withheld(plan(index), 'rename-target-capture', 'other.js:2');
+            }
+            live.saveCache();
+            assert.ok(loaded.loadCache());
+            withheld(plan(loaded), 'rename-target-capture', 'other.js:2');
+            fs.writeFileSync(path.join(dir, 'other.js'), source(''));
+            build(loaded);
+            editable(plan(loaded));
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #876: JavaScript class destinations use their runtime names', () => {
     for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
         it('recognizes special, quoted and escaped members in .' + ext, () => {
