@@ -6013,6 +6013,65 @@ describe('fix #252: extraction/search leftovers', () => {
     });
 });
 
+describe('fix #1036: HTML source uses the selected script boundaries', () => {
+    const { extractClass, extractFunction, cleanHtmlScriptTags } = require('../core/parser');
+
+    it('keeps literal tags, skips markup and handles both adjacent scripts after an astral character', () => {
+        const first = 'function buy(){return "<script>"}';
+        const second = 'const show = () => buy();';
+        const html = '<p>🙂</p><script data-note="a > b">' + first + '</script>' +
+            '<script type="module">' + second + '</script><script type="application/json">{}</script>';
+        const dir = tmp({ 'page.html': html });
+        try {
+            const index = idx(dir);
+            for (const [name, expected] of [['buy', first], ['show', second]]) {
+                assert.strictEqual(extractFunction(html, 'page.html', name).code, expected);
+                assert.strictEqual(index.extractCode(index.symbols.get(name)[0]), expected);
+                const found = execute(index, 'find', { name, exact: true, withSource: true, all: true });
+                assert.strictEqual(found.result[0].code, expected);
+                for (const command of ['source', 'fn']) {
+                    const answer = execute(index, command, { name: 'page.html:1:' + name, raw: true });
+                    assert.strictEqual(answer.result.entries[0].code, expected);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('clips a class even when truncated and leaves literal tags inside a method alone', () => {
+        const body = 'export class Ledger {\r\n  amount() { return "<script>"; }\r\n}';
+        const html = '<script src="remote.js">ignored()</script><script type="module">' + body +
+            '</script><script>class Other {}</script>';
+        const dir = tmp({ 'page.html': html });
+        try {
+            const index = idx(dir);
+            assert.strictEqual(extractClass(html, 'html', 'Ledger').code, body);
+            assert.strictEqual(execute(index, 'source', { name: 'Ledger' }).result.entries[0].code, body);
+            assert.strictEqual(execute(index, 'class', { name: 'Ledger', maxLines: 1 }).result.entries[0].code,
+                'export class Ledger {\r');
+            assert.strictEqual(index.extractCode(index.symbols.get('amount')[0]), '  amount() { return "<script>"; }\r');
+            assert.strictEqual(index.extractCode(index.symbols.get('Other')[0]), 'class Other {}');
+        } finally { rm(dir); }
+    });
+
+    it('separates same-name modules on one row and preserves the physical row without a column', () => {
+        const bodies = ['function price(){return 1}', 'function price(){return 2}'];
+        const html = bodies.map(body => '<script type="module">' + body + '</script>').join('');
+        const dir = tmp({ 'page.html': html });
+        try {
+            const result = execute(idx(dir), 'source', { name: 'page.html:1:price', all: true, raw: true });
+            assert.deepStrictEqual(result.result.entries.map(entry => entry.code), bodies);
+            assert.deepStrictEqual(cleanHtmlScriptTags([html], 'html'), [html]);
+        } finally { rm(dir); }
+    });
+
+    it('preserves the source row indentation and refreshes the boundaries when the document changes', () => {
+        for (const indent of ['  ', '    ', '  ']) {
+            const html = '<script\n' + indent + 'data-info="a > b">function run(){}</script>';
+            assert.strictEqual(extractFunction(html, 'html', 'run').code, indent + 'function run(){}');
+        }
+    });
+});
+
 // ============================================================================
 // FIX #253: deferred-design deadcode batch
 // ============================================================================

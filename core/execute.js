@@ -486,7 +486,7 @@ function readAndExtract(match) {
     const content = fs.readFileSync(match.file, 'utf-8');
     const lines = content.split('\n');
     const extracted = lines.slice(match.startLine - 1, match.endLine);
-    return cleanHtmlScriptTags(extracted, detectLanguage(match.file)).join('\n');
+    return cleanHtmlScriptTags(extracted, detectLanguage(match.file), content, match).join('\n');
 }
 
 /**
@@ -2221,7 +2221,7 @@ const HANDLERS = {
             const content = fs.readFileSync(match.file, 'utf-8');
             const fileLines = content.split('\n');
             const truncated = fileLines.slice(match.startLine - 1, match.startLine - 1 + maxLines);
-            const code = cleanHtmlScriptTags(truncated, detectLanguage(match.file)).join('\n');
+            const code = cleanHtmlScriptTags(truncated, detectLanguage(match.file), content, match).join('\n');
             entries.push({ match, code, totalLines, summaryMode: false, truncated: true, maxLines });
             return { ok: true, result: { entries }, note: notes.length ? notes.map(n => 'Note: ' + n).join('\n') : undefined };
         }

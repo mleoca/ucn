@@ -2464,7 +2464,7 @@ class ProjectIndex {
             const content = this._readFile(symbol.file);
             const lines = content.split('\n');
             const extracted = lines.slice(symbol.startLine - 1, symbol.endLine);
-            cleanHtmlScriptTags(extracted, detectLanguage(symbol.file));
+            cleanHtmlScriptTags(extracted, detectLanguage(symbol.file), content, symbol);
             return extracted.join('\n');
         } catch (e) {
             // Expected: file may have been deleted or become unreadable since indexing.

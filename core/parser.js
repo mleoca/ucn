@@ -7,7 +7,7 @@
 
 const fs = require('fs');
 const { UcnError } = require('./errors');
-const { detectLanguage, getParser, getLanguageAdapter, isSupported } = require('../languages');
+const { detectLanguage, getParser, getLanguageAdapter, isSupported, langTraits } = require('../languages');
 
 /**
  * @typedef {Object} FunctionDef
@@ -133,7 +133,7 @@ function extractFunction(code, language, name) {
     }
 
     const extracted = lines.slice(fn.startLine - 1, fn.endLine);
-    const fnCode = cleanHtmlScriptTags(extracted, language).join('\n');
+    const fnCode = cleanHtmlScriptTags(extracted, result.language, code, fn).join('\n');
     return { fn, code: fnCode };
 }
 
@@ -154,7 +154,7 @@ function extractClass(code, language, name) {
     }
 
     const extracted = lines.slice(cls.startLine - 1, cls.endLine);
-    const clsCode = cleanHtmlScriptTags(extracted, language).join('\n');
+    const clsCode = cleanHtmlScriptTags(extracted, result.language, code, cls).join('\n');
     return { cls, code: clsCode };
 }
 
@@ -272,26 +272,47 @@ function getExportedSymbols(result) {
     return exported;
 }
 
+// Several symbols can share one document. Retain only one bounded
+// input and its private script ranges, never a syntax tree.
+let lastScripts;
+function scriptRanges(content, language, read) {
+    if (lastScripts?.content === content && lastScripts.read === read) return lastScripts.ranges;
+    const ranges = read(content, getParser(language));
+    lastScripts = content.length <= 1024 * 1024 && ranges.length <= 4096
+        ? { content, read, ranges } : null;
+    return ranges;
+}
+
 /**
- * Strip <script> and </script> tags from extracted code lines for HTML files.
- * Only affects the first and last lines when they contain script tags alongside JS code.
- * Handles inline cases like `<p>foo</p><script>code</script><p>bar</p>` by stripping
- * the opening/closing tags wherever they appear on the line, not just at line edges.
- * @param {string[]} lines - Extracted lines
- * @param {string} language - Language name
- * @returns {string[]} Cleaned lines (same array mutated)
+ * Clip only at the two edges of the script that contains the selected
+ * declaration. Another script may start on the same row, and tag-like
+ * text inside a JS literal is part of the requested source.
  */
-function cleanHtmlScriptTags(lines, language) {
-    if (language === 'html' && lines.length > 0) {
-        // Strip everything up to and including the opening <script ...> tag
-        // on the first line — surrounding same-line markup is not code
-        // (fix #252: `<div><script>function foo()...` leaked `<div>` into
-        // the extraction). Indentation before the tag is kept.
-        lines[0] = lines[0].replace(/^(\s*).*<script\b[^>]*>/i, '$1');
-        // Strip the closing </script> tag and everything after it on the
-        // last line (`...</script></body></html>` leaked trailing markup).
-        const last = lines.length - 1;
-        lines[last] = lines[last].replace(/<\/script\s*>.*$/i, '');
+function cleanHtmlScriptTags(lines, language, content, definition) {
+    const read = langTraits(language)?.valueScopes;
+    if (!read || !lines.length) return lines;
+    const first = (definition?.startLine ?? 1) - 1;
+    const last = first + lines.length - 1;
+    const span = definition?.sourceSpan;
+    const row = span?.startLine - 1;
+    const column = span?.startColumn;
+    let owner;
+    for (const region of scriptRanges(content ?? lines.join('\n'), language, read)) {
+        if (region.startRow > first) break;
+        if (region.endRow < last) continue;
+        if (span && ((row === region.startRow && column < region.startCol) ||
+            row > region.endRow || (row === region.endRow && column >= region.endCol))) continue;
+        // A line-only match may straddle several inline scripts. Keep the
+        // physical source intact unless one script owns the selection.
+        if (owner) return lines;
+        owner = region;
+    }
+    if (!owner) return lines;
+    if (last === owner.endRow) lines[lines.length - 1] = lines.at(-1).slice(0, owner.endCol);
+    if (first === owner.startRow) {
+        const before = lines[0].slice(0, owner.startCol);
+        const indent = before.slice(0, before.length - before.trimStart().length);
+        lines[0] = indent + lines[0].slice(owner.startCol);
     }
     return lines;
 }
