@@ -22,7 +22,7 @@ const {
     cachedNodeRange,
 } = require('./utils');
 const { PARSE_OPTIONS, safeParse } = require('./index');
-const { rustValueFacts } = require('./rust-value-flow');
+const { rustValueFacts, rustFutureClosure } = require('./rust-value-flow');
 
 function parseTree(parser, code) {
     return safeParse(parser, code, undefined, PARSE_OPTIONS);
@@ -2333,32 +2333,27 @@ function parseDeclarationsIn(code, roots, { descendants = null } = {}) {
     return { language: 'rust', totalLines: lines.length, functions, classes, stateObjects, imports: [], exports: [] };
 }
 
-/**
- * Local names bound to closures whose body is an async block
- * (`let f = || async { .. }`, fix #370): calling one creates a future.
- */
+/** Local names bound to future-producing closures (fixes #370, #852). */
 function rustAsyncClosureNames(tree) {
     const names = new Set();
+    const record = node => {
+        let binding = node.parent;
+        while (binding?.type === 'parenthesized_expression') binding = binding.parent;
+        if (binding?.type === 'let_declaration' && rustFutureClosure(binding)) {
+            names.add(binding.childForFieldName('pattern').text);
+        }
+    };
     // The flat node list the declaration pass built for this tree holds the
     // same nodes in document order (fix #388: no second native walk).
     const range = cachedNodeRange(tree.rootNode);
-    let blocks;
     if (range) {
-        blocks = [];
         const { nodes, subtreeEnds, index } = range;
         for (let i = index, end = subtreeEnds[index]; i < end; i++) {
-            if (nodes[i].type === 'async_block') blocks.push(nodes[i]);
+            const node = nodes[i];
+            if (node.type === 'closure_expression' || (node.type === 'async_block' && node.hasError)) record(node);
         }
     } else {
-        blocks = tree.rootNode.descendantsOfType('async_block');
-    }
-    for (const block of blocks) {
-        const closure = block.parent;
-        if (closure?.type !== 'closure_expression' || !sameNode(closure.childForFieldName('body'), block)) continue;
-        const binding = closure.parent;
-        if (binding?.type !== 'let_declaration') continue;
-        const pattern = binding.childForFieldName('pattern');
-        if (pattern?.type === 'identifier') names.add(pattern.text);
+        for (const node of tree.rootNode.descendantsOfType(['closure_expression', 'async_block'])) record(node);
     }
     return [...names].sort();
 }

@@ -45,6 +45,77 @@ function rustLetPattern(letNode) {
     return letNode.childForFieldName('pattern');
 }
 
+function rustExpressionTail(node) {
+    for (let i = node.namedChildCount - 1; i >= 0; i--) {
+        const child = node.namedChild(i);
+        if (!child.type.endsWith('_comment')) return child;
+    }
+    return null;
+}
+
+// The pinned grammar predates async closure syntax (#852). Accept just the
+// two complete token layouts it recovers. Keep all parser diagnostics intact.
+function rustRecoveredClosure(marker) {
+    const parent = marker.parent;
+    if (marker.children.some(child => child.hasError || child.isMissing)) return null;
+    const significant = node => node.children.filter(child => !child.type.endsWith('_comment'));
+    const tokens = significant(marker);
+    const siblings = significant(parent);
+    if (parent.type === 'async_block') {
+        // `async move || { ... }` may parse as a block with the two
+        // opening/closing closure bars in an ERROR node.
+        return siblings.length === 4 && siblings[0].type === 'async' && siblings[1].type === 'move' &&
+            sameNode(marker, siblings[2]) && siblings[3].type === 'block' &&
+            tokens.length === 2 && tokens.every(child => child.type === '|') ? parent : null;
+    }
+    // Otherwise an ERROR containing just `async` or `async move`
+    // appears immediately before an ordinary closure expression.
+    if (parent.type !== 'let_declaration' && parent.type !== 'parenthesized_expression') return null;
+    if (tokens[0]?.type !== 'async' || !(tokens.length === 1 ||
+        (tokens.length === 2 && tokens[1].type === 'move'))) return null;
+    const i = siblings.findIndex(child => sameNode(child, marker));
+    const closure = siblings[i + 1];
+    if (siblings[i - 1]?.type !== (parent.type === 'let_declaration' ? '=' : '(') ||
+        closure?.type !== 'closure_expression') return null;
+    return hasChildToken(closure, 'move') || hasChildToken(closure, 'async') ? null : closure;
+}
+
+/** One proof for both the file-level name index and the exact local binding. */
+function rustFutureClosure(binding) {
+    if (rustLetPattern(binding)?.type !== 'identifier') return false;
+    let value = binding.childForFieldName('value');
+    while (value?.type === 'parenthesized_expression') value = rustExpressionTail(value);
+    if (binding.hasError) {
+        // A nested recovered closure can occur inside an otherwise valid
+        // body. Check only error branches and bind each marker to its owner.
+        const pending = [binding];
+        let recovered = false;
+        while (pending.length) {
+            const node = pending.pop();
+            if (node.isMissing) return false;
+            if (node.type === 'ERROR') {
+                const closure = rustRecoveredClosure(node);
+                if (!closure) return false;
+                if (sameNode(closure, value)) recovered = true;
+            } else {
+                for (const child of node.children) if (child.hasError || child.isMissing) pending.push(child);
+            }
+        }
+        if (recovered) return true;
+    }
+    if (value?.type !== 'closure_expression') return false;
+    if (hasChildToken(value, 'async')) return true;
+    let body = value.childForFieldName('body');
+    while (body) {
+        if (body.type === 'async_block') return true;
+        if (body.type === 'expression_statement') {
+            if (hasChildToken(body, ';')) return false;
+        } else if (body.type !== 'parenthesized_expression' && body.type !== 'block') return false;
+        body = rustExpressionTail(body);
+    }
+    return false;
+}
+
 function rustMatchDestructures(matchNode) {
     const body = matchNode.childForFieldName('body');
     for (const arm of body?.namedChildren || []) {
@@ -408,6 +479,7 @@ module.exports = {
     RUST_FUNCTION_BOUNDARY,
     rustPatternBinds,
     rustLetPattern,
+    rustFutureClosure,
     rustMatchDestructures,
     rustValueFlow,
     rustStoredFutureUse,

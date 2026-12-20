@@ -1187,7 +1187,7 @@ function rustDefFuture(def, futureTypes) {
 
 
 const rustFlow = require('../languages/rust-value-flow');
-const { rustPatternBinds, rustLetPattern } = rustFlow;
+const { rustPatternBinds, rustLetPattern, rustFutureClosure } = rustFlow;
 
 /**
  * Where an unpolled Rust future value goes (languages/rust-value-flow.js).
@@ -1220,7 +1220,7 @@ function rustStoredFutureUse(index, holder, name, future) {
 
 /**
  * Lexical binding of a bare call name inside the enclosing function:
- * { future } for a local closure whose body is an async block,
+ * { future } for a local future-producing closure,
  * { shadowed: true } for any other local/parameter, null when none binds it.
  */
 function rustLocalCallee(callNode, name) {
@@ -1236,9 +1236,7 @@ function rustLocalCallee(callNode, name) {
                 }
             }
             if (found) {
-                const value = found.childForFieldName('value');
-                const body = value?.type === 'closure_expression' ? value.childForFieldName('body') : null;
-                return body?.type === 'async_block' ? { future: { kind: 'future', output: null } } : { shadowed: true };
+                return rustFutureClosure(found) ? { future: { kind: 'future', output: null } } : { shadowed: true };
             }
         } else if (scope.type === 'closure_expression') {
             if (rustPatternBinds(scope.childForFieldName('parameters'), name)) return { shadowed: true };

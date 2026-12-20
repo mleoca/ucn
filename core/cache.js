@@ -1035,7 +1035,8 @@ function clearAllCaches() {
 // v371 (fix #843): read async from each callable token and its own span.
 // v372 (fix #828): retain Rust block import paths, glob boundaries and conditional bindings.
 // v373 (fix #838): retain the selected static bracket member through adapter calls.
-const CACHE_FORMAT_VERSION = 373;
+// v374 (fix #852): recognize complete Rust async closure token shapes in asyncClosureNames.
+const CACHE_FORMAT_VERSION = 374;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

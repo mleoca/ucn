@@ -6940,6 +6940,81 @@ describe('fix #369: Rust crate aliases, re-export paths, blanket traits, std rec
     });
 });
 
+describe('fix #852: audit-async follows local future-producing closures', () => {
+    function inspect(lines, check) {
+        const dir = tmp({ 'src/lib.rs': ['pub async fn run() {', ...lines, '}'].join('\n') });
+        try {
+            const index = idx(dir);
+            const file = index.files.get(path.join(dir, 'src/lib.rs'));
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            check(file, result.issues.map(issue => [issue.line, issue.calleeName, issue.reason]));
+        } finally { rm(dir); }
+    }
+
+    it('recognizes complete async closures while preserving parser recovery diagnostics', () => {
+        inspect([
+            '    let a = async || 1;',
+            '    a();',
+            '    let b = (async /* capture */ move || { 2 });',
+            '    b();',
+            '    let c = async move |x: i32| -> i32 { x + 1 };',
+            '    c(1);',
+            '    let d = async /* capture */ move /* arg */ |x| x;',
+            '    d(2).await;',
+            '    let task = b(); task.await;',
+            '    { let c = || 1; c(); }',
+            '    let a = || 2; a();',
+        ], (file, issues) => {
+            assert.deepStrictEqual(file.asyncClosureNames, ['a', 'b', 'c', 'd']);
+            assert.strictEqual(file.parseRecovery, true);
+            assert.deepStrictEqual(file.parseErrorRegions, [[2, 2], [4, 4], [6, 6], [8, 8]]);
+            assert.deepStrictEqual(issues, [
+                [3, 'a', 'future-discarded'], [5, 'b', 'future-discarded'], [7, 'c', 'future-discarded'],
+            ]);
+        });
+    });
+
+    it('follows grouping and block tails but stops at a semicolon, wrapper or shadow', () => {
+        inspect([
+            '    let f = (move || (async move { 1 }));',
+            '    let g = || { let n = 2; async move { n } /* tail */ };',
+            '    let h = || { async { 3 }; };',
+            '    let i = || { (async { 4 }); };',
+            '    let j = || { drop(async { 5 }); };',
+            '    f(); g(); h(); i(); j();',
+            '    let f = || { async { 6 }; }; f();',
+            '    for g in [|| 2] { g(); }',
+            '    let call = |g: fn()| { g(); }; call(|| {});',
+        ], (file, issues) => {
+            assert.deepStrictEqual(file.asyncClosureNames, ['f', 'g']);
+            assert.deepStrictEqual(issues, [[7, 'f', 'future-discarded'], [7, 'g', 'future-discarded']]);
+        });
+    });
+
+    it('keeps nested recovery local to its closure', () => {
+        inspect([
+            '    let f = || async { let a = async || 2; a().await };',
+            '    let g = async move || { let b = async move || {}; b().await };',
+            '    let h = || { let c = async || 3; drop(c()); };',
+            '    f(); g(); h();',
+        ], (file, issues) => {
+            assert.deepStrictEqual(file.asyncClosureNames, ['a', 'b', 'c', 'f', 'g']);
+            assert.deepStrictEqual(issues, [[5, 'f', 'future-discarded'], [5, 'g', 'future-discarded']]);
+        });
+    });
+
+    it('does not infer closures from malformed prefixes, parameters, bodies or trailing tokens', () => {
+        const malformed = ['async move move || 1', 'async(|| 1)', 'async |x|',
+            'async || { let x = ; 1 }', 'async move || {} 2', '(async move || { 1 } 2)'];
+        inspect(malformed.map((expression, i) => `    let f${i} = ${expression}; f${i}();`), (file, issues) => {
+            assert.strictEqual(file.parseRecovery, true);
+            assert.deepStrictEqual(file.asyncClosureNames || [], []);
+            assert.deepStrictEqual(issues, []);
+        });
+    });
+});
+
 describe('fix #370: audit-async covers Rust futures', () => {
     const CARGO = '[package]\nname = "fx"\nversion = "0.1.0"\nedition = "2021"\n';
     const LIB = [
