@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const { isPathInsideRoot, codeUnitCompare, CALLABLE_SYMBOL_KINDS } = require('./shared');
 const { containsCall } = require('./callable-scope');
+const { langTraits } = require('../languages');
 
 function frameCallable(symbol) {
     return CALLABLE_SYMBOL_KINDS.has(symbol.type) || symbol.isMethod === true;
@@ -90,9 +91,57 @@ function unindexedLocation(index, exact) {
     return null;
 }
 
+// A Java frame usually carries only a basename, but its binary class
+// name identifies the declaring package and outer type. Keep that
+// evidence separate from the method name and the potentially stale line.
+function javaFrameTypes(index, file, lookup) {
+    lookup.javaTypes ||= new Map();
+    if (lookup.javaTypes.has(file)) return lookup.javaTypes.get(file);
+    const entry = index.files.get(file);
+    const types = [], methods = new Map(), owners = [];
+    if (langTraits(entry?.language)?.typeNameScoping === 'package-on-demand') {
+        // Compute binary owners once in source order. Two classes with the
+        // same simple name can even share a source line in different scopes.
+        const symbols = (entry.symbols || []).filter(s => s.sourceSpan &&
+            (frameCallable(s) || ['class', 'interface', 'record', 'enum'].includes(s.type)))
+            .sort((a, b) => a.sourceSpan.start - b.sourceSpan.start);
+        for (const symbol of symbols) {
+            while (owners.length && owners.at(-1).end < symbol.sourceSpan.end) owners.pop();
+            const parent = owners.at(-1);
+            if (frameCallable(symbol)) {
+                if (!parent?.binary || parent.name !== symbol.className) continue;
+                const key = parent.binary + '.' + symbol.name;
+                if (!methods.has(key)) methods.set(key, []);
+                methods.get(key).push(symbol);
+                continue;
+            }
+            // Local and anonymous class numbers are compiler assigned.
+            // Their outer type can locate a file, but cannot verify a method.
+            let binary;
+            if (!symbol.lexicalScopeStartLine) {
+                if (parent?.binary) binary = parent.binary + '$' + symbol.name;
+                else if (!parent && !symbol.enclosingType && !symbol.isNested) {
+                    binary = symbol.namespace ? symbol.namespace + '.' + symbol.name : symbol.name;
+                    types.push(binary);
+                }
+            }
+            owners.push({ name: symbol.name, end: symbol.sourceSpan.end, binary });
+        }
+    }
+    const evidence = {
+        declares(binary) {
+            const pkgEnd = binary.lastIndexOf('.');
+            return types.some(name => binary === name || (pkgEnd < name.length && binary.startsWith(name + '$')));
+        },
+        methods,
+    };
+    lookup.javaTypes.set(file, evidence);
+    return evidence;
+}
+
 // A trace often has hundreds of frames. Build the suffix lookup once,
 // only when the trace includes a path that needs it.
-function frameLocation(index, filePath, funcName, lineNum, lookup, position) {
+function frameLocation(index, filePath, funcName, lineNum, lookup, position, javaOwner) {
     const written = filePath.replace(/\\/g, '/');
     const exact = path.resolve(index.root, written);
     const qualified = written.includes('/');
@@ -126,12 +175,20 @@ function frameLocation(index, filePath, funcName, lineNum, lookup, position) {
         if (value === score) best.push(candidate);
     }
     if (best.length === 1) return { ...best[0], confidence: score > 100 ? 0.8 : 0.6 };
-    const symbols = funcName && index.symbols.get(funcName);
-    if (symbols) {
-        const atLine = new Set(symbols.filter(s => matchesPosition(s, lineNum, position)).map(s => s.file));
-        const owners = best.filter(c => atLine.has(c.path));
-        if (owners.length === 1) return { ...owners[0], confidence: 1, verifiedFunction: true };
+    if (javaOwner) {
+        const owners = best.filter(c => javaFrameTypes(index, c.path, lookup).declares(javaOwner));
+        if (owners.length === 1) return { ...owners[0], confidence: 0.9 };
+        // Two source roots can compile the same class. A matching line
+        // in one of them does not establish which build emitted the trace.
         if (owners.length) best = owners;
+    } else {
+        const symbols = funcName && index.symbols.get(funcName);
+        if (symbols) {
+            const atLine = new Set(symbols.filter(s => matchesPosition(s, lineNum, position)).map(s => s.file));
+            const owners = best.filter(c => atLine.has(c.path));
+            if (owners.length === 1) return { ...owners[0], confidence: 1, verifiedFunction: true };
+            if (owners.length) best = owners;
+        }
     }
     return {
         candidateCount: best.length,
@@ -147,9 +204,11 @@ function frameLocation(index, filePath, funcName, lineNum, lookup, position) {
  * @param {string|null} funcName - Function name
  * @param {number|null} col - Column number
  * @param {string} rawLine - Raw stack trace line
+ * @param {object} [lookup] - Per-trace file and symbol evidence
+ * @param {string} [javaOwner] - Java binary class name, without module or loader prefix
  * @returns {object} Stack frame with code context
  */
-function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, lookup = {}) {
+function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, lookup = {}, javaOwner) {
     const frame = {
         file: filePath,
         line: lineNum,
@@ -165,11 +224,11 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
     // Recursion repeats the same (file, function, line) for many frames.
     // Cache the match only. Containment is checked again for every read.
     const position = Number.isInteger(col) && col > 0 ? { line: lineNum, column: col - 1 } : null;
-    const key = JSON.stringify([filePath, funcName, lineNum, col]);
+    const key = JSON.stringify([filePath, funcName, lineNum, col, javaOwner]);
     lookup.matches ??= new Map();
     if (!lookup.matches.has(key)) {
         if (lookup.matches.size >= 256) lookup.matches.delete(lookup.matches.keys().next().value);
-        lookup.matches.set(key, frameLocation(index, filePath, funcName, lineNum, lookup, position));
+        lookup.matches.set(key, frameLocation(index, filePath, funcName, lineNum, lookup, position, javaOwner));
     }
     const match = lookup.matches.get(key);
     if (match?.candidates) return { ...frame, ...match };
@@ -211,10 +270,12 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
 
             // Runtime columns are one-based. Use the same half-open source
             // spans as caller attribution, including on compressed lines.
-            const enclosing = index.findEnclosingFunction(resolvedPath, lineNum, true, position);
-            const symbols = funcName && index.symbols.get(funcName);
-            const named = symbols ? symbols.filter(s => s.file === resolvedPath && frameCallable(s)) : [];
+            const types = javaOwner && javaFrameTypes(index, resolvedPath, lookup);
+            if (types && !types.declares(javaOwner)) frame.confidence = Math.min(frame.confidence, 0.5);
+            const named = types ? types.methods.get(javaOwner + '.' + funcName) || []
+                : (index.symbols.get(funcName) || []).filter(s => s.file === resolvedPath && frameCallable(s));
             const matches = named.filter(s => matchesPosition(s, lineNum, position));
+            const enclosing = !matches.length && index.findEnclosingFunction(resolvedPath, lineNum, true, position);
             if (matches.length === 1) {
                 frame.functionInfo = functionLocation(matches[0]);
                 frame.verifiedFunction = true;
@@ -225,7 +286,7 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
             } else if (enclosing && frameCallable(enclosing)) {
                 frame.functionInfo = { ...functionLocation(enclosing), inferred: true };
                 if (funcName) {
-                    frame.functionInfo.traceName = funcName;
+                    frame.functionInfo.traceName = javaOwner ? javaOwner + '.' + funcName : funcName;
                     frame.confidence = Math.min(frame.confidence, named.length ? 0.7 : 0.6);
                 }
             } else if (named.length) {
@@ -281,12 +342,16 @@ function atPosition(text) {
         ? body.slice(evalAt + 'eval at '.length, end + 1) : body;
     const open = call.indexOf('(');
     if (open < 0) return null;
-    let name = call.slice(0, open).trim();
+    let name = call.slice(0, open).trim(), javaOwner;
     // Java stacks join the qualified method directly to "(File.java:N)".
     if (open && !/\s/.test(call[open - 1]) && /\.java:\d+\)$/.test(call)) {
-        name = name.slice(name.lastIndexOf('.') + 1);
+        const dot = name.lastIndexOf('.');
+        if (dot > 0) javaOwner = name.slice(name.lastIndexOf('/') + 1, dot);
+        name = name.slice(dot + 1);
     }
-    return runtimePosition(call.slice(open + 1, -1), name || null);
+    const frame = runtimePosition(call.slice(open + 1, -1), name || null);
+    if (frame && javaOwner) frame.javaOwner = javaOwner;
+    return frame;
 }
 
 // Parse the runtime's notation only. Symbol attribution always comes from
@@ -376,7 +441,7 @@ function parseStackTrace(index, stackText) {
             (frame.col === null || Number.isSafeInteger(frame.col))) {
             if (!frame.funcName && frame.file.endsWith('.go')) frame.funcName = pendingGo;
             if (!frame.funcName && frame.file.endsWith('.rs')) frame.funcName = pendingRust;
-            frames.push(createStackFrame(index, frame.file, frame.line, frame.funcName, frame.col, text, lookup));
+            frames.push(createStackFrame(index, frame.file, frame.line, frame.funcName, frame.col, text, lookup, frame.javaOwner));
             pendingGo = null;
         } else {
             // Unknown Source, Native Method, and zero-position frames.

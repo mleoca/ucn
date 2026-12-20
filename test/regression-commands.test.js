@@ -8908,6 +8908,88 @@ describe('fix #841: parse runtime positions from the end of the frame', () => {
     });
 });
 
+describe('fix #987: JVM frame ownership survives basename and line ties', () => {
+    const source = (pkg, gap = '') => [
+        pkg ? 'package ' + pkg + ';' : '// unnamed package', 'class Worker {', gap + '    void run() {}', '}',
+    ].join('\n');
+
+    it('prefers the declaring type over a stale line, including a real unnamed package', () => {
+        const dir = tmp({
+            'a/Worker.java': source('alpha'),
+            'b/Worker.java': source('beta', '\n'),
+            'c/Worker.java': source(''),
+        });
+        try {
+            const stack = [
+                'at alpha.Worker.run(Worker.java:3)',
+                'at beta.Worker.run(Worker.java:3)',
+                'at loader/mod@7/beta.Worker.run(Worker.java:4)',
+                'at Worker.run(Worker.java:3)',
+            ].join('\n');
+            const frames = idx(dir).parseStackTrace(stack).frames;
+            assert.deepStrictEqual(frames.map(f => f.resolvedFile),
+                ['a/Worker.java', 'b/Worker.java', 'b/Worker.java', 'c/Worker.java']);
+            assert.deepStrictEqual(frames.map(f => !!f.verifiedFunction), [true, false, true, true]);
+            assert.strictEqual(frames[1].functionInfo.lineMismatch, true);
+            assert.strictEqual(frames[1].functionInfo.startLine, 4);
+        } finally { rm(dir); }
+    });
+
+    it('separates same-line nested methods without assigning an anonymous method to its outer class', () => {
+        const dir = tmp({ 'App.java': [
+            'package demo;',
+            'class App {',
+            '    static class Left {void run(int id){}} static class Right {void run(String text){}}',
+            '    void run(){Runnable r=new Runnable(){public void run(){}};}',
+            '}',
+        ].join('\n') });
+        try {
+            const [a, b, nested] = idx(dir).parseStackTrace([
+                'at demo.App$Left.run(App.java:3)',
+                'at demo.App$Right.run(App.java:3)',
+                'at demo.App$1.run(App.java:4)',
+            ].join('\n')).frames;
+            assert.ok(a.verifiedFunction && b.verifiedFunction);
+            assert.strictEqual(a.functionInfo.params, 'int id');
+            assert.strictEqual(b.functionInfo.params, 'String text');
+            assert.strictEqual(nested.resolvedFile, 'App.java');
+            assert.strictEqual(nested.verifiedFunction, undefined);
+            assert.strictEqual(nested.functionInfo.inferred, true);
+            assert.strictEqual(nested.functionInfo.traceName, 'demo.App$1.run');
+        } finally { rm(dir); }
+    });
+
+    it('retains duplicate source roots and refuses to guess from a stale or absent package', () => {
+        const dir = tmp({
+            'a/Worker.java': source('alpha'),
+            'b/Worker.java': source('beta', '\n'),
+            'c/Worker.java': source('beta', '\n\n'),
+        });
+        try {
+            const frames = idx(dir).parseStackTrace([
+                'at beta.Worker.run(Worker.java:4)',
+                'at old.Worker.run(Worker.java:3)',
+                'at Worker.run(Worker.java:3)',
+            ].join('\n')).frames;
+            assert.deepStrictEqual(frames[0].candidates, ['b/Worker.java', 'c/Worker.java']);
+            assert.deepStrictEqual(frames.map(f => f.candidateCount), [2, 3, 3]);
+            assert.ok(frames.every(f => !f.verifiedFunction && !f.found));
+        } finally { rm(dir); }
+    });
+
+    it('keeps unique source context without verifying a method in a different package', () => {
+        const dir = tmp({ 'src/Worker.java': source('moved') });
+        try {
+            const [frame] = idx(dir).parseStackTrace('at old.Worker.run(Worker.java:3)').frames;
+            assert.strictEqual(frame.resolvedFile, 'src/Worker.java');
+            assert.ok(frame.code.includes('void run'));
+            assert.strictEqual(frame.verifiedFunction, undefined);
+            assert.strictEqual(frame.functionInfo.traceName, 'old.Worker.run');
+            assert.ok(frame.confidence <= 0.5);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #842: show the evidence for stack function attribution', () => {
     it('uses the reported column to distinguish matching names, including repeated frames', () => {
         const text = 'class A {run(x){return "😀"}} class B {run(y){return y}}';
