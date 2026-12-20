@@ -455,6 +455,108 @@ function _processState(node, objects, lines) {
     return bindings.length > 0;
 }
 
+// The module's public list has different semantics from the evidence that
+// keeps a possible import alive for deadcode. Read only direct, ordered
+// literal operations. Unknown control flow or mutation leaves a diagnostic.
+function pythonApiNames(root) {
+    // Undefined means implicit, null means dynamic, an empty Set means
+    // explicitly no exports. Repeated self-extensions must stay bounded.
+    let names;
+    const add = values => {
+        if (!names || !values) names = null;
+        else for (const name of values) names.add(name);
+    };
+    const items = node => (node?.namedChildren || []).filter(n => n.type !== 'comment');
+    const literal = node => {
+        if (node?.type === 'concatenated_string') {
+            const parts = items(node).map(literal);
+            return parts.every(value => value != null) ? parts.join('') : null;
+        }
+        // Never reinterpret escapes, interpolations or bytes as identifiers.
+        if (node?.type !== 'string' || node.firstChild?.text?.toLowerCase().includes('b') ||
+            node.text.includes('\\')) return null;
+        return literalStringValue(node);
+    };
+    const sequence = (node, depth = 0) => {
+        if (!node || depth > 16) return null;
+        const read = n => sequence(n, depth + 1);
+        if (node.type === 'parenthesized_expression') return read(items(node)[0]);
+        if (node.type === 'identifier' && node.text === '__all__') return names;
+        if (node.type === 'binary_operator' && node.childForFieldName('operator')?.type === '+') {
+            const left = read(node.childForFieldName('left'));
+            const right = read(node.childForFieldName('right'));
+            return left && right ? new Set([...left, ...right]) : null;
+        }
+        if (!['list', 'tuple', 'expression_list'].includes(node.type)) return null;
+        const out = new Set();
+        for (const item of items(node)) {
+            if (item.type === 'list_splat') {
+                const values = read(items(item)[0]);
+                if (!values) return null;
+                for (const value of values) out.add(value);
+            } else {
+                const name = literal(item);
+                if (name == null) return null;
+                out.add(name);
+            }
+        }
+        return out;
+    };
+
+    for (const statement of root.namedChildren) {
+        if (!statement.text.includes('__all__')) continue;
+        const expr = statement.type === 'expression_statement' && statement.namedChild(0);
+        const left = expr && expr.childForFieldName('left');
+        if (left?.type === 'identifier' && left.text === '__all__') {
+            const value = expr.childForFieldName('right');
+            if (!value) continue; // An annotation alone does not bind the name.
+            if (expr.type === 'assignment') names = sequence(value);
+            else if (expr.type === 'augmented_assignment' && expr.childForFieldName('operator')?.type === '+=') {
+                add(sequence(value));
+            } else names = null;
+            continue;
+        }
+        const fn = expr && expr.type === 'call' && expr.childForFieldName('function');
+        const target = fn && fn.type === 'attribute' && fn.childForFieldName('object');
+        if (target?.type === 'identifier' && target.text === '__all__') {
+            const method = fn.childForFieldName('attribute')?.text;
+            const args = items(expr.childForFieldName('arguments'));
+            if (args.length === 0 && method === 'clear') names = new Set();
+            else if (args.length === 1 && method === 'extend') add(sequence(args[0]));
+            else if (args.length === 1 && method === 'append') {
+                const name = literal(args[0]);
+                add(name == null ? null : [name]);
+            } else names = null;
+            continue;
+        }
+        if (statement.type === 'delete_statement' && statement.namedChildCount === 1 &&
+            statement.namedChild(0).type === 'identifier' && statement.namedChild(0).text === '__all__') {
+            names = undefined;
+            continue;
+        }
+        // Iterating the list does not itself mutate it. Check the body
+        // separately for other uses, including conditional assignments.
+        if (statement.descendantsOfType('identifier').some(n =>
+            n.text === '__all__' && pythonEnclosingScopeType(n) === 'module' &&
+            !(n.parent.type === 'for_statement' && sameNode(n.parent.childForFieldName('right'), n)))) names = null;
+    }
+    return names ? [...names].sort() : names;
+}
+
+function pythonApiVisibility(root, bindings, moduleAssigned) {
+    const local = [];
+    for (const node of bindings) {
+        if (node.parent?.type === 'module') continue;
+        const scope = pythonEnclosingScopeType(node);
+        if (scope === 'module' || (scope === 'class_definition' && node.type === 'function_definition')) continue;
+        const token = node.childForFieldName('name') || node;
+        local.push(token.startPosition.row + 1);
+    }
+    const names = moduleAssigned.has('__all__') ? pythonApiNames(root) : undefined;
+    if (!local.length && names === undefined) return null;
+    return { ...(local.length && { local }), ...(names !== undefined && { names }) };
+}
+
 /**
  * Collect module-scope assignment target names (fix #217). A module-level
  * `render = something` (including inside if/try/for blocks — module control
@@ -1393,6 +1495,7 @@ function parse(code, parser, options = {}) {
     stateObjects.sort((a, b) => a.startLine - b.startLine);
     const moduleValueAliases = moduleAssigned.size > 0 ? pythonModuleValueAliases(tree.rootNode) : [];
     const configurationItems = pythonConfigurationItems(tree.rootNode, bindingNodes, reboundNodes);
+    const apiVisibility = pythonApiVisibility(tree.rootNode, bindingNodes, moduleAssigned);
 
     return {
         language: 'python',
@@ -1404,6 +1507,7 @@ function parse(code, parser, options = {}) {
         ...(moduleValueAliases.constructed && { moduleConstructedValues: moduleValueAliases.constructed }),
         ...(configurationItems.length > 0 && { configurationItems }),
         ...(tree.rootNode.hasError && { parseRecovery: true, parseErrorRegions: parseErrorRegions(tree.rootNode) }),
+        ...(apiVisibility && { apiVisibility }),
         ...(moduleAssigned.size > 0 && { moduleAssignedNames: [...moduleAssigned].sort() }),
         ...(stringNodes && { stringRegions: encodeStringRegions(stringNodes) }),
         imports: [],

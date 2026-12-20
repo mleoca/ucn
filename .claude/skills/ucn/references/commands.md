@@ -44,7 +44,7 @@ Pass the project root in `project_dir` and use snake case for MCP fields.
 |---|---|
 | `repo` | Orientation. `--sections=summary,files,stats,health`; `--deep` adds readiness evidence; `--hot`, `--functions`, `--detailed`, `--top-level`, `--in=DIR`. |
 | `deps <file>` | File dependency graph: `--direction=imports\|importers\|both`, `--depth=N`, `--detailed`. `deps --cycles` (no file target) reports circular imports. |
-| `api [file]` | Exported/public surface of a project or file. An exact file includes tests; broader scans exclude tests with a count unless `--include-tests`. |
+| `api [file]` | Exported/public surface of a project or file. An exact file includes tests. Broader scans exclude tests with a count unless `--include-tests`. For Python, an explicit `__all__` controls the public names, including an empty list. With a dynamic list, `api` labels estimates and `search --exported` skips the file's declarations with a note. |
 | `entrypoints` | Framework, route, task, test, and runtime entry points. `--type` (`cli`, `di`, `events`, `http`, `jobs`, `runtime`, `test`), `--framework` (comma-separated labels); tests excluded unless `--include-tests`. |
 | `endpoints` | Server/client HTTP surface. `--bridge`, `--server-only`, `--client-only`, `--unmatched`, `--method` (an HTTP verb, `ALL` or `USE`, any letter case), `--framework` (one label a row carries), `--prefix`, `--hide-uncertain`, `--exclude-tests`, `--in=DIR`. |
 

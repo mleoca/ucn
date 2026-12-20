@@ -282,6 +282,7 @@ function createFileIR({
         exports: [...(parsed.exports || [])],
         dynamicImports: imports.filter(item => item.dynamic).length,
         importAliases: parsed.imports?.aliases || null,
+        ...(parsed.apiVisibility && { apiVisibility: parsed.apiVisibility }),
         moduleAssignedNames: [...(parsed.moduleAssignedNames || [])],
         ...(parsed.asyncClosureNames?.length > 0 && {
             asyncClosureNames: [...parsed.asyncClosureNames],

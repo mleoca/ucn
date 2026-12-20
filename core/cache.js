@@ -1046,7 +1046,8 @@ function clearAllCaches() {
 // v382 (fix #900): Scope inferred receiver types to the parameters and declarations that own them.
 // v383 (fix #859): Regenerate reachable symbols for bound Python router decorators.
 // v384 (fix #906): Recheck require receiver ownership through grouped or computed intrinsic mutations.
-const CACHE_FORMAT_VERSION = 384;
+// v385 (fix #909): Preserve Python module API scope and explicit export list facts.
+const CACHE_FORMAT_VERSION = 385;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

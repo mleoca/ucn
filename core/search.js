@@ -764,6 +764,7 @@ function structuralSearch(index, options = {}) {
         const type = options.type || (receiver ? 'call' : undefined);
         const results = [];
         const skippedTestFiles = new Set();
+        const unknownExports = new Set();
 
         // Validate type if provided
         if (type && !STRUCTURAL_TYPES.has(type)) {
@@ -906,6 +907,12 @@ function structuralSearch(index, options = {}) {
 
                     // Exported filter
                     if (exported) {
+                        // Only the API inventory can show estimated names.
+                        // A positive structural match asserts exported=true.
+                        if (fileEntry?.apiVisibility?.names === null) {
+                            unknownExports.add(fileEntry.relativePath);
+                            continue;
+                        }
                         const { symbolIsExported } = require('./graph');
                         const isExp = fileEntry && symbolIsExported(
                             def, fileEntry, new Set(fileEntry.exports || []));
@@ -1018,6 +1025,7 @@ function structuralSearch(index, options = {}) {
                 shown: results.length,
                 limit: top,
                 filesSkipped: skippedTestFiles.size,
+                ...(unknownExports.size && { pythonDynamicFiles: unknownExports.size }),
                 ...(unused && {
                     unusedScope: 'callable-symbols-only',
                     unusedSafety: 'candidate-only; use deadcode before deletion',

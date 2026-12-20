@@ -138,6 +138,7 @@ function createFileEntryFromIR({
             parseErrorRegions: ir.diagnostics.parseErrorRegions,
         }),
         ...(ir.importAliases && { importAliases: ir.importAliases }),
+        ...(ir.apiVisibility && { apiVisibility: ir.apiVisibility }),
         ...(ir.moduleAssignedNames?.length > 0 && {
             moduleAssignedNames: ir.moduleAssignedNames,
         }),

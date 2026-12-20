@@ -1610,6 +1610,9 @@ const HANDLERS = {
             let note = result.meta.filesSkipped > 0
                 ? `${result.meta.filesSkipped} test file(s) hidden by default (--include-tests).`
                 : undefined;
+            if (result.meta.pythonDynamicFiles) {
+                note = combineNotes([note, `Skipped declarations in ${result.meta.pythonDynamicFiles} Python file(s) with a dynamic __all__. Use api to see estimated names.`]);
+            }
             if (unsupported?.lines > 0) {
                 Object.defineProperty(result, 'unsupportedMatches', {
                     value: unsupported,
@@ -2303,7 +2306,9 @@ const HANDLERS = {
         const result = index.fileExports(p.file);
         const fileErr = checkFileError(result, p.file, index);
         if (fileErr) return { ok: false, error: fileErr };
-        return { ok: true, result };
+        return { ok: true, result, ...(result.apiInfo?.pythonDynamicFiles && {
+            note: 'This file has a dynamic __all__. Its public names are estimates.',
+        }) };
     },
 
     graph: (index, p) => {
@@ -2548,6 +2553,10 @@ const HANDLERS = {
                 });
             }
             result = items;
+        }
+        if (result.apiInfo?.pythonDynamicFiles) {
+            const dynamic = `${result.apiInfo.pythonDynamicFiles} Python file(s) have a dynamic __all__. Their public names are estimates.`;
+            note = note ? `${note}\n${dynamic}` : dynamic;
         }
         if (result.apiInfo?.excludedTestFiles > 0) {
             const excluded = `${result.apiInfo.excludedTestFiles} test file(s) excluded from API; use --include-tests to include them, or name an exact file.`;

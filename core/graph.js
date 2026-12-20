@@ -155,6 +155,18 @@ function imports(index, filePath) {
     }
 }
 
+const pythonApiScopes = new WeakMap();
+function pythonApiScope(entry) {
+    let scope = pythonApiScopes.get(entry);
+    if (!scope) {
+        const { names, local } = entry.apiVisibility || {};
+        scope = { local: new Set(local), names: Array.isArray(names) ? new Set(names) : null,
+            dynamic: names === null };
+        pythonApiScopes.set(entry, scope);
+    }
+    return scope;
+}
+
 /**
  * Decide whether a symbol is exported, using evidence at the right scope:
  * the file-level export list speaks for TOP-LEVEL names only — a struct
@@ -164,13 +176,11 @@ function imports(index, filePath) {
  */
 function symbolIsExported(symbol, fileEntry, exportedNames) {
     const modifiers = symbol.modifiers || [];
-    // Python's language-level public surface is convention based when the
-    // module does not declare __all__: top-level non-underscore names are
-    // public. Keep explicit __all__ authoritative when present.
-    if (fileEntry.language === 'python' &&
-        !(fileEntry.moduleAssignedNames || []).includes('__all__') &&
-        !symbol.className && !symbol.isMethod) {
-        return !!symbol.name && !symbol.name.startsWith('_');
+    if (fileEntry.language === 'python') {
+        if (symbol.className || symbol.isMethod || !symbol.name) return false;
+        const api = pythonApiScope(fileEntry);
+        if (api.local.has(symbol.nameLine || symbol.startLine)) return false;
+        return api.names ? api.names.has(symbol.name) : !symbol.name.startsWith('_');
     }
     if ((fileEntry.language === 'csharp' || fileEntry.language === 'java') &&
         (symbol.className || symbol.enclosingType)) {
@@ -361,19 +371,14 @@ function fileExports(index, filePath, _visited) {
         }
     }
 
-    // Python convention: when a module declares no `__all__`, every top-level
-    // non-`_` name is considered public. We don't want this in the underlying
-    // export list (deadcode would think everything is exported), so fileExports
-    // applies it locally for display.
-    const isPythonImplicit = fileEntry.language === 'python' && exportedNames.size === 0;
+    const python = fileEntry.language === 'python' && pythonApiScope(fileEntry);
 
     for (const symbol of fileEntry.symbols) {
         // impl blocks group members; the block itself is not an exportable
         // symbol (its name collides with the struct's, which IS listed).
         if (symbol.type === 'impl') continue;
         if (aliasedAway.has(symbol.name) && !(symbol.modifiers || []).includes('export')) continue;
-        const isExported = symbolIsExported(symbol, fileEntry, exportedNames) ||
-            (isPythonImplicit && symbol.name && !symbol.name.startsWith('_') && !symbol.className && !symbol.isMethod);
+        const isExported = symbolIsExported(symbol, fileEntry, exportedNames);
 
         if (isExported) {
             const variable = symbol.type === 'state' && (fileEntry.exportDetails || [])
@@ -423,6 +428,7 @@ function fileExports(index, filePath, _visited) {
         // Add re-exports: export { X } from './module'
         // Resolve to the source file and look up the symbol there
         for (const exp of fileEntry.exportDetails) {
+            if (python && (python.local.has(exp.line) || (python.names && !python.names.has(exp.name)))) continue;
             if ((exp.type === 're-export' || exp.type === 're-export-all') && exp.source && !matchedNames.has(exp.name)) {
                 const resolvedSrc = resolveImport(exp.source, absPath, {
                     language: fileEntry.language,
@@ -586,9 +592,9 @@ function fileExports(index, filePath, _visited) {
     // Python __all__ re-exports: names listed in __all__ that come from imports
     // e.g. __init__.py: `from .utils import helper` + `__all__ = ["helper"]`
     // `helper` is in fileEntry.exports but not in fileEntry.symbols
-    if (fileEntry.language === 'python' && fileEntry.exports.length > 0) {
+    if (python?.names?.size) {
         const matchedNames = new Set(results.map(r => r.name));
-        const unmatched = fileEntry.exports.filter(name => !matchedNames.has(name));
+        const unmatched = [...python.names].filter(name => !matchedNames.has(name));
         if (unmatched.length > 0) {
             // Read imports for exported names that have no local declaration.
             const content = index._readFile(absPath);
@@ -647,6 +653,9 @@ function fileExports(index, filePath, _visited) {
         }
     }
 
+    if (python?.dynamic) {
+        Object.defineProperty(results, 'apiInfo', { value: { pythonDynamicFiles: 1 } });
+    }
     return results;
 }
 
@@ -661,6 +670,7 @@ function api(index, filePath, options = {}) {
     const results = [];
     let scopedFiles = 0;
     let pythonImplicitFiles = 0;
+    let pythonDynamicFiles = 0;
     let excludedTestFiles = 0;
     let explicitFile = false;
 
@@ -701,8 +711,10 @@ function api(index, filePath, options = {}) {
             continue;
         }
         scopedFiles++;
-        if (fileEntry.language === 'python' && fileEntry.exports.length === 0) {
-            pythonImplicitFiles++;
+        if (fileEntry.language === 'python') {
+            const api = pythonApiScope(fileEntry);
+            if (api.dynamic) pythonDynamicFiles++;
+            else if (!api.names) pythonImplicitFiles++;
         }
         const exports = fileExports(index, absPath);
         if (Array.isArray(exports)) results.push(...exports);
@@ -713,7 +725,7 @@ function api(index, filePath, options = {}) {
     results.sort((a, b) => codeUnitCompare(a.file, b.file) ||
         (a.startLine - b.startLine) || codeUnitCompare(a.name, b.name));
     Object.defineProperty(results, 'apiInfo', {
-        value: { scopedFiles, pythonImplicitFiles, excludedTestFiles },
+        value: { scopedFiles, pythonImplicitFiles, excludedTestFiles, ...(pythonDynamicFiles && { pythonDynamicFiles }) },
         enumerable: false, writable: true, configurable: true,
     });
     return results;

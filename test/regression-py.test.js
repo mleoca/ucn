@@ -16,6 +16,94 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #909: Python public names follow module scope and ordered __all__ updates', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const definitions = [
+        'def run(): pass', 'def _internal(): pass', 'def extra(): pass',
+        'def enclosing():', '    def run(): pass', '    class Local: pass',
+        '    return Local', 'class Public:', '    class Inner: pass',
+        '    def member(self): pass',
+    ];
+    const query = (index, file) => execute(index, 'api', { file });
+    const names = result => result.map(s => s.name);
+    const exported = index => execute(index, 'search', { exported: true });
+
+    it('agrees across API, structural search, parallel builds, cache and replacement', () => {
+        const file = 'lib.py';
+        const body = definitions.concat([
+            '__all__ = ["extra"]',
+            '__all__: list[str] = ["r" "un"] + [ # comment',
+            ']',
+            '__all__.append("_internal")',
+            '__all__ += [*("Public",)]',
+            '__all__.extend(["run"])',
+            'for item in __all__: pass',
+        ]).join('\n');
+        const dir = tmp({ [file]: body, 'empty.py': 'def ignored(): pass\n__all__ = ()' });
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const index of [idx(dir), parallel, cached]) {
+                const api = query(index, file);
+                assert.deepStrictEqual(names(api.result), ['run', '_internal', 'Public']);
+                assert.strictEqual(api.result.apiInfo.pythonImplicitFiles, 0);
+                assert.deepStrictEqual(names(exported(index).result.results), names(api.result));
+                assert.deepStrictEqual(names(query(index, 'empty.py').result), []);
+                assert.deepStrictEqual(names(index.fileExports(file)), names(api.result));
+            }
+            fs.writeFileSync(path.join(dir, file), body + '\n__all__ = []\n');
+            cached.build(null, { quiet: true, workers: 0 });
+            assert.deepStrictEqual(names(query(cached, file).result), []);
+            assert.deepStrictEqual(exported(cached).result.results, []);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('does not advertise local declarations or apply local export lists to the module', () => {
+        const file = 'lib.py';
+        const dir = tmp({ [file]: definitions.concat([
+            '    __all__ = ["_internal"]',
+            'def wrapper():', '    __all__ = ["run"]', '    from .other import nested as nested',
+            '    @staticmethod', '    def nested(): pass',
+            'if True:', '    def conditional(): pass',
+        ]).join('\n'), 'other.py': 'def nested(): pass' });
+        try {
+            const api = query(idx(dir), file);
+            assert.strictEqual(api.result.apiInfo.pythonImplicitFiles, 1);
+            assert.deepStrictEqual(names(api.result), ['run', 'extra', 'enclosing', 'Public', 'wrapper', 'conditional']);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes estimated names from confirmed structural matches even with a limit', () => {
+        const file = 'lib.py';
+        const dir = tmp({ [file]: definitions.concat('__all__ = choose()').join('\n') });
+        try {
+            const index = idx(dir);
+            const api = execute(index, 'api', { file, limit: 1 });
+            assert.strictEqual(api.result.apiInfo.pythonImplicitFiles, 0);
+            assert.strictEqual(api.result.apiInfo.pythonDynamicFiles, 1);
+            assert.match(api.note, /dynamic __all__/);
+            assert.match(execute(index, 'fileExports', { file }).note, /dynamic __all__/);
+            const strict = exported(index);
+            assert.deepStrictEqual(strict.result.results, []);
+            assert.match(strict.note, /dynamic __all__/);
+        } finally { rm(dir); }
+    });
+
+    it('keeps self-extension bounded and respects later replacement, deletion and clear', () => {
+        const source = definitions.concat('__all__ = ["run"]', Array(32).fill('__all__ += __all__')).join('\n');
+        const dir = tmp({ 'one.py': source, 'two.py': source + '\n__all__.clear()', 'three.py': source + '\ndel __all__' });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(names(query(index, 'one.py').result), ['run']);
+            assert.deepStrictEqual(names(query(index, 'two.py').result), []);
+            assert.deepStrictEqual(names(query(index, 'three.py').result), ['run', 'extra', 'enclosing', 'Public']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #556: exact Python module aliases through dotted imports and long re-export chains', () => {
     const base = {
         'pyproject.toml': '',
