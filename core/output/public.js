@@ -55,6 +55,12 @@ function externalSymlinkWarning(links) {
     return `WARNING: Skipped ${count} symlink${count === 1 ? '' : 's'} pointing outside the project root (${paths.join(', ')}).`;
 }
 
+function withScopeWarning(message, links, lines = false) {
+    const warning = externalSymlinkWarning(links);
+    if (!warning) return message;
+    return [message, (lines ? '# ' : '') + warning].filter(Boolean).join('\n');
+}
+
 /** Canonicalize object keys so JSON bytes do not depend on index provenance. */
 function canonicalJsonValue(value, root, field = undefined) {
     if (Array.isArray(value)) return value.map(item => canonicalJsonValue(item, root, field));
@@ -358,7 +364,6 @@ function formatRepo(result, params = {}, hints = presentationHints()) {
 }
 
 function formatPublicText(command, result, params = {}, execution = {}) {
-    const scope = externalSymlinkWarning(execution.externalSymlinks);
     // Grep-shaped and raw modes (fix #341): the agent-in-a-shell surface.
     if (params.raw && command === 'source') {
         return formatPublicRaw(result, {
@@ -371,8 +376,9 @@ function formatPublicText(command, result, params = {}, execution = {}) {
             ...execution,
             note: execution.note ? formatSurfaceMessage(execution.note, execution.surface) : undefined,
         });
-        if (shaped != null) return scope ? [shaped, '# ' + scope].filter(Boolean).join('\n') : shaped;
+        if (shaped != null) return withScopeWarning(shaped, execution.externalSymlinks, true);
     }
+    const scope = externalSymlinkWarning(execution.externalSymlinks);
     const hints = presentationHints(execution.surface);
     // Display only: another band table relabels the reason summaries.
     if (execution.evidenceBands) hints.evidenceBands = execution.evidenceBands;
@@ -456,7 +462,7 @@ function formatPublicText(command, result, params = {}, execution = {}) {
 }
 
 function formatPublicJson(command, result, params = {}, execution = {}) {
-    let commandMeta = {};
+    const commandMeta = {};
     if (execution.externalSymlinks) commandMeta.externalSymlinks = execution.externalSymlinks;
     let data = result;
     if (Array.isArray(result) && result.limitInfo) {
@@ -480,7 +486,7 @@ function formatPublicJson(command, result, params = {}, execution = {}) {
             bridge: result?._bridge,
             unmatched: result?._unmatched,
         }));
-        commandMeta = formatted.meta || {};
+        Object.assign(commandMeta, formatted.meta);
         data = formatted.data;
     }
     if (command === 'deadcode' && Array.isArray(result)) {
@@ -592,6 +598,7 @@ function formatPublicJson(command, result, params = {}, execution = {}) {
 module.exports = {
     formatPublicText,
     formatPublicJson,
+    withScopeWarning,
     contractMeta,
     modeOf,
 };

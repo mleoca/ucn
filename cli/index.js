@@ -92,7 +92,7 @@ function resultExitCode(command, result) {
 }
 
 /** Emit the one CLI error contract, including failures before main dispatch. */
-function emitCliError(msg, command = activeCanonicalCommand, { internal = false, suggestedHandles } = {}) {
+function emitCliError(msg, command = activeCanonicalCommand, { internal = false, suggestedHandles, externalSymlinks, lines } = {}) {
     const argv = process.argv.slice(2);
     const end = argv.indexOf('--');
     const wantsJson = parseProcessFlags(end === -1 ? argv : argv.slice(0, end)).json;
@@ -110,6 +110,7 @@ function emitCliError(msg, command = activeCanonicalCommand, { internal = false,
                 // An exception inside UCN, not a refusal (fix #394).
                 ...(internal && { internalError: true }),
                 ...(suggestedHandles && { suggestedHandles }),
+                ...(externalSymlinks && { externalSymlinks }),
                 ...(surfaceCommand && {
                     command: surfaceCommand,
                     ...(canonical && surfaceCommand !== canonical && {
@@ -125,7 +126,7 @@ function emitCliError(msg, command = activeCanonicalCommand, { internal = false,
         };
         try { process.stdout.write(JSON.stringify(env) + '\n'); } catch (_) { /* stdout may be closed */ }
     }
-    console.error(error);
+    console.error(output.withScopeWarning(error, externalSymlinks, lines));
 }
 
 /**
@@ -138,9 +139,11 @@ function fail(msg, command = activeCanonicalCommand, options = {}) {
 }
 
 /** Fail with an execute() error: refusals are rendered for the CLI, internal errors kept verbatim. */
-function failExecution(execution) {
+function failExecution(execution, params) {
     if (execution.internalError) fail(execution.error, activeCanonicalCommand, { internal: true });
-    fail(formatSurfaceMessage(execution.error, 'cli'), activeCanonicalCommand, { suggestedHandles: execution.suggestedHandles });
+    fail(formatSurfaceMessage(execution.error, 'cli'), activeCanonicalCommand, {
+        suggestedHandles: execution.suggestedHandles, externalSymlinks: execution.externalSymlinks, lines: params.lines,
+    });
 }
 
 /** Report an exception caught outside execute(). */
@@ -549,7 +552,7 @@ function runFileCommand(filePath, command, arg) {
     const params = buildPublicParams(canonical, arg, scopedFlags);
     const execution = execute(index, canonical, params);
     const { ok, result } = execution;
-    if (!ok) failExecution(execution);
+    if (!ok) failExecution(execution, params);
     emitCliText(flags.json
         ? output.formatPublicJson(canonical, result, params, {
             ...execution, surface: 'cli',
@@ -629,7 +632,7 @@ function runProjectCommand(rootDir, command, arg) {
     const publicParams = projectScopeFlags(rootDir, index, canonical, buildPublicParams(canonical, arg, flags));
     const publicExecution = execute(index, canonical, publicParams);
     if (!publicExecution.ok) {
-        failExecution(publicExecution);
+        failExecution(publicExecution, publicParams);
     }
     emitCliText(flags.json
         ? output.formatPublicJson(canonical, publicExecution.result, publicParams, {
@@ -703,7 +706,7 @@ function runGlobCommand(pattern, command, arg) {
     const publicParams = buildPublicParams(canonical, arg, flags);
     const publicExecution = execute(index, canonical, publicParams);
     if (!publicExecution.ok) {
-        failExecution(publicExecution);
+        failExecution(publicExecution, publicParams);
     }
     emitCliText(flags.json
         ? output.formatPublicJson(canonical, publicExecution.result, publicParams, {
@@ -1075,7 +1078,7 @@ function executeInteractiveCommand(index, command, arg, iflags, rootDir, session
     const publicExecution = execute(index, command, publicParams);
     if (!publicExecution.ok) {
         console.log(publicExecution.internalError ? publicExecution.error
-            : formatSurfaceMessage(publicExecution.error, 'cli'));
+            : output.withScopeWarning(formatSurfaceMessage(publicExecution.error, 'cli'), publicExecution.externalSymlinks, publicParams.lines));
         return;
     }
     const text = formatCliText(

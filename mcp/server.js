@@ -413,7 +413,7 @@ server.registerTool(
             const execution = execute(index, canonicalCommand, ep);
             if (!execution.ok) {
                 if (execution.internalError) return te(execution.error, true);
-                return te(formatSurfaceMessage(execution.error, 'mcp'));
+                return te(output.withScopeWarning(formatSurfaceMessage(execution.error, 'mcp'), execution.externalSymlinks, ep.lines));
             }
 
             // Preserve MCP's path-boundary guarantee for source-bearing

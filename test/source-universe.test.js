@@ -17,7 +17,7 @@ const assert = require('node:assert');
 const fs = require('fs');
 const path = require('path');
 
-const { tmp, rm, idx, runCli, McpClient } = require('./helpers');
+const { tmp, rm, idx, runCli, runInteractive, McpClient } = require('./helpers');
 const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { saveCache, loadCache, isCacheStale } = require('../core/cache');
@@ -483,6 +483,132 @@ describe('fix #555: disclose symlinks outside the project without reading their 
     const secret = /secret-dir|secret-name|secretCaller|\[99\]/;
     const link = (root, file = 'src/shared') => fs.symlinkSync(
         path.resolve(root, '../secret-dir'), path.join(root, file), 'dir');
+
+    it('fix #1039: inventories disclose skipped links even when no indexed file matches the scope', () => {
+        const dir = fixture();
+        const root = path.join(dir, 'proj');
+        try {
+            link(root);
+            link(root, 'src/ignored');
+            fs.writeFileSync(path.join(root, '.gitignore'), 'src/ignored\n');
+            const index = idx(root);
+            for (const [command, params] of [
+                ['find', { name: 'computeTotal' }], ['find', { name: 'Thing', type: 'type' }],
+                ['search', { term: 'computeTotal' }], ['usages', { name: 'computeTotal' }],
+                ['deadcode', {}], ['api', {}], ['auditAsync', {}],
+                ['entrypoints', {}], ['endpoints', {}], ['repo', { sections: 'files' }],
+            ]) {
+                const query = more => execute(index, command, { ...params, ...more });
+                const all = query({});
+                assert.ok(all.ok, command + ': ' + all.error);
+                assert.deepStrictEqual(all.externalSymlinks, summary, command);
+                const text = formatPublicText(command, all.result, params, all);
+                assert.strictEqual(text.split(warning).length, 2, command + ': ' + text);
+                const json = JSON.parse(formatPublicJson(command, all.result, params, all));
+                assert.deepStrictEqual(json.meta.externalSymlinks, summary, command);
+                assert.doesNotMatch(text + JSON.stringify(json), secret);
+                const scoped = query({ file: 'shared' });
+                assert.strictEqual(scoped.ok, false, command);
+                assert.match(scoped.error, /No files matched pattern 'shared'/);
+                assert.deepStrictEqual(scoped.externalSymlinks, summary, command);
+                for (const file of ['src/lib.js', 'src/ignored', 'typo']) {
+                    assert.strictEqual(query({ file }).externalSymlinks, undefined, command + ' ' + file);
+                }
+                if (!['auditAsync', 'entrypoints'].includes(command)) {
+                    assert.deepStrictEqual(query({ in: 'src/shared/' }).externalSymlinks, summary, command);
+                    assert.strictEqual(query({ in: 'other', file: 'shared' }).externalSymlinks, undefined, command);
+                }
+                if (command !== 'api') {
+                    assert.strictEqual(query({ exclude: 'shared/', file: 'shared' }).externalSymlinks, undefined, command);
+                }
+            }
+            assert.strictEqual(execute(index, 'repo', { sections: 'summary', file: 'shared' }).externalSymlinks, undefined);
+            assert.strictEqual(execute(index, 'find', { name: 'src/shared:1:computeTotal' }).externalSymlinks, undefined);
+            assert.deepStrictEqual(execute(index, 'find', {
+                name: 'computeTotal', file: path.join(root, 'src/shared/app.js'),
+            }).externalSymlinks, summary);
+            assert.deepStrictEqual(execute(index, 'find', {
+                name: 'computeTotal', in: 'src/shared/sub',
+            }).externalSymlinks, summary);
+        } finally { rm(dir); }
+    });
+
+    it('fix #1039: follows each inventory’s test and exact-file selection rules', () => {
+        const dir = fixture();
+        const root = path.join(dir, 'proj');
+        try {
+            link(root, 'src/lib.js.backup');
+            link(root, 'src/test.spec.js');
+            const index = idx(root);
+            for (const [command, params] of [
+                ['find', { name: 'computeTotal' }], ['usages', { name: 'computeTotal' }],
+                ['repo', { sections: ['files'] }], ['api', {}],
+            ]) {
+                const r = execute(index, command, { ...params, file: 'lib.js' });
+                assert.ok(r.ok, r.error);
+                assert.strictEqual(r.externalSymlinks, undefined, command);
+            }
+            for (const command of ['entrypoints', 'api']) {
+                assert.strictEqual(execute(index, command, {}).externalSymlinks.count, 1, command);
+                assert.strictEqual(execute(index, command, { includeTests: true }).externalSymlinks.count, 2, command);
+            }
+            assert.strictEqual(execute(index, 'endpoints', {}).externalSymlinks.count, 2);
+            assert.strictEqual(execute(index, 'endpoints', { excludeTests: true }).externalSymlinks.count, 1);
+        } finally { rm(dir); }
+    });
+
+    it('fix #1039: retains CLI error status, JSON envelope, clean stdout and MCP/interactive scope warnings', async () => {
+        const dir = fixture();
+        const project_dir = path.join(dir, 'proj');
+        const client = new McpClient();
+        const cli = (...args) => require('node:child_process').spawnSync(process.execPath, [
+            path.join(__dirname, '../cli/index.js'), project_dir, ...args,
+        ], { encoding: 'utf8' });
+        const args = ['find', 'computeTotal', '--file=shared'];
+        const error = "No files matched pattern 'shared'.";
+        try {
+            link(project_dir);
+            for (const flag of ['', '--lines', '--json']) {
+                const r = cli(...args, ...(flag ? [flag] : []));
+                assert.strictEqual(r.status, flag === '--json' ? 1 : 2);
+                assert.strictEqual(r.stderr, error + '\n' + (flag === '--lines' ? '# ' : '') + warning + '\n');
+                if (flag === '--json') {
+                    const envelope = JSON.parse(r.stdout);
+                    assert.strictEqual(envelope.meta.ok, false);
+                    assert.strictEqual(envelope.data, null);
+                    assert.strictEqual(envelope.error, error);
+                    assert.deepStrictEqual(envelope.meta.externalSymlinks, summary);
+                } else assert.strictEqual(r.stdout, '');
+                assert.doesNotMatch(r.stdout + r.stderr, secret);
+            }
+            const lines = cli('find', 'computeTotal', '--lines');
+            assert.strictEqual(lines.stderr, '# ' + warning + '\n');
+            assert.match(lines.stdout, /^src\/lib\.js:1:/);
+            assert.doesNotMatch(lines.stdout, /WARNING/);
+            const raw = cli('source', name, '--raw');
+            assert.strictEqual(raw.stderr, '');
+            assert.strictEqual(raw.stdout, fs.readFileSync(path.join(project_dir, 'src/lib.js'), 'utf8') + '\n');
+            assert.strictEqual(cli(...args, '--no-follow-symlinks').stderr, error + '\n');
+            const interactive = runInteractive(project_dir, [args.join(' '), 'repo --sections=files']);
+            assert.ok(interactive.includes(error + '\n' + warning), interactive);
+            assert.strictEqual(interactive.split(warning).length, 3);
+            await client.start();
+            await client.initialize();
+            const query = { project_dir, command: 'find', name: 'computeTotal', file: 'shared' };
+            const refused = await client.callTool({ ...query, lines: true });
+            assert.ok(refused.isError && refused.text.includes(error + '\n# ' + warning), refused.text);
+            const small = await client.callTool({ ...query, max_chars: 60 });
+            assert.ok(small.isError && small.text.includes(error) && small.text.length <= 60);
+            for (const command of ['entrypoints', 'endpoints', 'repo']) {
+                const r = await client.callTool({ project_dir, command, ...(command === 'repo' && { sections: 'files' }) });
+                assert.ok(!r.isError && r.text.includes(warning), r.text);
+                assert.doesNotMatch(r.text, secret);
+            }
+            fs.unlinkSync(path.join(project_dir, 'src/shared'));
+            const next = await client.callTool(query);
+            assert.ok(next.isError && !next.text.includes(warning));
+        } finally { client.stop(); rm(dir); }
+    });
 
     it('states scope once on affected answers while conserving the same project account', () => {
         const dir = fixture();

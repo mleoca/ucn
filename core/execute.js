@@ -204,14 +204,41 @@ function applyTestExclusions(exclude, includeTests) {
     return includeTests ? arr : addTestExclusions(arr);
 }
 
-// Name inventories scope the files searched. In a caller or dependency
+// Inventories scope the files searched. In a caller or dependency
 // query the file pins a target, but other files may still depend on it.
-const INVENTORIES = new Set(['find', 'search', 'usages', 'deadcode']);
+const INVENTORIES = new Set([
+    'find', 'search', 'usages', 'deadcode', 'endpoints', 'entrypoints', 'repo', 'api', 'auditAsync',
+]);
 const RELATIONSHIPS = new Set([
     'impact', 'check', 'plan', 'trace', 'tests', 'deps',
     'about', 'context', 'smart', 'blast', 'reverseTrace', 'affectedTests',
     'verify', 'diffImpact', 'graph', 'exporters', 'circularDeps',
 ]);
+
+// A scope containing only skipped links still fails validation. Distinguish
+// this from invalid handles, invalid options and internal errors (#1039).
+function unmatchedScope(error) {
+    return { ok: false, error, unmatchedScope: true };
+}
+
+// Inventories with exact-file selection must not warn about unrelated
+// links sharing a substring. Usages also considers text-only files.
+function inventoryLinkSelector(index, command, file) {
+    if (command === 'usages') {
+        const selected = require('./search').resolveUsagePath(index, file);
+        if (selected) return selected.matches;
+    }
+    if (['find', 'repo', 'api'].includes(command) && typeof index.resolveFilePathForQuery(file) === 'string') {
+        return () => false;
+    }
+    // For a rejected path, recognize a request beneath the link without
+    // resolving it. An absolute path can only name its own root-relative link.
+    if (path.isAbsolute(file)) {
+        const relative = path.relative(index.root, file);
+        return name => relative === name || relative.startsWith(name + path.sep);
+    }
+    return name => name.includes(file) || file.startsWith(name + '/');
+}
 
 function externalLinksForQuery(index, command, p, result) {
     // A staged answer must never inherit the worktree's discovery scope.
@@ -221,15 +248,34 @@ function externalLinksForQuery(index, command, p, result) {
         if (!result.context && !result.tests && !result.dependencies) return null;
     } else if (!inventory && !RELATIONSHIPS.has(command)) return null;
     if ((command === 'deps' || command === 'graph') && p.direction === 'imports') return null;
+    if (command === 'repo' && !selectedSections('repo', p).includes('files')) return null;
     const file = inventory && !(command === 'usages' && p._fileFromHandle) ? p.file : null;
-    const hideTests = p.excludeTests || p.includeTests === false ||
-        (['search', 'deadcode'].includes(command) && !p.includeTests);
-    const filters = { in: inventory ? p.in : undefined, exclude: applyTestExclusions(p.exclude, !hideTests) };
-    if (command === 'usages') {
-        return externalSymlinkSummary(index, require('./search').usagePathFilter(index, { ...filters, file }));
-    }
-    return externalSymlinkSummary(index, relativePath =>
-        (!file || relativePath.includes(file)) && index.matchesFilters(relativePath, filters));
+    const hideTests = p.excludeTests || (p.includeTests === false && command !== 'api') ||
+        (['search', 'deadcode', 'entrypoints'].includes(command) && !p.includeTests);
+    const exclude = applyTestExclusions(p.exclude, !hideTests);
+    const excludedDirs = exclude.filter(item => item.endsWith('/'));
+    const directory = inventory && p.in;
+    let matchesFile;
+    return externalSymlinkSummary(index, relativePath => {
+        if (file) {
+            // Resolve once, only on projects with links.
+            matchesFile ||= inventoryLinkSelector(index, command, file);
+            if (!matchesFile(relativePath)) return false;
+        }
+        if (command === 'api' && !p.includeTests) {
+            // API uses language-specific filename conventions. Don't probe
+            // the filesystem for the language of a .h header (#396).
+            const language = path.extname(relativePath).toLowerCase() === '.h' ? 'c' : detectLanguage(relativePath);
+            if (require('./discovery').isTestFile(relativePath, language)) return false;
+        }
+        // A directory filter can name the skipped link itself. Its trailing
+        // slash is also significant for literal directory exclusions.
+        if (!index.matchesFilters(relativePath, { exclude })) return false;
+        if (excludedDirs.length && !index.matchesFilters(relativePath + '/', { exclude: excludedDirs })) return false;
+        return !directory || directory.startsWith(relativePath + '/') ||
+            index.matchesFilters(relativePath, { in: directory }) ||
+            index.matchesFilters(relativePath + '/', { in: directory });
+    });
 }
 
 /**
@@ -881,9 +927,9 @@ const HANDLERS = {
 
     repo: (index, p) => {
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         const inErr = validateInFilter(index, p.in);
-        if (inErr) return { ok: false, error: inErr };
+        if (inErr) return unmatchedScope(inErr);
         const parsed = { sections: selectedSections('repo', p) };
         const selected = new Set(parsed.sections);
         const result = { sections: parsed.sections };
@@ -1269,7 +1315,7 @@ const HANDLERS = {
 
     find: (index, p) => {
         const inErr = validateInFilter(index, p.in);
-        if (inErr) return { ok: false, error: inErr };
+        if (inErr) return unmatchedScope(inErr);
         if (p.type === 'type') {
             const response = HANDLERS.typedef(index, { ...p, includeTests: p.includeTests !== false });
             if (response.ok) {
@@ -1297,7 +1343,7 @@ const HANDLERS = {
         applyClassMethodSyntax(p);
         // Check if --file pattern matches any files
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         if (p.className) {
             const classErr = validateClassName(index, p.name, p.className);
             if (classErr) return { ok: false, error: classErr };
@@ -1420,10 +1466,10 @@ const HANDLERS = {
         }
         const inErr = validateInFilter(index, p.in);
         if (inErr && !hasUnclassifiedUsagePath(index, usagePathFilter(index, { in: p.in }))) {
-            return { ok: false, error: inErr };
+            return unmatchedScope(inErr);
         }
         if (file && !resolveUsagePath(index, file)) {
-            return { ok: false, error: checkFilePatternMatch(index, file) || `No files matched pattern '${file}'.` };
+            return unmatchedScope(checkFilePatternMatch(index, file) || `No files matched pattern '${file}'.`);
         }
         // The literal-name inventory lists every line the ACCOUNT counts,
         // test files included (fix #394); --exclude-tests hides them with a
@@ -1594,7 +1640,7 @@ const HANDLERS = {
         // A text-only path exists even though it has no indexed symbols.
         // Keep the search disclosure available for an explicit file filter.
         if (fileErr && !require('./source-universe').universe(index).textOnly
-            .some(entry => entry.relativePath.includes(p.file))) return { ok: false, error: fileErr };
+            .some(entry => entry.relativePath.includes(p.file))) return unmatchedScope(fileErr);
         const fileNote = fileErr ? 'Only unanalyzed files match the file filter. Verify with grep/ripgrep.' : undefined;
         const { unsupportedSearchMatches } = require('./search');
         const scope = {
@@ -1806,16 +1852,11 @@ const HANDLERS = {
 
     deadcode: (index, p) => {
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         // A typo'd 'in' directory used to yield a clean-sounding 'No dead
         // code found.' (fix #243) — validate it like the file pattern.
-        if (p.in) {
-            let anyIn = false;
-            for (const [, fe] of index.files) {
-                if (index.matchesFilters(fe.relativePath, { in: p.in })) { anyIn = true; break; }
-            }
-            if (!anyIn) return { ok: false, error: `No files matched the 'in' directory filter '${p.in}'.` };
-        }
+        const inErr = validateInFilter(index, p.in);
+        if (inErr) return unmatchedScope(inErr);
         let result = index.deadcode({
             includeExported: p.includeExported || false,
             includeDecorated: p.includeDecorated || false,
@@ -1860,7 +1901,7 @@ const HANDLERS = {
 
     entrypoints: (index, p) => {
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         const { detectEntrypoints } = require('./entrypoints');
         // JAVA-2: tests ARE entry points (JUnit @Test, pytest fixtures,
         // Rust #[test], etc.) — show them by default. Previously this command
@@ -1930,7 +1971,7 @@ const HANDLERS = {
 
     endpoints: (index, p) => {
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         // The method is one of the table's verbs in any letter case; a typo
         // is refused there instead of filtering everything out.
         const normMethod = p.method != null && String(p.method).trim() !== ''
@@ -2497,7 +2538,7 @@ const HANDLERS = {
         if (err) return { ok: false, error: err };
         applyClassMethodSyntax(p);
         const fileErr = checkFilePatternMatch(index, p.file);
-        if (fileErr) return { ok: false, error: fileErr };
+        if (fileErr) return unmatchedScope(fileErr);
         const classErr = validateClassName(index, p.name, p.className);
         if (classErr) return { ok: false, error: classErr };
         if (p.line) {
@@ -2526,20 +2567,10 @@ const HANDLERS = {
     api: (index, p) => {
         if (p.file && typeof index.resolveFilePathForQuery(p.file) !== 'string') {
             const fileErr = checkFilePatternMatch(index, p.file);
-            if (fileErr) return { ok: false, error: fileErr };
+            if (fileErr) return unmatchedScope(fileErr);
         }
-        if (p.in) {
-            let anyIn = false;
-            for (const [, fileEntry] of index.files) {
-                if (index.matchesFilters(fileEntry.relativePath, { in: p.in })) {
-                    anyIn = true;
-                    break;
-                }
-            }
-            if (!anyIn) {
-                return { ok: false, error: `No files matched the 'in' directory filter '${p.in}'.` };
-            }
-        }
+        const inErr = validateInFilter(index, p.in);
+        if (inErr) return unmatchedScope(inErr);
         let result = index.api(p.file, { in: p.in, includeTests: p.includeTests });
         if (p.file) {
             const fileErr = checkFileError(result, p.file, index);
@@ -2637,7 +2668,7 @@ const HANDLERS = {
     auditAsync: (index, p) => {
         if (p.file) {
             const fileErr = checkFilePatternMatch(index, p.file);
-            if (fileErr) return { ok: false, error: fileErr };
+            if (fileErr) return unmatchedScope(fileErr);
         }
         let result = index.auditAsync({
             file: p.file,
@@ -2765,7 +2796,8 @@ function execute(index, command, params = {}) {
         }
         const response = handler(index, params);
         response.projectRoot = index.root;
-        if (response.ok && response.result?.ok !== false) {
+        if (response.unmatchedScope || (response.ok && response.result?.ok !== false)) {
+            if (response.unmatchedScope) delete response.unmatchedScope;
             const links = externalLinksForQuery(index, command, params, response.result);
             if (links) response.externalSymlinks = links;
         }
