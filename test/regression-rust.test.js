@@ -12634,6 +12634,53 @@ describe('fix #917: Rust unit values in standard expression macro arguments', ()
     });
 });
 
+describe('fix #964: unresolved method values inside Rust macro arguments', () => {
+    const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
+    function plan(body, setup = '', generic = false) {
+        const name = generic ? 'choose<T>' : 'choose';
+        const source = [
+            'struct Token;',
+            'impl Token { fn ' + name + '(&self) -> u8 { 1 } }',
+            'trait Select { fn ' + name + '(&self) -> u8 { 2 } } impl Select for Token {}',
+            setup,
+            'pub fn run() -> u8 { let text = "😀"; ' + body + ' }',
+        ].join('\r\n');
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/lib.rs': source });
+        try {
+            const response = execute(idx(dir), 'plan', { name: 'src/lib.rs:2:choose', renameTo: 'replacement' });
+            assert.ok(response.ok, response.error);
+            assert.ok(response.result.account.conserved);
+            return response.result;
+        } finally { rm(dir); }
+    }
+
+    it('never leaves a method value to switch to a trait after renaming its inherent method', () => {
+        for (const [body, setup, generic] of [
+            ['dbg!((Token::choose)(&Token))'],
+            ['dbg!(Token::choose(&Token) + (Token:: /* comment */ choose)(&Token))'],
+            ['dbg!((<Token>::choose)(&Token) + Token::choose(&Token))'],
+            ['dbg!((Token::choose::<u8>)(&Token))', '', true],
+            ['pass!((Alias::choose)(&Alias))', 'use self::Token as Alias; macro_rules! pass { ($e:expr) => { $e } }'],
+        ]) {
+            const result = plan(body, setup, generic);
+            assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding' &&
+                c.suggestion.includes('src/lib.rs:5')), body);
+            assert.ok(result.changes.every(c => c.needsReview && !c.newExpression), body);
+        }
+    });
+
+    it('keeps direct calls and proven macro argument edits', () => {
+        for (const [body, setup] of [
+            ['dbg!(Token::choose(&Token))'],
+            ['apply!(Token::choose)', 'macro_rules! apply { ($f:path) => { $f(&Token) } }'],
+        ]) {
+            const result = plan(body, setup);
+            assert.strictEqual(result.changeSummary.reviewRequired, 0, body);
+            assert.ok(result.changes.find(c => c.line === 5).newExpression.includes('Token::replacement'), body);
+        }
+    });
+});
+
 describe('fix #956: edits on a Rust macro line settle only their own call tokens', () => {
     const file = 'src/lib.rs';
     const cargo = '[package]\nname="probe_columns"\nversion="1.0.0"\nedition="2021"\n';

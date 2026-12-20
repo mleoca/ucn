@@ -3958,6 +3958,21 @@ function planPythonExportEdits(index, def, name, renameTo, changes) {
     return null;
 }
 
+function rustMacroValueRisk(index, ground, name, changes) {
+    for (const file of ground?.perFile?.keys() || []) {
+        const entry = index.files.get(file);
+        if (!langTraits(entry?.language)?.itemScopeResolution) continue;
+        const code = index._readFile(file);
+        const tree = index._getParsedTree?.(file, code, entry.language) || safeParse(getParser(entry.language), code);
+        if (!tree) continue;
+        for (const { row, column } of require('../languages/rust').macroPathValues(tree, name)) {
+            if (!changes.some(c => c.file === entry.relativePath && c.line === row + 1 &&
+                c.newExpression && c._edit?.columns?.includes(column))) return { file: entry.relativePath, line: row + 1 };
+        }
+    }
+    return null;
+}
+
 // A missed dot call can still compile after the rename: a different
 // impl may take the old spelling. Check the entire renamed trait slot,
 // including a provided method inherited without a written impl member.
@@ -7234,6 +7249,8 @@ function plan(index, name, options = {}) {
     const ambiguousAlias = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'ambiguous-receiver-alias' ||
         planTraits?.itemScopeResolution && site.reason === 'alias-variants' && !site.externalContract);
+    const macroPathRisk = options.renameTo && planTraits?.itemScopeResolution && def.className &&
+        changes.some(change => change.newExpression) && rustMacroValueRisk(index, planGroundSet, name, changes);
     const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
     if (ambiguousPath) unresolvedUse ||= ambiguousPath.file + ':' + ambiguousPath.line;
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
@@ -7256,6 +7273,10 @@ function plan(index, name, options = {}) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Confirm which implementation of "' + name + '" applies at ' + dispatchRisk.file + ':' + dispatchRisk.line +
             ' before renaming. Partial edits can select a different trait or inherent method.');
+    } else if (macroPathRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the method path passed to the macro at ' + macroPathRisk.file + ':' + macroPathRisk.line +
+            '. Renaming only the declaration may select a different implementation.');
     } else if (conditionalPath) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'configuration-alternative',
             'Check which item this path reaches in each build at ' + conditionalPath.file + ':' + conditionalPath.line + '.');

@@ -2502,6 +2502,28 @@ function _tokenTreeCallArgsAfter(children, nameIndex) {
     return args?.type === 'token_tree' && args.text.startsWith('(') ? args : null;
 }
 
+// Inside a macro argument, T::method can be a function item even when
+// the path has no argument list, as in dbg!((T::method)(&t)). A macro
+// can also substitute a different qualifier. A same-name call elsewhere
+// in the invocation cannot settle this token.
+function* macroPathValues(tree, name) {
+    for (const invocation of tree.rootNode.descendantsOfType('macro_invocation')) {
+        const args = invocation.namedChildren.find(n => n.type === 'token_tree');
+        if (!args) continue;
+        for (const token of args.descendantsOfType('identifier')) {
+            if (token.text !== name || token.parent.type !== 'token_tree') continue;
+            let before = token.previousSibling;
+            while (before?.isExtra) before = before.previousSibling;
+            if (before?.type !== '::') continue;
+            let after = token.nextSibling;
+            while (after?.isExtra) after = after.nextSibling;
+            if (after?.type === '!' || after?.type === '::' && after.nextSibling?.type !== '<') continue;
+            const siblings = token.parent.children;
+            if (!_tokenTreeCallArgsAfter(siblings, _indexInParent(token, token.parent))) yield token.startPosition;
+        }
+    }
+}
+
 // The token tree flattens several calls into sibling tokens. Match the
 // argument tree's end to the recorded call, including a turbofish and
 // chained receivers. The line alone can refer to an unrelated edit.
@@ -6883,6 +6905,7 @@ function isEntryPoint(symbol) {
 }
 
 module.exports = {
+    macroPathValues,
     tokenTreeCallColumn,
     isStdExpressionMacro: name => RUST_EXPRESSION_MACROS.has(name),
     walkRustUseTree,
