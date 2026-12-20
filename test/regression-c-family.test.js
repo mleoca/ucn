@@ -9024,3 +9024,69 @@ describe('fix #614: persisted C/C++ recovery trees depend on the complete blank 
         assert.strictEqual(recover('c', 'first'), c);
     });
 });
+
+describe('fix #864: one free function declared and defined in the same file', () => {
+    for (const ext of ['c', 'cpp']) {
+        for (const storage of ['', 'static ']) it(ext + ' traces a ' + (storage || 'public ') + 'body on either side of the caller', () => {
+            const file = 'unit.' + ext;
+            const dir = tmp({ [file]: [
+                storage + 'int compute(int);',
+                storage + 'int compute(int value);',
+                'int early(void) { return compute(1); }',
+                storage + 'int compute(int n) { return n; }',
+                'int late(void) { return compute(2); }',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                for (const name of ['early', 'late']) {
+                    for (const collectAccount of [false, true]) {
+                        const edges = index.findCallees(index.symbols.get(name)[0], { collectAccount });
+                        assert.deepStrictEqual(edges.map(e => [e.name, e.startLine]), [['compute', 4]]);
+                        if (collectAccount) {
+                            assert.strictEqual(edges.calleeAccount.conserved, true);
+                            assert.strictEqual(edges.calleeAccount.confirmed, 1);
+                        }
+                    }
+                    const trace = execute(index, 'trace', { name, direction: 'callees', depth: 2 }).result;
+                    assert.deepStrictEqual(trace.tree.children.map(n => [n.name, n.line]), [['compute', 4]]);
+                }
+            } finally { rm(dir); }
+        });
+
+        it(ext + ' does not promote a redirected, shadowed or configuration-dependent call', () => {
+            const file = 'unit.' + ext;
+            const body = 'int compute(void) { return 1; }';
+            for (const [prefix, override] of [
+                [body, '#define compute other'], [body, '#define compute() other()'],
+                [body, 'int (*compute)(void) = other;'],
+                ['#ifdef ALT\n' + body + '\n#else\nint compute(void) { return 2; }\n#endif', ''],
+            ]) {
+                const dir = tmp({ [file]: [
+                    'int compute(void);', prefix, 'int other(void){return 3;}',
+                    'int dispatch(void){', override, 'return compute();', '}',
+                ].join('\n') });
+                try {
+                    const index = idx(dir);
+                    const edges = index.findCallees(index.symbols.get('dispatch')[0], { collectAccount: true });
+                    assert.strictEqual(edges.calleeAccount.conserved, true);
+                    assert.ok(!edges.some(e => e.name === 'compute' && e.type === 'function'), override || prefix);
+                } finally { rm(dir); }
+            }
+        });
+    }
+
+    it('does not merge separate C++ overloads or namespaces', () => {
+        for (const other of ['int compute(long) { return 2; }', 'namespace inner { int compute(int) { return 2; } }']) {
+            const dir = tmp({ 'unit.cpp': [
+                'int compute(int);', 'int compute(int n) { return n; }', other,
+                'int dispatch(short value) { return compute(value); }',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                const edges = index.findCallees(index.symbols.get('dispatch')[0], { collectAccount: true });
+                assert.strictEqual(edges.calleeAccount.conserved, true);
+                assert.ok(!edges.some(e => e.name === 'compute' && e.startLine === 3));
+            } finally { rm(dir); }
+        }
+    });
+});

@@ -11127,8 +11127,12 @@ function findCallees(index, definition, options = {}) {
                         (candidate.file !== def.file ||
                             candidate.startLine <= call.line));
                 if (candidates.length > 0) {
-                    const selected = _calleeOverloadSelect(
+                    let selected = _calleeOverloadSelect(
                         index, call, candidates, language);
+                    if (selected.ambiguous) {
+                        const body = _declaredFreeFunction(index, def, call, candidates);
+                        if (body) selected = _calleeOverloadSelect(index, call, [body], language);
+                    }
                     if (selected.ambiguous) {
                         noteUnverified(siteId, call, selected.reason || 'overload-ambiguous');
                         continue;
@@ -11420,6 +11424,17 @@ function findCallees(index, definition, options = {}) {
                         noteUnverified(siteId, call, 'binding-ambiguous');
                         continue;
                     }
+                }
+                // C has no overload selection step. Repeated bindings
+                // can be declarations of the same visible function.
+                if (bindings.length > 1 && langTraits(language)?.textualIncludes &&
+                    !langTraits(language).hasArityOverloads && bareKindFiltered) {
+                    const ids = new Set(bindings.map(b => b.id));
+                    const candidates = (index.symbols.get(call.name) || []).filter(d =>
+                        d.file === def.file && ids.has(d.bindingId));
+                    const body = candidates.length === bindings.length &&
+                        _declaredFreeFunction(index, def, call, candidates);
+                    if (body) bindings = bindings.filter(b => b.id === body.bindingId);
                 }
                 if (bindings.length === 1) {
                     // For method calls with a receiver, verify the receiver plausibly
@@ -30028,6 +30043,32 @@ function _goBuiltinChainedReceiverType(index, fileEntry, filePath, call) {
     const origin = _resolveFlowTypeOrigin(index, filePath, type);
     if (!origin?.fromFile) return null;
     return { type, fromFile: origin.fromFile };
+}
+
+// A visible prototype and its sole same-file definition are one
+// candidate, even when both precede the call. Require an actual free
+// function, a declaration in scope and one linkage identity. The normal
+// translation-unit verdict still decides among other implementations.
+function _declaredFreeFunction(index, caller, call, candidates) {
+    if (call.localShadow || caller.className || caller.receiver || candidates.length < 2 ||
+        !candidates.some(d => d.startLine <= call.line) ||
+        candidates.some(d => d.type !== 'function' || d.className || d.receiver || d.isNested ||
+            d.templateDependent || d.isSpecialization || d.file !== caller.file || !d.bindingId)) return null;
+    const named = index.symbols.get(call.name) || [];
+    // The preprocessor may supply a different binding even when this
+    // file declares the function as well (configuration alternatives).
+    if (named.some(d => d.type === 'macro') &&
+        lazyMacroExpansionModule().macroDefinitionsAt(index, caller.file, call.line, call.name)) return null;
+    if (candidates.every(d => d.isSignature)) {
+        // C++ may see repeated declarations before the definition.
+        // Link them only through a unique body and keep a visible
+        // declaration for overload checks at this site.
+        const later = named.filter(d => d.file === caller.file && d.startLine > call.line &&
+            d.type === 'function' && !d.isSignature && !d.className && !d.receiver && !d.isNested);
+        if (later.length !== 1 || later[0].templateDependent || later[0].isSpecialization) return null;
+        return _cFamilySingleCallable(index, [...candidates, ...later]) ? candidates[0] : null;
+    }
+    return _cFamilySingleCallable(index, candidates);
 }
 
 /**
