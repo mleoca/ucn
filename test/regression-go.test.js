@@ -4208,6 +4208,132 @@ describe('Feature A: Go call-site classification', () => {
 // endpoints command — Go (net/http + gorilla/gin patterns)
 // ============================================================================
 
+describe('fix #856: Go ServeMux method-qualified registrations', () => {
+    it('matches literal verbs, alias imports and mux types, including GET serving HEAD', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import web "net/http"',
+                'func emit(w web.ResponseWriter, r *web.Request) {}',
+                'func install(m *web.ServeMux) {',
+                '    m.HandleFunc("GET /files/{name}", emit)',
+                '    web.HandleFunc("POST /files/{name}", emit)',
+                '    web.DefaultServeMux.HandleFunc("PUT /files/{name}", emit)',
+                '    h := web.NewServeMux()',
+                '    h.HandleFunc("DELETE  /saved", emit)',
+                '    h.HandleFunc(`PATCH\t/summary/{$}`, emit)',
+                '    h.HandleFunc("/catalog", emit)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/files/1", {method:"HEAD"});',
+                'fetch("/files/1", {method:"POST"});',
+                'fetch("/files/1", {method:"PATCH"});',
+                'fetch("/summary/", {method:"PATCH"});',
+                'fetch("/summary", {method:"PATCH"});',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const result = execute(index, 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.routes.map(r => [r.method, r.path]), [
+                ['GET', '/files/{name}'], ['POST', '/files/{name}'], ['PUT', '/files/{name}'],
+                ['DELETE', '/saved'], ['PATCH', '/summary/{$}'], ['ALL', '/catalog'],
+            ]);
+            assert.ok(result.routes.every(r => r.handler === 'emit' && r.framework === 'go-http'));
+            assert.deepStrictEqual(result.bridges.map(b => [b.request.line, b.route.method]), [
+                [1, 'GET'], [2, 'POST'], [4, 'PATCH'],
+            ]);
+            const head = execute(index, 'endpoints', { bridge: true, method: 'HEAD', prefix: '/files' }).result;
+            assert.deepStrictEqual(head.bridges.map(b => b.route.method), ['GET']);
+        } finally { rm(dir); }
+    });
+
+    it('does not widen a literal verb or host, or split patterns on a shadowing receiver', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import web "net/http"',
+                'func install(h web.Handler) {',
+                '    web.Handle("get /lower", h)',
+                '    web.Handle("GET example.org/only", h)',
+                '    web.Handle("/country two", h)',
+                '}',
+                'func shadow(web other, h web.Handler) { web.Handle("POST /wrong", h) }',
+            ].join('\n'),
+            'client.js': 'fetch("/lower"); fetch("/only"); fetch("/wrong", {method:"POST"});',
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.routes.map(r => [r.method, r.path]), [
+                ['get', '/lower'], ['GET', 'example.org/only'], ['ALL', '/country two'],
+            ]);
+            assert.deepStrictEqual(result.bridges, []);
+        } finally { rm(dir); }
+    });
+
+    it('honors subtree and exact slashes, literal segments, and explicit HEAD on the same mux', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import "net/http"',
+                'func emit(w http.ResponseWriter, r *http.Request) {}',
+                'func head(w http.ResponseWriter, r *http.Request) {}',
+                'func install() {',
+                '    m := http.NewServeMux()',
+                '    m.HandleFunc("GET /docs/", emit)',
+                '    m.HandleFunc("GET /assets/{path...}", emit)',
+                '    m.HandleFunc("GET /literal/:name", emit)',
+                '    m.HandleFunc("GET /star/*", emit)',
+                '    m.HandleFunc("GET /ok", emit)',
+                '    m.HandleFunc("HEAD /ok", head)',
+                '    http.Handle("/", m)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/docs");', 'fetch("/docs/");', 'fetch("/docs/intro");',
+                'fetch("/assets");', 'fetch("/assets/");', 'fetch("/assets/a/b");',
+                'fetch("/literal/name");', 'fetch("/literal/:name");',
+                'fetch("/star/missing");', 'fetch("/star/*");',
+                'fetch("/ok");', 'fetch("/ok", {method:"HEAD"});',
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.bridges.map(b => [b.request.line, b.route.handler]), [
+                [2, 'emit'], [3, 'emit'], [5, 'emit'], [6, 'emit'],
+                [8, 'emit'], [10, 'emit'], [11, 'emit'], [12, 'head'],
+            ]);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes / from /{$} and keeps HEAD fallback across different muxes', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import "net/http"',
+                'func emit(w http.ResponseWriter, r *http.Request) {}',
+                'func install() {',
+                '    m := http.NewServeMux()',
+                '    m.HandleFunc("GET /", emit)',
+                '    http.HandleFunc("HEAD /", emit)',
+                '    http.HandleFunc("POST /{$}", emit)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/");', 'fetch("/nested");', 'fetch("/nested", {method:"HEAD"});',
+                'fetch("/", {method:"POST"});', 'fetch("/nested", {method:"POST"});',
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.bridges.map(b => [b.request.line, b.route.method]), [
+                [1, 'GET'], [2, 'GET'], [3, 'GET'], [3, 'HEAD'], [4, 'POST'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('endpoints command (Go)', () => {
     const FIXTURE = path.join(FIXTURES_PATH, 'endpoints', 'go');
 
@@ -4232,7 +4358,7 @@ describe('endpoints command (Go)', () => {
         const handleFunc = result.routes.find(r =>
             r.path === '/users' && r.framework === 'go-http');
         assert.ok(handleFunc, 'should find http.HandleFunc /users');
-        // net/http HandleFunc doesn't carry a method — should be 'ALL'
+        // A path-only HandleFunc pattern accepts any method.
         assert.strictEqual(handleFunc.method, 'ALL');
         assert.strictEqual(handleFunc.handler, 'listUsers');
         assert.strictEqual(handleFunc.line, 8);

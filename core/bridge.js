@@ -85,6 +85,7 @@ const MULTI_SEGMENT = '\u0000';
 const ONE_SEGMENT = '\u0001';
 const PARAM_SYNTAX = {
     router: { colon: true, brace: true, starMulti: true },
+    serveMux: { brace: true },
     python: { angle: true, brace: true },
     jvm: { brace: true, doubleStarMulti: true },
     client: { brace: true, query: true },
@@ -789,6 +790,7 @@ function extractServerRoutes(index) {
         const calls = getCachedCalls(index, filePath);
         if (!calls || calls.length === 0) continue;
         const routerReceivers = collectRouterReceivers(calls, lang);
+        const serveMux = lang === 'go' ? serveMuxRegistrations(fileEntry, calls, sess) : null;
         // The framework the file's imports prove (fix #383): its label, its
         // join rule, and its parameter syntax. Read on the file's first
         // route or mount.
@@ -876,7 +878,7 @@ function extractServerRoutes(index) {
             const routeCall = call.methodFirstRoute
                 ? { ...call, firstStringArg: call.methodFirstRoute.path, firstStringArgInterp: !!call.methodFirstRoute.interp }
                 : (!call.firstStringArg && site?.path != null ? { ...call, firstStringArg: site.path } : call);
-            let r = matchCallPatternRoute(routeCall, lang, routerReceivers);
+            let r = serveMux?.get(call) || matchCallPatternRoute(routeCall, lang, routerReceivers);
             // A method-first registration (`e.Add(http.MethodGet, "/x", h)`)
             // on a router receiver: the method and path settle the route.
             if (!r && call.methodFirstRoute && call.receiver && (routerReceivers.has(call.receiver) ||
@@ -939,15 +941,16 @@ function extractServerRoutes(index) {
                     const route = {
                         method: variant.method,
                         path: fullPath,
-                        normalizedPath: normalizePath(fullPath, syntax),
+                        normalizedPath: r.serveMux ? serveMuxPath(fullPath) : normalizePath(fullPath, syntax),
                         handler: variant.handler,
                         file: fileEntry.relativePath || filePath,
                         absoluteFile: filePath,
                         line: call.line,
-                        framework: fileFramework() || r.framework,
+                        framework: r.serveMux ? r.framework : fileFramework() || r.framework,
                         ...(prefix && { mountPrefix: prefix }),
                         raw: `${variant.method} ${fullPath}`,
                     };
+                    if (r.serveMux) Object.defineProperty(route, 'serveMux', { value: r.serveMux });
                     // The router value it registers on (fix #397), for
                     // in-process clients built from an app: the graph's key
                     // when the file was walked, else computed on demand.
@@ -1360,6 +1363,76 @@ const JS_ROUTER_TYPE_NAMES = new Set(['Hono', 'Router', 'Koa', 'FastifyInstance'
 const PROVEN_ROUTE_NAME = /^(get|post|put|delete|patch|options|head|all|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All)$/;
 const PROVEN_JS_VERBS = /^(get|post|put|delete|patch|options|head|all)$/;
 const PROVEN_GO_VERBS = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All)$/;
+
+// Go 1.22 ServeMux patterns include an optional method. Only split the
+// literal when the receiver belongs to net/http: other Go frameworks also
+// spell registrations Handle(method, path, handler) or HandleFunc(path, h).
+// Keep a host restriction attached to the path. A path-only request cannot
+// establish that the client used that host.
+function serveMuxRegistrations(fileEntry, calls, sess) {
+    const packages = new Set((fileEntry.importBindings || [])
+        .filter(b => b.module === 'net/http').map(b => b.name));
+    if (!packages.size) return null;
+    const onPackage = c => packages.has(c.receiver) && !c.receiverLocalBinding;
+    const constructors = new Set();
+    for (const c of calls) {
+        if (c.name === 'NewServeMux' && c.callStart != null && onPackage(c)) constructors.add(c.callStart);
+    }
+    const registrations = new Map();
+    const explicitHeads = new Set();
+    for (const c of calls) {
+        if ((c.name !== 'HandleFunc' && c.name !== 'Handle') || c.argCount !== 2 ||
+            !c.firstStringArg || c.firstStringArgInterp) continue;
+        const defaultMux = c.receiverRootIsModule && packages.has(c.receiverRoot) &&
+            c.receiverField === 'DefaultServeMux';
+        const typedMux = c.receiverType === 'ServeMux' && (packages.has(c.receiverTypeQualifier) ||
+            constructors.has(c.receiverTypeEvidence?.start));
+        if (!onPackage(c) && !defaultMux && !typedMux) continue;
+        const parts = /^([A-Za-z]+)[ \t]+([^ \t/]*\/.*)$/.exec(c.firstStringArg);
+        // ALL and USE denote wildcards in the endpoint model. A literal
+        // method with either spelling must not be widened to a wildcard.
+        if (parts && (parts[1] === 'ALL' || parts[1] === 'USE')) continue;
+        if (!parts && !c.firstStringArg.startsWith('/')) continue;
+        const method = parts ? parts[1] : 'ALL';
+        const path = parts ? parts[2] : c.firstStringArg;
+        // Only the package mux or a specific NewServeMux site identifies
+        // the same router for explicit HEAD precedence. Two typed mux
+        // parameters can be different routers even with the same name.
+        const start = c.receiverTypeEvidence?.start;
+        const owner = onPackage(c) || defaultMux ? 'default' : constructors.has(start) ? start : null;
+        const key = owner == null ? null : `${owner}:${path}`;
+        if (method === 'HEAD' && key) explicitHeads.add(key);
+        // A mux mounted as a Handler is a router, not a second handler
+        // for every request under its prefix. Keep the registration in
+        // the inventory and let the actual subroutes own their bridges.
+        let mount = false;
+        if (c.name === 'Handle' && constructors.size && c.callStart != null) {
+            const root = sess.root(fileEntry.path);
+            const reg = root && routeGraph.locateSpan(root, c.callStart, c.callEnd, 'call_expression');
+            const args = reg && routeGraph.namedChildren(reg.childForFieldName('arguments'))
+                .filter(a => a.type !== 'comment');
+            const h = args?.[1];
+            const decl = h?.type === 'identifier' && routeGraph.findDecl(sess, fileEntry.path, h.text, h);
+            mount = constructors.has(decl?.valueNode?.startIndex);
+        }
+        registrations.set(c, { method, path, framework: 'go-http', serveMux: { key, mount } });
+    }
+    for (const { method, serveMux } of registrations.values()) {
+        serveMux.headByGet = method === 'GET' && !explicitHeads.has(serveMux.key);
+    }
+    return registrations;
+}
+
+// A trailing slash denotes the entire subtree. /docs/{$} alone means
+// the exact slash-terminated path. Preserve that distinction separately
+// from normalizePath, which strips trailing slashes from client URLs.
+function serveMuxPath(path) {
+    // :name and * are literal path text in Go. Protect literal asterisks
+    // from the canonical wildcard matcher on both sides of a bridge.
+    const literal = path.replaceAll('*', '%2A');
+    if (literal.endsWith('/{$}')) return normalizePath(literal.slice(0, -3), 'serveMux');
+    return normalizePath(literal.endsWith('/') ? literal + '{_...}' : literal, 'serveMux');
+}
 
 /** Route registration on a receiver PROVEN to be a router (factory,
  *  group, typed parameter, mounted value), whatever its variable name. */
@@ -2787,7 +2860,7 @@ function bridgeEndpoints(index) {
             for (const r of allRoutes) candidates.push(r);
             if (methodKey === 'HEAD') {
                 for (const r of routesByMethod.get('GET') || []) {
-                    if (HEAD_SERVED_BY_GET.has(r.framework)) candidates.push(r);
+                    if (servesHeadByGet(r)) candidates.push(r);
                 }
             }
         }
@@ -2799,7 +2872,7 @@ function bridgeEndpoints(index) {
             if (!match) continue;
 
             // Method matching contributes to confidence
-            const methodMatches = methodMatch(route.method, req.method, route.framework);
+            const methodMatches = methodMatch(route, req.method);
             if (!methodMatches.ok) continue;
 
             const confidence = scoreMatch(match.matchType, methodMatches);
@@ -2874,13 +2947,18 @@ function bridgeEndpoints(index) {
 // adds HEAD to GET, Flask/werkzeug and Express route HEAD to GET).
 const HEAD_SERVED_BY_GET = new Set(['starlette', 'flask', 'express']);
 
-function methodMatch(routeMethod, clientMethod, framework = null) {
+function servesHeadByGet(route) {
+    return route.serveMux?.headByGet || HEAD_SERVED_BY_GET.has(route.framework);
+}
+
+function methodMatch(route, clientMethod) {
+    const routeMethod = route.method;
     if (routeMethod === 'ALL' || clientMethod === 'ALL') {
         return { ok: true, inferred: true };
     }
     // 'USE' covers all methods
     if (routeMethod === 'USE') return { ok: true, inferred: true };
-    if (clientMethod === 'HEAD' && routeMethod === 'GET' && HEAD_SERVED_BY_GET.has(framework)) {
+    if (clientMethod === 'HEAD' && routeMethod === 'GET' && servesHeadByGet(route)) {
         return { ok: true, inferred: false };
     }
     return { ok: routeMethod === clientMethod, inferred: false };
@@ -2910,8 +2988,20 @@ function routeShape(route) {
 function matchPath(route, req) {
     // ASP.NET routing is case-insensitive (fix #366).
     const sNorm = route.caseInsensitive ? route.normalizedPath.toLowerCase() : route.normalizedPath;
-    const cNorm = route.caseInsensitive ? req.normalizedPath.toLowerCase() : req.normalizedPath;
+    let cNorm = route.caseInsensitive ? req.normalizedPath.toLowerCase() : req.normalizedPath;
     if (sNorm === '' || cNorm === '') return null;
+    if (route.serveMux) {
+        if (route.serveMux.mount) return null;
+        if (!req.interp && req.path.includes('*')) cNorm = normalizePath(req.path.replaceAll('*', '%2A'), 'client');
+        const slash = req.path.split(/[?#]/, 1)[0].endsWith('/');
+        if (sNorm.endsWith('/**')) {
+            // /docs/ serves /docs/ and /docs/a, but /docs only redirects.
+            const base = sNorm.slice(0, -3) || '/';
+            if (slash && (base === cNorm || (base.includes('*') && wildcardMatches(base, cNorm)))) {
+                return { matchType: 'partial' };
+            }
+        } else if (slash !== route.path.endsWith('/{$}')) return null;
+    }
     // A route behind an unresolved part (`{?expr}` -> '**') matches only as
     // uncertain: the value is not proven. A proven catch-all ('**' from a
     // path converter or `*name`) matches like any other parameter.
@@ -3065,7 +3155,12 @@ function endpoints(index, options = {}) {
     };
     const inScope = r => index.matchesFilters(r.file, { in: options.in, exclude: options.exclude }) &&
         !(options.excludeTests && r.isTest);
-    let routes = (opts.clientOnly ? [] : extractServerRoutes(index)).map(label).filter(inScope);
+    let routes = (opts.clientOnly ? [] : extractServerRoutes(index));
+    if (opts.method) {
+        routes = routes.filter(r => r.method === opts.method || r.method === 'ALL' || r.method === 'USE' ||
+            (opts.method === 'HEAD' && r.serveMux?.headByGet));
+    }
+    routes = routes.map(label).filter(inScope);
     let requests = (opts.serverOnly ? [] : extractClientRequests(index)).map(label).filter(inScope);
     let uncertainRequests = (opts.serverOnly ? [] : (index._endpointsCache?.uncertainRequests || [])).map(label).filter(inScope);
     if (uncertainRequests.length > 0) {
@@ -3077,7 +3172,6 @@ function endpoints(index, options = {}) {
 
     // Apply filters
     if (opts.method) {
-        routes = routes.filter(r => r.method === opts.method || r.method === 'ALL' || r.method === 'USE');
         requests = requests.filter(r => r.method === opts.method || r.method === 'ALL');
     }
     if (opts.prefix) {
