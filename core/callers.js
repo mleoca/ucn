@@ -19,6 +19,7 @@ function _withArgumentSource(index, call, argumentFile) {
 
 const path = require('path');
 const crypto = require('crypto');
+const { moduleExportDetails } = require('./esm-api');
 const { detectLanguage, getParser, getLanguageAdapter, langTraits } = require('../languages');
 const { genericArityOf, hasParameterizedQualifier, goPathPackageName } = require('../languages/utils');
 const { isTestFile, compareNames } = require('./discovery');
@@ -726,7 +727,7 @@ function _renameSurfaceIndex(index) {
         for (const a of fe.importAliases || []) {
             if (a && a.original && a.local && a.local !== a.original) names.add(a.original);
         }
-        for (const e of fe.exportDetails || []) {
+        for (const e of moduleExportDetails(fe)) {
             if (e && e.alias && e.name && e.alias !== e.name) names.add(e.name);
             if (e?.type !== 're-export' || e.name !== 'default' || e.isTypeExport) continue;
             const relative = fe.moduleResolved?.[e.source];
@@ -1210,9 +1211,8 @@ function findCallers(index, name, options = {}) {
         const fe = index.files.get(fp);
         const hasImportRenames = fe.importAliases &&
             fe.importAliases.some(a => a && a.original === name && a.local && a.local !== name);
-        const exportRenames = fe.exportDetails
-            ? fe.exportDetails.filter(e => e && e.alias && e.name === name && e.alias !== name)
-            : [];
+        const exportRenames = moduleExportDetails(fe)
+            .filter(e => e && !e.isTypeExport && e.alias && e.name === name && e.alias !== name);
         if (!hasImportRenames && exportRenames.length === 0) continue;
         const fpImports = index.importGraph.get(fp);
         let linksTarget = aliasTargetFiles.has(fp) ||
@@ -15969,7 +15969,7 @@ function _nameBindingReaches(index, startAbs, name, targetFiles, maxDepth = 4, o
             // (`module.exports = require('./impl')`): either one can rebind
             // the member at runtime, so the static record alone never proves
             // a dead end (fix #292).
-            const localExports = (fe.exportDetails || []).filter(e =>
+            const localExports = moduleExportDetails(fe).filter(e =>
                 !e.source && (e.alias || e.name) === attr);
             // Public and declaration names can differ in the target module
             // itself (`export { internal as public }`). That explicit mapping
@@ -16016,7 +16016,7 @@ function _nameBindingReaches(index, startAbs, name, targetFiles, maxDepth = 4, o
             // (alias on the re-export-all) exposes ONLY `ns` — a module
             // namespace object, unmodelable when asked for — never the
             // source's flattened names.
-            for (const e of (fe.exportDetails || [])) {
+            for (const e of moduleExportDetails(fe)) {
                 if (!e.source) continue;
                 if (e.type === 're-export' && (e.alias || e.name) === attr) enqueue(e.source, e.name);
                 else if (e.type === 're-export-all') {
@@ -16327,7 +16327,7 @@ function _namespaceExportMemberReaches(
         return false;
     };
 
-    for (const exp of (fe.exportDetails || [])) {
+    for (const exp of moduleExportDetails(fe)) {
         // `export * as api from './impl'` is direct namespace identity.
         if (exp.type === 're-export-all' && exp.alias === exportedName) {
             explicitExport = true;
@@ -20150,7 +20150,7 @@ function _calleeExportDefinitions(index, startAbs, exposedName, language, call, 
                 next.push([path.join(index.root, rel), nextAttr, hopAlternative]);
             };
 
-            const details = fe.exportDetails || [];
+            const details = moduleExportDetails(fe);
             const localDetails = details.filter(e =>
                 !e.source && (e.alias || e.name) === attr);
             const ambiguousCjsMember = localDetails.some(e =>

@@ -1,5 +1,7 @@
 'use strict';
 
+const { moduleExportDetails } = require('./esm-api');
+
 /**
  * Module objects a program loads by path or by a literal name (fix #507).
  *
@@ -122,7 +124,7 @@ function namespaceWrites(index, rel) {
         if (!entry) continue;
         const hidden = new Set(['default']);
         let commonJs = false;
-        for (const item of entry.exportDetails || []) {
+        for (const item of moduleExportDetails(entry)) {
             if (item.type === 'exports' || item.type === 'module.exports') commonJs = true;
             if (item.isTypeExport || item.type === 'default') continue;
             const star = item.type === 're-export-all' && !item.alias;

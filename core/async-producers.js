@@ -1,5 +1,7 @@
 'use strict';
 
+const { moduleExportDetails } = require('./esm-api');
+
 /**
  * core/async-producers.js - what calling an async definition RETURNS (fix #364).
  *
@@ -472,7 +474,7 @@ function jsExportSurface(entry, memo) {
     if (memo.has(entry)) return memo.get(entry);
     const locals = new Map(), forwards = new Map(), stars = [], namedDefaults = [];
     let mixed = false;
-    for (const detail of entry.exportDetails || []) {
+    for (const detail of moduleExportDetails(entry)) {
         if (detail.isTypeExport) continue;
         if (detail.type === 'exports' || detail.type === 'module.exports') mixed = true;
         if (detail.source && detail.type === 're-export-all' && !detail.alias) stars.push(detail);

@@ -31,6 +31,8 @@
 
 'use strict';
 
+const { moduleExportDetails, esmSpelling } = require('./esm-api');
+
 const fs = require('fs');
 const path = require('path');
 const { getParser, safeParse, langTraits } = require('../languages');
@@ -843,7 +845,7 @@ function jsExportBindings(sess, file, root) {
                     if (star.type === '*') stars.push(source);
                     else {
                         const alias = star.namedChildren.find(c => !isComment(c));
-                        if (alias) add(alias.text, { namespace: source });
+                        if (alias) add(esmSpelling(alias.text), { namespace: source });
                     }
                     continue;
                 }
@@ -851,7 +853,8 @@ function jsExportBindings(sess, file, root) {
                 for (const spec of namedChildren(clause)) {
                     if (spec.type !== 'export_specifier' || hasTypeKeyword(spec)) continue;
                     const local = field(spec, 'name')?.text;
-                    if (local) add(field(spec, 'alias')?.text || local, { local, source });
+                    if (local) add(esmSpelling(field(spec, 'alias')?.text || local),
+                        { local: source ? esmSpelling(local) : local, source });
                 }
             }
             // CommonJS: module.exports = { name }, module.exports.name = X, exports.name = X
@@ -2109,7 +2112,7 @@ function httpExports(sess, file) {
     return sess.once(`http-exports\0${file}`, null, () => {
         const named = new Map();
         let star, commonjs = false;
-        for (const e of sess.entry(file).exportDetails || []) {
+        for (const e of moduleExportDetails(sess.entry(file))) {
             if (e.isTypeExport) continue;
             if (e.type === 'module.exports' || e.type === 'exports') commonjs = true;
             const key = e.defaultLike || e.type === 'default' ? 'default' : e.alias || e.name;

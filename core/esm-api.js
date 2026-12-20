@@ -17,6 +17,32 @@ function spelling(name) {
     return decodeJsSpelling(quoted ? name.slice(1, -1) : name, quoted) ?? name;
 }
 
+// Linking compares the module's actual key. Keep raw tokens in the IR
+// for source edits. A quoted or escaped explicit key still takes priority
+// over every star, even if the spelling differs from the imported name.
+const linked = new WeakMap();
+function moduleExportDetails(entry) {
+    const details = entry?.exportDetails;
+    if (!details?.length) return details || [];
+    if (langTraits(entry.language)?.nameReferenceFamily !== 'js') return details;
+    if (linked.has(details)) return linked.get(details);
+    let result = details;
+    for (let i = 0; i < details.length; i++) {
+        const exp = details[i];
+        if (!exp || exp.isTypeExport ||
+            !['re-export', 'named', 're-export-all'].includes(exp.type)) continue;
+        const key = spelling(exp.alias || exp.name);
+        // Keep local bindings under their declaration spelling. A
+        // re-export, in contrast, refers to another module's public key.
+        const name = exp.source ? spelling(exp.name) : exp.name;
+        if (!key || !name || key === (exp.alias || exp.name) && name === exp.name) continue;
+        if (result === details) result = details.slice();
+        result[i] = { ...exp, name, ...(exp.alias || key !== name ? { alias: key } : {}) };
+    }
+    linked.set(details, result);
+    return result;
+}
+
 // TS namespace bodies have their own export tables. Compare token
 // offsets, since a private namespace and a public homonym can share a
 // single line. Only outer intervals are needed for module-level lookup.
@@ -339,4 +365,4 @@ function esmApi(index) {
     };
 }
 
-module.exports = { esmApi, esmTables, esmSpelling: spelling, inJsNamespace, esmDeclarationFilter };
+module.exports = { esmApi, esmTables, esmSpelling: spelling, moduleExportDetails, inJsNamespace, esmDeclarationFilter };

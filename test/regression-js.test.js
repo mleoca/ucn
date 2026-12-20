@@ -17480,3 +17480,73 @@ describe('fix #981: namespace callback and adapter ownership follows the importe
         } finally { rm(dir); }
     });
 });
+
+describe('fix #982: explicit ESM keys take precedence under their runtime spelling', () => {
+    const source = 'export async function go(s){return s+1}\nexport function other(s){return s+7}';
+    const testCase = (specifier, alias, first, ext) => {
+        const path = './source.js';
+        const explicit = 'export {' + specifier + ' as ' + alias + '} from "' + path + '";';
+        const star = 'export * from "' + path + '";';
+        const consumer = 'consumer.' + ext;
+        const dir = tmp({
+            'source.js': source,
+            'barrel.js': first ? explicit + star : star + explicit,
+            [consumer]: [
+                'import * as fx from "./barrel.js";',
+                'import {go as task} from "./barrel.js";',
+                'export function setup(){app.get("/users/:id", fx.go);fetch("/users/12");}',
+                'export async function run(){task(1)}',
+                'export function call(){return fx.go.call(null,1)}',
+                'export function map(){return [1].map(fx.go)}',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const query = (command, args = {}) => {
+                const answer = execute(index, command, args);
+                assert.ok(answer.ok, answer.error);
+                return answer.result;
+            };
+            const callers = name => {
+                const context = query('context', { name });
+                assert.ok(context.meta.account.conserved);
+                return context.callers.filter(c => c.relativePath === consumer).map(c => c.line);
+            };
+            assert.deepStrictEqual(callers('source.js:1:go'), []);
+            assert.deepStrictEqual(callers('source.js:2:other'), [3, 4, 5, 6]);
+            for (const fn of ['run', 'call', 'map']) {
+                const callees = index.findCallees(index.symbols.get(fn)[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(callees.filter(c => c.relativePath === 'source.js').map(c => c.name), ['other']);
+            }
+            assert.deepStrictEqual(query('auditAsync').issues, []);
+            const entries = query('entrypoints', { type: 'http' });
+            assert.deepStrictEqual(entries.map(e => [e.file, e.line, e.name]), [['source.js', 2, 'other']]);
+            assert.strictEqual(query('endpoints', { bridge: true }).bridges.length, 1);
+            // A query must leave the original source spellings intact.
+            const raw = index.files.get(require('path').join(dir, 'barrel.js')).exportDetails.find(e => e.alias);
+            assert.strictEqual(raw.alias, alias);
+            assert.strictEqual(raw.name, specifier);
+        } finally { rm(dir); }
+    };
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) {
+        for (const first of [true, false]) it(ext + ' checks both declaration orders (' + first + ')', () => {
+            testCase('other', '"go"', first, ext);
+            testCase('"other"', '\\u0067o', first, ext);
+            testCase('other', '"\\x67o"', first, ext);
+        });
+    }
+
+    it('uses the renamed async producer and ignores a separate local namesake', () => {
+        const dir = tmp({
+            'source.js': source,
+            'barrel.js': 'export * from "./source.js"; export {go as "other"} from "./source.js";',
+            'consumer.js': 'import {other} from "./barrel.js";\n' +
+                'export async function run(){other(1)}\nexport async function local(other){other(1)}',
+        });
+        try {
+            const issues = execute(idx(dir), 'auditAsync', {}).result.issues;
+            assert.deepStrictEqual(issues.map(i => i.line), [2]);
+        } finally { rm(dir); }
+    });
+});
