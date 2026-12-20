@@ -497,6 +497,7 @@ function calleeNames(calls) {
         if (call.resolvedName) names.add(call.resolvedName);
         for (const name of call.resolvedNames || []) names.add(name);
         if (call.ownClass) names.add(call.ownClass.name);
+        if (call.adapterCandidate) names.add(call.adapterCandidate.method.name);
         if (call.receiverIsTypeQualified && call.receiver) names.add(call.receiver);
     }
     return names;

@@ -1479,7 +1479,7 @@ class ProjectIndex {
             // Fast path: use pre-populated callsCache (avoids stat per file)
             const cached = this.callsCache.get(filePath);
             const calls = cached ? withMacroExpansion(this, filePath, cached.calls, { materialize: false })
-                : getCachedCalls(this, filePath);
+                : getCachedCalls(this, filePath, { forCalleeIndex: true });
             this._addToCalleeIndex(filePath, calls);
             names.capture(this, collected, filePath, calls);
         }

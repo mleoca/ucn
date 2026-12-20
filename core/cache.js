@@ -1060,7 +1060,8 @@ function clearAllCaches() {
 // v396 (fix #946): Include direct Python calls unpacked into list and set displays.
 // v397 (fix #948): Persist module paths and include fallback records even for __proto__ keys.
 // v398 (fix #928): Persist Rust trait self parameter layers and explicit self types.
-const CACHE_FORMAT_VERSION = 398;
+// v399 (fix #935): Store possible imported class methods alongside Function adapter calls.
+const CACHE_FORMAT_VERSION = 399;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

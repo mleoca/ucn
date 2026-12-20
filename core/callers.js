@@ -58,6 +58,8 @@ let lazySourceMemoModuleCache = null;
 const lazySourceMemoModule = () => lazySourceMemoModuleCache || (lazySourceMemoModuleCache = require('./source-memo'));
 let lazyMacroExpansionModuleCache = null;
 const lazyMacroExpansionModule = () => lazyMacroExpansionModuleCache || (lazyMacroExpansionModuleCache = require('./macro-expansion'));
+let lazyImportedAdaptersCache = null;
+const lazyImportedAdapters = () => lazyImportedAdaptersCache || (lazyImportedAdaptersCache = require('./js-imported-adapters'));
 let lazyCallNameCacheModuleCache = null;
 const lazyCallNameCacheModule = () => lazyCallNameCacheModuleCache || (lazyCallNameCacheModuleCache = require('./call-name-cache'));
 let lazyClassIdentityModuleCache = null;
@@ -320,9 +322,18 @@ function getCachedCalls(index, filePath, options = {}) {
     const result = _getCachedCallsRaw(index, filePath, options);
     if (!result) return result;
     const { withMacroExpansion } = lazyMacroExpansionModule();
-    if (Array.isArray(result)) return withMacroExpansion(index, filePath, result);
-    const calls = withMacroExpansion(index, filePath, result.calls);
-    return calls === result.calls ? result : { ...result, calls };
+    const raw = Array.isArray(result) ? result : result.calls;
+    let calls = withMacroExpansion(index, filePath, raw);
+    // The reverse index holds every *possible* name. Only a query can
+    // decide whether a method or a Function.prototype adapter applies.
+    const entry = !options.forCalleeIndex && !index.isProvenanceFactIndex &&
+        calls?.length && index.files?.get(filePath);
+    if (entry?.importBindings?.length &&
+        langTraits(entry.language)?.nameReferenceFamily === 'js') {
+        calls = lazyImportedAdapters().withImportedAdapters(index, entry, calls);
+    }
+    if (Array.isArray(result)) return calls;
+    return calls === raw ? result : { ...result, calls };
 }
 
 /**

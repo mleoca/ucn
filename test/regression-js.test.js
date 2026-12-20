@@ -1446,6 +1446,170 @@ describe('fix #829: rename indirect invocations at the original callable token',
     });
 });
 
+describe('fix #935: ordinary call, apply and bind methods from imported classes', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const provider = method => 'export class Handler {\n  ' + method + '(a, b) { return a + b; }\n}';
+    const args = impact => impact.byFile.flatMap(g => g.sites.map(s => s.args));
+
+    for (const [ext, method, binding, ctor, inline] of [
+        ['js', 'bind', '{Handler}', 'Handler'],
+        ['jsx', 'call', '{Handler as Remote}', 'Remote', true],
+        ['ts', 'apply', '* as lib', 'lib.Handler'],
+        ['tsx', 'bind', '* as lib', 'lib.Handler', true],
+        ['html', 'apply', '{Handler}', 'Handler'],
+    ]) it('preserves both ordinary arguments, proof and edits in .' + ext, () => {
+        const file = 'app.' + ext;
+        const receiver = inline ? 'new ' + ctor + '()' : 'h';
+        const source = key => [
+            ...(ext === 'html' ? ['<script type="module">'] : []),
+            'import ' + binding + ' from "./api.js";',
+            'function run() {',
+            ...(inline ? [] : ['  const h = new ' + ctor + '();']),
+            '  ' + receiver + '.' + key + '(1, 2);',
+            '  return ' + receiver + '["' + key + '"](3, 4);',
+            '}',
+            ...(ext === 'html' ? ['</script>'] : []),
+        ].join('\n');
+        const dir = tmp({ 'api.js': provider(method), [file]: source(method) });
+        try {
+            const index = idx(dir);
+            const impact = index.impact(method);
+            assert.deepStrictEqual(args(impact), [['1', '2'], ['3', '4']]);
+            assert.ok(impact.account.conserved);
+            assert.ok(!impact.callableReferences?.length);
+            assert.strictEqual(index.verify(method).valid, 2);
+            const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+            assert.strictEqual(trace.result.treeAccount.callSites.confirmed, inline ? 4 : 3);
+            const plan = execute(index, 'plan', { name: method, file: 'api.js', renameTo: 'deliver' }).result;
+            assert.ok(JSON.parse(output.formatPlanJson(plan)).meta.complete);
+            const { contents } = applyRenamePlan(dir, plan);
+            assert.strictEqual(contents[file], source('deliver'));
+            assert.strictEqual(contents['api.js'], provider('deliver'));
+        } finally { rm(dir); }
+    });
+
+    it('accepts a single field initialized with the same imported type, including field aliases', () => {
+        const dir = tmp({ 'api.ts': provider('bind'), 'app.ts': [
+            'import { Handler } from "./api";',
+            'class Service {',
+            '  readonly client: Handler = new Handler();',
+            '  run() {',
+            '    const worker = this.client;',
+            '    this.client.bind(1, 2);',
+            '    return worker.bind(3, 4);',
+            '  }',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(args(index.impact('bind')), [['1', '2'], ['3', '4']]);
+            assert.strictEqual(index.verify('bind').valid, 2);
+        } finally { rm(dir); }
+    });
+
+    it('does not confuse other imports, typed fields or a second call through Function.prototype', () => {
+        const dir = tmp({ 'api.ts': provider('bind'), 'other.ts': provider('bind'), 'app.ts': [
+            'import { Handler } from "./api";',
+            'import { Handler as Other } from "./other";',
+            'class Service {',
+            '  readonly client: Handler = new Handler();',
+            '  run() {',
+            '    const h = new Handler();',
+            '    const other = new Other();',
+            '    this.client.bind(1, 2);',
+            '    h.bind.call(h, 3, 4);',
+            '    other.bind(5, 6);',
+            '    return h.bind.bind(h, 7);',
+            '  }',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('bind', { file: 'api.ts' });
+            assert.deepStrictEqual(args(impact), [['3', '4']]);
+            assert.deepStrictEqual(impact.unverifiedSites.map(s => [s.line, s.reason]), [[8, 'possible-dispatch']]);
+            assert.strictEqual(impact.callableReferences?.length, 1);
+            assert.deepStrictEqual(args(index.impact('bind', { file: 'other.ts' })), [['5', '6']]);
+        } finally { rm(dir); }
+    });
+
+    it('keeps adapters when either the constructor or the slot is uncertain', () => {
+        const basic = provider('bind');
+        const create = 'const h = new Handler();';
+        const fixtures = [
+            ['export class Handler extends Function {}'],
+            ['export class Handler { constructor() { return fn; } bind(a, b) {} }'],
+            ['export class Handler { get bind() { return fn; } }'],
+            ['export class Handler { static bind(a, b) {} }'],
+            ['export class Handler { bind(a, b) {} [key]() {} }'],
+            ['export class Handler { bind(a, b) {} constructor() { this.bind = fn; } }'],
+            [basic + '\nHandler = Function;'],
+            [basic + '\nHandler.prototype.bind = fn;'],
+            [basic + '\nObject.defineProperty(Handler.prototype, "bind", {value: fn});'],
+            [basic, create, 'import type { Handler } from "./api";'],
+            [basic, 'const Handler = Function; ' + create],
+            [basic, 'let h = new Handler(); h = fn;'],
+            [basic, create + ' const other = h; other[key] = fn;'],
+            [basic, create + ' (eval)("h.bind = fn");'],
+            [basic, 'const h: Handler = fn;'],
+        ];
+        const files = {};
+        fixtures.forEach(([api, init = create, header = 'import {Handler} from "./api";'], n) => {
+            files[n + '/api.ts'] = api;
+            files[n + '/app.ts'] = header + '\nfunction run() { ' + init + ' return h.bind(1, 2); }';
+        });
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const [n, [api]] of fixtures.entries()) {
+                const file = n + '/app.ts';
+                const calls = index.getCachedCalls(path.join(dir, file));
+                assert.ok(calls.some(c => c.name === 'h' && c.boundCall), api + '\n' + files[file]);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('recomputes the choice after provider-only edits on a loaded worker index', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const app = [
+            'import { Handler } from "./api";',
+            'function run() {',
+            '  const h = new Handler();',
+            '  h.bind(1, 2);',
+            '  return new Handler().bind(3, 4);',
+            '}',
+        ].join('\n');
+        const files = { 'api.js': provider('bind'), 'app.js': app };
+        for (let n = 0; n < 101; n++) files['padding/' + n + '.js'] = 'function filler' + n + '() {}';
+        const dir = tmp(files);
+        try {
+            const file = path.join(dir, 'app.js');
+            const fresh = new ProjectIndex(dir);
+            fresh.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(fresh.lastBuildWorkerCount, 2);
+            const check = (index, present) => {
+                const calls = index.getCachedCalls(file, { includeContent: true });
+                assert.strictEqual(calls.content, app);
+                assert.deepStrictEqual(calls.calls.map(c => c.name), present ?
+                    ['Handler', 'bind', 'bind', 'Handler'] : ['Handler', 'h', 'Handler']);
+                assert.ok(index.getCalleeFiles('h').has(file));
+                assert.ok(index.getCalleeFiles('bind').has(file));
+                if (present) assert.deepStrictEqual(args(index.impact('bind')), [['1', '2'], ['3', '4']]);
+            };
+            check(fresh, true);
+            fresh.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, true);
+            for (const present of [false, true]) {
+                fs.writeFileSync(path.join(dir, 'api.js'), provider(present ? 'bind' : 'other'));
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, present);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #825: call, apply and bind methods reached through a field', () => {
     const { applyRenamePlan } = require('./helpers');
     const { getParser } = require('../languages');

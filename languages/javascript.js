@@ -8,7 +8,7 @@
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
 const { jsMemberName, jsConstValue, decodeJsSpelling, JS_VALUE_WRAPPERS,
-    unwrapValueExpression, hasTypeKeyword, starExport } = require('./static-js');
+    unwrapValueExpression, hasTypeKeyword, starExport, jsMayWriteModuleName } = require('./static-js');
 
 
 const {
@@ -4387,7 +4387,26 @@ function findCallsInCode(code, parser, options = {}) {
         const written = indirectMembers.written;
         return written.has(null) || written.has('__proto__') || written.has(field) || written.has(key);
     };
-    const hasDeclaredMethod = (obj, key) => {
+    let constructedAdapters;
+    // Keep an ordinary method interpretation alongside the existing
+    // Function.prototype record. Only the project can inspect the export.
+    const adapterImport = (type, key) => {
+        if (!type || tree.rootNode.hasError || escaped) return null;
+        const qualified = type.type === 'member_expression';
+        const ref = qualified ? type.childForFieldName('object') : type;
+        if (ref?.type !== 'identifier' || !importAliases.has(ref.text) || indirectMembers.ambiguous.has(ref.text) ||
+            mutatedObjectRoots.has(ref.text)) return null;
+        const binding = receiverBindingAt(ref, ref.text);
+        const spec = binding?.spec;
+        if (!spec || (spec.type === 'namespace_import') !== qualified ||
+            hasTypeKeyword(spec) || hasTypeKeyword(binding.statement)) return null;
+        const source = literalLoadSpecifier(binding.statement.childForFieldName('source'));
+        const name = qualified ? type.childForFieldName('property')?.text
+            : spec.type === 'identifier' ? 'default' : spec.childForFieldName('name')?.text;
+        if (!source || !name || adapterFieldWritten('prototype', key)) return null;
+        return { source, name };
+    };
+    const hasDeclaredMethod = (obj, key, imported) => {
         if (!indirectMembers) {
             const slots = new Set(), classes = new Set(), ambiguous = new Set();
             for (const n of tree.rootNode.descendantsOfType([
@@ -4415,7 +4434,9 @@ function findCallsInCode(code, parser, options = {}) {
             }
             indirectMembers = { slots, ambiguous };
         }
-        if (!indirectMembers.slots.has(key) || indirectMembers.ambiguous.has(key)) return false;
+        if (indirectMembers.ambiguous.has(key)) return false;
+        if (!indirectMembers.slots.has(key) && (!imported || !importAliases.size ||
+            obj.type === 'identifier' && !localVarTypes.has(obj.text) && !localFieldAliases.has(obj.text))) return false;
         const isStatic = member => member.children.some(c => c.type === 'static');
         const ownerOf = name => name && innermostBinding(name, name.text)?.classNode;
         const baseOf = owner => {
@@ -4449,6 +4470,7 @@ function findCallsInCode(code, parser, options = {}) {
         } else if (obj.type === 'new_expression') {
             const ctor = obj.childForFieldName('constructor');
             owner = ctor?.type === 'identifier' && ownerOf(ctor);
+            if (!owner) imported?.(adapterImport(ctor, key));
         } else if (obj.type === 'identifier') {
             if (mutatedObjectRoots.has(obj.text) || indirectMembers.ambiguous.has(obj.text)) return false;
             const binding = innermostBinding(obj, obj.text);
@@ -4462,9 +4484,17 @@ function findCallsInCode(code, parser, options = {}) {
                 const init = decl.childForFieldName('value');
                 if (init?.type === 'object') owner = init;
                 else {
-                    const type = decl.childForFieldName('type')?.firstNamedChild || init?.childForFieldName('constructor');
-                    if (!type || type.text !== localVarTypes.get(obj.text)) return false;
-                    owner = ownerOf(type);
+                    const annotation = decl.childForFieldName('type')?.firstNamedChild;
+                    const ctor = init?.type === 'new_expression' && init.childForFieldName('constructor');
+                    const type = annotation || ctor;
+                    if (!type) return false;
+                    const simple = type.type === 'member_expression' ? jsConstructorTypeName(type) : type.text;
+                    if (simple !== localVarTypes.get(obj.text)) return false;
+                    owner = type.type !== 'member_expression' && ownerOf(type);
+                    if (!owner && !field && decl.type === 'variable_declarator' && ctor &&
+                        (!annotation || annotation.text === ctor.text)) {
+                        imported?.(adapterImport(ctor, key));
+                    }
                 }
             }
         }
@@ -4501,6 +4531,7 @@ function findCallsInCode(code, parser, options = {}) {
                 if (type && type.type !== 'type_identifier' || init && ctor?.type !== 'identifier' ||
                     type && ctor && type.text !== ctor.text) return false;
                 owner = ownerOf(type || ctor);
+                if (!owner) imported?.(adapterImport(ctor, key));
                 field = undefined;
                 staticCall = false;
                 visited.clear();
@@ -5114,7 +5145,10 @@ function findCallsInCode(code, parser, options = {}) {
                     // rather than direct call syntax — the edge surfaces as
                     // calledAs:'bound' so consumers know reference oracles see a
                     // non-call reference here.
-                    if (['call', 'apply', 'bind'].includes(propName) && objNode && !hasDeclaredMethod(objNode, propName)) {
+                    let imported;
+                    const indirect = ['call', 'apply', 'bind'].includes(propName) && objNode &&
+                        !hasDeclaredMethod(objNode, propName, evidence => { imported = evidence; });
+                    if (indirect) {
                         let boundValue = node;
                         while (boundValue.parent?.type === 'parenthesized_expression') boundValue = boundValue.parent;
                         const bindingOnly = propName === 'bind' && !(boundValue.parent?.type === 'call_expression' &&
@@ -5183,7 +5217,8 @@ function findCallsInCode(code, parser, options = {}) {
                                 });
                             }
                         }
-                    } else {
+                    }
+                    if (!indirect || imported) {
                         // Regular method call: obj.foo()
                         const receiverFacts = memberReceiverFacts(objNode, propName);
                         const firstArg = getFirstStringArg(node);
@@ -5212,7 +5247,7 @@ function findCallsInCode(code, parser, options = {}) {
                                 };
                             }
                         }
-                        calls.push({
+                        const method = {
                             name: propName,
                             // Multi-line chains (builder.x()\n.y()) must report
                             // each method's OWN name line, not the chain-start
@@ -5237,7 +5272,17 @@ function findCallsInCode(code, parser, options = {}) {
                             ...(mountArgs && { mountArgs }),
                             ...(handlerArgs && { handlerArgs }),
                             argCount
-                        });
+                        };
+                        if (!imported) calls.push(method);
+                        else if (objNode.type === 'new_expression') {
+                            // A bare construction has no adapter record.
+                            // Attach the possible call to the constructor
+                            // visited next, preserving source order.
+                            constructedAdapters ||= new Map();
+                            constructedAdapters.set(objNode.id, { ...imported, method });
+                        } else {
+                            calls.at(-1).adapterCandidate = { ...imported, method };
+                        }
                     }
                 }
             }
@@ -5408,7 +5453,9 @@ function findCallsInCode(code, parser, options = {}) {
                 const enclosingFunction = getCurrentEnclosingFunction();
                 const args = (node.childForFieldName('arguments')?.namedChildren || [])
                     .filter(arg => !arg.type.endsWith('comment'));
+                const candidate = constructedAdapters?.get(node.id);
                 const argumentsShape = {
+                    ...(candidate && { adapterCandidate: candidate }),
                     argCount: args.length,
                     ...(args.some(arg => arg.type === 'spread_element') && { argSpread: true }),
                 };
@@ -7922,6 +7969,56 @@ const isStaticMember = member => member.children.some(part => part.type === 'sta
 const isHiddenMember = node => node.namedChildren.some(part =>
     part.type === 'accessibility_modifier' && part.text !== 'public');
 
+// An imported constructor can establish its own adapter-named method,
+// never one inherited from Function.prototype. Compute all slots in one
+// pass over a provider, even if a caller instantiates many of its classes.
+function declaredAdapters(tree) {
+    const root = tree.rootNode;
+    const methods = new Map(), written = new Set(), seen = new Set();
+    if (root.hasError) return methods;
+    for (const write of root.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
+        'update_expression', 'for_in_statement', 'unary_expression', 'call_expression'])) {
+        if (write.type === 'call_expression') {
+            const fn = unwrapValueExpression(write.childForFieldName('function'), true);
+            if (['assign', 'set', 'defineProperty', 'defineProperties', 'deleteProperty',
+                'setPrototypeOf'].includes(decodeJsSpelling(jsMemberName(fn), false))) return methods;
+            continue;
+        }
+        if (write.type === 'unary_expression' && write.firstChild.type !== 'delete') continue;
+        const target = write.childForFieldName('left') || write.childForFieldName('argument');
+        for (const member of target?.descendantsOfType(['member_expression', 'subscript_expression']) || []) {
+            const name = decodeJsSpelling(jsMemberName(member), false);
+            if (!name || name === 'prototype' || name === '__proto__') return methods;
+            written.add(name);
+        }
+    }
+    declarations: for (const statement of root.namedChildren) {
+        const node = statement.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
+        const owner = node?.childForFieldName('name')?.text;
+        if (!owner) continue;
+        if (seen.has(owner)) { methods.delete(owner); continue; }
+        seen.add(owner);
+        if (node.type !== 'class_declaration' || node.childForFieldName('decorator') ||
+            statement.childForFieldName('decorator') || node.namedChildren.some(n => n.type === 'class_heritage') ||
+            jsMayWriteModuleName(root, owner)) continue;
+        const keys = new Set();
+        for (const member of node.childForFieldName('body').namedChildren) {
+            const name = member.childForFieldName('name') || member.childForFieldName('property');
+            if (name?.type === 'computed_property_name' || member.type === 'decorator') continue declarations;
+            const key = classMethodName(name);
+            if (key === 'constructor' && (member.descendantsOfType('return_statement').length ||
+                member.childForFieldName('parameters')?.namedChildren.some(p =>
+                    p.children.some(c => c.type === 'accessibility_modifier' || c.type === 'readonly')))) continue declarations;
+            if (!['bind', 'call', 'apply'].includes(key) || isStaticMember(member)) continue;
+            if (keys.has(key) || member.type !== 'method_definition' || name.text !== key ||
+                member.children.some(c => ['get', 'set', 'decorator'].includes(c.type))) continue declarations;
+            if (!written.has(key)) keys.add(key);
+        }
+        if (keys.size) methods.set(owner, keys);
+    }
+    return methods;
+}
+
 /**
  * Does this class itself declare a private or protected INSTANCE member?
  * TypeScript then holds its values to that declaration: only its own
@@ -8763,6 +8860,7 @@ function moduleObjectBindings(tree) {
 }
 
 module.exports = {
+    declaredAdapters,
     writtenCallRisk,
     moduleObjectNames,
     classHasNominalMember,
