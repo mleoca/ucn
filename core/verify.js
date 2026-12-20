@@ -4001,6 +4001,36 @@ function rustMacroValueRisk(index, ground, name, changes) {
     return null;
 }
 
+// A Go method omitted at an unresolved receiver can leave a broken program
+// even when all other edited sites are exact (fix #994). A closure in a
+// block with a local alias can hide the receiver binding entirely. An
+// unknown package qualifier or an unrelated interface alone is no proof.
+function goUnresolvedMethod(index, def, unverified) {
+    const { goSamePackage, goScopedReceiver } = require('./go-packages');
+    const { getCachedCallsBearing } = require('./callers');
+    const byFile = new Map();
+    for (const site of unverified) {
+        if (!['provenance-incomplete', 'method-ambiguous', 'ambiguous-binding'].includes(site.reason)) continue;
+        const file = path.resolve(index.root, site.file);
+        if (!goSamePackage(index, file, def.file)) continue;
+        if (!byFile.has(file)) {
+            const lines = new Set();
+            const aliases = index.files.get(file).symbols.filter(d => d.aliasOf && d.lexicalScopeStartLine != null);
+            for (const call of getCachedCallsBearing(index, file, def.name) || []) {
+                if (!call.isMethod || call.name !== def.name || call.receiverTypeQualifier) continue;
+                const receiver = goScopedReceiver(index, file, call);
+                if (receiver?.receiverType === def.className || (!receiver?.receiverType &&
+                    aliases.some(d => d.lexicalScopeStartLine <= call.line && call.line <= d.lexicalScopeEndLine))) {
+                    lines.add(call.line);
+                }
+            }
+            byFile.set(file, lines);
+        }
+        if (byFile.get(file).has(site.line)) return site;
+    }
+    return null;
+}
+
 // A missed dot call can still compile after the rename: a different
 // impl may take the old spelling. Check the entire renamed trait slot,
 // including a provided method inherited without a written impl member.
@@ -7283,6 +7313,8 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
+        changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
         require('./python-rename').pythonReceiverRenameRisk(index, def, changes);
     const esmRisk = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className &&
@@ -7321,6 +7353,9 @@ function plan(index, name, options = {}) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the conditional macro binding at ' + conditionalMacro.file + ':' + conditionalMacro.line +
             ' before renaming "' + name + '".');
+    } else if (goRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the method receiver at ' + goRisk.file + ':' + goRisk.line + ' before renaming "' + name + '".');
     } else if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');

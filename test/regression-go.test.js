@@ -21,6 +21,35 @@ const { detectEntrypoints } = require('../core/entrypoints');
 
 const os = require('os');
 
+describe('fix #994: partial Go method renames must not strand unresolved calls', () => {
+    const api = 'package p\ntype Token struct{}\nfunc(Token) Choose()int{return 1}\n' +
+        'type Other struct{}\nfunc(Other) Choose()int{return 2}\n';
+    const plan = (index, line) => execute(index, 'plan', {
+        file: 'api.go', name: 'Choose', line, renameTo: 'Deliver',
+    }).result;
+    it('holds both owners when a closure hides a receiver declared before a local alias', () => {
+        const dir = tmp({ 'api.go': api, 'run.go': 'package p\nfunc run()int {var x Token; ' +
+            '{type Token=Other;var y Token;return func()int{return x.Choose()*10+y.Choose()}()}}' });
+        try {
+            const index = idx(dir);
+            for (const line of [3, 5]) {
+                const result = plan(index, line);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding' && c.suggestion.includes('run.go:2')));
+                assert.ok(result.changes.every(c => !c.newExpression));
+            }
+        } finally { rm(dir); }
+    });
+    it('keeps an independent method rename when another owner lacks proof', () => {
+        const dir = tmp({ 'api.go': api, 'run.go': 'package p\nfunc run()int {x:=new(Token);var y Other;\n' +
+            'return x.Choose()*10+\n y.Choose()}' });
+        try {
+            const index = idx(dir);
+            assert.ok(plan(index, 3).changes.every(c => !c.newExpression));
+            assert.ok(plan(index, 5).changes.some(c => c.newExpression?.includes('y.Deliver()')));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #985: Go local aliases apply at the receiver type, not the method call', () => {
     const { applyRenamePlan } = require('./helpers');
     const owners = 'type Token struct{}\nfunc (Token) Choose() int {return 1}\n' +
