@@ -243,7 +243,7 @@ function rows(index, table) {
 // one origin to ambiguous, never back. Thus even a cycle of stars
 // terminates without a depth cutoff. Already completed providers can
 // supply later queries in the same project listing without recomputing.
-function esmApi(index) {
+function esmTables(index) {
     const tables = new Map();
     const kinds = new Map();
     const eligible = file => {
@@ -252,7 +252,7 @@ function esmApi(index) {
     };
     return entry => {
         if (!eligible(entry)) return null;
-        if (tables.has(entry)) return rows(index, tables.get(entry));
+        if (tables.has(entry)) return tables.get(entry);
         const pending = [], queue = [];
         function add(file) {
             if (!tables.has(file)) {
@@ -316,8 +316,16 @@ function esmApi(index) {
                 }
             }
         }
-        return rows(index, root);
+        return root;
     };
 }
 
-module.exports = { esmApi, inJsNamespace, esmDeclarationFilter };
+function esmApi(index) {
+    const lookup = esmTables(index);
+    return entry => {
+        const table = lookup(entry);
+        return table ? rows(index, table) : null;
+    };
+}
+
+module.exports = { esmApi, esmTables, esmSpelling: spelling, inJsNamespace, esmDeclarationFilter };

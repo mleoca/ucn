@@ -17094,3 +17094,81 @@ describe('fix #940: TypeScript locals initialized and advanced through declared 
         }
     });
 });
+
+describe('fix #969: a fixed ESM public alias keeps its name when the source changes', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const source = 'export function load(s) { return s + 1; }\nexport function other(s) { return s + 7; }';
+    const exercise = (files, check) => {
+        const dir = tmp({ 'source.js': source, ...files });
+        try {
+            const answer = execute(idx(dir), 'plan', { name: 'source.js:1:load', renameTo: 'replacement' });
+            assert.ok(answer.ok, answer.error);
+            check(answer.result, applyRenamePlan(dir, answer.result).contents);
+        } finally { rm(dir); }
+    };
+
+    for (const [label, barrel, expected] of [
+        ['same-origin decoy', 'export {other as load} from "./source.js";'],
+        ['explicit over wildcard', 'export * from "./source.js";export {other as load} from "./source.js";'],
+        ['local alias', 'import {load as x} from "./source.js";export {x as load};',
+            'import {replacement as x} from "./source.js";export {x as load};'],
+        ['same-line unrelated alias', 'import {load as x,other as load} from "./source.js";export {load,x};',
+            'import {replacement as x,other as load} from "./source.js";export {load,x};'],
+        ['same-line local copy', 'import {load} from "./source.js";const copy=load;export {copy as load};',
+            'import {replacement} from "./source.js";const copy=replacement;export {copy as load};'],
+        ['quoted alias', 'export { load as "load" } from "./source.js";',
+            'export { replacement as "load" } from "./source.js";'],
+        ['escaped alias', 'export { load as \\u006coad } from "./source.js";',
+            'export { replacement as \\u006coad } from "./source.js";'],
+    ]) it(label + ' across two forwarders and mixed consumers', () => {
+        const files = {
+            'alias.js': barrel,
+            'barrel.js': 'export * from "./alias.js";',
+            'forward.js': 'export { load } from "./barrel.js";',
+            'consumer.js': 'import {load as local} from "./forward.js";\nexport function run(){return local(3)}',
+            'member.js': 'import * as p from "./forward.js";import * as q from "./source.js";\n' +
+                'export function run(){return p.load(3)+q.load(1)}',
+            'same.js': 'import {load as fixed} from "./forward.js";import {load as target} from "./source.js";\n' +
+                'export function run(){return fixed(3)+target(1)}',
+        };
+        exercise(files, (plan, contents) => {
+            assert.strictEqual(contents['source.js'], source.replace('load', 'replacement'));
+            assert.strictEqual(contents['alias.js'] ?? barrel, expected ?? barrel);
+            for (const file of ['barrel.js', 'forward.js', 'consumer.js']) {
+                assert.strictEqual(contents[file] ?? files[file], files[file]);
+            }
+            assert.strictEqual(contents['member.js'], files['member.js'].replace('q.load', 'q.replacement'));
+            assert.strictEqual(contents['same.js'], files['same.js'].replace('load as target', 'replacement as target'));
+        });
+    });
+
+    for (const [label, barrel] of [
+        ['mixed type and runtime exports', 'export type {other as load} from "./source"; export * from "./source";'],
+        ['an unresolved star route', 'export * from "./alias"; export * from "./missing";'],
+    ]) it('withholds partial edits for ' + label, () => {
+        exercise({
+            'alias.ts': 'export {other as load} from "./source";',
+            'barrel.ts': barrel,
+            'consumer.ts': 'import {load} from "./barrel";\nexport function run(){return load(3)}',
+        }, plan => {
+            assert.ok(plan.changes.length);
+            assert.ok(plan.changes.every(c => c.newExpression === undefined && c.reviewReason === 'ambiguous-binding'));
+        });
+    });
+
+    for (const reverse of [false, true]) it('holds a mixed star diamond in either order ' + reverse, () => {
+        const paths = ['export * from "./source.js";', 'export * from "./alias.js";'];
+        exercise({
+            'alias.js': 'export {load as "load"} from "./source.js";',
+            'barrel.js': (reverse ? paths.reverse() : paths).join('\n'),
+            'consumer.js': 'import {load as local} from "./barrel.js";\nexport function run(){ return local(1) }',
+        }, plan => {
+            assert.ok(plan.changes.length);
+            for (const change of plan.changes) {
+                assert.strictEqual(change.newExpression, undefined);
+                assert.strictEqual(change.reviewReason, 'ambiguous-binding');
+                assert.match(change.suggestion, /consumer\.js:1/);
+            }
+        });
+    });
+});

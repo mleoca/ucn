@@ -4936,7 +4936,7 @@ function plan(index, name, options = {}) {
                 const sourceLine = edit.source;
                 const newImport = edit.renamed;
                 if (newImport === sourceLine) continue;
-                changes.push({
+                changes.push(tagTokenEdit({
                     file: rel,
                     line: binding.line,
                     expression: sourceLine,
@@ -4944,7 +4944,7 @@ function plan(index, name, options = {}) {
                     newExpression: newImport,
                     isImport: true,
                     editKind: 'import',
-                });
+                }, edit));
             }
         }
 
@@ -7342,6 +7342,14 @@ function plan(index, name, options = {}) {
 
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
         pythonReceiverRenameRisk(index, def, changes);
+    const esmRisk = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className &&
+        require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
+            const edit = change._edit;
+            const renamed = renameColumns(edit.rawSource, columns, edit.oldName, edit.newName, edit.aliasColumns).trim();
+            change.suggestion = change.suggestion?.replace(change.newExpression, () => renamed);
+            change.newExpression = renamed;
+            tagTokenEdit(change, { ...edit, columns, renamed, count: columns.length });
+        });
     const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
         def.className && changes.some(change => change.newExpression) &&
         rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
@@ -7362,7 +7370,11 @@ function plan(index, name, options = {}) {
         site.dispatchVia === 'conditional-import');
     const conditionalMacro = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'conditional-prelude');
-    if (conditionalMacro) {
+    if (esmRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the exported name "' + name + '" at ' + esmRisk +
+            ' before renaming. A public alias can keep its spelling when its source changes.');
+    } else if (conditionalMacro) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the conditional macro binding at ' + conditionalMacro.file + ':' + conditionalMacro.line +
             ' before renaming "' + name + '".');
