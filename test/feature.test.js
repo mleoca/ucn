@@ -3804,6 +3804,84 @@ describe('fix #907: HTTP entrypoints follow imported handler declarations', () =
     });
 });
 
+describe('fix #1019: bridge only to a handler the route can dispatch', () => {
+    const { execute } = require('../core/execute');
+    it('uses HEAD in place of GET only for the same Express Route value', () => {
+        const dir = tmp({
+            'app.js': [
+                'import express from "express";',
+                'const app = express(); const router = express.Router();',
+                'function read() {} function info() {} function save() {}',
+                'router.route("/catalog").get(read).post(save).head(info);',
+                'router.route("/detail").head(info).get(read);',
+                'router.route("/other").get(read);',
+                'router.route("/other").head(info);',
+                'router.route("/plain").get(read);',
+                'app.use("/v2", router);',
+            ].join('\n'),
+            'clients.js': [
+                'fetch("/v2/catalog", {method:"HEAD"});',
+                'fetch("/v2/catalog");',
+                'fetch("/v2/detail", {method:"HEAD"});',
+                'fetch("/v2/other", {method:"HEAD"});',
+                'fetch("/v2/plain", {method:"HEAD"});',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (let i = 0; i < 2; i++) {
+                const { bridges } = execute(index, 'endpoints', { bridge: true }).result;
+                assert.deepStrictEqual(bridges.map(b => [b.request.line, b.route.handler]).sort(), [
+                    [1, 'info'], [2, 'read'], [3, 'info'], [4, 'info'], [4, 'read'], [5, 'read'],
+                ]);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps FastAPI slash redirects and non-integer paths out of concrete matches', () => {
+        const dir = tmp({
+            'routes.py': [
+                'from fastapi import APIRouter',
+                'items = APIRouter(prefix="/items")',
+                '@items.delete("/{id:int}")',
+                'def remove(id: int): pass',
+                '@items.post("/")',
+                'def save(): pass',
+                '@items.get("/{slug}")',
+                'def read(slug: str): pass',
+                '@items.get("/assets/{path:path}")',
+                'def asset(path: str): pass',
+            ].join('\n'),
+            'app.py': [
+                'from fastapi import FastAPI',
+                'from routes import items',
+                'app = FastAPI()',
+                'app.include_router(items, prefix="/v2")',
+            ].join('\n'),
+            'clients.js': [
+                'fetch("/v2/items/alice", {method:"DELETE"});',
+                'fetch("/v2/items/123", {method:"DELETE"});',
+                'fetch("/v2/items", {method:"POST"});',
+                'fetch("/v2/items/?trace=1", {method:"POST"});',
+                'fetch("/v2/items/alice/");',
+                'fetch("/v2/items/alice");',
+                'fetch("/v2/items/assets/public/");',
+                'fetch("/v2/items/-1", {method:"DELETE"});',
+                'fetch("/v2/items/%31", {method:"DELETE"});',
+                'fetch("/v2/items/{id}", {method:"DELETE"});',
+            ].join('\n'),
+        });
+        try {
+            const { bridges, routes } = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.strictEqual(routes.find(route => route.handler === 'save').path, '/v2/items/');
+            assert.deepStrictEqual(bridges.map(b => [b.request.line, b.route.handler]), [
+                [2, 'remove'], [4, 'save'], [6, 'read'], [7, 'asset'], [9, 'remove'], [10, 'remove'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
+
 describe('fix #860: Express chained route registrations', () => {
     const { execute } = require('../core/execute');
     for (const ext of ['js', 'jsx', 'ts', 'tsx']) {

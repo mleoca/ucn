@@ -749,7 +749,10 @@ function extractServerRoutes(index) {
                         prefixes = actixScopes.get(sym.name);
                     }
                     for (const prefix of prefixes) {
-                        const fullPath = prefix ? joinRoutePath(prefix, r.path) : r.path;
+                        // FastAPI prepends the prefix literally. A '/' route
+                        // keeps its final slash even when mounted (#1019).
+                        const fullPath = prefix ? joinRoutePath(prefix, r.path,
+                            r.framework === 'fastapi' ? 'concat' : 'path') : r.path;
                         routes.push(withAppKeys({
                             method: r.method,
                             path: fullPath,
@@ -783,6 +786,12 @@ function extractServerRoutes(index) {
         const routerReceivers = collectRouterReceivers(calls, lang);
         const serveMux = lang === 'go' ? serveMuxRegistrations(fileEntry, calls, sess) : null;
         const expressChains = JS_LANGS.has(lang) ? expressRouteChains(index, filePath, calls) : null;
+        // HEAD suppresses GET fallback on the very same Express Route
+        // only. Repeating route(path) creates a distinct Route (#1019).
+        const explicitHeads = expressChains && new Set();
+        if (expressChains) {
+            for (const [site, root] of expressChains) if (site.name === 'head') explicitHeads.add(root);
+        }
         // The framework the file's imports prove (fix #383): its label, its
         // join rule, and its parameter syntax. Read on the file's first
         // route or mount.
@@ -953,6 +962,9 @@ function extractServerRoutes(index) {
                         ...(prefix && { mountPrefix: prefix }),
                         raw: `${variant.method} ${fullPath}`,
                     };
+                    if (chain && variant.method === 'GET' && explicitHeads.has(chain)) {
+                        Object.defineProperty(route, 'explicitHead', { value: true });
+                    }
                     if (r.serveMux) Object.defineProperty(route, 'serveMux', { value: r.serveMux });
                     // The router value it registers on (fix #397), for
                     // in-process clients built from an app: the graph's key
@@ -2984,7 +2996,7 @@ function bridgeEndpoints(index) {
         for (const route of candidates) {
             if (req.sameFileOnly && route.absoluteFile !== req.absoluteFile) continue;
             const match = matchPath(route, req);
-            if (!match) continue;
+            if (!match || (route.framework === 'fastapi' && fastApiPathConflict(route, req))) continue;
 
             // Method matching contributes to confidence
             const methodMatches = methodMatch(route, req.method);
@@ -3063,7 +3075,7 @@ function bridgeEndpoints(index) {
 const HEAD_SERVED_BY_GET = new Set(['starlette', 'flask', 'express']);
 
 function servesHeadByGet(route) {
-    return route.serveMux?.headByGet || HEAD_SERVED_BY_GET.has(route.framework);
+    return route.serveMux?.headByGet || (!route.explicitHead && HEAD_SERVED_BY_GET.has(route.framework));
 }
 
 function methodMatch(route, clientMethod) {
@@ -3094,6 +3106,25 @@ function routeShape(route) {
         routeShapeMemo.set(route, shape);
     }
     return shape;
+}
+
+// FastAPI dispatches against the decoded path. Slash redirects do not
+// enter a handler, and Starlette's int converter accepts ASCII digits.
+// Keep templates and path converters in the general wildcard matcher.
+function fastApiPathConflict(route, req) {
+    if (req.interp || route.path.includes('{?') || route.path.includes(':path}')) return false;
+    let literal = req.path.split(/[?#]/, 1)[0];
+    if (!literal.startsWith('/') || literal.includes('{') || literal.includes('\\') ||
+        /\/:[A-Za-z_]/.test(literal)) return false;
+    if (literal.includes('%')) {
+        try { literal = decodeURIComponent(literal); } catch { return false; }
+    }
+    if (route.path.endsWith('/') !== literal.endsWith('/')) return true;
+    if (!route.path.includes(':int}')) return false;
+    const pattern = route.path.split('/');
+    const segments = literal.split('/');
+    return pattern.some((part, i) => /^\{[A-Za-z_]\w*:int\}$/.test(part) &&
+        segments[i] != null && !/^[0-9]+$/.test(segments[i]));
 }
 
 /**
