@@ -20,8 +20,10 @@ const { formatAccountLines } = require('./analysis');
 function renderFrontier(lines, frontier, options = {}, expanded = false) {
     if (!frontier || frontier.length === 0) return false;
     lines.push('');
+    const count = expanded ? frontier.filter(f => f.expanded).length : 0;
+    const followed = count < frontier.length ? `${count} of ${frontier.length} followed` : 'followed';
     const suffix = expanded
-        ? `followed (${options.expandUnverifiedHint || '--expand-unverified'}); downstream nodes are possible impact`
+        ? `${followed} (${options.expandUnverifiedHint || '--expand-unverified'}); downstream nodes are possible impact`
         : 'not expanded; possible additional impact';
     lines.push(`UNVERIFIED EDGES (${frontier.length}) — call syntax, no binding/receiver evidence; ${suffix}:`);
     const cap = options.all ? Infinity : 20;
@@ -30,8 +32,9 @@ function renderFrontier(lines, frontier, options = {}, expanded = false) {
         if (shown >= cap) break;
         const callerName = f.callerName ? ` [${f.callerName}]` : '';
         const expr = f.content ? `: ${f.content.trim().replace(/\s+/g, ' ').slice(0, 100)}` : '';
+        const omitted = expanded && !f.expanded ? ' [not followed]' : '';
         const reason = f.reason ? ` (${unverifiedReasonLabel(f)})` : '';
-        lines.push(`  at ${f.atNode.name} (hop ${f.hop}): ${f.relativePath}:${f.line}${callerName}${expr}${reason}`);
+        lines.push(`  at ${f.atNode.name} (hop ${f.hop}): ${f.relativePath}:${f.line}${callerName}${expr}${reason}${omitted}`);
         shown++;
     }
     if (frontier.length > shown) {
@@ -363,6 +366,9 @@ function formatBlast(blast, options = {}) {
         lines.push('');
         const { totalAffected, totalFiles, unverifiedEdges, possiblyAffected, referenceReached = 0 } = blast.summary;
         const limited = limitedCallerSummary(blast);
+        const followed = blast.expandUnverified && blast.unverifiedFrontier
+            ? blast.unverifiedFrontier.filter(f => f.expanded).length : unverifiedEdges;
+        const edgeCount = followed < unverifiedEdges ? `${followed} of ${unverifiedEdges}` : unverifiedEdges;
         if (totalAffected > 0 || referenceReached > 0) {
             // A node behind a callable reference runs when its consumer runs
             // it: listed and walked, never counted as an invocation.
@@ -373,7 +379,7 @@ function formatBlast(blast, options = {}) {
             let s = `Summary: ${invoked}${handed} across ${totalFiles} file${totalFiles !== 1 ? 's' : ''}`;
             if (unverifiedEdges > 0) {
                 s += blast.expandUnverified
-                    ? ` · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
+                    ? ` · ${edgeCount} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
                     : ` · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} (${options.expandUnverifiedHint || '--expand-unverified'} to follow them)`;
             }
             lines.push(s);
@@ -381,7 +387,7 @@ function formatBlast(blast, options = {}) {
             lines.push(limited);
         } else if (unverifiedEdges > 0) {
             lines.push(blast.expandUnverified
-                ? `Summary: no confirmed callers · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
+                ? `Summary: no confirmed callers · ${edgeCount} unverified edge${unverifiedEdges !== 1 ? 's' : ''} followed (${possiblyAffected || 0} possibly affected)`
                 : `Summary: no confirmed callers · ${unverifiedEdges} unverified edge${unverifiedEdges !== 1 ? 's' : ''} (${options.expandUnverifiedHint || '--expand-unverified'} to follow them)`);
         } else if (blast.summary.selfRecursive) {
             lines.push('Summary: No external callers found — this function is self-recursive; entry-point status is not established by the self-edge.');

@@ -9117,3 +9117,43 @@ describe('fix #862: caller evidence follows its own depth budget', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #868: expanding an uncertain caller respects the displayed child cap', () => {
+    it('reports the callers and individual sites left out of each trace', () => {
+        const callers = Array.from({ length: 12 }, (_, i) =>
+            'function enter' + i + '(x){ x.target();\n  x.target(); }');
+        const dir = tmp({ 'walk.js': ['function target(){}', ...callers].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const to of [undefined, 'entrypoints']) {
+                for (const all of [false, true, false]) {
+                    const p = { name: 'target', direction: 'callers', depth: 2, to, expandUnverified: true, all };
+                    const response = execute(index, 'trace', p);
+                    const r = response.result;
+                    assert.strictEqual(r.tree.children.length, all ? 12 : 10);
+                    assert.strictEqual(r.treeAccount.truncatedChildren, all ? 0 : 2);
+                    assert.strictEqual(r.unverifiedFrontier.length, 24);
+                    assert.deepStrictEqual(r.unverifiedFrontier.map(row => row.expanded),
+                        callers.flatMap((_, n) => [all || n < 10, all || n < 10]));
+                    if (to) {
+                        assert.strictEqual(r.summary.totalEntryPoints, 0);
+                        assert.strictEqual(r.summary.possibleEntryPoints, 12);
+                        assert.strictEqual(r.summary.possibleFunctions, 12);
+                        assert.deepStrictEqual(r.possibleEntryPoints.map(e => e.line), callers.map((_, n) => n * 2 + 2));
+                    } else {
+                        assert.strictEqual(r.summary.totalAffected, 0);
+                        assert.strictEqual(r.summary.possiblyAffected, 12);
+                    }
+                    const text = output.formatPublicText('trace', r, p, response);
+                    if (all) {
+                        assert.doesNotMatch(text, /of 24 followed|not followed|more callers/);
+                    } else {
+                        assert.match(text, /20 of 24 followed/);
+                        assert.match(text, /2 more callers/);
+                        assert.doesNotMatch(text, /· 24 unverified edges followed/);
+                    }
+                }
+            }
+        } finally { rm(dir); }
+    });
+});

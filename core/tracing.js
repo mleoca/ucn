@@ -153,6 +153,37 @@ function _resolveCallerEntries(index, callers, exclude) {
         codeUnitCompare(declarationKey(a.def), declarationKey(b.def)));
 }
 
+// A request to expand the frontier can still hit the child cap. Group
+// the original sites before marking the copies sent to the formatter.
+// One caller can own multiple sites, each with its own frontier row.
+function callerFrontier(index, sites, node, hop, frontier, account, expand, maxChildren, onSite) {
+    if (!sites.length) return [];
+    const entries = expand ? _resolveCallerEntries(index, sites, []) : [];
+    const followed = expand ? new Set() : null;
+    if (expand) {
+        for (const entry of entries.slice(0, maxChildren)) {
+            for (const site of entry.sites) followed.add(site);
+        }
+        if (entries.length > maxChildren) {
+            const count = entries.length - maxChildren;
+            node.truncatedChildren = (node.truncatedChildren || 0) + count;
+            account.truncatedChildren += count;
+        }
+    }
+    for (const site of sites) {
+        account.unverifiedEdges++;
+        const reason = site.reason || 'unverified';
+        account.unverifiedByReason[reason] = (account.unverifiedByReason[reason] || 0) + 1;
+        const row = {
+            atNode: { name: node.name, file: node.file, line: node.line }, hop, ...site,
+            ...(expand && { expanded: followed.has(site) }),
+        };
+        frontier.push(row);
+        onSite?.(row);
+    }
+    return entries;
+}
+
 // Project only displayed blast edges. Lines belong to a particular parent →
 // caller pair, even when the caller's subtree was shown under another parent.
 // Count sites as before, but print a shared physical line once per kind.
@@ -568,19 +599,6 @@ function blast(index, name, options = {}) {
                     treeAccount.filteredEdges += before - nodeUnverified.length;
                     if (currentDepth === 0) rootFiltered += before - nodeUnverified.length;
                 }
-                for (const u of nodeUnverified) {
-                    treeAccount.unverifiedEdges++;
-                    const r = u.reason || 'unverified';
-                    treeAccount.unverifiedByReason[r] = (treeAccount.unverifiedByReason[r] || 0) + 1;
-                    frontier.push({
-                        atNode: { name: node.name, file: node.file, line: node.line },
-                        hop: currentDepth + 1,
-                        ...u,
-                        ...(expandUnverified && u.callerName ? { expanded: true } : {}),
-                    });
-                    collect?.onFrontier?.(frontier.at(-1), funcDef);
-                }
-
                 const callerEntries = _resolveCallerEntries(index, callers, []);
                 if (!options._testSitesOnly) confirmedEdges.set(key, callerEntries);
 
@@ -608,8 +626,10 @@ function blast(index, name, options = {}) {
                 // Follow unverified edges on request: every downstream node is
                 // marked chainUnverified — reach asserted by an unverified hop
                 // is possible impact, never confirmed impact.
-                if (expandUnverified && nodeUnverified.length > 0) {
-                    const unvEntries = _resolveCallerEntries(index, nodeUnverified, []);
+                const unvEntries = callerFrontier(index, nodeUnverified, node, currentDepth + 1,
+                    frontier, treeAccount, expandUnverified, maxChildren,
+                    collect?.onFrontier && (row => collect.onFrontier(row, funcDef)));
+                if (unvEntries.length) {
                     for (const { def: cDef, callSites, reason, sites } of unvEntries.slice(0, maxChildren)) {
                         const childTree = buildCallerTree(cDef, currentDepth + 1, true);
                         if (childTree) {
@@ -770,6 +790,17 @@ function reverseTrace(index, name, options = {}) {
                 hasCallers: confirmed.length > 0 || unverified.length > 0 };
         };
 
+        // A truncated branch contributes its direct caller and, when
+        // applicable, its entry status. Never walk its ancestors here.
+        const noteTruncated = callers => {
+            for (const { def } of callers.slice(maxChildren)) {
+                const key = declarationKey(def);
+                if (visits.owners.has(key) || truncated.has(key)) continue;
+                truncated.add(key);
+                if (!nodeCallers(def, false).hasCallers) noteEntry(def);
+            }
+        };
+
         const buildCallerTree = (funcDef, currentDepth, chainUnverified) => {
             const key = declarationKey(funcDef);
             if (currentDepth > maxDepth) return null;
@@ -803,18 +834,6 @@ function reverseTrace(index, name, options = {}) {
                 const referenceEdges = confirmed.filter(c => c.referenceUse).length;
                 treeAccount.confirmedEdges += confirmed.length - referenceEdges;
                 if (referenceEdges) treeAccount.referenceEdges = (treeAccount.referenceEdges || 0) + referenceEdges;
-                for (const u of unverified) {
-                    treeAccount.unverifiedEdges++;
-                    const r = u.reason || 'unverified';
-                    treeAccount.unverifiedByReason[r] = (treeAccount.unverifiedByReason[r] || 0) + 1;
-                    frontier.push({
-                        atNode: { name: node.name, file: node.file, line: node.line },
-                        hop: currentDepth + 1,
-                        ...u,
-                        ...(expandUnverified && u.callerName ? { expanded: true } : {}),
-                    });
-                }
-
                 const callerEntries = _resolveCallerEntries(index, confirmed, []);
                 if (confirmedEdges) confirmedEdges.set(declarationKey(funcDef), callerEntries);
 
@@ -830,21 +849,12 @@ function reverseTrace(index, name, options = {}) {
                 if (callerEntries.length > maxChildren) {
                     node.truncatedChildren = callerEntries.length - maxChildren;
                     treeAccount.truncatedChildren += node.truncatedChildren;
-                    // Count entry points in truncated branches so summary is accurate
-                    for (const { def: cDef } of callerEntries.slice(maxChildren)) {
-                        const cKey = declarationKey(cDef);
-                        if (!visits.owners.has(cKey) && !truncated.has(cKey)) {
-                            truncated.add(cKey);
-                            const tiers = nodeCallers(cDef, false);
-                            if (!tiers.hasCallers) {
-                                noteEntry(cDef);
-                            }
-                        }
-                    }
+                    noteTruncated(callerEntries);
                 }
 
-                if (expandUnverified && unverified.length > 0) {
-                    const unvEntries = _resolveCallerEntries(index, unverified, []);
+                const unvEntries = callerFrontier(index, unverified, node, currentDepth + 1,
+                    frontier, treeAccount, expandUnverified, maxChildren);
+                if (unvEntries.length) {
                     for (const { def: cDef, callSites, reason } of unvEntries.slice(0, maxChildren)) {
                         const childTree = buildCallerTree(cDef, currentDepth + 1, true);
                         if (childTree) {
@@ -853,6 +863,7 @@ function reverseTrace(index, name, options = {}) {
                             node.children.push(childTree);
                         }
                     }
+                    noteTruncated(unvEntries);
                 }
 
                 // Entry point only when BOTH tiers are empty; unverified-only
