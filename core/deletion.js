@@ -79,6 +79,7 @@ const REASON_TEXT = Object.freeze({
     'member-in-use': 'a member of this type is called outside the declaration',
     'used-only-within-itself': 'every use found is inside the declaration itself, and the audit does not clear a name that is in use',
     'downstream-exposure': 'exported from a library: consumers outside the repository may use it',
+    'python-exports-dynamic': 'a dynamic __all__ may expose this declaration to consumers outside the repository',
     'external-contract': 'implements or overrides something defined outside the project',
     'required-slot': 'required by a contract of the project: removing it breaks the type that implements it',
     'structural-contract': 'its type has every member a project interface or protocol requires, so it can be used as one without naming it',

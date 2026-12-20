@@ -25,6 +25,72 @@ const { deadcode } = require('../core/deadcode');
 const { assessDeletion, projectKind, downstreamExposureBlocks } = require('../core/deletion');
 const output = require('../core/output');
 
+describe('fix #922: deletion safety for Python export lists', () => {
+    const body = [
+        'def _run(): pass',
+        'class _Service:',
+        '    def serve(self): pass',
+        'def _internal(): pass',
+        '',
+    ].join('\n');
+    for (const exports of [
+        '__all__ = []\n__all__.append("_run")\n__all__.extend(["_Service"])',
+        '__all__ = ["_run"]\n__all__ += ["_Service"]',
+        '__all__: list[str] = [*["_r" "un"]] + ["_Service"]',
+    ]) it('protects public names and methods with ' + exports.split('\n')[0], () => {
+        const dir = tmp({ 'lib.py': body + exports });
+        try {
+            const index = idx(dir);
+            const audit = index.deadcode({});
+            const included = index.deadcode({ includeExported: true });
+            assert.ok(audit.some(d => d.name === '_internal'));
+            // The class has independent usages. Including exports still
+            // audits the function and public method under their own names.
+            assert.deepStrictEqual(included.filter(d => d.isExported).map(d => d.name), ['_run', 'serve']);
+            const saved = ['_run', '_Service', 'serve'].map(name => index.symbols.get(name)[0]);
+            const before = index.files.get(saved[0].file);
+            fs.writeFileSync(saved[0].file, 'def _internal(): pass\n');
+            const current = idx(dir);
+            for (const def of saved) {
+                assert.ok(!audit.some(d => d.name === def.name));
+                const assessment = assessDeletion(current, def, { fileEntry: before });
+                assert.strictEqual(assessment.verdict, 'review');
+                assert.strictEqual(assessment.reason, 'downstream-exposure');
+            }
+        } finally { rm(dir); }
+    });
+
+    it('discloses a dynamic export list even with limited results and never calls it confirmed', () => {
+        const dir = tmp({ 'lib.py': body + '__all__ = build_names()', 'other.py': 'def _a(): pass\ndef _b(): pass' });
+        try {
+            const index = idx(dir);
+            const result = execute(index, 'deadcode', { limit: 1 }).result;
+            assert.strictEqual(result.length, 1);
+            assert.strictEqual(result.pythonDynamicExportFiles, 1);
+            assert.match(output.formatDeadcode(result), /dynamic __all__/);
+            assert.strictEqual(JSON.parse(output.formatDeadcodeJson(result)).data.pythonDynamicExportFiles, 1);
+            assert.strictEqual(JSON.parse(output.formatPublicJson('deadcode', result)).meta.pythonDynamicExportFiles, 1);
+            assert.strictEqual(assess(index, '_run').reason, 'python-exports-dynamic');
+            assert.strictEqual(assess(index, 'serve').reason, 'python-exports-dynamic');
+            const listed = index.deadcode({ includeExported: true }).find(d => d.name === '_run');
+            assert.ok(listed && !listed.isExported);
+            fs.writeFileSync(path.join(dir, 'lib.py'), body + '__all__ = ["_Service"]');
+            index.build(null, { quiet: true, workers: 0 });
+            assert.strictEqual(assess(index, '_run').verdict, 'no-static-dependents');
+        } finally { rm(dir); }
+    });
+
+    it('retains the package convention after del or a class-local export list', () => {
+        for (const source of ['__all__ = ["_x"]\ndel __all__', 'class Helper:\n    __all__ = ["_x"]']) {
+            const dir = tmp({ 'pkg/__init__.py': '', 'pkg/lib.py': 'def visible(): pass\n' + source });
+            try {
+                const index = idx(dir);
+                assert.strictEqual(assess(index, 'visible').reason, 'downstream-exposure');
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #501 correction: runtime identity and metadata boundaries', () => {
     const cases = require('./runtime-liveness-cases.json');
     for (const row of cases) it(`engine identity: ${row.id}`, () => {

@@ -216,7 +216,7 @@ function formatDeadcode(results, options = {}) {
     if (results.length === 0 && !results.excludedDecorated &&
         !results.excludedExported && !results.excludedExternalContract &&
         !results.excludedRuntimeContract && !results.excludedConstructors && !results.pythonImplicitExportFiles &&
-        !results.excludedDynamicDispatch && !results.excludedRequiredSlot &&
+        !results.pythonDynamicExportFiles && !results.excludedDynamicDispatch && !results.excludedRequiredSlot &&
         results.projectKind !== 'application' && !results.computedDispatch?.count &&
         !results.reflection?.withheld && !results.reflection?.dynamicCount && !results.reflection?.literalCount &&
         !results.reflection?.withheldByTable?.length && !results.macroPaste?.withheld &&
@@ -304,6 +304,9 @@ function formatDeadcode(results, options = {}) {
     if (results.pythonImplicitExportFiles > 0) {
         lines.push(`\nPython public-surface rule active in ${results.pythonImplicitExportFiles} file(s) without __all__: top-level non-underscore names are treated as externally reachable.`);
     }
+    if (results.pythonDynamicExportFiles > 0) {
+        lines.push(`\n${results.pythonDynamicExportFiles} Python file(s) have a dynamic __all__. Other projects may import names that cannot be confirmed as exports here.`);
+    }
     if (results.excludedDynamicDispatch > 0) {
         lines.push(`\n${results.excludedDynamicDispatch} registry member(s) hidden because a matching computed dispatch (registry[key]()) may invoke them.`);
     }
@@ -390,6 +393,7 @@ function formatDeadcodeJson(results) {
             ...(results.excludedRuntimeContract > 0 && { excludedRuntimeContract: results.excludedRuntimeContract }),
             ...(results.excludedConstructors > 0 && { excludedConstructors: results.excludedConstructors }),
             ...(results.pythonImplicitExportFiles > 0 && { pythonImplicitExportFiles: results.pythonImplicitExportFiles }),
+            ...(results.pythonDynamicExportFiles && { pythonDynamicExportFiles: results.pythonDynamicExportFiles }),
             ...(results.excludedDynamicDispatch > 0 && { excludedDynamicDispatch: results.excludedDynamicDispatch }),
             ...(results.excludedRequiredSlot > 0 && { excludedRequiredSlot: results.excludedRequiredSlot }),
             ...(results.projectKind === 'application' && { projectKind: results.projectKind }),

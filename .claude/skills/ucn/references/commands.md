@@ -52,7 +52,7 @@ Pass the project root in `project_dir` and use snake case for MCP fields.
 
 | Command | Purpose |
 |---|---|
-| `deadcode` | Conservative unreferenced-symbol candidates for review. `--include-exported`, `--include-decorated`, `--include-tests`, `--in=DIR`. |
+| `deadcode` | Conservative unreferenced-symbol candidates for review. `--include-exported`, `--include-decorated`, `--include-tests`, `--in=DIR`. A dynamic Python `__all__` can expose even underscore names. The default library audit withholds possible exports in those files and reports the file count. |
 | `audit-async` | Missing-await findings in JavaScript/TypeScript/HTML, Python and C#, and unpolled futures in Rust. MCP spelling: `audit_async`. |
 | `stacktrace <text>` | Advisory stack-frame parsing and source lookup (also `--stack=<text>`; MCP parameter `stack`). |
 

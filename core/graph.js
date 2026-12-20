@@ -1099,5 +1099,5 @@ function circularDeps(index, options = {}) {
 
 module.exports = {
     imports, exporters, fileExports, api, graph, circularDeps,
-    symbolIsExported,
+    symbolIsExported, pythonApiScope,
 };

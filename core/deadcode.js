@@ -25,6 +25,7 @@ const { pythonIdentity, registrationUnknown, pythonSourceName, pythonNormalizedN
 const { runtimeEntrypoints, runtimeTargetReaches } = require('./runtime-entrypoints');
 const { stringRegionLookup } = require('./string-regions');
 const { indexedContent } = require('./source-memo');
+const { pythonApiScope } = require('./graph');
 
 const _CLASS_KINDS = ['class', 'struct', 'interface', 'trait', 'record'];
 
@@ -798,6 +799,21 @@ function buildUsageIndex(index, filterNames) {
     return usageIndex;
 }
 
+// A Python module can expose a class under its own name. The public
+// methods of that class can have downstream callers too. A nested
+// function cannot be exported by a same-named module binding.
+function pythonExposureName(symbol, entry) {
+    if (symbol.className) {
+        return symbol.name.startsWith('_') || symbol.modifiers?.includes('private') ? null : symbol.className;
+    }
+    return pythonApiScope(entry).local.has(symbol.nameLine || symbol.startLine) ? null : symbol.name;
+}
+
+function possiblePythonExport(symbol, entry) {
+    return entry?.language === 'python' && entry.apiVisibility?.names === null &&
+        !!pythonExposureName(symbol, entry);
+}
+
 /**
  * Is a symbol part of the public/exported API surface?
  *
@@ -827,11 +843,16 @@ function symbolIsExported(index, symbol, fileEntry) {
         if (access === null || access === 'public') return true;
     }
     const traits = langTraits(fileEntry.language);
-    // Python's language-level public surface is every top-level non-underscore
-    // name when __all__ is absent. Apply the same rule here as `api`: deadcode
-    // is deletion-oriented and cannot see downstream package consumers.
-    // When __all__ exists it remains the authoritative allow-list.
+    // The ordered list also covers append, extend, += and concatenation.
+    // Keep earlier export facts as conservative shields even when later
+    // statements replace the list. An unresolved list is handled by the
+    // downstream policy, never declared a known export.
+    if (fileEntry.language === 'python' &&
+        pythonApiScope(fileEntry).names?.has(pythonExposureName(symbol, fileEntry))) return true;
+    // Preserve the implicit package rule when no explicit export list
+    // remains (including after del __all__ or a class-local assignment).
     const hasPythonAll = fileEntry.language === 'python' &&
+        fileEntry.apiVisibility?.names !== undefined &&
         (fileEntry.exportDetails || []).some(exp => exp.type === '__all__');
     if (fileEntry.language === 'python' && isPythonPackageFile(index, fileEntry) && !hasPythonAll &&
         name && !name.startsWith('_')) {
@@ -1129,7 +1150,10 @@ function deadcode(index, options = {}) {
         for (const name of potentiallyDeadNames) {
             const syms = symbolsOf(name);
             // Keep the name only if at least one definition is NOT exported
-            const allExported = syms.every(s => symbolIsExported(index, s, fileEntryOf(s)));
+            const allExported = syms.every(s => {
+                const entry = fileEntryOf(s);
+                return symbolIsExported(index, s, entry) || possiblePythonExport(s, entry);
+            });
             if (!allExported) narrowed.add(name);
         }
         potentiallyDeadNames = narrowed;
@@ -1808,9 +1832,9 @@ function deadcode(index, options = {}) {
             // the repository. A library keeps it out of the audit; a project
             // declared an application, or --include-exported, audits it.
             // `isExported` stays the fact other shields read (above).
-            if (downstreamExposureBlocks(index, isExported, options)) {
-                excludedExported++;
-                withhold(symbol, 'downstream-exposure');
+            if (downstreamExposureBlocks(index, isExported || possiblePythonExport(symbol, fileEntry), options)) {
+                if (isExported) excludedExported++;
+                withhold(symbol, isExported ? 'downstream-exposure' : 'python-exports-dynamic');
                 continue;
             }
 
@@ -2099,10 +2123,15 @@ function deadcode(index, options = {}) {
     // The Python public-surface rule is an exposure rule: it shields nothing
     // in a project declared an application.
     results.projectKind = projectKind(index);
-    results.pythonImplicitExportFiles = results.projectKind === 'application' ? 0
-        : [...index.files.values()].filter(entry =>
-            isPythonPackageFile(index, entry) &&
-            !(entry.exportDetails || []).some(exp => exp.type === '__all__')).length;
+    let implicit = 0, dynamic = 0;
+    for (const entry of index.files.values()) {
+        if (entry.language !== 'python') continue;
+        if (entry.apiVisibility?.names === null) dynamic++;
+        if (entry.apiVisibility?.names === undefined && results.projectKind !== 'application' &&
+            isPythonPackageFile(index, entry)) implicit++;
+    }
+    results.pythonImplicitExportFiles = implicit;
+    if (dynamic) results.pythonDynamicExportFiles = dynamic;
 
     return results;
     } finally { index._endOp(); }

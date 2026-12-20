@@ -1827,6 +1827,7 @@ const HANDLERS = {
             if (result.excludedRequiredSlot != null) sliced.excludedRequiredSlot = result.excludedRequiredSlot;
             if (result.projectKind != null) sliced.projectKind = result.projectKind;
             if (result.pythonImplicitExportFiles != null) sliced.pythonImplicitExportFiles = result.pythonImplicitExportFiles;
+            if (result.pythonDynamicExportFiles) sliced.pythonDynamicExportFiles = result.pythonDynamicExportFiles;
             if (result.computedDispatch != null) sliced.computedDispatch = result.computedDispatch;
             if (result.reflection != null) sliced.reflection = result.reflection;
             if (result.coverage != null) sliced.coverage = result.coverage;

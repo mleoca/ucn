@@ -491,6 +491,7 @@ function formatPublicJson(command, result, params = {}, execution = {}) {
         commandMeta.excludedRuntimeContract = result.excludedRuntimeContract || 0;
         commandMeta.excludedConstructors = result.excludedConstructors || 0;
         commandMeta.pythonImplicitExportFiles = result.pythonImplicitExportFiles || 0;
+        if (result.pythonDynamicExportFiles) commandMeta.pythonDynamicExportFiles = result.pythonDynamicExportFiles;
         commandMeta.excludedDynamicDispatch = result.excludedDynamicDispatch || 0;
         commandMeta.excludedRequiredSlot = result.excludedRequiredSlot || 0;
         commandMeta.projectKind = result.projectKind || 'library';
