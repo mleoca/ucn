@@ -2901,6 +2901,26 @@ function jsIntrinsicMutation(node, scopes, escaped) {
     return { call, method };
 }
 
+// A dynamic property or spread may write any member of the target.
+function forEachIntrinsicMember(method, args, visit) {
+    if (method !== 'assign' && method !== 'defineProperties') {
+        visit(cookedStringLiteral(args[1])?.name);
+        return;
+    }
+    for (const source of args.slice(1)) {
+        const value = unwrapValueExpression(source, true);
+        if (value?.type !== 'object') { visit(null); break; }
+        for (const prop of value.namedChildren) {
+            if (prop.type === 'comment') continue;
+            const key = prop.childForFieldName('key') || prop.childForFieldName('name');
+            const name = prop.type === 'shorthand_property_identifier' ? decodeJsSpelling(prop.text, false)
+                : key?.type === 'computed_property_name' ? cookedStringLiteral(key.namedChild(0))?.name
+                : classMethodName(key);
+            visit(name);
+        }
+    }
+}
+
 // Associate writes with the lexical declaration they reach. A module
 // alias can still hold the original object after a member was replaced.
 function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations, onRequiredWrites) {
@@ -2983,22 +3003,7 @@ function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations
         if (!args?.length) continue;
         const declaration = sourceOf(unwrapValueExpression(args[0], true), write, true);
         if (!declaration) continue;
-        if (method !== 'assign' && method !== 'defineProperties') {
-            recordMember(declaration, cookedStringLiteral(args[1])?.name);
-            continue;
-        }
-        for (const source of args.slice(1)) {
-            const value = unwrapValueExpression(source, true);
-            if (value?.type !== 'object') { recordMember(declaration, null); break; }
-            for (const prop of value.namedChildren) {
-                if (prop.type === 'comment') continue;
-                const key = prop.childForFieldName('key') || prop.childForFieldName('name');
-                const name = prop.type === 'shorthand_property_identifier' ? decodeJsSpelling(prop.text, false)
-                    : key?.type === 'computed_property_name' ? cookedStringLiteral(key.namedChild(0))?.name
-                    : classMethodName(key);
-                recordMember(declaration, name);
-            }
-        }
+        forEachIntrinsicMember(method, args, key => recordMember(declaration, key));
     }
     if (requiredWrites.length) {
         onRequiredWrites?.(requiredWrites.map(({ module, members }) => ({ module, members: [...members] })));
@@ -4355,6 +4360,39 @@ function findCallsInCode(code, parser, options = {}) {
     // this interpretation only when the exact slot has a local definition.
     // Unknown and callable receivers keep the Function.prototype path.
     let indirectMembers;
+    // A field may have been replaced through any alias. Keep the
+    // Function.prototype interpretation if the file writes that member,
+    // a dynamic member, or the method on the contained object.
+    const adapterFieldWritten = (field, key) => {
+        if (!indirectMembers.written) {
+            const written = new Set();
+            for (const write of writes) {
+                const target = write.childForFieldName('left') || write.childForFieldName('argument');
+                if (!target || target.type === 'identifier') continue;
+                for (const member of target.descendantsOfType(['member_expression', 'subscript_expression'])) {
+                    written.add(jsMemberName(member) ?? null);
+                }
+            }
+            const changes = hasRequire ? mutations
+                : intrinsics.map(node => jsIntrinsicMutation(node, moduleScopes, escaped)).filter(Boolean);
+            for (const { call, method } of changes) {
+                const args = call.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
+                if (!args?.length || unwrapValueExpression(args[0], true)?.type === 'object') continue;
+                forEachIntrinsicMember(method, args, name => written.add(name ?? null));
+            }
+            for (const node of tree.rootNode.descendantsOfType(['call_expression', 'with_statement'])) {
+                const fn = unwrapValueExpression(node.childForFieldName('function'), true);
+                if (node.type === 'with_statement' || fn?.type === 'identifier' && decodeJsSpelling(fn.text, false) === 'eval' ||
+                    decodeJsSpelling(jsMemberName(fn), false) === 'setPrototypeOf') {
+                    written.add(null);
+                    break;
+                }
+            }
+            indirectMembers.written = written;
+        }
+        const written = indirectMembers.written;
+        return written.has(null) || written.has('__proto__') || written.has(field) || written.has(key);
+    };
     const hasDeclaredMethod = (obj, key) => {
         if (!indirectMembers) {
             const slots = new Set(), classes = new Set(), ambiguous = new Set();
@@ -4391,7 +4429,22 @@ function findCallsInCode(code, parser, options = {}) {
             const parent = heritage?.type === 'extends_clause' ? heritage.childForFieldName('value') : heritage;
             return parent?.type === 'identifier' && ownerOf(parent);
         };
-        let owner, staticCall = false;
+        let owner, field, staticCall = false;
+        // Match the one-field receiver shape used by ordinary methods.
+        // A method value such as h.bind in h.bind.call(...) is not a
+        // class-valued field, so it still uses the adapter path below.
+        if (obj.type === 'identifier' && !localVarTypes.has(obj.text)) {
+            const alias = localFieldAliasAt(obj);
+            if (alias && sameNode(innermostBinding(obj, obj.text)?.node?.parent?.childForFieldName('value'), alias)) {
+                obj = alias;
+            }
+        }
+        if (obj.type === 'member_expression') {
+            field = obj.childForFieldName('property')?.text;
+            obj = obj.childForFieldName('object');
+            if (!field || !['this', 'identifier'].includes(obj?.type) ||
+                indirectMembers.ambiguous.has(field) || adapterFieldWritten(field, key)) return false;
+        }
         if (obj.type === 'this' || obj.type === 'super') {
             let member = obj.parent;
             while (member && (!isFunctionNode(member) || member.type === 'arrow_function')) member = member.parent;
@@ -4421,10 +4474,13 @@ function findCallsInCode(code, parser, options = {}) {
                 }
             }
         }
+        const throughField = !!field;
         const visited = new Set();
         while (owner && !visited.has(owner.id)) {
             const name = owner.childForFieldName('name')?.text;
             if (name && (indirectMembers.ambiguous.has(name) || mutatedObjectRoots.has(name))) return false;
+            if (throughField && (owner.childForFieldName('decorator') ||
+                owner.parent?.type === 'export_statement' && owner.parent.childForFieldName('decorator'))) return false;
             visited.add(owner.id);
             const body = owner.type === 'object' ? owner : owner.childForFieldName('body');
             let slot;
@@ -4432,9 +4488,29 @@ function findCallsInCode(code, parser, options = {}) {
                 const prop = member.childForFieldName('name') || member.childForFieldName('property') || member.childForFieldName('key');
                 if (member.type === 'spread_element' || prop?.type === 'computed_property_name') return false;
                 if (prop?.text === 'constructor' && member.descendantsOfType('return_statement').length) return false;
-                if (prop?.text !== key || isStatic(member) !== staticCall) continue;
+                if (throughField) {
+                    if (prop?.type === 'string' && classMethodName(prop) === (field || key)) return false;
+                    if (prop?.text === 'constructor' && member.childForFieldName('parameters')?.namedChildren.some(p =>
+                        p.childForFieldName('pattern')?.text === (field || key) &&
+                        p.children.some(c => c.type === 'accessibility_modifier' || c.type === 'readonly'))) return false;
+                }
+                if (prop?.text !== (field || key) || isStatic(member) !== staticCall) continue;
                 if (slot || member.children.some(c => c.type === 'get' || c.type === 'set')) return false;
+                if (throughField && (member.previousNamedSibling?.type === 'decorator' || member.childForFieldName('decorator'))) return false;
                 slot = member;
+            }
+            if (slot && field) {
+                if (!['field_definition', 'public_field_definition'].includes(slot.type)) return false;
+                const type = slot.childForFieldName('type')?.firstNamedChild;
+                const init = unwrapInitializer(slot.childForFieldName('value'));
+                const ctor = init?.type === 'new_expression' && init.childForFieldName('constructor');
+                if (type && type.type !== 'type_identifier' || init && ctor?.type !== 'identifier' ||
+                    type && ctor && type.text !== ctor.text) return false;
+                owner = ownerOf(type || ctor);
+                field = undefined;
+                staticCall = false;
+                visited.clear();
+                continue;
             }
             if (slot) return slot.type === 'method_definition' || FUNCTION_NODE_TYPES.has(slot.childForFieldName('value')?.type);
             owner = baseOf(owner);
@@ -5091,6 +5167,10 @@ function findCallsInCode(code, parser, options = {}) {
                                     isMethod: true,
                                     boundCall: true, ...reference,
                                     receiver: boundReceiver,
+                                    ...((innerObj?.type === 'member_expression' ||
+                                        innerObj?.type === 'identifier' && localFieldAliases.has(innerObj.text)) &&
+                                        ['call', 'apply', 'bind'].includes(innerName) && hasDeclaredMethod(innerObj, innerName) &&
+                                        memberReceiverFacts(innerObj, innerName)),
                                     ...(boundReceiverType && { receiverType: boundReceiverType,
                                         ...(prototypeOwner ? {
                                             receiverTypeSource: 'type-qualified',

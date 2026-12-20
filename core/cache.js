@@ -1054,7 +1054,8 @@ function clearAllCaches() {
 // v390 (fix #896): Rebuild Go HTTP records with method-first literal and qualified verb support.
 // v391 (fix #912): Record whole-object CommonJS forwards for shared write analysis.
 // v392 (fix #926): Read explicit TS type-only clauses and export star syntax.
-const CACHE_FORMAT_VERSION = 392;
+// v393 (fix #825): Recognize declared call/apply/bind methods reached through class fields.
+const CACHE_FORMAT_VERSION = 393;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

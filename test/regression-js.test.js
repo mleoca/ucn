@@ -1207,6 +1207,129 @@ describe('fix #829: rename indirect invocations at the original callable token',
     });
 });
 
+describe('fix #825: call, apply and bind methods reached through a field', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const { getParser } = require('../languages');
+    const { findCallsInCode } = require('../languages/javascript');
+
+    for (const [ext, name, field] of [
+        ['ts', 'bind', 'worker'], ['tsx', 'call', 'worker'], ['mts', 'apply', 'worker'], ['cts', 'bind', '#worker'],
+    ]) it('keeps ordinary arguments and nested adapters separate in .' + ext, () => {
+        const file = 'app.' + ext;
+        const through = field === 'worker' ? 'h' : 'this.#worker';
+        const source = method => [
+            'class Handler {',
+            '  ' + method + '(a: number, b: number) { return a + b; }',
+            '}',
+            'class App {',
+            '  ' + field + ': Handler = new Handler();',
+            '  run() {',
+            ...(through === 'h' ? ['    const h = this.worker;'] : []),
+            '    this.' + field + '.' + method + '(1, 2);',
+            '    this.' + field + '["' + method + '"](3, 4);',
+            '    ' + through + '.' + method + '.call(' + through + ', 5, 6);',
+            '    ' + through + '.' + method + '.apply(' + through + ', [7, 8]);',
+            '    return ' + through + '.' + method + '.bind(' + through + ', 9);',
+            '  }',
+            '}',
+        ].join('\n');
+        const dir = tmp({ [file]: source(name) });
+        try {
+            const index = idx(dir);
+            const impact = index.impact(name);
+            assert.deepStrictEqual(impact.byFile.flatMap(g => g.sites.map(s => s.args)),
+                [['1', '2'], ['3', '4'], ['5', '6'], ['7', '8']]);
+            assert.ok(impact.account.conserved);
+            assert.strictEqual(impact.callableReferences.length, 1);
+            assert.strictEqual(index.verify(name).valid, 4);
+            const sites = execute(index, 'trace', { name: 'run', depth: 1 }).result.treeAccount.callSites;
+            assert.strictEqual(sites.unverified, 0);
+            assert.strictEqual(sites.references, 1);
+            const plan = execute(index, 'plan', { name, className: 'Handler', renameTo: 'deliver' }).result;
+            assert.ok(JSON.parse(output.formatPlanJson(plan)).meta.complete);
+            assert.strictEqual(applyRenamePlan(dir, plan).contents[file], source('deliver'));
+        } finally { rm(dir); }
+    });
+
+    it('follows inherited fields on a typed root and ignores writes to other properties', () => {
+        const dir = tmp({ 'app.ts': [
+            'class Handler { call(a: number, b: number) { return a + b; } }',
+            'class Base { worker: Handler = new Handler(); }',
+            'class Child extends Base {}',
+            'function run(app: Child) {',
+            '  Object.assign(app, {other: 3});',
+            '  return app.worker.call(1, 2);',
+            '}',
+        ].join('\n') });
+        try {
+            const impact = idx(dir).impact('call');
+            assert.deepStrictEqual(impact.byFile.flatMap(g => g.sites.map(s => s.args)), [['1', '2']]);
+        } finally { rm(dir); }
+    });
+
+    it('keeps untyped receivers at the same confidence as ordinary methods', () => {
+        for (const ext of ['js', 'jsx', 'html']) {
+            const file = 'app.' + ext;
+            const dir = tmp({ [file]: [
+                ext === 'html' ? '<script>' : '',
+                'class Handler { bind(a, b) {} send(a, b) {} }',
+                'class App { worker = new Handler();',
+                '  run() {',
+                '    this.worker.bind(1, 2);',
+                '    this.worker.send(3, 4);',
+                '  }',
+                '}',
+                ext === 'html' ? '</script>' : '',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                const calls = index.callsCache.get(path.join(dir, file)).calls;
+                assert.deepStrictEqual(calls.filter(c => c.receiverField === 'worker').map(c => [c.name, !!c.boundCall]),
+                    [['bind', false], ['send', false]], file);
+                for (const name of ['bind', 'send']) {
+                    assert.deepStrictEqual(index.impact(name).unverifiedSites.map(s => s.reason), ['method-ambiguous'], file);
+                }
+            } finally { rm(dir); }
+        }
+    });
+
+    it('does not trust conflicting declarations or members written through aliases', () => {
+        const field = 'worker: Handler = new Handler();';
+        for (const [decl, body = ''] of [
+            ['worker: Handler = new Callable();'],
+            ['worker: Callable = new Callable();'],
+            ['get worker() { return fn; }'],
+            ['@replace ' + field],
+            [field + ' "worker" = fn;'],
+            [field + ' constructor(public worker: Function) {}'],
+            [field, 'delete this.worker;'],
+            [field, 'this[key] = fn;'],
+            [field, 'const obj = this; obj.worker = fn;'],
+            [field, 'const obj = this.worker; obj.bind = fn;'],
+            [field, '({ value: this.worker } = other);'],
+            [field, 'for (this.worker of functions) {}'],
+            [field, 'Object.defineProperty(this, "worker", { value: fn });'],
+            [field, 'Object.assign(this, {worker: fn});'],
+            [field, 'Object.setPrototypeOf(this.worker, Function.prototype);'],
+            [field, 'Reflect.set(this, "worker", fn);'],
+            [field, '(eval)("this.worker = fn");'],
+        ]) {
+            const source = [
+                'class Handler { bind(a, b) {} }',
+                'class Callable extends Function {}',
+                'class App {', decl,
+                '  run() {', body,
+                '    return this.worker.bind(1, 2);',
+                '  }',
+                '}',
+            ].join('\n');
+            const calls = findCallsInCode(source, getParser('typescript'));
+            assert.ok(calls.some(c => c.name === 'worker' && c.boundCall), source);
+            assert.ok(!calls.some(c => c.name === 'bind'), source);
+        }
+    });
+});
+
 describe('fix #811: methods named call, apply and bind', () => {
     const methods = ['call', 'apply', 'bind'];
     const members = methods.map(name => '  ' + name + '(a, b) { return [a, b]; }');
