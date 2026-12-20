@@ -22,6 +22,40 @@ const fs = require('fs');
 const { tmp, rm, idx, forEachLanguage } = require('./helpers');
 const { computeGroundSet, buildAccount } = require('../core/account');
 
+describe('fix #878: a reference edit cannot resolve a neighboring invocation', () => {
+    const { execute } = require('../core/execute');
+    const { formatPlan, formatPlanJson } = require('../core/output');
+    for (const ext of ['js', 'tsx', 'html']) it('keeps unresolved calls visible in the final .' + ext + ' plan', () => {
+        const source = [
+            'class Handler { bind(a, b) { return a + b; } }',
+            'function run(other) {',
+            '  const h = new Handler();',
+            '  const f = h.bind.bind(h, other.bind(5, 6), 7);',
+            '  const g = h["bind"]["bind"](h, 8, 9); other.bind(10, 11); other.bind(12, 13);',
+            '  const safe = h.bind.bind(h, 1, 2);',
+            '  return f() + g() + safe();',
+            '}',
+            'run(new Handler());',
+        ].join('\n');
+        const file = 'rates.' + ext;
+        const dir = tmp({ [file]: ext === 'html' ? '<script>' + source + '</script>' : source });
+        try {
+            const result = execute(idx(dir), 'plan', { name: 'bind', className: 'Handler', renameTo: 'deliver' });
+            assert.ok(result.ok, result.error);
+            const plan = result.result;
+            const json = JSON.parse(formatPlanJson(plan));
+            assert.strictEqual(json.meta.complete, false);
+            assert.strictEqual(json.meta.unverified, 2);
+            assert.deepStrictEqual(json.data.unverifiedSites.map(site => site.line), [4, 5]);
+            assert.deepStrictEqual(plan.account.callNotResolved.map(site => site.line), [4, 5]);
+            assert.strictEqual(plan.changes.find(change => change.line === 4).newExpression,
+                'const f = h.deliver.bind(h, other.bind(5, 6), 7);');
+            const text = formatPlan(plan);
+            assert.ok(text.includes(file + ':4:') && text.includes(file + ':5:'), text);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #875: callable references can share a row with other invocations', () => {
     const { execute } = require('../core/execute');
     function checkAccounts(index, name, counts, unresolved = []) {

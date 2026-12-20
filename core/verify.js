@@ -7194,6 +7194,21 @@ function plan(index, name, options = {}) {
     changes.sort(byLocation);
     reviewItems.sort(byLocation);
 
+    // A slot sweep may have edited a reference on an unresolved call's
+    // line. The final account still sees the unclaimed invocation. Preserve
+    // that review even when the exact reference token is editable.
+    if (options.renameTo && planAccount?.callNotResolved?.length) {
+        const listed = new Set(planUnverified.map(site => `${site.file}:${site.line}`));
+        const missing = planAccount.callNotResolved.filter(site => !listed.has(`${site.relativePath}:${site.line}`));
+        if (missing.length) {
+            const { callNotResolvedEntries } = require('./analysis');
+            for (const site of callNotResolvedEntries(index, { callNotResolved: missing })) {
+                planUnverified.push(unverifiedSiteShape(site));
+            }
+            planUnverified.sort(byLocation);
+        }
+    }
+
     return {
         found: true,
         function: name,
