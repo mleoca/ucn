@@ -1667,7 +1667,7 @@ function rustModDeclarationFiles(filePath, fileEntry, exists, inlineModules = nu
  * graph).
  */
 function rustModuleDeclarationsResolved(index, filePath, fileEntry) {
-    const out = {};
+    const out = Object.create(null);
     const declared = rustModDeclarationFiles(filePath, fileEntry, candidate => index.files.has(candidate));
     for (const [name, files] of declared) out[name] = path.relative(index.root, files[0]);
     return out;

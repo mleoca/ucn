@@ -516,8 +516,10 @@ function buildImportGraph(index) {
         // does the module behind this import binding live in" — file-level
         // importGraph edges can't (a file importing the target for OTHER
         // names is not evidence about THIS name's module).
-        const moduleResolved = {};
-        const includeFallback = {};
+        // Specifiers such as "constructor" and "__proto__" are ordinary
+        // source names. Inherited JS properties must never provide paths.
+        const moduleResolved = Object.create(null);
+        const includeFallback = Object.create(null);
 
         // Expression text is not a module name. In require(name), even a
         // literal require('name') elsewhere in this file cannot place the

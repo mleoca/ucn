@@ -1058,7 +1058,8 @@ function clearAllCaches() {
 // v394 (fix #940): Type local field receivers only from stable TypeScript declarations and assignments.
 // v395 (fix #947): Read JS import, export and namespace aliases through comments.
 // v396 (fix #946): Include direct Python calls unpacked into list and set displays.
-const CACHE_FORMAT_VERSION = 396;
+// v397 (fix #948): Persist module paths and include fallback records even for __proto__ keys.
+const CACHE_FORMAT_VERSION = 397;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
@@ -1544,6 +1545,10 @@ function loadCache(index, cachePath = null) {
             const absPath = toAbs(relPath);
             entry.path = absPath;
             entry.relativePath = relPath;
+            // JSON restores Object.prototype. Resolution dictionaries
+            // use arbitrary source spellings as keys (fix #948).
+            if (entry.moduleResolved) Object.setPrototypeOf(entry.moduleResolved, null);
+            if (entry.includeFallback) Object.setPrototypeOf(entry.includeFallback, null);
             if (!entry.symbols) entry.symbols = [];
             if (!entry.bindings) entry.bindings = [];
             index.files.set(absPath, entry);

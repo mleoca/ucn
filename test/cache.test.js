@@ -25,6 +25,46 @@ const {
 } = require('../core/cache');
 const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #948: module paths never resolve to inherited JS properties', () => {
+    const { execute } = require('../core/execute');
+    it('preserves real names and rejects missing ones on build, reload and removal', () => {
+        const dir = tmp({
+            '__proto__.py': 'def work(): return 42',
+            'constructor.py': 'def call(): return 0',
+            'api.py': 'from __proto__ import work\nfrom constructor import call\ndef wrap(): return work() + call()',
+            'app.js': 'import display from "valueOf";\nexport function render() { display() }',
+            'main.go': 'package main\nimport "constructor"\nfunc Say() { constructor.Show() }',
+            'src/lib.rs': 'mod __proto__;\nmod toString;',
+            'src/__proto__.rs': 'pub fn cool() {}',
+        });
+        const verify = (index, present) => {
+            const paths = file => index.files.get(path.join(dir, file)).moduleResolved;
+            assert.strictEqual(paths('api.py').__proto__, present ? '__proto__.py' : undefined);
+            assert.strictEqual(paths('api.py').constructor, 'constructor.py');
+            assert.strictEqual(paths('app.js').valueOf, undefined);
+            assert.strictEqual(paths('main.go').constructor, undefined);
+            assert.strictEqual(paths('src/lib.rs').__proto__, 'src/__proto__.rs');
+            assert.strictEqual(paths('src/lib.rs').toString, undefined);
+            for (const name of ['render', 'wrap', 'Say']) {
+                const result = execute(index, 'show', { name });
+                assert.ok(result.ok, result.error);
+            }
+        };
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            verify(parallel, true);
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            verify(cached, true);
+            fs.unlinkSync(path.join(dir, '__proto__.py'));
+            cached.build(null, { quiet: true, workers: 0 });
+            verify(cached, false);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #891: source verification across operations', () => {
     it('requires both the exact text and the indexed hash and rechecks witness reads', () => {
         const { indexedContent } = require('../core/source-memo');
