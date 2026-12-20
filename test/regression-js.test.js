@@ -16123,3 +16123,114 @@ describe('fix #805: private member renames stay in the declaring class body', ()
         assert.match(preview(source.replace('return this.', 'invalid + ; return this.')).error, /class body/);
     });
 });
+
+describe('fix #940: TypeScript locals initialized and advanced through declared fields', () => {
+    const types = [
+        'class Active { run(){ return 1 } }',
+        'class Other { run(){ return 2 } }',
+        'type Link = { next?:Link; task:Active; }',
+        'class Store { head?:Link }',
+        'interface Queue { head:Link|null }',
+    ];
+    const invoke = 'p.task.run()';
+    const forLoop = 'for(let p=store.head; p; p=p.next) { ' + invoke + ' }';
+    const saved = 'let p=store.head; while(p){ const next=p.next; ' + invoke + '; p=next }';
+    const program = (body, parameter = 'store:Store|Queue') =>
+        [...types, 'export function visit(' + parameter + '){' + body + '}'].join('\n');
+
+    function verify(index, owner, other) {
+        const c = index.context('run', { file: 'links.ts', line: owner });
+        assert.ok(c.meta.account.conserved);
+        assert.deepStrictEqual(c.callers.map(site => [site.line, site.provenance.validation]),
+            [[6, 'establishes-target']]);
+        const peer = index.context('run', { file: 'links.ts', line: other });
+        assert.ok(peer.meta.account.conserved);
+        assert.strictEqual(peer.meta.account.excluded.byReason['receiver-type-mismatch'].count, 1);
+        const edges = index.findCallees(index.symbols.get('visit')[0], { collectAccount: true, includeMethods: true });
+        assert.ok(edges.calleeAccount.conserved);
+        assert.deepStrictEqual(edges.filter(e => e.name === 'run').map(e => e.startLine), [owner]);
+        const plan = index.plan('run', { file: 'links.ts', line: owner, renameTo: 'execute' });
+        assert.deepStrictEqual(plan.changes.filter(x => x.newExpression).map(x => x.line), [owner, 6]);
+        assert.match(plan.changes[1].newExpression, /p\.task\.execute\(\)/);
+    }
+
+    for (const body of [forLoop, saved, 'const p=store.head; if (p) { ' + invoke + ' }']) {
+        const kind = body === forLoop ? 'a for loop' : body === saved ? 'a saved next link' : 'a constant';
+        it('tracks ' + kind + ' across cached and incremental builds', () => {
+            const source = program(body);
+            const dir = tmp({ 'links.ts': source });
+            try {
+                const index = idx(dir);
+                verify(index, 1, 2);
+                index.saveCache();
+                const cached = new ProjectIndex(dir);
+                assert.ok(cached.loadCache());
+                verify(cached, 1, 2);
+                fs.writeFileSync(path.join(dir, 'links.ts'), source.replace('task:Active', 'task:Other'));
+                cached.build(null, { quiet: true, workers: 0 });
+                verify(cached, 2, 1);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('requires a matching declared method to use an ambient prototype context', () => {
+        const source = [
+            ...types, 'declare class Base { visit():void }',
+            'declare class Table extends Base { head?:Link }',
+            'Table.prototype.visit=function(){' + forLoop.replace('store.', 'this.') + '}',
+            'Table.prototype.extra=function(){' + forLoop.replace('store.', 'this.') + '}',
+        ].join('\n');
+        const dir = tmp({ 'table.tsx': source });
+        try {
+            const calls = idx(dir).getCachedCalls(path.join(dir, 'table.tsx'));
+            assert.deepStrictEqual(calls.filter(c => c.name === 'run').map(c => [c.line, c.receiverRootType]),
+                [[8, 'Link'], [9, undefined]]);
+        } finally { rm(dir); }
+    });
+
+    it('does not trust conflicting annotations, unrelated scopes or changing values', () => {
+        const cases = [
+            program(forLoop).replace('head:Link|null', 'head:Other'),
+            program(forLoop).replace('next?:Link', 'next?:Link|Other'),
+            program(forLoop, 'store:any'),
+            program(forLoop.replace(invoke, '((p:any)=>' + invoke + ')(other)')),
+            program(forLoop.replace(invoke, 'p=other; ' + invoke)),
+            program(forLoop.replace(invoke, '({p}=other); ' + invoke)),
+            program(forLoop.replace(invoke, '(p as any).task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'p.next=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'p.task.run=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'Reflect.set(p,"task",other); ' + invoke)),
+            program(forLoop.replace(invoke, 'const t=p.task; t.run=Other.prototype.run; ' + invoke)),
+            program(forLoop.replace(invoke, 'Object.assign(p.task,changes); ' + invoke)),
+            program(forLoop.replace(invoke, 'helpers.patch(p); ' + invoke)),
+            program(forLoop.replace(invoke, 'patch(p.task); ' + invoke)),
+            program(forLoop.replace(invoke, 'const { x }={x:p}; x.task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'const [x]=[p]; x.task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'let x; x=p; x.task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'store.head.task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'const other=store.head; other.task=new Other(); ' + invoke)),
+            program(saved.replace(invoke, 'if(next)next.task=other; ' + invoke)),
+            [...types, 'type Alternate={task:Other};',
+                'const Different=class Store{head:Alternate={task:new Other()};',
+                'visit(){const p=this.head;return ' + invoke + '}}'].join('\n'),
+            program(forLoop.replace(invoke, 'const alias=p; alias.task=other; ' + invoke)),
+            program(forLoop.replace(invoke, 'eval(code); ' + invoke)),
+            program('while(active){ ' + forLoop + '; store.head=other; }'),
+            program('reset(); ' + forLoop + '; function reset(){store.head=other}'),
+            program('store=other; ' + forLoop),
+            program('store.head=other; ' + forLoop),
+            program(saved.replace('const next', 'let next')),
+            program(saved.replace('p=next', 'p=other')),
+            program(forLoop).replace('visit(', 'visit<Link>('),
+            program(forLoop) + '\ninterface Link { task:Other }',
+        ];
+        const { getLanguageAdapter, getParser } = require('../languages');
+        for (const lang of ['typescript', 'tsx']) {
+            const adapter = getLanguageAdapter(lang);
+            for (const code of cases) {
+                const calls = adapter.findCallsInCode(code, getParser(lang)).filter(call => call.name === 'run');
+                assert.deepStrictEqual(calls.map(c => c.receiverRootType), [undefined], code);
+            }
+        }
+    });
+});

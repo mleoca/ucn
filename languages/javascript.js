@@ -3056,6 +3056,8 @@ function findCallsInCode(code, parser, options = {}) {
     let hasRequire = false;
     const writeAliases = new Set();
     const arrayAnnotationNames = new Set();
+    const fieldLocals = new Set();
+    let hasTypeAnnotations = false, typedLocal;
     const accessRoot = (node) => {
         let current = node;
         while (current && (current.type === 'member_expression' ||
@@ -3140,6 +3142,7 @@ function findCallsInCode(code, parser, options = {}) {
             default:
                 break;
         }
+        if (node.type === 'type_annotation') hasTypeAnnotations = true;
         if (['variable_declarator', 'required_parameter', 'optional_parameter'].includes(node.type)) {
             const name = node.childForFieldName('name') || node.childForFieldName('pattern');
             if (name?.type === 'identifier' && tsArrayElement(node.childForFieldName('type'))) {
@@ -3167,6 +3170,9 @@ function findCallsInCode(code, parser, options = {}) {
             const nameNode = node.childForFieldName('name');
             const valueNode = node.childForFieldName('value');
             if (nameNode?.type === 'identifier') {
+                if (valueNode?.type === 'member_expression' && declaration.type === 'lexical_declaration') {
+                    fieldLocals.add(nameNode.text);
+                }
                 const value = unwrapValueExpression(valueNode, true);
                 const loader = value?.type === 'call_expression' && value.childForFieldName('function');
                 if (loader?.type === 'identifier' && loader.text === 'require') {
@@ -4118,6 +4124,11 @@ function findCallsInCode(code, parser, options = {}) {
                 receiverFieldName = fldNode.text;
                 if (rootNode.type === 'identifier') {
                     receiverRootType = localVarTypes.get(rootNode.text);
+                    if (!receiverRootType && hasTypeAnnotations && !escaped && fieldLocals.has(rootNode.text)) {
+                        typedLocal ||= require('./typescript-fields').fieldLocalResolver(tree.rootNode,
+                            { declarationVisibleAt, isFunctionNode, scopes: moduleScopes });
+                        receiverRootType = typedLocal(rootNode);
+                    }
                 }
             } else {
                 // Preserve unresolved deeper member chains

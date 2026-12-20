@@ -1055,7 +1055,8 @@ function clearAllCaches() {
 // v391 (fix #912): Record whole-object CommonJS forwards for shared write analysis.
 // v392 (fix #926): Read explicit TS type-only clauses and export star syntax.
 // v393 (fix #825): Recognize declared call/apply/bind methods reached through class fields.
-const CACHE_FORMAT_VERSION = 393;
+// v394 (fix #940): Type local field receivers only from stable TypeScript declarations and assignments.
+const CACHE_FORMAT_VERSION = 394;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
