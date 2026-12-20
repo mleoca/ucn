@@ -64,7 +64,7 @@ function macroInventory(index) {
     const inventory = new Map();
     for (const [name, defs] of index.symbols) {
         for (const def of defs) {
-            if (def.type !== 'macro') continue;
+            if (def.type !== 'macro' || def.macroAvailability === 'disabled') continue;
             if (!isRust(index.files.get(def.file))) continue;
             if (!inventory.has(name)) inventory.set(name, []);
             inventory.get(name).push(def);
@@ -141,6 +141,7 @@ function moduleParents(state) {
             parents.set(child, {
                 file, line: detail.line, start: detail.statementStart,
                 macroUse: !!decl?.modifiers?.includes('macro_use'),
+                conditional: !!decl?.modifiers?.includes('cfg'),
             });
         }
     }
@@ -295,7 +296,8 @@ function textualCandidates(state, file, offset, line, name, walkParents, seen = 
         // Keep the child's own order among definitions imported at
         // this declaration so its cfg alternatives stay together.
         for (const candidate of exported) {
-            candidates.push({ ...candidate, pos: declared + candidate.pos / 1e12 });
+            candidates.push({ ...candidate, pos: declared + candidate.pos / 1e12,
+                conditional: candidate.conditional || link.conditional });
         }
     }
     if (candidates.length > 0) return candidates;
@@ -348,6 +350,12 @@ function resolveMacro(state, file, offset, line, name, qualifier, dollarCratePac
     const key = `${file}\0${offset}\0${line}\0${name}\0${qualifier || ''}\0${dollarCratePackage || ''}`;
     if (state.resolved.has(key)) return state.resolved.get(key);
     const result = resolveMacroUncached(state, file, offset, line, name, qualifier, dollarCratePackage);
+    // A project macro may hide a prelude macro in only some builds.
+    // Replacing its arguments unconditionally can erase a real call in
+    // the other builds. Keep the written view and report the gap (#953).
+    if (!qualifier && result && (result.conditional ||
+        result.defs.some(def => def.macroAvailability === 'conditional')) &&
+        require('../languages/rust').isStdExpressionMacro(name)) result.conditionalPrelude = true;
     state.resolved.set(key, result);
     return result;
 }
@@ -384,6 +392,7 @@ function resolveMacroUncached(state, file, offset, line, name, qualifier, dollar
         return {
             defs: alternatives.map(candidate => candidate.def).slice(0, 4),
             alternatives: alternatives.length > 1,
+            conditional: alternatives.some(candidate => candidate.conditional),
             ambiguous: false,
         };
     }
@@ -535,6 +544,7 @@ function fileMayExpand(state, filePath) {
         const qualifier = call.isPathMacro ? call.receiver : null;
         const resolved = resolveMacro(state, filePath, call.callStart, call.line, call.name, qualifier, null);
         if (!resolved) continue;
+        if (resolved.conditionalPrelude) return true;
         // Item wrappers (`cfg_x! { items }`) at module level declare what the
         // parser already recovers from their token trees.
         if (resolved.defs.every(def => compiledDef(state, def).compiled?.passThroughItems) &&
@@ -637,6 +647,7 @@ function expandNested(state, site, def, tokens, depth) {
             (group.d === '{' || !following || isTok(following, ';'));
         let inner;
         try {
+            if (resolved.conditionalPrelude) throw new MacroBlind('conditional-prelude');
             inner = expandAlternatives(state, site, resolved, group.c, depth + 1,
                 statementPosition ? 'stmts' : 'expr');
             if (resolved.ambiguous) site.ambiguous = true;
@@ -1312,6 +1323,11 @@ function plannedInvocations(state, filePath, content, tree, rec, invocations = n
         const line = node.startPosition.row + 1;
         const resolved = resolveMacro(state, filePath, node.startIndex, line, id.name, id.qualifier, null);
         if (!resolved) continue;
+        if (resolved.conditionalPrelude) {
+            rec.blind.push({ line, macro: id.name, reason: 'conditional-prelude',
+                start: node.startIndex, end: node.endIndex });
+            continue;
+        }
         const def = resolved.defs[0];
         const info = compiledDef(state, def);
         const context = invocationContext(node);
@@ -2411,6 +2427,7 @@ function workerSnapshot(index, workload, inventory, fullCalls = false) {
                 macros.push({ name: symbol.name, type: 'macro', file, relativePath: symbol.relativePath,
                     startLine: symbol.startLine, endLine: symbol.endLine, modifiers: symbol.modifiers || [],
                     ...(symbol.sourceSpan && { sourceSpan: symbol.sourceSpan }),
+                    ...(symbol.macroAvailability && { macroAvailability: symbol.macroAvailability }),
                     ...(symbol.macroScope && { macroScope: symbol.macroScope }) });
             }
         }
@@ -3232,7 +3249,7 @@ function retainedRustMacroMembers(index, revisions) {
         for (const def of entry.symbols) {
             if (!replaced.has(def.name)) replaced.set(def.name, []);
             replaced.get(def.name).push(def);
-            if (def.type !== 'macro') continue;
+            if (def.type !== 'macro' || def.macroAvailability === 'disabled') continue;
             if (!inventory.has(def.name)) inventory.set(def.name, []);
             inventory.get(def.name).push(def);
         }

@@ -12703,3 +12703,85 @@ describe('fix #956: edits on a Rust macro line settle only their own call tokens
         }, setup);
     });
 });
+
+describe('fix #953: disabled Rust macros cannot replace active prelude arguments', () => {
+    const file = 'src/lib.rs';
+    const cargo = '[package]\nname="probe_cfg"\nversion="1.0.0"\nedition="2021"\n';
+    const item = 'pub struct Token;\nimpl Token{pub fn choose(&self)->u8{1}}';
+    const trait = 'trait Select{fn choose(&self)->u8;}impl Select for Token{fn choose(&self)->u8{2}}';
+    const other = 'struct Other;impl Other{fn choose(self)->u8{4}}';
+    const rewrite = 'macro_rules! dbg {($receiver:ident.$method:ident())=>{ Other.$method() }}';
+    const code = setup => [item, trait, other, setup, 'pub fn run()->u8{dbg!(Token.choose())}'].join('\n');
+
+    function fixture(source, run, extra = {}) {
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: source, ...extra });
+        try { run(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function check(index, active) {
+        for (const owner of [2, 4]) {
+            const response = execute(index, 'plan', { name: file + ':' + owner + ':choose', renameTo: 'replacement' });
+            assert.ok(response.ok, response.error);
+            const plan = response.result;
+            assert.ok(plan.account.conserved);
+            const edits = plan.changes.filter(c => c.newExpression);
+            if (active == null) {
+                assert.deepStrictEqual(edits, []);
+                assert.ok(plan.changeSummary.reviewRequired);
+                assert.deepStrictEqual(plan.unverifiedSites.map(c => [c.line, c.reason, c.dispatchVia]),
+                    [[6, 'macro-definition-ambiguous', 'conditional-prelude']]);
+            } else {
+                const expected = active === (owner === 4) ? [owner, 6] : [owner];
+                assert.deepStrictEqual(edits.map(c => c.line), expected);
+                if (expected.length === 2) assert.match(edits[1].newExpression, /Token\.replacement\(\)/);
+            }
+        }
+        const result = execute(index, 'context', { name: file + ':6:run' }).result;
+        assert.ok(result.meta.calleeAccount.conserved);
+        assert.deepStrictEqual(result.callees.filter(c => c.name === 'choose').map(c => c.startLine),
+            active == null ? [] : [active ? 4 : 2]);
+        if (active == null) assert.ok(result.unverifiedCallees.some(c =>
+            c.name === 'choose' && c.reason === 'macro-definition-ambiguous'));
+    }
+
+    for (const [attribute, active] of [
+        ['#[cfg(any())]', false],
+        ['#[cfg(not(all()))]', false],
+        ['#[cfg(any(/*comment*/))]', false],
+        ['#[cfg(all(feature="trace",any()))]', false],
+        ['#[cfg_attr(all(),cfg_attr(all(),cfg(any())))]', false],
+        ['#[cfg(all())]', true],
+        ['#[cfg_attr(any(),cfg(any()))]', true],
+        ['#[cfg(any(feature="trace",all()))]', true],
+        ['#[cfg(feature="trace")]', null],
+        ['#[cfg(test)]', null],
+        ['#[cfg_attr(not(test),cfg(any()))]', null],
+    ]) it('keeps the correct call spelling under ' + attribute, () => {
+        fixture(code(attribute + rewrite), index => check(index, active));
+    });
+
+    it('does not trust a conditional macro-use module', () => {
+        fixture(code('#[cfg(feature="trace")]#[macro_use]mod shadow;'), index => check(index, null),
+            { 'src/shadow.rs': rewrite });
+    });
+
+    it('updates the chosen macro after worker build, reload and a cfg edit', () => {
+        const src = predicate => code('#[cfg(' + predicate + '())]' + rewrite);
+        fixture(src('any'), (index, dir) => {
+            check(index, false);
+            const workers = new ProjectIndex(dir);
+            workers.build(null, { quiet: true, workers: 2 });
+            check(workers, false);
+            workers.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, false);
+            for (const active of [true, false]) {
+                fs.writeFileSync(path.join(dir, file), src(active ? 'all' : 'any'));
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, active);
+                check(idx(dir), active);
+            }
+        });
+    });
+});

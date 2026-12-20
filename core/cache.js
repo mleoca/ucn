@@ -1065,7 +1065,8 @@ function clearAllCaches() {
 // v401 (fix #917): Rust standard macro arguments carry unit paths and empty-argument evidence.
 // v402 (fix #951): Record namespace membership, TS export assignments and destructured export targets.
 // v403 (fix #957): Track type-only stars, mixed import roles and re-export bindings separately.
-const CACHE_FORMAT_VERSION = 403;
+// v404 (fix #953): Remember conditional Rust macro availability and conditional prelude gaps.
+const CACHE_FORMAT_VERSION = 404;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

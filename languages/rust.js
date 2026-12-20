@@ -1216,6 +1216,7 @@ function _processClass(node, types, processedRanges, lines, code) {
             // visible in (fix #374: macro expansion resolves invocations by
             // Rust's textual scoping without re-parsing the defining file).
             const modifiers = rustAttributeNames(node).filter(name => name === 'macro_export' || name === 'cfg');
+            const macroAvailability = rustMacroAvailability(node);
             let macroScope = null;
             for (let parent = node.parent; parent && parent.type !== 'source_file'; parent = parent.parent) {
                 if (parent.type === 'block' ||
@@ -1241,6 +1242,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                 members: [],
                 modifiers,
                 ...(macroScope && { macroScope }),
+                ...(macroAvailability && { macroAvailability }),
                 ...inferred,
                 ...(docstring && { docstring })
             });
@@ -6682,17 +6684,49 @@ function rustNestedAttribute(nodes) {
     return { name, args };
 }
 
-// Only configuration facts intrinsic to a test build are decided here.
-// Feature, target and user cfg values remain unknown, including their negations.
-function rustTestCfgValue(nodes) {
-    if (nodes.length === 1 && nodes[0].type === 'identifier' && rustAttributePath(nodes[0]) === 'test') return true;
+// Feature, target and user cfg values remain unknown, including their
+// negations. Only a test build can assume that cfg(test) is true.
+function rustCfgValue(nodes, test = null) {
+    if (nodes.length === 1) {
+        if (nodes[0].type === 'identifier' && rustAttributePath(nodes[0]) === 'test') return test;
+        if (nodes[0].type === 'boolean_literal') return nodes[0].text === 'true';
+    }
     const { name, args } = rustNestedAttribute(nodes);
-    if (!args) return null;
-    const values = rustAttributeGroups(args).map(rustTestCfgValue);
+    if (!args || args.hasError) return null;
+    const values = rustAttributeGroups(args).map(group => rustCfgValue(group, test));
     if (name === 'all') return values.includes(false) ? false : values.includes(null) ? null : true;
     if (name === 'any') return values.includes(true) ? true : values.includes(null) ? null : false;
     if (name === 'not' && values.length === 1) return values[0] === null ? null : !values[0];
     return null;
+}
+
+// An impossible macro definition cannot replace the tokens of an active
+// invocation. Retain the declaration for navigation; a feature or target
+// predicate is a possibility, not proof that an item is disabled (#953).
+function rustMacroAvailability(node) {
+    let conditional = false;
+    let disabled = false;
+    const inspect = (name, args, certain) => {
+        if (name !== 'cfg' && name !== 'cfg_attr') return;
+        const [predicate, ...attributes] = rustAttributeGroups(args);
+        const value = predicate && !args?.hasError ? rustCfgValue(predicate) : null;
+        if (name === 'cfg') {
+            if (value === false && certain) disabled = true;
+            if (value !== true) conditional = true;
+        } else if (value !== false) {
+            for (const nodes of attributes) {
+                const nested = rustNestedAttribute(nodes);
+                inspect(nested.name, nested.args, certain && value === true);
+            }
+        }
+    };
+    for (let item = node; item && !disabled; item = item.parent) {
+        if (item.type !== 'macro_definition' && !item.type.endsWith('_item')) continue;
+        for (const attr of outerAttributeNodes(item)) {
+            inspect(rustAttributePath(attr.namedChild(0)), attr.childForFieldName('arguments'), true);
+        }
+    }
+    return disabled ? 'disabled' : conditional ? 'conditional' : null;
 }
 
 /** Possible attributes cfg_attr adds to this exact declaration, never a neighbor. */
@@ -6705,7 +6739,7 @@ function rustConditionalTestAttributes(node) {
             return;
         }
         const [condition, ...nested] = rustAttributeGroups(args);
-        const value = condition ? rustTestCfgValue(condition) : null;
+        const value = condition ? rustCfgValue(condition, true) : null;
         const enabled = value === false ? false : active === null || value === null ? null : true;
         for (const group of nested) {
             const attribute = rustNestedAttribute(group);
@@ -6850,6 +6884,7 @@ function isEntryPoint(symbol) {
 
 module.exports = {
     tokenTreeCallColumn,
+    isStdExpressionMacro: name => RUST_EXPRESSION_MACROS.has(name),
     walkRustUseTree,
     rustBlockUsePath,
     rustBlockScopeBinding,

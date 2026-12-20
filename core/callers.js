@@ -1968,6 +1968,12 @@ function findCallers(index, name, options = {}) {
                         continue;
                     }
                 }
+                if (collectAccount && call.inMacro && _rustConditionalPreludeCall(fileEntry, call)) {
+                    routeUnverified(filePath, fileEntry, call, 'macro-definition-ambiguous', calledAs, {
+                        dispatchVia: 'conditional-prelude',
+                    });
+                    continue;
+                }
                 if (macroSyntax === 'call' && pinnedLanguageTargets.length > 0 &&
                     !call.macroExpansion && !call.inMacroDefinition && !call.macroParameter &&
                     !call.isFunctionReference &&
@@ -9469,6 +9475,10 @@ function findCallees(index, definition, options = {}) {
             if (call.isMethod && call.isFunctionReference && !call.isPathCall &&
                 langTraits(language)?.memberAccessNeverMethod) {
                 noteSite(siteId, 'excluded', 'member-reference', call);
+                continue;
+            }
+            if (collectAccount && call.inMacro && _rustConditionalPreludeCall(fileEntry, call)) {
+                noteUnverified(siteId, call, 'macro-definition-ambiguous');
                 continue;
             }
             if (call.implicitOutOfClass) {
@@ -31508,7 +31518,7 @@ function _methodReturnOnType(index, typeName, fromFile, methodName, language, op
 
 function _rustMacroDefinitions(index, fileEntry, filePath, record) {
     const definitions = (index.symbols.get(record.name) || [])
-        .filter(definition => definition.type === 'macro');
+        .filter(definition => definition.type === 'macro' && definition.macroAvailability !== 'disabled');
     if (definitions.length === 0) return [];
 
     // A local macro_rules! declaration shadows imported/exported macros with
@@ -31562,7 +31572,7 @@ function _rustStdMacroResultType(index, filePath, record) {
     if (record.receiver && !['std', 'alloc', 'std::vec', 'alloc::vec']
         .includes(String(record.receiver))) return null;
     const projectMacro = (index.symbols.get(record.name) || [])
-        .some(definition => definition.type === 'macro');
+        .some(definition => definition.type === 'macro' && definition.macroAvailability !== 'disabled');
     const projectType = (index.symbols.get(type) || [])
         .some(definition => IDENTITY_TYPE_KINDS.has(definition.type));
     if (projectMacro || projectType) return null;
@@ -31593,6 +31603,8 @@ function _rustMacroCallResultType(index, fileEntry, filePath, record) {
     if (fileEntry.language !== 'rust') return null;
     const definitions = _rustMacroDefinitions(index, fileEntry, filePath, record);
     if (definitions.length === 0) return _rustStdMacroResultType(index, filePath, record);
+    if (!record.receiver && definitions.every(d => d.macroAvailability === 'conditional') &&
+        require('../languages/rust').isStdExpressionMacro(record.name)) return null;
     if (definitions.some(definition =>
         !definition.returnType && !definition.macroNeverReturns)) {
         return null;
@@ -32547,6 +32559,13 @@ function _rustConstructorCallType(index, filePath, record) {
     return constructed ? { type: constructed.type, fromFile: constructed.fromFile } : null;
 }
 
+// The prelude and a project macro can put the same token on different
+// receivers. Even a written type is not exclusion evidence in that case.
+function _rustConditionalPreludeCall(entry, call) {
+    return entry.rustMacroExpansion?.blind?.some(site => site.reason === 'conditional-prelude' &&
+        site.macro === call.macroContainer && site.start <= call.callStart && site.end >= call.callEnd);
+}
+
 // The token tree alone cannot distinguish a standard macro from a local
 // replacement. Deny macro, glob and alias collisions before accepting any
 // of its argument paths as receiver evidence (fix #917).
@@ -32555,7 +32574,8 @@ function _rustExpressionMacro(index, filePath, name) {
     const key = 'expressionMacro\0' + filePath + '\0' + name;
     if (memo.has(key)) return memo.get(key);
     const safe = () => {
-        if ([name, 'r#' + name].some(n => index.symbols.get(n)?.some(d => d.type === 'macro'))) return false;
+        if ([name, 'r#' + name].some(n => index.symbols.get(n)?.some(d =>
+            d.type === 'macro' && d.macroAvailability !== 'disabled'))) return false;
         const names = ['std', 'core', 'alloc', 'r#std', 'r#core', 'r#alloc'];
         const entry = index.files.get(filePath);
         if (!entry || entry.itemMacros?.length || entry.rustMacroExpansion?.blind?.length ||

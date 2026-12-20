@@ -7239,7 +7239,13 @@ function plan(index, name, options = {}) {
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
         site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module' ||
         site.dispatchVia === 'conditional-import');
-    if (ambiguousAlias) {
+    const conditionalMacro = options.renameTo && planUnverified.find(site =>
+        site.dispatchVia === 'conditional-prelude');
+    if (conditionalMacro) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the conditional macro binding at ' + conditionalMacro.file + ':' + conditionalMacro.line +
+            ' before renaming "' + name + '".');
+    } else if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
     } else if (unresolvedPythonExports) {

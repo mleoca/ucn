@@ -215,7 +215,7 @@ const OPTIONAL_SYMBOL_FIELDS = Object.freeze([
     'isSpecialization',
     'linkage', 'functionLike', 'callableAlias', 'exportedAlias',
     'aliasOwner', 'aliasMember', 'callableTarget', 'macroParamEffects',
-    'namespaceScope', 'ppParams', 'ppVariadic', 'ppBody', 'ppConditional', 'languageBranch', 'macroExpansion', 'macroScope', 'accessAfterMacro', 'ppBranch',
+    'namespaceScope', 'ppParams', 'ppVariadic', 'ppBody', 'ppConditional', 'languageBranch', 'macroExpansion', 'macroScope', 'macroAvailability', 'accessAfterMacro', 'ppBranch',
     'generatedByMacro',
     'typeArity', 'ownerTypeArity',
     'annotationType', 'valueShape', 'friendOf', 'templateParams', 'delegateParams',
