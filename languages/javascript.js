@@ -8081,13 +8081,85 @@ const isStaticMember = member => member.children.some(part => part.type === 'sta
 const isHiddenMember = node => node.namedChildren.some(part =>
     part.type === 'accessibility_modifier' && part.text !== 'public');
 
+// Passing the receiver as the thisArg to h.method.call(h, ...) is
+// the same use as h.method(...). An arbitrary helper can mutate h.
+function adapterThisArgument(node) {
+    const args = node.parent;
+    if (args.type !== 'arguments' || !sameNode(args.firstNamedChild, node)) return false;
+    const fn = args.parent.childForFieldName('function');
+    if (!['bind', 'call', 'apply'].includes(jsMemberName(fn))) return false;
+    const method = fn.childForFieldName('object');
+    return !!jsMemberName(method) && method.childForFieldName('object')?.text === node.text;
+}
+
+// A class can be patched through any alias, including Object.assign.call,
+// destructuring or a saved prototype. Check the constructor binding and
+// the instances derived from it. Follow local copies conservatively by
+// spelling across scopes, in either source order, only to withdraw proof.
+function adapterEscapes(tree, provider = false) {
+    if (tree.rootNode.hasError) return null;
+    const escaped = new Set(), values = new Set(), aliases = new Map(), instances = new Map();
+    const link = (map, local, source) => {
+        if (!map.has(local)) map.set(local, new Set());
+        map.get(local).add(source);
+    };
+    for (const ref of tree.rootNode.descendantsOfType(['identifier', 'shorthand_property_identifier',
+        'shorthand_property_identifier_pattern', 'member_expression', 'subscript_expression',
+        'new_expression', 'this', 'with_statement'])) {
+        if (ref.type === 'with_statement') return null;
+        let node = ref;
+        while (node.parent && JS_VALUE_WRAPPERS.has(node.parent.type)) node = node.parent;
+        const parent = node.parent;
+        const member = ref.type === 'member_expression' || ref.type === 'subscript_expression';
+        const construction = ref.type === 'new_expression';
+        const ctor = construction && ref.childForFieldName('constructor');
+        const root = ctor?.type === 'member_expression' ? ctor.childForFieldName('object') : ctor;
+        if (construction && root?.type !== 'identifier') continue;
+        const name = decodeJsSpelling(construction ? root.text : member ? jsMemberName(ref) : ref.text, false);
+        if (!name) continue;
+        // A prototype recovered via an instance bypasses the import name.
+        if (member && ['getPrototypeOf', '__proto__', 'constructor'].includes(name)) return null;
+        if (provider && (ref.type === 'this' && !jsMemberName(parent) && !adapterThisArgument(node) ||
+            member && name === 'prototype' && ref.childForFieldName('object')?.type === 'this')) return null;
+        if (!member && !construction) {
+            if (name === 'eval') return null;
+            if (['import_specifier', 'import_clause', 'namespace_import'].includes(parent.type) ||
+                provider && parent.type === 'export_specifier' ||
+                parent.type === 'class_declaration' && sameNode(parent.childForFieldName('name'), node)) continue;
+            const target = parent.type === 'member_expression' && sameNode(parent.childForFieldName('object'), node)
+                ? parent : node;
+            if (target.parent.type === 'new_expression' &&
+                sameNode(target.parent.childForFieldName('constructor'), target)) continue;
+            escaped.add(name);
+        }
+        if (['variable_declarator', 'field_definition', 'public_field_definition'].includes(parent.type)) {
+            const id = parent.childForFieldName('name') || parent.childForFieldName('property');
+            if (sameNode(id, node)) continue;
+            if (['identifier', 'property_identifier', 'private_property_identifier'].includes(id?.type)) {
+                link(construction ? instances : aliases, decodeJsSpelling(id.text, false), name);
+                continue;
+            }
+        }
+        if (jsMemberName(parent) && sameNode(parent.childForFieldName('object'), node) ||
+            member && parent.type === 'call_expression' && sameNode(parent.childForFieldName('function'), node) ||
+            adapterThisArgument(node)) continue;
+        (construction ? escaped : values).add(name);
+    }
+    for (const name of values) {
+        for (const source of aliases.get(name) || []) values.add(source);
+        for (const owner of instances.get(name) || []) escaped.add(owner);
+    }
+    return escaped;
+}
+
 // An imported constructor can establish its own adapter-named method,
 // never one inherited from Function.prototype. Compute all slots in one
 // pass over a provider, even if a caller instantiates many of its classes.
 function declaredAdapters(tree) {
     const root = tree.rootNode;
     const methods = new Map(), written = new Set(), seen = new Set();
-    if (root.hasError) return methods;
+    const escaped = adapterEscapes(tree, true);
+    if (!escaped) return methods;
     for (const write of root.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
         'update_expression', 'for_in_statement', 'unary_expression', 'call_expression'])) {
         if (write.type === 'call_expression') {
@@ -8112,7 +8184,7 @@ function declaredAdapters(tree) {
         seen.add(owner);
         if (node.type !== 'class_declaration' || node.childForFieldName('decorator') ||
             statement.childForFieldName('decorator') || node.namedChildren.some(n => n.type === 'class_heritage') ||
-            jsMayWriteModuleName(root, owner)) continue;
+            escaped.has(owner) || jsMayWriteModuleName(root, owner)) continue;
         const keys = new Set();
         for (const member of node.childForFieldName('body').namedChildren) {
             const name = member.childForFieldName('name') || member.childForFieldName('property');
@@ -8972,6 +9044,7 @@ function moduleObjectBindings(tree) {
 }
 
 module.exports = {
+    adapterEscapes,
     declaredAdapters,
     writtenCallRisk,
     moduleObjectNames,

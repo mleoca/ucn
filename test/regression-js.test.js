@@ -1695,6 +1695,130 @@ describe('fix #829: rename indirect invocations at the original callable token',
     });
 });
 
+describe('fix #954: imported methods stay unverified when a constructor or instance escapes', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const provider = 'export class Handler {\n  bind(a, b) { return a + b; }\n}';
+    const app = [
+        'import { Handler } from "./api.js";',
+        'import "./plugin.js";',
+        'function run() {',
+        '  const h = new Handler();',
+        '  return h.bind(1, 2);',
+        '}',
+    ].join('\n');
+    const check = (index, label, trusted) => {
+        const impact = index.impact('bind', { file: 'api.js', line: 2 });
+        assert.ok(impact.account.conserved, label);
+        const calls = impact.byFile.filter(g => g.file === 'app.js').flatMap(g => g.sites.map(s => s.args));
+        assert.deepStrictEqual(calls, trusted ? [['1', '2']] : [], label);
+        if (!trusted) {
+            assert.ok(impact.unverifiedSites.some(s => s.file === 'app.js'), label);
+            const plan = execute(index, 'plan', { name: 'bind', className: 'Handler', file: 'api.js',
+                line: 2, renameTo: 'deliver' }).result;
+            assert.strictEqual(JSON.parse(output.formatPlanJson(plan)).meta.complete, false, label);
+        }
+    };
+
+    it('does not trust a prototype reachable through an alias, re-export, dynamic load or sibling module', () => {
+        const direct = 'import { Handler as H } from "./api.js"; ';
+        for (const [plugin, extra = '', bridge = ''] of [
+            [direct + 'H.prototype.bind = replace;'],
+            [direct + 'const owner = H; const proto = owner.prototype; proto[key] = replace;'],
+            [direct + 'const assign = Object.assign; assign(H.prototype, replacements);'],
+            [direct + 'Object.assign.call(Object, H.prototype, replacements);'],
+            [direct + 'const h = new H(); patch(h);'],
+            ['import * as api from "./api.js"; inject(api.Handler);'],
+            ['import { Alternative } from "./api.js"; inject(Alternative);', 'export { Handler as Alternative };'],
+            ['import { Handler } from "./bridge.js"; inject(Handler);', '', 'export * from "./api.js";'],
+            ['import { H } from "./bridge.js"; inject(H);', '', direct + 'export { H };'],
+            ['const m = await import("./api.js"); inject(m.Handler);'],
+            ['const name = "./api.js"; const m = await import(name); inject(m.Handler);'],
+            ['inject(globalThis.current);', 'globalThis.current = Handler;'],
+        ]) {
+            const dir = tmp({ 'api.js': provider + '\n' + extra, 'plugin.js': plugin, 'app.js': app,
+                ...(bridge && { 'bridge.js': bridge }) });
+            try { check(idx(dir), plugin, false); } finally { rm(dir); }
+        }
+    });
+
+    it('withholds proof when both the prototype write and the app can be loaded dynamically', () => {
+        const dir = tmp({
+            'api.js': provider, 'plugin.js': '', 'app.js': app,
+            'launch.js': [
+                'const api = "./api.js", target = "./app.js";',
+                'const m = await import(api);',
+                'm.Handler.prototype.bind = replace;',
+                'await import(target);',
+            ].join('\n'),
+        });
+        try { check(idx(dir), 'dynamic bridge', false); } finally { rm(dir); }
+    });
+
+    it('follows escaping receiver aliases without relying on statement order', () => {
+        for (const change of [
+            'patch(h);',
+            'const copy = h; patch(copy);',
+            'patch([h][0]);',
+            'const mutate = Object.assign; mutate(h, replacements);',
+            'Reflect.get(h, "constructor").prototype.bind = replace;',
+            'function later() { patch(h); } later();',
+        ]) {
+            const dir = tmp({ 'api.js': provider, 'plugin.js': '', 'app.js': app.replace('return h.', change + '\n  return h.') });
+            try { check(idx(dir), change, false); } finally { rm(dir); }
+        }
+    });
+
+    it('withdraws a typed field and constructors that can replace an instance method', () => {
+        for (const [ctor, body] of [
+            ['constructor() { patch(this); }', ''],
+            ['static { patch(this.prototype); }', ''],
+            ['', 'const copy = this.worker; patch(copy);'],
+        ]) {
+            const dir = tmp({
+                'api.js': provider.replace('class Handler {', 'class Handler { ' + ctor),
+                'view.ts': [
+                    'import { Handler } from "./api.js";',
+                    'class View {',
+                    '  worker: Handler = new Handler();',
+                    '  run() {',
+                    body,
+                    '    return this.worker.bind(1, 2);',
+                    '  }',
+                    '}',
+                ].join('\n'),
+            });
+            try {
+                const impact = idx(dir).impact('bind', { file: 'api.js', line: 2 });
+                assert.strictEqual(impact.byFile.length, 0, ctor + body);
+                assert.ok(impact.unverifiedSites.some(s => s.file === 'view.ts'), ctor + body);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('rechecks a changed sibling after cache reload and keeps unrelated classes independent', () => {
+        const stable = 'import { Other as H } from "./api.js"; inject(H);';
+        const unsafe = 'import { Handler as H } from "./api.js"; inject(H);';
+        const dir = tmp({
+            'api.js': provider + '\nexport class Other {}', 'app.js': app, 'plugin.js': stable,
+            'independent.js': 'export async function lazy() { return import("./other.js"); }',
+            'other.js': 'export const value = true;',
+        });
+        try {
+            const fresh = idx(dir);
+            check(fresh, 'fresh', true);
+            fresh.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, 'loaded', true);
+            for (const text of [unsafe, stable]) {
+                fs.writeFileSync(path.join(dir, 'plugin.js'), text);
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, text, text === stable);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #935: ordinary call, apply and bind methods from imported classes', () => {
     const { applyRenamePlan } = require('./helpers');
     const provider = method => 'export class Handler {\n  ' + method + '(a, b) { return a + b; }\n}';
