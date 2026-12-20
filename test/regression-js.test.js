@@ -347,6 +347,110 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #817: stable aliases resolve at their actual lexical binding', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const sources = [
+        'function price(x) { return x * 10; }',
+        'function tax(x) { return x * 100; }',
+    ];
+    const args = impact => impact.byFile.flatMap(group => group.sites.map(site => site.args));
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it(`tracks the original alias through direct and indirect calls in .${ext}`, () => {
+            const source = [...sources,
+                'const quote = price;',
+                'function run() {',
+                '  quote(1); quote.call(null, 2); quote.apply(null, [3]);',
+                '  return quote.bind(null, 4);',
+                '}',
+                'function masked(quote) { quote(5); return quote.call(null, 6); }',
+                'function value(other) { const price = other; const bill = price; return bill(7); }',
+                'function source(price) { const bill = price; return bill(8); }',
+                'function defaults(quote = tax) { return quote(9); }',
+                'function loop(items) { for (const quote of items) quote(10); }',
+                'function trapped() { try { throw tax; } catch (quote) { return quote(11); } }',
+                'function later() { function nested() { return quote(12); } const quote = tax; return nested(); }',
+                'function inside() { const quote = tax; return quote(13); }',
+                'function named() { return (function quote() { return quote(14); }); }',
+            ].join('\n');
+            const file = 'cost.' + ext;
+            const code = ext === 'html' ? '<script>\n' + source + '\n</script>' : source;
+            const dir = tmp({ [file]: code });
+            try {
+                const index = idx(dir);
+                const impact = index.impact('price');
+                assert.deepStrictEqual(args(impact), [['1'], ['2'], ['3']]);
+                assert.strictEqual(impact.callableReferences.length, 1);
+                assert.ok(impact.account.conserved);
+                assert.strictEqual(index.verify('price').valid, 3);
+                const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+                assert.strictEqual(trace.result.treeAccount.callSites.confirmed, 4);
+                assert.strictEqual(trace.result.treeAccount.callSites.references, 1);
+                const plan = execute(index, 'plan', { name: 'price', renameTo: 'cost' });
+                const { contents, reviews } = applyRenamePlan(dir, plan.result);
+                assert.deepStrictEqual(reviews, []);
+                assert.strictEqual(contents[file], code.replace('function price(', 'function cost(')
+                    .replace('const quote = price;', 'const quote = cost;'));
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not use source order to clear aliases across nested functions, branches or loops', () => {
+        const dir = tmp({ 'cost.js': [...sources,
+            'function run() {',
+            '  let quote = price;',
+            '  quote(1); quote.call(null, 2);',
+            '  quote = tax;',
+            '  return quote(3) + quote.apply(null, [4]);',
+            '}',
+            'function nested() {',
+            '  let quote = price;',
+            '  function use() { return quote(5); }',
+            '  quote = tax;',
+            '  return use();',
+            '}',
+            'function conditional(flag) { let quote = price; if (flag) quote = tax; return quote(6); }',
+            'function loop(list) { let quote = price; for (const quote of list) quote(7); return quote(8); }',
+            'function hidden() { let quote = price; function update(quote) { quote = tax; } return quote(9); }',
+            'function maybe(flag) { const quote = flag ? price : tax; return quote(10); }',
+            'function repeated() { let quote = price; for (let i=0;i<2;++i) { quote(11); quote = tax; } }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('price');
+            assert.deepStrictEqual(args(impact), [['1'], ['2'], ['8'], ['9']]);
+            assert.deepStrictEqual(impact.unverifiedSites.map(s => s.line), [7, 7, 11, 15, 18, 19]);
+            assert.ok(impact.unverifiedSites.every(s => s.reason === 'ambiguous-binding'));
+            assert.ok(impact.account.conserved);
+            assert.strictEqual(index.verify('price').valid, 4);
+            const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+            assert.strictEqual(trace.result.treeAccount.callSites.confirmed, 2);
+            assert.strictEqual(trace.result.treeAccount.callSites.unverified, 2);
+        } finally { rm(dir); }
+    });
+
+    it('withholds stale targets on assignment patterns, escaped bindings and hoisted locals', () => {
+        for (const body of [
+            'function run(other) { let quote = price; ({ rate: quote } = other); return quote(1); }',
+            'function run(other) { let quote = price; (quote) = other; return quote(2); }',
+            'const quote = price; function run(qu\\u006fte) { return quote(3); }',
+            'const quote = price; function run() { if (true) { var quote; } quote = tax; return quote(4); }',
+            'const quote = price; function run() { return ((quote = tax) => quote(5))(); }',
+            'function run() { const quote = price; function use() { quote = tax; return quote(6); var quote; } return use(); }',
+            'function run() { function use() { const quote = price; return quote(7); } const price = tax; return use(); }',
+            'function run() { return (function price() { const quote = price; return quote(8); })(); }',
+            'function run() { ({ rate: price } = { rate: tax }); const quote = price; return quote(9); }',
+            'function run() { let quote = price; qu\\u006fte = tax; return quote(10); }',
+            'function run() { const quote = price; function use(xs) { for (var quote of xs) {} return quote(11); } return use([tax]); }',
+        ]) {
+            const dir = tmp({ 'cost.js': [...sources, body].join('\n') });
+            try { assert.deepStrictEqual(args(idx(dir).impact('price', { line: 1 })), [], body); }
+            finally { rm(dir); }
+        }
+    });
+});
+
+
 describe('fix #829: rename indirect invocations at the original callable token', () => {
     const { applyRenamePlan } = require('./helpers');
     for (const [file, name, adapter] of [

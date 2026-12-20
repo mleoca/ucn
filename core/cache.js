@@ -1027,7 +1027,8 @@ function clearAllCaches() {
 // v363 (fix #839): disjoint declarations retain distinct symbol records on one line.
 // v364 (fix #819): module receivers require evidence reaching their own binding.
 // v365 (fix #813): Rust imports and inline modules carry exact lexical positions.
-const CACHE_FORMAT_VERSION = 365;
+// v366 (fix #817): JavaScript aliases carry use-site ownership and write uncertainty.
+const CACHE_FORMAT_VERSION = 366;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

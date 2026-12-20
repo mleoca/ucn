@@ -3203,7 +3203,7 @@ function findCallsInCode(code, parser) {
     // block locals into the rest of a module (`let effect = batchedEffect`
     // inside a loop rewrote a later module-level `effect()` call), producing
     // false external edges and caller/callee disagreement.
-    const aliases = new Map();  // aliasName -> [{ target, declarationIndex, scopeStart, scopeEnd }]
+    const aliases = new Map();  // aliasName -> [{ target, declarator, scope }]
     const nonCallableNames = new Set();  // Track names assigned non-callable values
     const localVarTypes = new ReceiverTypeMap();  // Track local variable types: varName -> typeName (for receiverType inference)
     // One-hop `const` aliases of member paths (fix #381):
@@ -3592,25 +3592,66 @@ function findCallsInCode(code, parser) {
         return tree.rootNode;
     };
     const recordAlias = (name, target, declarator) => {
-        const scope = aliasScope(declarator);
+        const owner = aliasScope(declarator);
+        const scope = isFunctionNode(owner) ? owner.childForFieldName('body') : owner;
+        if (!scope) return;
         if (!aliases.has(name)) aliases.set(name, []);
-        aliases.get(name).push({
-            target,
-            declarationIndex: declarator.startIndex,
-            scopeStart: scope.startIndex,
-            scopeEnd: scope.endIndex,
-        });
+        aliases.get(name).push({ target, declarator, scope });
     };
-    const resolveAlias = (name, callNode) => {
+    // A loop's 'var' is hoisted to its containing function, including
+    // calls after the loop. It can hide an alias even outside the loop.
+    const reachesAlias = (ref, scope, name) => {
+        if (!jsReachesScope(ref, scope, moduleScopes, name)) return false;
+        for (const raw of escaped?.get(name) || []) {
+            if (!jsReachesScope(ref, scope, moduleScopes, raw)) return false;
+        }
+        const vars = varBindings.get(name);
+        if (vars) {
+            for (let p = ref.parent; p && !sameNode(p, scope); p = p.parent) {
+                if (vars.has(p.id)) return false;
+            }
+        }
+        return true;
+    };
+    const resolveAlias = (name, ref) => {
         const records = aliases.get(name);
-        if (!records) return undefined;
+        if (!records) return;
         let best;
         for (const record of records) {
-            if (record.declarationIndex > callNode.startIndex ||
-                callNode.startIndex < record.scopeStart || callNode.endIndex > record.scopeEnd) continue;
-            if (!best || record.declarationIndex > best.declarationIndex) best = record;
+            if (record.declarator.startIndex > ref.startIndex ||
+                ref.startIndex < record.scope.startIndex || ref.endIndex > record.scope.endIndex) continue;
+            if (!best || record.declarator.startIndex > best.declarator.startIndex) best = record;
         }
-        return best && best.target;
+        if (!best) return;
+        // A lexical declaration, parameter, catch or loop variable can
+        // mask the alias in only part of its enclosing scope. Within a
+        // nested var's own block, stop at that declaration's scope.
+        const { target, declarator, scope } = best;
+        const block = declarator.parent?.parent;
+        const localBlock = block?.type === 'statement_block' &&
+            block.startIndex <= ref.startIndex && ref.endIndex <= block.endIndex;
+        if (!reachesAlias(ref, localBlock ? block : scope, name)) return;
+        const initializer = declarator.childForFieldName('value');
+        const alternatives = Array.isArray(target);
+        let uncertain = alternatives && (target.length < 2 || target[0] !== target[1]);
+        if (!uncertain && declarator.childForFieldName('name').type === 'identifier') {
+            // The initializer can itself be shadowed, e.g. a function
+            // parameter with the same name as an outer export.
+            const token = alternatives ? initializer.childForFieldName('consequence') : initializer;
+            const source = token.text;
+            if (!reachesAlias(token, tree.rootNode, source)) {
+                const binding = referenceScope(token, 'javascript', moduleScopes);
+                if (binding.local && !binding.defRows?.length) return;
+                if (!binding.local || statementsDeclaring(tree.rootNode, source).length ||
+                    possiblyWritten(source)) uncertain = true;
+            } else if (possiblyWritten(source, { scope: tree.rootNode })) uncertain = true;
+        }
+        if (declarator.parent?.firstChild?.type !== 'const' &&
+            (varBindings.get(name)?.get(scope.id) === null || possiblyWritten(name, best, ref))) uncertain = true;
+        return {
+            ...(alternatives ? { resolvedNames: target } : { resolvedName: target }),
+            ...(uncertain && { uncertain: true }),
+        };
     };
 
     const _patternDeclaresName = (pattern, name) => {
@@ -4242,25 +4283,47 @@ function findCallsInCode(code, parser) {
         return false;
     };
 
-    // A mutable destructured binding may have been replaced before its
-    // indirect call. Any possible write withholds receiver evidence. Pay
-    // for the write scan only in files with such a binding.
+    // A later standalone assignment cannot affect an earlier standalone
+    // invocation in the very block that declared the alias. A closure may
+    // run later and a loop may revisit the same site, so use no source
+    // order proof across these boundaries.
+    const definitelyLater = (write, declarator, ref) => {
+        if (!ref) return false;
+        const callee = ref.parent?.type === 'member_expression' || ref.parent?.type === 'subscript_expression'
+            ? ref.parent : ref;
+        const statement = callee.parent?.parent;
+        const block = statement?.parent;
+        return statement?.type === 'expression_statement' && write.parent?.type === 'expression_statement' &&
+            statement.endIndex <= write.startIndex && sameNode(block, write.parent.parent) &&
+            sameNode(block, declarator.parent?.parent) && (block.type === 'program' ||
+                (block.type === 'statement_block' && isFunctionNode(block.parent)));
+    };
+    // Index possible assignments lazily and ignore proven unrelated
+    // writes to another binding of the same name.
     let writtenNames;
-    const possiblyWritten = name => {
+    const possiblyWritten = (name, binding, ref) => {
         if (!writtenNames) {
-            const names = [];
-            for (const write of tree.rootNode.descendantsOfType([
-                'assignment_expression', 'augmented_assignment_expression', 'update_expression', 'for_in_statement',
-            ])) {
-                const lhs = write.childForFieldName(write.type === 'update_expression' ? 'argument' : 'left');
+            writtenNames = new Map();
+            for (const write of writes) {
+                const lhs = write.childForFieldName('left') || write.childForFieldName('argument');
                 const target = unwrapValueExpression(lhs, true);
                 if (target?.type === 'identifier' || target?.type.endsWith('_pattern')) {
-                    collectBoundPatternNames(target, names);
+                    const tokens = [];
+                    collectBoundPatternNames(target, tokens, true);
+                    for (const token of tokens) {
+                        const key = decodeJsSpelling(token.text, false);
+                        let list = writtenNames.get(key);
+                        if (!list) writtenNames.set(key, list = []);
+                        list.push({ token, write });
+                    }
                 }
             }
-            writtenNames = new Set(names);
         }
-        return writtenNames.has(name);
+        const list = writtenNames.get(name);
+        return !!list && (!binding || list.some(({ token, write }) =>
+            token.startIndex >= binding.scope.startIndex && token.endIndex <= binding.scope.endIndex &&
+            !definitelyLater(write, binding.declarator, ref) &&
+            (reachesAlias(token, binding.scope, name) || referenceScope(token, 'javascript', moduleScopes) === 'unknown')));
     };
 
     // The destructuring that binds `name` at `refNode`, when the innermost
@@ -4405,6 +4468,14 @@ function findCallsInCode(code, parser) {
             memberValue: true,
             enclosingFunction: getCurrentEnclosingFunction(),
         });
+    };
+    const callAliasFields = refNode => {
+        const name = refNode.text;
+        const destructured = destructuredBindingOf(refNode, name, true);
+        if (!destructured) return resolveAlias(name, refNode);
+        const key = destructured.key;
+        const indexed = key !== name && (destructured.source !== 'unknown' || resolveAlias(name, refNode)?.resolvedName === key);
+        return { destructured, ...(indexed && { resolvedName: key }) };
     };
     const destructuredFields = (refNode) => {
         const destructured = destructuredBindingOf(refNode, refNode.text);
@@ -4685,9 +4756,6 @@ function findCallsInCode(code, parser) {
 
             if (funcNode.type === 'identifier') {
                 // Direct call: foo()
-                const alias = resolveAlias(funcNode.text, node);
-                const resolvedName = typeof alias === 'string' ? alias : undefined;
-                const resolvedNames = Array.isArray(alias) ? alias : undefined;
                 const firstArg = getFirstStringArg(node);
                 let assignedTo = jsAssignmentTargetOf(node);
                 let assignedIterFields = {};
@@ -4708,8 +4776,6 @@ function findCallsInCode(code, parser) {
                 const requestConfig = getRequestConfig(node);
                 calls.push({
                     name: funcNode.text,
-                    ...(resolvedName && { resolvedName }),
-                    ...(resolvedNames && { resolvedNames }),
                     line: node.startPosition.row + 1,
                     callStart: node.startIndex,
                     callEnd: node.endIndex,
@@ -4717,7 +4783,7 @@ function findCallsInCode(code, parser) {
                     // A local binding of the name (fix #397): the call runs
                     // the local's value, not a same-name outer definition.
                     ...localShadowFields(funcNode, funcNode.text),
-                    ...destructuredFields(funcNode),
+                    ...callAliasFields(funcNode),
                     ...(assignedTo && { assignedTo }),
                     ...assignedIterFields,
                     enclosingFunction,
@@ -4770,7 +4836,6 @@ function findCallsInCode(code, parser) {
                             // foo.call() reads the same lexical binding as
                             // foo(). Index a destructured alias by its key,
                             // but only if this occurrence reads that binding.
-                            const destructured = destructuredBindingOf(objNode, objNode.text, true);
                             calls.push({
                                 name: objNode.text,
                                 line: objNode.startPosition.row + 1,
@@ -4779,8 +4844,7 @@ function findCallsInCode(code, parser) {
                                 isMethod: false,
                                 boundCall: true, ...reference,
                                 ...localShadowFields(objNode, objNode.text),
-                                ...(destructured && { destructured }),
-                                ...(destructured && destructured.key !== objNode.text && { resolvedName: destructured.key }),
+                                ...callAliasFields(objNode),
                                 enclosingFunction
                             });
                         } else if (objNode.type === 'member_expression') {
