@@ -18,6 +18,74 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #846: proved references beside unverified calls', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const { clearProjectCache } = require('../core/cache');
+    const prefix = 'function price(x) { return x * 10; }\r\nfunction tax(x) { return x * 100; }\r\n';
+    const rename = index => execute(index, 'plan', { name: 'price', line: 1, renameTo: 'cost' }).result;
+
+    for (const ext of ['js', 'ts']) {
+        it('merges both initializers with a call edit, keeping uncertain aliases visible in .' + ext, () => {
+            const file = 'rates.' + ext;
+            const source = prefix + 'function run(flag) { const label = "💳"; let a = price, b = price; ' +
+                'if (flag) a = b = tax; return a.call(null, 6) + b.apply(null, [7]) + price(1); }';
+            const dir = tmp({ [file]: source });
+            try {
+                const fresh = idx(dir);
+                const plan = rename(fresh);
+                fresh.saveCache();
+                const loaded = new ProjectIndex(dir);
+                assert.ok(loaded.loadCache());
+                for (const answer of [plan, rename(loaded)]) {
+                    assert.deepStrictEqual(answer.unverifiedSites.map(site => [site.line, site.reason]),
+                        [[3, 'ambiguous-binding'], [3, 'ambiguous-binding']]);
+                    const { contents, reviews } = applyRenamePlan(dir, answer);
+                    assert.deepStrictEqual(reviews, []);
+                    assert.strictEqual(contents[file], source.replaceAll('price', 'cost'));
+                }
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+    }
+
+    it('does not rename same-line property reads, parameter shadows or an uncertain receiver', () => {
+        const source = prefix +
+            'function run(s) { s.price(1); const quote = price, maybe = s.price; return (price => price)(quote); }\n' +
+            'function other(s, price) { s.price(1); const quote = price; return quote(6); }\n' +
+            'function toObject(s) { s.price(1); return { price }; }';
+        const dir = tmp({ 'rates.js': source });
+        try {
+            const plan = rename(idx(dir));
+            assert.deepStrictEqual(plan.unverifiedSites.map(s => s.line), [3, 4, 5]);
+            const { contents } = applyRenamePlan(dir, plan);
+            assert.strictEqual(contents['rates.js'], source.replace('function price(', 'function cost(')
+                .replace('quote = price,', 'quote = cost,').replace('{ price }', '{ price: cost }'));
+        } finally { rm(dir); }
+    });
+
+    it('respects destination capture on an alias initializer beside an uncertain call', () => {
+        const dir = tmp({ 'rates.js': prefix +
+            'function run(flag, cost) { let quote = price; if (flag) quote = tax; return quote(6); }' });
+        try {
+            const plan = rename(idx(dir));
+            assert.strictEqual(plan.unverifiedCount, 1);
+            assert.ok(plan.changes.some(c => c.line === 3 && c.needsReview));
+            assert.ok(plan.changes.every(c => c.newExpression === undefined));
+        } finally { rm(dir); }
+    });
+
+    it('keeps the ambiguous Python method while editing a later module reference', () => {
+        const source = 'def price(x): return x * 10\ndef run(s): s.price(1); quote = price; return quote(2)';
+        const dir = tmp({ 'rates.py': source });
+        try {
+            const plan = rename(idx(dir));
+            assert.deepStrictEqual(plan.unverifiedSites.map(s => s.reason), ['method-ambiguous']);
+            const { contents } = applyRenamePlan(dir, plan);
+            assert.strictEqual(contents['rates.py'], source.replace('def price(', 'def cost(')
+                .replace('quote = price', 'quote = cost'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #810: discover TypeScript module sources and their declarations', () => {
     const { LANGUAGES } = require('../languages');
     const { ALL_SUPPORTED_EXTENSIONS, detectManifestHints, isTestFile } = require('../core/discovery');

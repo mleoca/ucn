@@ -5707,8 +5707,44 @@ function plan(index, name, options = {}) {
             const selfReceived = new RegExp(
                 `(?:^|[^A-Za-z0-9_$.])(?:self|cls|this)\\s*\\.\\s*` +
                 `${escapeRegExp(name)}(?![A-Za-z0-9_$])`);
-            const unverifiedLines = new Set(planUnverified.map(site =>
-                `${site.file}:${site.line}`));
+            const unverifiedLines = new Map();
+            for (const site of planUnverified) {
+                const key = `${site.file}:${site.line}`;
+                if (!unverifiedLines.has(key)) unverifiedLines.set(key, []);
+                unverifiedLines.get(key).push(site);
+            }
+            // An unverified call and a proved bare reference can share a
+            // line, e.g. 'let f = price; if (flag) f = tax; f(1)'. Retain
+            // the call for review, editing only a distinct lexical token.
+            const lineStarts = new Map();
+            const distinctReference = (record, sites) => {
+                if (def.className || record.receiver || !Number.isInteger(record.column) ||
+                    !['module', 'local'].includes(record.scopeBinding) ||
+                    langTraits(index.files.get(record.file)?.language)?.embeddedSyntax) return false;
+                let lines;
+                try { lines = index._getFileLines(record.file); } catch { return false; }
+                const row = record.line - 1;
+                const text = lines[row];
+                const column = record.column;
+                if (!text || column < 0 || text.slice(column, column + name.length) !== name) return false;
+                return sites.every(({ _token: token }) => {
+                    if (!token || token.file !== record.file || token.column === column) return false;
+                    if (!token.range) return Number.isInteger(token.column) && token.column >= 0 &&
+                        text.slice(token.column, token.column + name.length) === name;
+                    if (!lineStarts.has(record.file)) {
+                        let at = 0;
+                        lineStarts.set(record.file, lines.map(line => {
+                            const start = at;
+                            at += line.length + 1;
+                            return start;
+                        }));
+                    }
+                    const start = lineStarts.get(record.file)[row];
+                    const range = token.range;
+                    if (range.start < start || range.start >= start + text.length || range.end <= range.start) return false;
+                    return start + column + name.length <= range.start || start + column >= range.end;
+                });
+            };
             const insideFunctionLike = (filePath, line) => {
                 const symbols = index.files.get(filePath)?.symbols || [];
                 return symbols.some(symbol => scopeKinds.has(symbol.type) &&
@@ -5953,11 +5989,12 @@ function plan(index, name, options = {}) {
                 if (first.usageType !== 'reference' || first.isDefinition) continue;
                 // Every record of the line is decided (fix #392): two
                 // references on one line are two tokens.
-                const records = [first, ...(first.sameLine || [])].filter(eligible);
+                const rel = first.relativePath || first.file;
+                const unverified = unverifiedLines.get(`${rel}:${first.line}`);
+                const records = [first, ...(first.sameLine || [])].filter(record =>
+                    eligible(record) && (!unverified || distinctReference(record, unverified)));
                 if (records.length === 0) continue;
                 const ref = records[0];
-                const rel = ref.relativePath || ref.file;
-                if (unverifiedLines.has(`${rel}:${ref.line}`)) continue;
                 const existing = changes.find(change =>
                     change.file === rel && change.line === ref.line);
                 const verdicts = records.map(verdictFor);
