@@ -188,14 +188,40 @@ function compilationGuards(body, style) {
         const { row, column } = node.startPosition;
         guards.push({ key: JSON.stringify([path, tokens]), name, line: row + 1, column });
     }
-    return guards;
+    return guards.length ? { guards, block: attributes ? body : null } : null;
 }
 
-function changedCompilationGuards(before, after) {
+// A position change alone can be harmless. In an attribute-based block,
+// a leading discard of a primitive literal neither binds a name nor uses
+// one. Compare every remaining statement in order. Later inserts can
+// steal an attribute or follow a diverging statement, and macro expansion
+// can observe the exact source position even in an unchanged statement.
+function withoutLiteralDiscards(block) {
+    if (block.type !== 'block' || block.hasError ||
+        block.descendantsOfType(['inner_attribute_item', 'inner_doc_comment_marker', 'macro_invocation']).length) return null;
+    const remaining = [];
+    for (const child of block.namedChildren) {
+        if (!remaining.length && child.type === 'let_declaration' && child.childCount === 5 &&
+            child.childForFieldName('pattern')?.type === '_') {
+            const value = child.childForFieldName('value');
+            if (value?.type === 'boolean_literal' || (value?.type === 'integer_literal' &&
+                Number(value.text.replaceAll('_', '')) <= 0x7fffffff)) continue;
+        }
+        remaining.push([child.type, child.text]);
+    }
+    return JSON.stringify(remaining);
+}
+
+function changedCompilationGuards(prior, next) {
+    const before = prior?.guards || [], after = next?.guards || [];
     const oldKeys = new Set(before.map(g => g.key));
     const newKeys = new Set(after.map(g => g.key));
     const changed = after.filter(g => !oldKeys.has(g.key));
     const sites = changed.length ? changed : before.filter(g => !newKeys.has(g.key));
+    if (sites.length && prior?.block && next?.block && before.length === after.length) {
+        const key = withoutLiteralDiscards(prior.block);
+        if (key !== null && key === withoutLiteralDiscards(next.block)) return [];
+    }
     return sites.map(({ name, line, column }) => ({
         name, line, column, reason: 'conditional-compilation-changed',
         ...(!changed.length && { revision: 'base' }),
@@ -1921,9 +1947,9 @@ function classifyChange(before, after, language) {
     if (traits.restrictedLineBreaks) Object.defineProperty(change, 'lineBreaks', {
         value: changedGaps(before.restrictedGaps || [], after.restrictedGaps || []),
     });
-    if (before.compilationGuards?.length || after.compilationGuards?.length) {
+    if (before.compilationGuards || after.compilationGuards) {
         Object.defineProperty(change, 'guardChanges', {
-            value: changedCompilationGuards(before.compilationGuards || [], after.compilationGuards || []),
+            value: changedCompilationGuards(before.compilationGuards, after.compilationGuards),
         });
     }
     if (traits.localCallRisks || traits.scalarParameters) Object.defineProperty(change, 'localCallRisks', {

@@ -2320,6 +2320,33 @@ describe('fix #797: local conditional compilation', () => {
         } finally { rm(dir); }
     }
 
+    it('fix #847: accepts unchanged conditional code shifted only by a primitive discard', () => {
+        const body = (...lines) => ['pub fn read() -> i32 {', ...lines, '}', ''].join('\n');
+        const guarded = ['    #[cfg(all())]', '    let value = 2;', '    value'];
+        const imports = [
+            '    #[cfg(all())]', '    use std::cmp::max as choose;',
+            '    #[cfg(any())]', '    use std::cmp::min as choose;', '    choose(1, 2)',
+        ];
+        compare('lib.rs', body(...imports), body('    let _ = 13;', ...imports));
+        compare('lib.rs', body('    let _ = true;', ...guarded), body(...guarded));
+        compare('lib.rs', body(...guarded), body('    let _ = 0xff;', ...guarded));
+        for (const stmt of ['let _ = 9999999999;', 'let _ = 256u8;', 'let _: u8 = false;',
+            'let _ = missing;', 'let _ = missing();', 'let value = 3;']) {
+            compare('lib.rs', body(...guarded), body('    ' + stmt, ...guarded), 'cfg', 3);
+        }
+        compare('lib.rs', body(...guarded), body('    let _ = 7;', ...guarded).replace('all()', 'any()'), 'cfg', 3);
+        // Even a literal can steal an attribute and expose an invalid binding.
+        compare('lib.rs', body('    #[cfg(any())]', '    let x = missing;', '    9'),
+            body('    #[cfg(any())]', '    let _ = 9;', '    let x = missing;', '    9'), 'cfg');
+        for (const prefix of ['    //! doc', '    /*! doc */', '    #![allow(unused)]']) {
+            compare('lib.rs', body(prefix, ...guarded), body('    let _ = 4;', prefix, ...guarded), 'cfg', 4);
+        }
+        const tail = ['    #[cfg(all())]', '    { 1 }'];
+        compare('lib.rs', body('    let _ = true;', ...tail), body(...tail, '    let _ = true;'), 'cfg');
+        const observesLine = ['    #[cfg(all())]', '    const A: [u8; 3] = [0; line!() as usize];', '    1'];
+        compare('lib.rs', body(...observesLine), body('    let _ = 1;', ...observesLine), 'cfg', 3);
+    });
+
     it('tracks added, removed, stacked and moved attributes, ignoring trivia and literal text', () => {
         const body = lines => ['pub fn read() -> i32 {', ...lines, '    x', '}', ''].join('\n');
         const attr = '    #[cfg(any())]';
