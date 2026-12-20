@@ -579,6 +579,78 @@ describe('test units: a language whose tests are not read', () => {
     });
 });
 
+describe('fix #1025: Go test names are selected in the package test binary', () => {
+    const source = (pkg, ...names) => 'package ' + pkg + '\nimport "testing"\n' +
+        names.map(name => 'func ' + name + '(t *testing.T) {}').join('\n') + '\n';
+    it('holds both package twins, preserving independent tests and whole-package commands', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/store\n',
+            'billing/a_test.go': source('billing', 'TestCharge', 'TestOnly'),
+            'billing/b_test.go': source('billing_test', 'TestCharge', 'TestCharges'),
+            'other/a_test.go': source('billing', 'TestCharge'),
+        });
+        try {
+            const index = idx(dir);
+            const model = createTestModel(index);
+            const files = ['billing/a_test.go', 'billing/b_test.go', 'other/a_test.go'].map(file => path.join(dir, file));
+            for (const file of files.slice(0, 2)) {
+                const [twin, independent] = model.unitsOf(file).units;
+                assert.strictEqual(model.describe(file, twin).selectorWithheld, 'name-not-unique');
+                assert.strictEqual(model.describe(file, independent).selector.command,
+                    "go test ./billing -run '^" + independent.name + "$'");
+                assert.strictEqual(model.fileFacts(file).run.command, 'go test ./billing');
+            }
+            const other = files[2];
+            assert.strictEqual(model.describe(other, model.unitsOf(other).units[0]).selector.command,
+                "go test ./other -run '^TestCharge$'");
+            assert.deepStrictEqual(commandsFor(model, files), ['go test ./billing ./other']);
+        } finally { rm(dir); }
+    });
+
+    it('ignores dot and underscore source files, including their TestMain and colliding tests', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/store\n',
+            'active_test.go': source('store', 'TestCharge'),
+            '_ignored_test.go': source('store_test', 'TestCharge') + 'func TestMain(m *testing.M) {}\n',
+            '.dot_test.go': source('store_test', 'TestCharge'),
+        });
+        try {
+            const index = idx(dir);
+            const { units } = rowsOf(index, 'active_test.go');
+            assert.strictEqual(units[0].selector.command, "go test . -run '^TestCharge$'");
+            assert.ok(!units[0].conditional);
+            for (const name of ['_ignored_test.go', '.dot_test.go']) {
+                const hidden = rowsOf(index, name);
+                assert.strictEqual(hidden.facts.role, 'support');
+                assert.deepStrictEqual(hidden.units, []);
+                assert.strictEqual(hidden.model.selectorOf(hidden.filePath, null).reason, 'path-not-selectable');
+                assert.deepStrictEqual(commandsFor(hidden.model, [hidden.filePath]), []);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('accounts for build-dependent twins but not outputless examples or methods', () => {
+        const dir = tmp({
+            'go.mod': 'module example.com/store\n',
+            'normal_test.go': source('store', 'TestCharge', 'TestCart') +
+                'func Example_total() {\n  // Output:\n}\n',
+            'external_linux_test.go': source('store_test', 'TestCharge'),
+            'external_test.go': 'package store_test\ntype Helper struct{}\nfunc (h Helper) TestCart() {}\n' +
+                'func Example_total() {}\n',
+        });
+        try {
+            const index = idx(dir);
+            const { units } = rowsOf(index, 'normal_test.go');
+            assert.strictEqual(units[0].selectorWithheld, 'name-not-unique');
+            assert.strictEqual(units[1].selector.command, "go test . -run '^TestCart$'");
+            assert.strictEqual(units[2].selector.command, "go test . -run '^Example_total$'");
+            const constrained = rowsOf(index, 'external_linux_test.go');
+            assert.strictEqual(constrained.units[0].selectorWithheld, 'build-constraint');
+            assert.strictEqual(constrained.facts.runWithheld, 'conditional-tests');
+        } finally { rm(dir); }
+    });
+});
+
 describe('test units: commands for several files', () => {
     it('joins the files of one runner and one directory, and keeps other runners apart', () => {
         const dir = projectOf({

@@ -3793,13 +3793,13 @@ function selectorReceiverIsLocal(tree, line, column) {
 }
 
 
-/**
- * The tests a Go file declares, as "go test" finds them: in a _test.go
- * file, a function (never a method) named Test or Fuzz followed by nothing
- * or by a rune that is not lower case; TestMain is the harness, not a
- * test; an Example runs only when its body ends in an output comment. A
- * Benchmark runs only when asked for, so it is not one of the tests.
- */
+// cmd/go ignores source files beginning with a dot or underscore, even
+// when their directory was named explicitly. They cannot gate or run tests.
+function ignoredGoSource(relativePath) {
+    const first = relativePath[relativePath.lastIndexOf('/') + 1];
+    return first === '_' || first === '.';
+}
+
 /**
  * Does a Go test file hold a TestMain that may keep the package's tests
  * from running. A TestMain decides nothing when the first statement of
@@ -3809,7 +3809,7 @@ function selectorReceiverIsLocal(tree, line, column) {
  * calls Run, or hands `m` to something else, decides.
  */
 function testGate(fileEntry, helpers) {
-    if (!/_test\.go$/.test(fileEntry.relativePath)) return false;
+    if (!fileEntry.relativePath.endsWith('_test.go') || ignoredGoSource(fileEntry.relativePath)) return false;
     if (!(fileEntry.symbols || []).some(symbol => symbol.name === 'TestMain' && !symbol.className)) return false;
     const tree = helpers.tree();
     if (!tree) return true;
@@ -3879,8 +3879,16 @@ const GO_PLATFORM_WORDS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'fre
     'mips64le', 'mips64p32', 'mips64p32le', 'ppc', 'ppc64', 'ppc64le', 'riscv', 'riscv64', 's390', 's390x',
     'sparc', 'sparc64', 'wasm']);
 
+/**
+ * The tests a Go file declares, as "go test" finds them: in a _test.go
+ * file, a function (never a method) named Test or Fuzz followed by nothing
+ * or by a rune that is not lower case; TestMain is the harness, not a
+ * test; an Example runs only when its body ends in an output comment. A
+ * Benchmark runs only when asked for, so it is not one of the tests.
+ */
 function testUnits(fileEntry, helpers) {
-    if (!/_test\.go$/.test(fileEntry.relativePath)) return { units: [], inheriting: false, complete: true };
+    if (!fileEntry.relativePath.endsWith('_test.go')) return { units: [], inheriting: false, complete: true };
+    if (ignoredGoSource(fileEntry.relativePath)) return { units: [], inheriting: false, complete: true, notCollected: true };
     // name_GOOS_test.go, name_GOARCH_test.go, name_GOOS_GOARCH_test.go
     const words = fileEntry.relativePath.split('/').pop().replace(/_test\.go$/, '').split('_').slice(1);
     const platform = words.length > 0 && GO_PLATFORM_WORDS.has(words[words.length - 1]);

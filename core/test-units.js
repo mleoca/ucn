@@ -1594,9 +1594,10 @@ const SELECTORS = {
         if (unit) words.push('--grep', shellWord(titlePattern(unit, runner.id)));
         return command(runner, words);
     },
-    'go-test'(model, runner, fileEntry, unit) {
+    'go-test'(model, runner, fileEntry, unit, filePath) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        if (model.declared(filePath)?.notCollected) return withheld('path-not-selectable');
         if (fileEntry.buildConstraint || (unit && unit.notInEveryBuild)) return withheld('build-constraint');
         const dir = posixDir(file);
         const pkg = dir ? `./${dir}` : '.';
@@ -1749,7 +1750,6 @@ function createTestModel(index, options = {}) {
         exports: new Map(),
         runners: new Map(),
         jsConfigs: new Map(),
-        gates: new Map(),
         plugins: new Map(),
         guards: new Map(),
         foreign: new Map(),
@@ -2292,43 +2292,62 @@ function createTestModel(index, options = {}) {
         return { tests: out, open: behindUnknown, withheld: withheldAny };
     };
 
-    /**
-     * Is there code beside a test file that the runner lets decide which
-     * tests run (the language's `testGate`): a TestMain in its Go package
-     * that may not run the tests. (pytest's conftest.py files are read
-     * with the modules they stand above: see guardsOf.)
-     */
-    const gatedAtRunTime = (filePath, runner) => {
-        const relativePath = index.files.get(filePath).relativePath;
-        const decides = candidate => {
-            if (!model.gates.has(candidate)) {
-                const entry = index.files.get(candidate);
-                const gate = entry && langTraits(entry.language)?.testGate;
-                let answer = false;
-                if (typeof gate === 'function') {
-                    try {
-                        answer = !!gate(entry, helpersFor(candidate, entry));
-                    } catch (e) {
-                        answer = true;
-                    }
-                }
-                model.gates.set(candidate, answer);
+    // go test builds a package and its external test package into the
+    // same test binary. TestMain and -run both operate at that boundary.
+    let goPackages;
+    const goPackage = relativePath => {
+        if (!goPackages) {
+            goPackages = new Map();
+            for (const [file, entry] of index.files) {
+                if (!entry.relativePath.endsWith('_test.go')) continue;
+                const dir = posixDir(entry.relativePath);
+                if (!goPackages.has(dir)) goPackages.set(dir, { files: [] });
+                goPackages.get(dir).files.push(file);
             }
-            return model.gates.get(candidate);
-        };
-        if (runner.id === 'go-test') {
-            if (!model.goTestFiles) {
-                model.goTestFiles = new Map();
-                for (const [candidate, entry] of index.files) {
-                    if (!/_test\.go$/.test(entry.relativePath)) continue;
-                    const dir = posixDir(entry.relativePath);
-                    if (!model.goTestFiles.has(dir)) model.goTestFiles.set(dir, []);
-                    model.goTestFiles.get(dir).push(candidate);
-                }
-            }
-            return (model.goTestFiles.get(posixDir(relativePath)) || []).some(decides);
         }
-        return false;
+        return goPackages.get(posixDir(relativePath));
+    };
+
+    const gatedAtRunTime = (filePath, runner) => {
+        if (runner.id !== 'go-test') return false;
+        const group = goPackage(index.files.get(filePath).relativePath);
+        if (!group) return false;
+        return group.gated ??= group.files.some(file => {
+            const entry = index.files.get(file);
+            const gate = langTraits(entry.language)?.testGate;
+            if (typeof gate !== 'function') return false;
+            try {
+                return !!gate(entry, helpersFor(file, entry));
+            } catch (e) {
+                return true;
+            }
+        });
+    };
+
+    // Look up potential collisions in the symbol inventory first. Reading
+    // an unrelated file's tests can parse its entire tree for examples.
+    const goTitleClashes = relativePath => {
+        const group = goPackage(relativePath);
+        if (group.clashes) return group.clashes;
+        const first = new Map(), candidates = new Set();
+        for (const file of group.files) {
+            for (const symbol of index.files.get(file).symbols || []) {
+                if (symbol.type !== 'function' || symbol.className || symbol.receiver || symbol.isMethod) continue;
+                if (first.has(symbol.name)) {
+                    candidates.add(first.get(symbol.name));
+                    candidates.add(file);
+                } else first.set(symbol.name, file);
+            }
+        }
+        const names = new Set();
+        group.clashes = new Set();
+        for (const file of candidates) {
+            for (const test of model.declared(file)?.units || []) {
+                if (names.has(test.name)) group.clashes.add(test.name);
+                names.add(test.name);
+            }
+        }
+        return group.clashes;
     };
 
     // ---- a reader that gives facts per file (`derived`): pytest ----------
@@ -3525,6 +3544,10 @@ function createTestModel(index, options = {}) {
             const clashes = clashesByFile.get(filePath);
             if (!clashes) return withheld('generated-cases');
             if (clashes.has(titleKey(title, runner.id))) return withheld('name-not-unique');
+        } else if (unit && runner.id === 'go-test') {
+            if (!unit.notInEveryBuild && goTitleClashes(fileEntry.relativePath).has(unit.name)) {
+                return withheld('name-not-unique');
+            }
         } else if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
             other.name === unit.name && other.suite.length === unit.suite.length &&
             other.suite.every((name, i) => name === unit.suite[i]) &&
