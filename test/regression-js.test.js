@@ -18,6 +18,52 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #996: wildcard runtime exports alongside explicit TypeScript types', () => {
+    const { esmApi } = require('../core/esm-api');
+    for (const ext of ['ts', 'tsx']) it(ext + ' keeps named and wildcard forwards distinct in either query order', () => {
+        const files = {
+            ['source.' + ext]: 'export function Value(id:number){return id}',
+            ['types.' + ext]: 'export type Value=string;',
+            ['barrel.' + ext]: 'export type {Value} from "./types";\nexport * from "./source"',
+            ['reverse.' + ext]: 'export * from "./source";\nexport {type Value} from "./types"',
+            ['star.' + ext]: 'export * from "./barrel"; export * from "./cycle"',
+            ['cycle.' + ext]: 'export * from "./star"',
+            ['named.' + ext]: 'export {Value} from "./barrel"',
+            ['erased.' + ext]: 'export type * from "./star"',
+        };
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const entries of [Object.keys(files), Object.keys(files).reverse()]) {
+                const lookup = esmApi(index);
+                for (const file of entries) {
+                    const rows = lookup(index.files.get(path.join(dir, file)));
+                    assert.deepStrictEqual(rows, index.fileExports(file), file);
+                    const typeOnly = ['types', 'erased', 'named'].includes(file.split('.')[0]);
+                    assert.deepStrictEqual(rows.map(r => [r.name, r.type, !!r.isTypeExport]),
+                        [['Value', typeOnly ? 'type' : 'function', typeOnly]], file);
+                    assert.strictEqual(rows[0].startLine, file === 'barrel.' + ext ? 2 : 1);
+                }
+            }
+        } finally { rm(dir); }
+    });
+    it('does not choose between conflicting runtime stars hidden by one explicit type', () => {
+        const dir = tmp({ 'source.ts': 'export function Item(){}',
+            'other.ts': 'export class Item{}',
+            'api.ts': 'export type Item=number; export * from "./source"; export * from "./other"',
+            'relay.ts': 'export * from "./api"',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['api.ts', 'relay.ts']) {
+                const rows = index.fileExports(file);
+                assert.strictEqual(rows.length, 0);
+                assert.strictEqual(rows.apiInfo.ambiguousExports, 1);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #995: a merged TypeScript name exposes only its value at runtime', () => {
     for (const ext of ['ts', 'tsx']) it(ext + ' checks each merged declaration and forwards its kind', () => {
         const files = {

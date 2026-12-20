@@ -215,7 +215,8 @@ function collect(index, entry, eligible) {
 function rows(index, table) {
     const result = [];
     const ambiguous = [];
-    for (const [key, link] of table.members) {
+    for (const [key, binding] of table.members) {
+        const link = table.emitted?.has(key) ? table.emitted.get(key) : binding;
         if (!link) {
             ambiguous.push(key);
             continue;
@@ -276,11 +277,51 @@ function rows(index, table) {
     return result.sort((a, b) => a.startLine - b.startLine || codeUnitCompare(a.name, b.name));
 }
 
+// A type-only explicit binding hides a star for type checking, but
+// the emitted JS still contains that star (#996). Keep values apart:
+// a downstream named re-export of the binding is erased, while a
+// downstream wildcard copies the value. Only compute these for api.
+function emittedStars(tables, pending) {
+    const queue = [];
+    function offer(table, name, route, link) {
+        if (route.typeOnly || route.imported != null || name === 'default' ||
+            !table.members.get(name)?.typeOnly || link?.typeOnly) return;
+        const emitted = table.emitted ||= new Map();
+        const current = emitted.get(name);
+        if (current === null) return;
+        if (link && current?.origin.id === link.origin.id) {
+            if (route.order < current.route.order) current.route = route;
+            return;
+        }
+        emitted.set(name, current || !link ? null : { origin: link.origin, route });
+        queue.push([table, name]);
+    }
+    for (const table of pending) {
+        for (const star of table.stars) {
+            if (star.typeOnly) continue;
+            const provider = tables.get(star.source);
+            // Seed shadows here and also consume values discovered by
+            // earlier lookups in the same project-wide listing.
+            for (const key of table.explicit.keys()) {
+                if (table.members.get(key)?.typeOnly && provider.members.has(key)) {
+                    offer(table, key, star, provider.members.get(key));
+                }
+            }
+            if (provider.emitted) {
+                for (const [key, link] of provider.emitted) offer(table, key, star, link);
+            }
+        }
+    }
+    for (const [table, name] of queue) {
+        for (const sub of table.consumers) offer(sub.table, name, sub.route, table.emitted.get(name));
+    }
+}
+
 // Propagate only changed bindings. A key progresses from absent to
 // one origin to ambiguous, never back. Thus even a cycle of stars
 // terminates without a depth cutoff. Already completed providers can
 // supply later queries in the same project listing without recomputing.
-function esmTables(index) {
+function esmTables(index, includeRuntime = false) {
     const tables = new Map();
     const kinds = new Map();
     const eligible = file => {
@@ -353,12 +394,13 @@ function esmTables(index) {
                 }
             }
         }
+        if (includeRuntime) emittedStars(tables, pending);
         return root;
     };
 }
 
 function esmApi(index) {
-    const lookup = esmTables(index);
+    const lookup = esmTables(index, true);
     return entry => {
         const table = lookup(entry);
         return table ? rows(index, table) : null;
