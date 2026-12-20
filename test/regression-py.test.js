@@ -13233,6 +13233,100 @@ describe('fix #1010: Python __all__ publishes a spelling without proving its own
     }
 });
 
+describe('fix #1027: a Python module receiver follows the import visible at its use', () => {
+    const files = {
+        'pkg/__init__.py': 'from .a import read\n__all__ = ["read"]',
+        'pkg/a.py': 'def read(x): return "A"',
+        'pkg/b.py': 'def read(x): return "B"',
+        'pkg/forward.py': 'from .b import read',
+    };
+    const planSites = (index, name) => {
+        const plan = execute(index, 'plan', { name, renameTo: 'loadFresh' }).result;
+        assert.ok(plan.account.conserved);
+        return plan.changes.filter(s => s.file === 'client.py').map(s => s.line);
+    };
+    it('separates local and sibling calls through direct, package and re-export aliases in both directions', () => {
+        for (const outer of ['import pkg as api', 'import pkg.a as api', 'from pkg import a as api']) {
+            for (const inner of ['import pkg.b as api', 'from pkg import b as api',
+                'import pkg.forward as api', 'from pkg import forward as api']) {
+                const dir = tmp({ ...files, 'client.py': [
+                    outer, 'def local():', '    ' + inner, '    return api.read(1)',
+                    'def sibling():', '    return api.read(1)',
+                ].join('\n') });
+                try {
+                    const index = idx(dir);
+                    for (const [file, caller, line] of [['pkg/a.py', 'sibling', 6], ['pkg/b.py', 'local', 4]]) {
+                        const name = file + ':1:read';
+                        const incoming = execute(index, 'show', { name }).result.context;
+                        const outgoing = execute(index, 'show', { name: caller }).result.context;
+                        const impact = execute(index, 'impact', { name }).result;
+                        assert.ok(incoming.meta.account.conserved && outgoing.meta.calleeAccount.conserved && impact.account.conserved);
+                        assert.deepStrictEqual(incoming.callers.filter(s => s.relativePath === 'client.py').map(s => s.line), [line]);
+                        assert.deepStrictEqual(outgoing.callees.filter(s => s.name === 'read').map(s => s.relativePath), [file]);
+                        assert.deepStrictEqual(impact.byFile.flatMap(f => f.sites).filter(s => s.file === 'client.py').map(s => s.line), [line]);
+                        assert.deepStrictEqual(planSites(index, name), [line]);
+                    }
+                } finally { rm(dir); }
+            }
+        }
+    });
+    it('uses the exact attribute in a grouped reference or closure, including multibyte source', () => {
+        const dir = tmp({ ...files, 'client.py': [
+            'import pkg as api', 'def local():', '    import pkg.b as api', '    def inner():',
+            '        return "🐍", (api.read)(1)', '    return inner()',
+            'def sibling():', '    return (api.read)(1)',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(planSites(index, 'pkg/a.py:1:read'), [8]);
+            assert.deepStrictEqual(planSites(index, 'pkg/b.py:1:read'), [5]);
+        } finally { rm(dir); }
+    });
+    it('keeps a class attribute import out of a sibling function', () => {
+        const dir = tmp({ ...files, 'client.py': [
+            'from pkg import a as api', 'class Local:', '    import pkg.b as api', 'def run(): return api.read(1)',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(planSites(index, 'pkg/a.py:1:read'), [4]);
+            assert.deepStrictEqual(planSites(index, 'pkg/b.py:1:read'), []);
+        } finally { rm(dir); }
+    });
+    it('holds a package forward when another top-level import takes its local name', () => {
+        const dir = tmp({ ...files, 'client.py': 'import pkg as api\nimport pkg.b as api\ndef run(): return api.read(1)' });
+        try {
+            const result = execute(idx(dir), 'plan', { name: 'pkg/a.py:1:read', renameTo: 'loadFresh' }).result;
+            assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'));
+            assert.ok(result.changes.every(c => !c.newExpression));
+        } finally { rm(dir); }
+    });
+    it('preserves both candidates for captures, alternative imports and same-line rebindings', () => {
+        for (const local of [
+            'import pkg.b\n    match [pkg.b]:\n        case [api]: pass',
+            'try:\n        import pkg.b as api\n    except ImportError:\n        import pkg.a as api',
+            'import pkg.b as api; import pkg.a as api',
+        ]) {
+            const dir = tmp({ ...files, 'client.py': 'import pkg.a as api\ndef local():\n    ' + local + '\n    return api.read(1)' });
+            try {
+                const index = idx(dir);
+                for (const name of ['pkg/a.py:1:read', 'pkg/b.py:1:read']) {
+                    const result = execute(index, 'show', { name }).result.context;
+                    assert.ok(result.meta.account.conserved);
+                    assert.ok(!result.callers.some(s => s.relativePath === 'client.py'));
+                    assert.ok(result.unverifiedCallers.some(s => s.relativePath === 'client.py' && s.reason === 'ambiguous-binding'));
+                    const held = execute(index, 'plan', { name, renameTo: 'loadFresh' }).result;
+                    assert.ok(held.unverifiedSites.some(s => s.file === 'client.py' && s.reason === 'ambiguous-binding'));
+                    assert.ok(held.changes.some(c => c.reviewReason === 'ambiguous-binding'));
+                    assert.ok(held.changes.every(c => !c.newExpression));
+                }
+                const localCalls = execute(index, 'show', { name: 'local' }).result.context;
+                assert.ok(localCalls.unverifiedCallees.some(s => s.name === 'read' && s.reason === 'ambiguous-binding'));
+                assert.ok(localCalls.meta.calleeAccount.conserved);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #1016: Python namespace aliases can expose the dictionary behind a bound method', () => {
     for (const mutation of [
         'get = globals().get\nget.__self__["read"] = fast',

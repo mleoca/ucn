@@ -6087,7 +6087,7 @@ function plan(index, name, options = {}) {
                     if (ref.receiver) {
                         const viaModule = !ref.receiverLocalBinding
                             ? _moduleAttributeBindingReaches(index, ref.file, ref.receiver, name,
-                                renameTargetFiles, 8, { configurationVerdict })
+                                renameTargetFiles, 8, { configurationVerdict, reference: ref })
                             : null;
                         return viaModule === 'yes' ? 'edit' : viaModule === 'unknown' ? 'review' : null;
                     }
@@ -6157,7 +6157,7 @@ function plan(index, name, options = {}) {
                     !ref.receiverLocalBinding
                     ? _moduleAttributeBindingReaches(
                         index, ref.file, ref.receiver, name,
-                        renameTargetFiles, 8, { configurationVerdict })
+                        renameTargetFiles, 8, { configurationVerdict, reference: ref })
                     : null;
                 if (moduleOwnership === 'yes') return 'edit';
                 if (moduleOwnership === 'unknown') return 'review';
@@ -7390,7 +7390,8 @@ function plan(index, name, options = {}) {
         changes.some(change => change.newExpression) &&
         require('./python-rename').pythonMethodRenameRisk(index, def, readPlanUsages(), changes);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
-        (require('./python-rename').pythonReceiverRenameRisk(index, def, changes) ||
+        (planUnverified.find(site => site.dispatchVia === 'ambiguous-module-receiver') ||
+        require('./python-rename').pythonReceiverRenameRisk(index, def, changes) ||
         (pythonProviders && !unresolvedPythonExports && require('./python-rename').uneditedPythonReceiver(
             index, def, readPlanUsages(), changes, pythonProviders, pythonStars)));
     const jsSpelling = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !privateRename && !def.className &&

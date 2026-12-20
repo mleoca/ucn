@@ -386,6 +386,30 @@ function pythonBareAliasInScope(index, entry, call) {
     });
 }
 
+// Pattern captures bind locals even after the case body. Receiver-local
+// flags do not cover every capture shape. A candidate here only triggers
+// a lexical resolution at the use, never a confirmation or exclusion.
+function pythonPatternReceiver(index, entry, receiver) {
+    const memo = index._opMemo?.('pythonPatternReceivers');
+    let names = memo?.get(entry.path);
+    if (!names) {
+        let content;
+        try { content = index._readFile(entry.path); } catch { return true; }
+        names = new Set();
+        if (content.includes('case')) {
+            const found = withTree(index, entry.path, content, entry.language, tree => {
+                for (const pattern of tree.rootNode.descendantsOfType('case_clause')) {
+                    for (const id of pattern.descendantsOfType('identifier')) names.add(pythonSourceName(id.text));
+                }
+                return true;
+            });
+            if (!found) return true;
+        }
+        memo?.set(entry.path, names);
+    }
+    return names.has(receiver);
+}
+
 /**
  * A module import is recorded file-wide. Find the import this receiver
  * sees, with no competing root binding or member write (fix #556).
@@ -394,15 +418,23 @@ function pythonBareAliasInScope(index, entry, call) {
 function pythonModuleAliasImport(index, file, call) {
     const site = call.callSite;
     const rootName = call.receiverModuleSpecifier ? call.receiverRoot : call.receiver;
-    if (site?.start == null || site.end == null || !rootName) return null;
+    const byPosition = site?.start == null || site.end == null;
+    if (!rootName || (byPosition && (!Number.isInteger(call.column) || !Number.isInteger(call.line)))) return null;
     const memo = index._opMemo?.('pythonModuleAliasImports');
-    const key = `${file}\0${site.start}`;
+    const location = byPosition ? `${call.line}:${call.column}` : site.start;
+    const key = `${file}\0${location}`;
     if (memo?.has(key)) return memo.get(key);
     let content;
     try { content = index._readFile(file); } catch { return null; }
     const result = withTree(index, file, content, 'python', tree => {
-        const token = tree.rootNode.descendantForIndex(site.start, site.end);
+        // Bare references (including a grouped receiver expression) have
+        // line and column, while cached call records have exact offsets.
+        const token = byPosition
+            ? tree.rootNode.descendantForPosition({ row: call.line - 1, column: call.column })
+            : tree.rootNode.descendantForIndex(site.start, site.end);
         if (token?.parent?.type !== 'attribute') return null;
+        if (byPosition && (token.text !== call.name || token.startPosition.column !== call.column ||
+            !sameNode(token.parent.childForFieldName('attribute'), token))) return null;
         let root = token.parent;
         while (root?.type === 'attribute') root = unwrap(root.childForFieldName('object'));
         if (root?.type !== 'identifier' || root.text !== rootName) return null;
@@ -427,7 +459,7 @@ function pythonModuleAliasImport(index, file, call) {
         const spec = call.receiverModuleSpecifier;
         if (spec ? imports.some(item => !item.dotted) : imports.length !== 1) return null;
         const siteImport = imports.find(item => (!spec || item.dotted === spec) &&
-            (item.end <= site.start || crossesFunction(root, scope)));
+            (item.end <= token.startIndex || crossesFunction(root, scope)));
         if (!siteImport) return null;
         const entry = index.files.get(file);
         let module = spec;
@@ -1726,7 +1758,7 @@ function jsPatternTail(body, rest) {
 
 module.exports = {
     pythonNameEscapes: escapes,
-    pythonModuleMemberWritten, pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
+    pythonPatternReceiver, pythonModuleMemberWritten, pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
     jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
     jsRequiredSpecifier, jsRequiredMember, requiredMemberWritten, jsPathOf, jsUnwrap, isExact,
     jsIsParameter, jsWrittenNames,

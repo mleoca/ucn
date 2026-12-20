@@ -5876,9 +5876,16 @@ function findCallers(index, name, options = {}) {
                 // become exclusion evidence).
                 // A parameter or local of the enclosing function is not the
                 // module (fix #515, the callee side's rule).
-                const recvSubmoduleRel = (!call.receiverIsModule && call.isMethod && call.receiver &&
-                    langTraits(fileEntry.language)?.typeSystem === 'structural')
-                    ? _submoduleReceiverAt(index, fileEntry, call) : null;
+                const scopedImport = _scopedModuleReceiver(index, fileEntry, call);
+                if (scopedImport?.unknown) {
+                    routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs,
+                        { dispatchVia: 'ambiguous-module-receiver' });
+                    continue;
+                }
+                const recvSubmoduleRel = scopedImport?.relative ||
+                    ((!call.receiverIsModule && call.isMethod && call.receiver &&
+                        langTraits(fileEntry.language)?.typeSystem === 'structural')
+                        ? _submoduleReceiverAt(index, fileEntry, call) : null);
                 // A module object the program loads by path or by a literal
                 // name (fix #507, core/loaded-modules.js): `mod =
                 // importlib.util.module_from_spec(spec)` with the spec read
@@ -6013,7 +6020,7 @@ function findCallers(index, name, options = {}) {
                             continue;
                         }
                     }
-                    const recvBindings = recvExportedNamespace
+                    const recvBindings = scopedImport ? [scopedImport.binding] : recvExportedNamespace
                         ? [] : (compositeOwnership?.verdict === 'yes'
                             ? [compositeOwnership.binding]
                             : _structuralModuleBindings(fileEntry, call));
@@ -9918,7 +9925,14 @@ function findCallees(index, definition, options = {}) {
             // #513, `loadedModuleOfReceiver`).
             if (call.isMethod && (call.receiver || call.receiverRoot || call.receiverModuleSpecifier) &&
                 (langTraits(language)?.loadedModule || call.receiverIsModule && langTraits(language)?.embeddedSyntax)) {
-                const loaded = _moduleAtReceiver(index, fileEntry, call);
+                const scopedImport = _scopedModuleReceiver(index, fileEntry, call);
+                if (scopedImport?.unknown) {
+                    noteUnverified(siteId, call, 'ambiguous-binding');
+                    continue;
+                }
+                const loaded = scopedImport
+                    ? { kind: 'file', file: path.resolve(index.root, scopedImport.relative), via: 'import' }
+                    : _moduleAtReceiver(index, fileEntry, call);
                 if (loaded?.kind === 'written') {
                     noteUnverified(siteId, call, 'possible-dispatch');
                     continue;
@@ -16678,6 +16692,47 @@ function _writtenModuleProducer(index, entry, record) {
         _moduleAtReceiver(index, entry, record)?.kind === 'written';
 }
 
+// File-wide import records do not distinguish a local import from an
+// import in a sibling function. For a competing module receiver, ask the
+// lexical resolver about this exact token and follow only its import.
+function _scopedModuleReceiver(index, entry, call) {
+    if (!call.isMethod || !call.receiver || call.receiverRoot || call.receiverType ||
+        call.receiverModuleSpecifier || !langTraits(entry?.language)?.moduleNamesImportable) return null;
+    const named = (entry.importBindings || []).filter(b => (b.alias || b.name) === call.receiver);
+    if (!named.length || !named.some(b => b.kind === 'import'
+        ? entry.moduleResolved?.[b.module] : _submoduleOfImportBinding(index, entry, b))) return null;
+    // Several sibling imports can bind the same package root. They are
+    // not competing owners when the imported binding itself is identical.
+    const [first] = named;
+    const competing = named.some(b => b.module !== first.module || b.kind !== first.kind || b.name !== first.name);
+    // Static same-scope imports have a separate last-write proof for
+    // directly declared names. It cannot cover a forwarded member.
+    const competingScope = competing && named.some(b => {
+        if (b.deferred || !_moduleImportBindings(entry).includes(b)) return true;
+        const rel = b.kind === 'import' ? entry.moduleResolved?.[b.module] : _submoduleOfImportBinding(index, entry, b);
+        const owner = rel && index.files.get(path.resolve(index.root, rel));
+        return owner && _moduleImportBindings(owner).some(item => (item.alias || item.name) === call.name);
+    });
+    if (!call.receiverLocalBinding && !competingScope &&
+        !lazyLoadedModules().pythonPatternReceiver(index, entry, call.receiver)) return null;
+    const resolved = lazyLoadedModules().pythonModuleAliasImport(index, entry.path, call);
+    if (!resolved) return { unknown: true };
+    const candidates = named.filter(b => b.line === resolved.line);
+    if (candidates.length !== 1) return { unknown: true };
+    const [binding] = candidates;
+    if (binding.kind !== 'import') {
+        if (_submoduleOfImportBinding(index, entry, binding) !== resolved.relative) return { unknown: true };
+        const parent = entry.moduleResolved?.[binding.module];
+        const provider = parent && index.files.get(path.resolve(index.root, parent));
+        if (provider && _moduleImportBindings(provider).some(b =>
+            (b.alias || b.name) === binding.name)) return { unknown: true };
+    }
+    if (lazyLoadedModules().pythonModuleMemberWritten(index, resolved.relative, call.name, entry.path)) {
+        return { unknown: true };
+    }
+    return { binding, relative: resolved.relative };
+}
+
 // A plain package import also exposes submodules its initializer
 // explicitly binds. Follow only uniquely bound submodule imports to a
 // single module-level function. A coincidentally named file is not proof.
@@ -16824,6 +16879,14 @@ function _moduleAttributeBindingReaches(index, filePath, receiverName, name,
     if (!fileEntry || !receiverName || !name ||
         langTraits(fileEntry.language)?.typeSystem !== 'structural') return null;
 
+    if (options.reference && langTraits(fileEntry.language)?.moduleNamesImportable) {
+        const scopedImport = _scopedModuleReceiver(index, fileEntry, {
+            ...options.reference, name, isMethod: true,
+        });
+        if (scopedImport?.unknown) return 'unknown';
+        if (scopedImport) return _nameBindingReaches(index, path.resolve(index.root, scopedImport.relative),
+            name, targetFiles, maxDepth, options);
+    }
     const starts = new Set();
     let matchedBinding = false;
     let unknown = false;
