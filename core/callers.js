@@ -17433,28 +17433,46 @@ function _csharpReceiverRootShadowed(index, first, enclosing) {
     return false;
 }
 
+// Survive internal record copies without passing a definition to JSON.
+const CSHARP_ALIAS_OWNER = Symbol('csharpAliasOwner');
+
 // A using alias can stand for a namespace (N.Owner.Run) or for the
 // declaring type (T.Run). Bind it in this physical namespace body before
 // checking the literal spelling against other types in the project.
 function _csharpUsingReceiver(index, call, enclosing, file) {
-    if (!call.isMethod || call.receiverType || call.receiverLocalBinding ||
-        call.receiverTypeQualifier || call.receiverTypeArgs || call.callSite?.start == null) return null;
+    if (!call.isMethod || call.receiverTypeQualifier || call.receiverTypeNamespace ||
+        call.receiverTypeArgs || call.callSite?.start == null) return null;
+    // For an instance the name belongs to its construction or annotation.
+    // Do not transplant the invocation's scope onto a definition elsewhere.
+    const instance = call.receiverType;
+    const siteToken = instance ? call.receiverTypeEvidence : call.callSite;
+    if (instance) {
+        if (!['constructor', 'annotation'].includes(siteToken?.source) ||
+            !enclosing || !Number.isInteger(siteToken.start) || siteToken.line < enclosing.startLine ||
+            (siteToken.type && siteToken.type !== instance) || call.receiverTypeFlowFile || call.receiverHopType) return null;
+    } else if (call.receiverLocalBinding) return null;
     const fields = call.receiverFields;
-    const path = call.receiverIsTypeQualified && call.receiver ? [call.receiver] :
+    const path = instance ? [instance] : call.receiverIsTypeQualified && call.receiver ? [call.receiver] :
         call.receiverRoot === 'this' && fields?.length >= 1 && !call.receiver?.startsWith('this.') ? fields : null;
     if (!path) return null;
     const first = path[0];
     if (!csharpUsings(index, file).aliases.has(first) ||
+        (enclosing && _declaredTypeParameterNames(enclosing).has(first)) ||
         _csharpReceiverRootShadowed(index, first, enclosing)) return null;
     const entry = index.files.get(file);
     const tree = index._getParsedTree?.(file, index._readFile(file), entry.language);
-    const token = tree?.rootNode.descendantForIndex(call.callSite.start, call.callSite.end);
+    const token = tree?.rootNode.descendantForIndex(siteToken.start, siteToken.end);
     if (!token) return null;
     const site = require('../languages/csharp-scope').usingScopesOf(token).at(-1)?.namespace || '';
     const scope = csharpUsings(index, file, site, token);
     const alias = scope.aliases.get(first);
-    if (!alias || scope.unreadable || scope.ambiguousAliases.has(first) ||
-        scope.aliasSyntax.get(first)?.includes('<')) return null;
+    if (!alias || scope.unreadable || scope.ambiguousAliases.has(first)) return null;
+    const syntax = scope.aliasSyntax.get(first);
+    let arity = 0;
+    if (syntax?.includes('<')) {
+        arity = _csharpTypeWithArity(syntax)?.arity;
+        if (!arity || path.length !== 1) return null;
+    }
     const { namespaces, types } = require('./type-denotation').csharpDeclaredNames(index);
     const owner = scope.aliasScopes.get(first);
     for (let ns = site; ; ns = ns.slice(0, Math.max(ns.lastIndexOf('.'), 0))) {
@@ -17463,7 +17481,7 @@ function _csharpUsingReceiver(index, call, enclosing, file) {
         if (ns === owner) break;
         if (!ns) return null;
     }
-    const nested = (index.symbols.get(first) || []).filter(d => d.enclosingType &&
+    const nested = (index.symbols.get(first) || []).filter(d => d.enclosingType && !d.typeArity &&
         IDENTITY_TYPE_KINDS.has(d.type) && index.files.get(d.file)?.language === entry.language);
     let root = alias, container;
     if (nested.length) {
@@ -17479,12 +17497,16 @@ function _csharpUsingReceiver(index, call, enclosing, file) {
             if (visible.length) {
                 if (visible.length !== 1) return null;
                 if (path.length > 2) return null;
+                arity = 0;
                 if (path.length === 2) container = visible[0];
                 // The indexed enclosingType records the immediate owner.
                 root = [ref.def.namespace, !container && holder, first].filter(Boolean).join('.');
                 break;
             }
             const parents = parentRefsOfClass(index, ref);
+            // Reaching the top without finding a nested name leaves the
+            // alias visible. A same-named type inside another class cannot hide it.
+            if (!parents.length && !ref.def.enclosingType) break;
             if (parents.length !== 1 || parents[0].external) return null;
             ref = parents[0];
         }
@@ -17493,14 +17515,21 @@ function _csharpUsingReceiver(index, call, enclosing, file) {
     const name = expanded.pop();
     const namespace = expanded.join('.');
     const target = (index.symbols.get(name) || []).filter(d =>
-        IDENTITY_TYPE_KINDS.has(d.type) && !d.typeArity &&
+        IDENTITY_TYPE_KINDS.has(d.type) && (d.typeArity || 0) === arity &&
         [d.namespace, d.enclosingType].filter(Boolean).join('.') === namespace &&
         index.files.get(d.file)?.language === entry.language);
     if (target.length !== 1 || (container && (target[0].file !== container.file ||
         target[0].startLine < container.startLine || target[0].endLine > container.endLine))) return null;
     const { receiverRoot, receiverField, receiverFields, receiverRootType, receiverRootNamespace, ...rest } = call;
     void receiverRoot; void receiverField; void receiverFields; void receiverRootType; void receiverRootNamespace;
-    return { ...rest, receiver: name, receiverIsTypeQualified: true, receiverTypeQualifier: namespace };
+    const generic = arity ? { receiverTypeArgs: arity } : {};
+    // Keep the unique owner on this temporary record. A namespace alone
+    // cannot distinguish two types with different generic arity in one file.
+    if (instance) {
+        return { ...rest, ...generic, receiverType: name, receiverTypeNamespace: namespace,
+            [CSHARP_ALIAS_OWNER]: target[0] };
+    }
+    return { ...rest, ...generic, receiver: name, receiverIsTypeQualified: true, receiverTypeQualifier: namespace };
 }
 
 /**
@@ -17593,6 +17622,7 @@ function _importRebinding(index, fileEntry, filePath, name, definition) {
 // Resolve at the written type, where using directives and aliases apply.
 // A conflicting or unknown owner only withdraws confirmation (#1013).
 function _declaredObjectClass(index, file, entry, call) {
+    if (call[CSHARP_ALIAS_OWNER] && call[CSHARP_ALIAS_OWNER].name === call.receiverType) return call[CSHARP_ALIAS_OWNER];
     const traits = langTraits(entry.language);
     if (traits?.callExpressionSyntax === 'cpp') return _cppObjectClass(index, file, call);
     if (traits?.nameReferenceFamily !== 'csharp' || !call.isMethod ||

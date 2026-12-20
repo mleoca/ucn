@@ -14,6 +14,41 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1028: C# type aliases with nested decoys and generic target types', () => {
+    for (const [type, call, modifier] of [
+        ['Alpha', 'Reader.Read()', 'static '],
+        ['Alpha<T>', 'Reader.Read()', 'static '],
+        ['Alpha', 'new Reader().Read()', ''],
+        ['Alpha', 'Reader r = new Reader(); r.Read()', ''],
+        ['Alpha<T>', 'var r = new Reader(); r.Read()', ''],
+    ]) it(type + ' via ' + call, () => {
+        const method = 'public ' + modifier + 'int Read()=>1;';
+        const dir = tmp({ 'Calls.cs': [
+            'namespace Project {',
+            'using Reader = Project.Left.' + type.replace('<T>', '<int>') + ';',
+            'namespace Left { public class ' + type + ' { ' + method + ' } }',
+            'class Box { public class Reader { ' + method + ' } }',
+            'namespace Left { public class ' + (type === 'Alpha' ? 'Alpha<T>' : 'Alpha') + ' { ' + method + ' } }',
+            'class Client { public void Run() {',
+            call + ';',
+            '} } }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const line of [3, 4, 5]) {
+                const name = 'Calls.cs:' + line + ':Read';
+                const context = execute(index, 'show', { name }).result.context;
+                assert.ok(context.meta.account.conserved);
+                assert.deepStrictEqual(context.callers.map(c => c.line), line === 3 ? [7] : []);
+                const plan = execute(index, 'plan', { name, renameTo: 'ReadNext' }).result;
+                assert.strictEqual(plan.changes.some(c => c.line === 7 && c.newExpression?.includes('ReadNext')), line === 3);
+            }
+            const out = execute(index, 'show', { name: 'Run' }).result.context;
+            assert.deepStrictEqual(out.callees.filter(c => c.name === 'Read').map(c => c.startLine), [3]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1017: C# static receivers honor scoped aliases and nearer declarations', () => {
     for (const [alias, scope, receiver, line] of [
         ['Reader = R.Alpha', 'namespace Inner { class Reader { @ } }', 'Reader', 3],
