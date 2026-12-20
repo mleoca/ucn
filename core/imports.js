@@ -23,9 +23,10 @@ function isUnresolvedExpression(item) {
  *
  * @param {string} content - File content
  * @param {string} language - Language name
+ * @param {object} [options] - Query-only language adapter options.
  * @returns {{ imports: Array<{ module: string, names: string[], type: string, line: number }> }}
  */
-function extractImports(content, language) {
+function extractImports(content, language, options) {
     // Use JS language module for TS/TSX (same import syntax), but the actual language's parser
     const moduleLang = (language === 'typescript' || language === 'tsx') ? 'javascript' : language;
 
@@ -33,7 +34,7 @@ function extractImports(content, language) {
     if (langModule && typeof langModule.findImportsInCode === 'function') {
         const parser = getParser(language);
         if (parser) {
-            const imports = langModule.findImportsInCode(content, parser);
+            const imports = langModule.findImportsInCode(content, parser, options);
             const dynamicCount = imports.filter(i => i.dynamic).length;
             const importAliases = imports.aliases || null;
             return { imports, dynamicCount, importAliases };

@@ -6,7 +6,7 @@
  */
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
-const { referenceScope, scopeFields } = require('./lexical-scope');
+const { referenceScope, scopeFields, pythonScopeBindingTable } = require('./lexical-scope');
 const { encodeStringRegions } = require('../core/string-regions');
 
 
@@ -4573,13 +4573,47 @@ function findCallsInTree(code, tree, parser, sink = null) {
     return calls;
 }
 
+// API queries need the spelling and line of each local token. The graph's
+// module-level list of originals plus renames loses the correspondence in
+// `from m import (f as g, f as h, f)`. A later unconditional binding wins.
+// Skip unresolved conditional alternatives instead of picking a provider.
+function pythonApiImports(root, candidates, typeOnly, wildcardNames) {
+    const imports = [];
+    const stars = root.descendantsOfType('wildcard_import').filter(n => !typeOnly(n.parent))
+        .map(n => ({ start: n.startIndex, names: wildcardNames?.(n.parent.childForFieldName('module_name')?.text) }));
+    const bindings = pythonScopeBindingTable(root);
+    for (const local of candidates) {
+        const sites = bindings.get(local);
+        if (!sites) continue;
+        for (let i = sites.length - 1; i >= 0; i--) {
+            const { node, kind } = sites[i];
+            if (kind !== 'import') break;
+            const item = node.parent, stmt = item.parent;
+            if (typeOnly(stmt)) continue;
+            if (stmt.parent?.type !== 'module' || stmt.hasError ||
+                stars.some(s => s.start > node.startIndex && (!s.names || s.names.has(local)))) break;
+            const aliased = item.type === 'aliased_import';
+            const original = aliased ? item.childForFieldName('name')?.text : local;
+            const from = stmt.type === 'import_from_statement';
+            const module = from ? stmt.childForFieldName('module_name')?.text : original;
+            if (original && module) {
+                imports.push({ module, names: [original], local, line: node.startPosition.row + 1,
+                    type: from ? 'from' : 'import', explicit: from && aliased && local === original });
+            }
+            break;
+        }
+    }
+    return imports;
+}
+
 /**
  * Find all imports in Python code using tree-sitter AST
  * @param {string} code - Source code to analyze
  * @param {object} parser - Tree-sitter parser instance
+ * @param {object} [options] - apiBindings selects final module bindings for a public listing.
  * @returns {Array<{module: string, names: string[], type: string, line: number}>}
  */
-function findImportsInCode(code, parser) {
+function findImportsInCode(code, parser, options = {}) {
     const tree = parseTree(parser, code);
     const imports = [];
     let importAliases = null;  // {original, local}[] — tracks renamed imports
@@ -4699,6 +4733,11 @@ function findImportsInCode(code, parser) {
         }
         return null;
     };
+
+    if (options.apiBindings) {
+        return pythonApiImports(tree.rootNode, options.apiBindings, stmt =>
+            !options.localTyping && importDeferral(stmt) === 'type-checking', options.wildcardNames);
+    }
 
     traverseTreeCached(tree.rootNode, (node) => {
         // import statement: import os, import sys as system

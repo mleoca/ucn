@@ -334,6 +334,82 @@ function exporters(index, filePath) {
     return results;
 }
 
+// A public import lives at the local alias token. Only a unique module
+// declaration in the provider can supply its signature. An external or
+// ambiguous provider still establishes a re-export, not its type.
+function pythonPublicImports(index, entry, api) {
+    const results = new Map();
+    const candidates = api.names || new Set((entry.exportDetails || [])
+        .filter(e => e.type === 're-export' && !api.local.has(e.line)).map(e => e.name));
+    if (!candidates.size || !entry.importBindings?.some(b => candidates.has(b.alias || b.name))) return results;
+    const sourceOf = spec => {
+        const rel = entry.moduleResolved?.[spec];
+        return typeof rel === 'string' && index.files.get(path.resolve(index.root, rel));
+    };
+    const wildcardNames = spec => {
+        const source = sourceOf(spec);
+        if (!source || source.parseRecovery) return null;
+        const visible = pythonApiScope(source);
+        if (visible.names) return visible.names;
+        if (visible.dynamic || source.importNames?.includes('*')) return null;
+        // Without __all__, a wildcard binds public module names only.
+        // Overestimate conditional bindings when guarding an earlier import.
+        const names = new Set(source.moduleAssignedNames);
+        for (const sym of source.symbols) names.add(sym.name);
+        for (const imp of source.importBindings || []) names.add(imp.alias || imp.name);
+        return new Set([...names].filter(name => !name.startsWith('_')));
+    };
+    const { imports } = extractImports(index._readFile(entry.path), 'python', {
+        apiBindings: candidates, localTyping: !!entry.moduleResolved?.typing, wildcardNames,
+    });
+    const definitions = new Map();
+    function lookup(source, name) {
+        if (!source) return null;
+        if (!definitions.has(source)) {
+            const names = new Map();
+            const { local } = pythonApiScope(source);
+            for (const sym of source.symbols) {
+                if (sym.className || sym.isMethod || local.has(sym.nameLine || sym.startLine)) continue;
+                names.set(sym.name, names.has(sym.name) ? null : sym);
+            }
+            for (const imp of source.importBindings || []) {
+                if (!local.has(imp.line)) names.delete(imp.alias || imp.name);
+            }
+            for (const assigned of source.moduleAssignedNames || []) {
+                if (names.get(assigned)?.type !== 'state') names.delete(assigned);
+            }
+            definitions.set(source, names);
+        }
+        return definitions.get(source).get(name);
+    }
+
+    for (const imp of imports) {
+        const { local: name, names: [original], line, module } = imp;
+        if (api.names ? !api.names.has(name) : !imp.explicit) continue;
+        const from = imp.type === 'from';
+        const source = sourceOf(module);
+        const symbol = from && lookup(source, original);
+        const child = from && !symbol && entry.moduleResolved?.[
+            module + (module.endsWith('.') ? '' : '.') + original];
+        const alias = name !== original ? ' as ' + name : '';
+        const fallback = from ? `re-export ${original}${alias} from '${module}'`
+            : `re-export ${original}${alias}`;
+        results.set(name, {
+            name,
+            ...(alias && { sourceName: original }),
+            type: symbol?.type || 're-export',
+            file: entry.relativePath,
+            startLine: line,
+            endLine: line,
+            params: symbol?.params,
+            returnType: symbol ? symbol.returnType : null,
+            signature: symbol ? index.formatSignature({ ...symbol, name }) : fallback,
+            reExportedFrom: child || source?.relativePath || module,
+        });
+    }
+    return results;
+}
+
 /**
  * Get exports for a specific file
  * @param {object} index - ProjectIndex instance
@@ -374,11 +450,12 @@ function fileExports(index, filePath, _visited) {
     }
 
     const python = fileEntry.language === 'python' && pythonApiScope(fileEntry);
+    const imported = python && pythonPublicImports(index, fileEntry, python);
 
     for (const symbol of fileEntry.symbols) {
         // impl blocks group members; the block itself is not an exportable
         // symbol (its name collides with the struct's, which IS listed).
-        if (symbol.type === 'impl') continue;
+        if (symbol.type === 'impl' || (imported && imported.has(symbol.name))) continue;
         if (aliasedAway.has(symbol.name) && !(symbol.modifiers || []).includes('export')) continue;
         const isExported = symbolIsExported(symbol, fileEntry, exportedNames);
 
@@ -429,8 +506,7 @@ function fileExports(index, filePath, _visited) {
 
         // Add re-exports: export { X } from './module'
         // Resolve to the source file and look up the symbol there
-        for (const exp of fileEntry.exportDetails) {
-            if (python && (python.local.has(exp.line) || (python.names && !python.names.has(exp.name)))) continue;
+        for (const exp of python ? [] : fileEntry.exportDetails) {
             if ((exp.type === 're-export' || exp.type === 're-export-all') && exp.source && !matchedNames.has(exp.name)) {
                 const resolvedSrc = resolveImport(exp.source, absPath, {
                     language: fileEntry.language,
@@ -591,70 +667,10 @@ function fileExports(index, filePath, _visited) {
         }
     }
 
-    // Python __all__ re-exports: names listed in __all__ that come from imports
-    // e.g. __init__.py: `from .utils import helper` + `__all__ = ["helper"]`
-    // `helper` is in fileEntry.exports but not in fileEntry.symbols
-    if (python?.names?.size) {
-        const matchedNames = new Set(results.map(r => r.name));
-        const unmatched = [...python.names].filter(name => !matchedNames.has(name));
-        if (unmatched.length > 0) {
-            // Read imports for exported names that have no local declaration.
-            const content = index._readFile(absPath);
-            const { imports: rawImports } = extractImports(content, 'python');
-            // Build name→module map from raw imports
-            const nameToModule = new Map();
-            for (const imp of rawImports) {
-                if (imp.names) {
-                    for (const name of imp.names) {
-                        if (name !== '*') nameToModule.set(name, imp.module);
-                    }
-                }
-            }
-            for (const name of unmatched) {
-                const sourceModule = nameToModule.get(name);
-                if (!sourceModule) continue;
-                const resolvedSrc = resolveImport(sourceModule, absPath, {
-                    language: 'python',
-                    root: index.root,
-                    extensions: index.extensions
-                });
-                if (!resolvedSrc) continue;
-                const sourceEntry = index.files.get(resolvedSrc);
-                const srcSymbol = sourceEntry && sourceEntry.symbols.find(s => s.name === name);
-                if (srcSymbol) {
-                    matchedNames.add(name);
-                    results.push({
-                        name,
-                        type: srcSymbol.type,
-                        file: fileEntry.relativePath,
-                        startLine: srcSymbol.startLine,
-                        endLine: srcSymbol.endLine,
-                        params: srcSymbol.params,
-                        returnType: srcSymbol.returnType,
-                        signature: index.formatSignature(srcSymbol),
-                        reExportedFrom: sourceEntry.relativePath
-                    });
-                } else {
-                    // Source not indexed or symbol not found — still list it
-                    matchedNames.add(name);
-                    results.push({
-                        name,
-                        type: 're-export',
-                        file: fileEntry.relativePath,
-                        startLine: undefined,
-                        endLine: undefined,
-                        params: undefined,
-                        returnType: null,
-                        signature: `re-export ${name} from '${sourceModule}'`,
-                        reExportedFrom: resolvedSrc
-                            ? (sourceEntry ? sourceEntry.relativePath : resolvedSrc)
-                            : sourceModule
-                    });
-                }
-            }
-        }
+    if (imported?.size) {
+        results.push(...imported.values());
+        results.sort((a, b) => a.startLine - b.startLine || codeUnitCompare(a.name, b.name));
     }
-
     if (python?.dynamic) {
         Object.defineProperty(results, 'apiInfo', { value: { pythonDynamicFiles: 1 } });
     }

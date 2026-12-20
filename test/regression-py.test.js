@@ -16,6 +16,122 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #911: Python re-exports belong to the module binding, at the local alias line', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const provider = [
+        'class Item:', '    def run(self): pass',
+        'def wrapper():', '    def run(hidden): pass', '    return run',
+        'def run(text: str) -> int: return 1',
+        'def _read(value): return value',
+    ].join('\n');
+    const query = (index, file) => execute(index, 'api', { file }).result;
+
+    it('matches multiline aliases individually and keeps provider lines out of the public file', () => {
+        const file = 'pkg/__init__.py';
+        const dir = tmp({
+            'pkg/lib.py': provider,
+            [file]: [
+                'from .lib import (', '    run as call,', '    run as _go,',
+                '    run,', '    _read as read,', ')',
+                '__all__ = ["call", "run"]', '__all__ += ["_go", "read"]',
+            ].join('\n'),
+        });
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const index of [idx(dir), parallel, cached]) {
+                const rows = query(index, file);
+                assert.deepStrictEqual(index.fileExports(file), rows);
+                assert.deepStrictEqual(rows.map(s => [s.name, s.startLine, s.sourceName]), [
+                    ['call', 2, 'run'], ['_go', 3, 'run'], ['run', 4, undefined], ['read', 5, '_read'],
+                ]);
+                for (const s of rows) {
+                    assert.strictEqual(s.file, file);
+                    assert.strictEqual(s.endLine, s.startLine);
+                    assert.strictEqual(s.reExportedFrom, 'pkg/lib.py');
+                    assert.strictEqual(s.type, 'function');
+                    assert.ok(s.signature.startsWith(s.name + ' '));
+                    assert.ok(s.signature.includes(s.name === 'read' ? 'value' : 'text: str'));
+                }
+            }
+            fs.writeFileSync(path.join(dir, file), 'from .lib import run as run');
+            cached.build(null, { quiet: true, workers: 0 });
+            assert.deepStrictEqual(query(cached, file).map(s => [s.name, s.startLine, s.type]),
+                [['run', 1, 'function']]);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('selects the final binding and ignores nested and typing-only imports', () => {
+        const dir = tmp({
+            'lib.py': provider,
+            'other.py': 'def run(other): pass',
+            'api.py': [
+                'from typing import TYPE_CHECKING', 'def live(hidden): pass',
+                'from other import run as live', 'from lib import run as live',
+                'if TYPE_CHECKING:', '    from other import run as live',
+                'def nested():', '    from lib import run as unused',
+                'class C:', '    from lib import run as inner',
+                'from lib import run as deleted', 'del deleted',
+                'from lib import run as replaced', 'def replaced(local): pass',
+                '__all__ = ["live", "unused", "inner", "deleted", "replaced"]',
+            ].join('\n'),
+        });
+        try {
+            const rows = query(idx(dir), 'api.py');
+            assert.deepStrictEqual(rows.map(s => [s.name, s.startLine]), [['live', 4], ['replaced', 14]]);
+            assert.match(rows[0].signature, /text: str/);
+            assert.match(rows[1].signature, /local/);
+        } finally { rm(dir); }
+    });
+
+    it('keeps earlier bindings only across unrelated wildcards', () => {
+        const dir = tmp({
+            'lib.py': provider,
+            'listed.py': 'from lib import run\n__all__ = []',
+            'implicit.py': 'def other(): pass',
+            'possible.py': 'def run(other): pass',
+            'api.py': 'from lib import run\nfrom implicit import *\nfrom listed import *\n__all__ = ["run"]',
+            'mixed.py': 'from lib import run\nfrom possible import *\n__all__ = ["run"]',
+            'unknown.py': 'from lib import run\nfrom dynamic import *\n__all__ = ["run"]',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(query(index, 'api.py').map(s => [s.name, s.reExportedFrom]), [['run', 'lib.py']]);
+            for (const file of ['mixed.py', 'unknown.py']) {
+                assert.ok(!query(index, file).some(s => s.reExportedFrom === 'lib.py'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('keeps unresolved providers visible without inferring the type of a namesake', () => {
+        const dir = tmp({
+            'pkg/__init__.py': '',
+            'pkg/lib.py': 'class Item:\n    def run(self): pass',
+            'pkg/api.py': [
+                'from .lib import run as call', 'from . import lib as mod',
+                'import subprocess as sp', 'from constructor import run as cached',
+                '__all__ = ["call", "mod", "sp", "cached"]',
+            ].join('\n'),
+            'pkg/unknown.py': [
+                'from .lib import run as call', 'if flag:', '    from .other import run as call',
+                '__all__ = ["call"]',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const rows = query(index, 'pkg/api.py');
+            assert.deepStrictEqual(rows.map(s => [s.name, s.reExportedFrom]), [
+                ['call', 'pkg/lib.py'], ['mod', 'pkg/lib.py'], ['sp', 'subprocess'], ['cached', 'constructor'],
+            ]);
+            assert.ok(rows.every(s => s.type === 're-export' && s.signature.includes(s.name)));
+            assert.deepStrictEqual(query(index, 'pkg/unknown.py'), []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #909: Python public names follow module scope and ordered __all__ updates', () => {
     const { clearProjectCache } = require('../core/cache');
     const definitions = [

@@ -87,8 +87,9 @@ function createLanguageAdapter(config) {
             return options ? languageModule.findCallsInCode(code, parser, options)
                 : languageModule.findCallsInCode(code, parser);
         },
-        findImports(code, parser) {
-            return languageModule.findImportsInCode(code, parser);
+        findImports(code, parser, options) {
+            return options ? languageModule.findImportsInCode(code, parser, options)
+                : languageModule.findImportsInCode(code, parser);
         },
         findExports(code, parser) {
             return languageModule.findExportsInCode(code, parser);
