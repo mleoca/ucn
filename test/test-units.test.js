@@ -697,6 +697,53 @@ describe('test units: a runner bound under another name is still the runner', ()
     });
 });
 
+describe('fix #1001: JavaScript test paths must reach the intended file literally', () => {
+    it('never turns a single-file command into a pattern selecting a sibling', () => {
+        for (const runner of ['node --test', 'mocha', 'jest', 'vitest']) {
+            const prelude = runner === 'node --test' ? "const test = require('node:test');\n" : '';
+            const source = prelude + (runner === 'mocha' ? 'it' : 'test') + "('price', () => {});\n";
+            const files = ['[a]', 'a{b,c}', 'a{1..3}', 'a', 'ab', 'ac', 'a2'];
+            const dir = tmp({
+                'package.json': JSON.stringify({ scripts: { test: runner } }),
+                ...Object.fromEntries(files.map(name => [name + '/price.test.js', source])),
+            });
+            try {
+                const index = idx(dir);
+                const model = createTestModel(index);
+                const paths = files.map(name => path.join(dir, name, 'price.test.js'));
+                for (const file of paths.slice(0, 3)) {
+                    assert.strictEqual(model.fileFacts(file).runWithheld, 'path-not-selectable', runner);
+                    const unit = model.unitsOf(file).units[0];
+                    assert.strictEqual(model.describe(file, unit).selectorWithheld, 'path-not-selectable', runner);
+                }
+                const command = commandsFor(model, paths);
+                assert.strictEqual(command.length, 1, runner);
+                assert.ok(command[0].includes('a/price.test.js'));
+                assert.ok(!/[{[]/.test(command[0]));
+            } finally { rm(dir); }
+        }
+    });
+
+    it('checks the runner-relative path with its own glob or URL syntax', () => {
+        for (const [runner, hold, keep] of [
+            ['node --test', ['x*', 'a?', '@(a)', '!(a)', '+(a)'], ['name#1', '(group)', 'a[', 'a{b}']],
+            ['vitest', ['x?', 'name#1'], ['@(a)', '(group)', 'a[', 'a{b}']],
+        ]) {
+            for (const name of [...hold, ...keep]) {
+                const file = '[workspace]/' + name + '/price.test.js';
+                const { facts, units } = answerFor({
+                    '[workspace]/package.json': JSON.stringify({ scripts: { test: runner } }),
+                    [file]: (runner === 'node --test' ? "const test = require('node:test');\n" : '') +
+                        "test('price', () => {});\n",
+                }, file);
+                assert.strictEqual(!!facts.run, keep.includes(name), runner + ' ' + file);
+                assert.strictEqual(!!units[0].selector, keep.includes(name), runner + ' ' + file);
+            }
+        }
+    });
+});
+
+
 describe('fix #988: runner paths select the intended test and file', () => {
     const source = 'def test_price():\n    pass\n';
     const python = file => answerFor({ 'pytest.ini': '[pytest]\n', [file]: source }, file);

@@ -1419,6 +1419,20 @@ function unselectableTitle(name) {
     return name === '' || UNSAFE_TITLE.test(name);
 }
 
+// A quoted pattern can still select a sibling (fix #1001). Node expands
+// its own globs. npx invokes a second shell where bracket expressions
+// and brace expansions can become paths again. Vitest loads via a URL.
+function selectableJsPath(file, runner) {
+    if (runner === 'node-test' && /[*?]|[!+@]\(/.test(file)) return false;
+    if (runner === 'vitest' && /[?#]/.test(file)) return false;
+    if (/\[[^\]/]+\]/.test(file)) return false;
+    for (const [braces] of file.matchAll(/\{[^{}]*\}/g)) {
+        if (braces.includes(',') || braces.includes('..')) return false;
+    }
+    return true;
+}
+
+
 function selectorTitle(unit, runner) {
     if (!unit.suite.length) return unit.name;
     const full = [...unit.suite, unit.name].join(' ');
@@ -1490,6 +1504,7 @@ const SELECTORS = {
     'node-test'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        if (!selectableJsPath(file, runner.id)) return withheld('path-not-selectable');
         // Node normalizes ./ away when spawning its per-file process.
         // Even -- in the parent leaves the child reading a leading option.
         if (file.startsWith('-')) return withheld('path-not-selectable');
@@ -1506,6 +1521,7 @@ const SELECTORS = {
     'jest'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        if (!selectableJsPath(file, runner.id)) return withheld('path-not-selectable');
         // jest holds a path it is given to its configuration: the file
         // pattern, the roots, the ignored paths (measured).
         const config = jsRunnerConfig(model, runner);
@@ -1522,6 +1538,7 @@ const SELECTORS = {
     'vitest'(model, runner, fileEntry, unit, filePath) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        if (!selectableJsPath(file, runner.id)) return withheld('path-not-selectable');
         const config = jsRunnerConfig(model, runner);
         if (config.state === 'unread') return withheld('runner-config-not-read');
         if (config.state === 'modeled' && !config.accepts(file)) return withheld('outside-runner-config');
@@ -1540,6 +1557,7 @@ const SELECTORS = {
     'mocha'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
+        if (!selectableJsPath(file, runner.id)) return withheld('path-not-selectable');
         // mocha adds the files its configuration names to the one given,
         // and applies its grep and ignore to it (measured).
         const config = jsRunnerConfig(model, runner);
