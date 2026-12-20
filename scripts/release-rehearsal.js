@@ -1,121 +1,153 @@
 #!/usr/bin/env node
 'use strict';
 
-// Whether the release gate already passed on the commit being published.
-//
-//   node scripts/release-rehearsal.js   (in the Publish workflow's test job)
-//
-// The Eval workflow's release job runs `npm run trust:gate`, the board the
-// Publish workflow enforces. When that job passed on the exact commit the
-// tag names, running the board again proves nothing new, so the publish job
-// skips it. The answer is `reuse=true` only for a completed run of
-// .github/workflows/eval.yml on this commit whose release job, in its latest
-// attempt, concluded `success`; where several runs hold a release job, the
-// newest decides. Every other case, a failed lookup included, is
-// `reuse=false`: the publish job then runs the gate itself. The script always
-// exits 0, so it can only ever add a gate run, never remove one by failing.
+// Publish has read-only access to the evidence. Only a separate, explicit
+// maintainer command can post a local approval. A failed lookup stops Publish.
+const fs = require('node:fs');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const { evaluationMatrix } = require('../eval/run-ci-plan');
 
-const fs = require('fs');
-const { execFileSync } = require('child_process');
-
+const ROOT = path.join(__dirname, '..');
 const EVAL_WORKFLOW = '.github/workflows/eval.yml';
-const RELEASE_JOB = 'Eval (release)';
+const LOCAL_CONTEXT = 'ucn/release-local/v1';
+const FULL_TITLE = 'Eval (full)';
+const SHA = /^[a-f0-9]{40}$/;
 
-/**
- * The decision, from the runs of the Eval workflow on a commit.
- * @param {string} sha - the commit being published
- * @param {Array<{id:number, path:string, head_sha:string, status:string, created_at:string,
- *   run_attempt:number, jobs:Array<{name:string, status:string, conclusion:string|null}>}>} runs
- * @returns {{reuse:boolean, reason:string, runId:number|null}}
- */
-function rehearsalDecision(sha, runs) {
-    const no = reason => ({ reuse: false, reason, runId: null });
-    if (typeof sha !== 'string' || !/^[0-9a-f]{40}$/.test(sha)) return no('the commit is not a full hash');
-    if (!Array.isArray(runs)) return no('the runs of this commit were not read');
-    const judged = [];
-    for (const run of runs) {
-        if (!run || run.head_sha !== sha || run.path !== EVAL_WORKFLOW) continue;
-        if (run.status !== 'completed' || !Array.isArray(run.jobs)) continue;
-        const releaseJobs = run.jobs.filter(job => job && job.name === RELEASE_JOB);
-        // One job of that name per attempt: more than one is not a run this
-        // rule knows how to read.
-        if (releaseJobs.length !== 1 || releaseJobs[0].status !== 'completed') continue;
-        judged.push({ run, job: releaseJobs[0] });
+function releaseVersion(root, tag) {
+    const read = file => JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+    const { name, version } = read('package.json');
+    const lock = read('package-lock.json');
+    const server = read('server.json');
+    const manifests = ['claude', 'codex'].map(host => read('plugins/ucn/.' + host + '-plugin/plugin.json'));
+    const args = read('plugins/ucn/.mcp.json').mcpServers.ucn.args;
+    if (!version || tag !== 'v' + version || lock.version !== version || lock.packages[''].version !== version ||
+        server.version !== version || !server.packages.length || server.packages.some(p => p.version !== version) ||
+        manifests.some(p => p.version !== version) || !args.includes(name + '@' + version)) {
+        throw new Error('Tag, package, lockfile, server and plugins must agree. Prepare the version before verification.');
     }
-    if (judged.length === 0) return no('no completed release dry run of this commit');
-    judged.sort((a, b) => String(b.run.created_at).localeCompare(String(a.run.created_at)) ||
-        (b.run.run_attempt || 0) - (a.run.run_attempt || 0) || b.run.id - a.run.id);
-    const { run, job } = judged[0];
-    if (job.conclusion !== 'success') {
-        return { reuse: false, reason: `the newest release dry run of this commit concluded ${job.conclusion}`, runId: run.id };
+    return version;
+}
+
+function localApproval(statuses, ownerId, version) {
+    // The statuses API returns newest first. Never search past a revocation
+    // or an untrusted replacement of the same (case-insensitive) context.
+    const latest = statuses.find(s => s.context?.toLowerCase() === LOCAL_CONTEXT);
+    const prefix = 'Verified v' + version + ' sha256=';
+    if (!latest || latest.state !== 'success' || !/^[1-9]\d*$/.test(ownerId) ||
+        String(latest.creator?.id) !== ownerId || latest.creator?.type !== 'User' ||
+        !latest.description?.startsWith(prefix) ||
+        !/^[a-f0-9]{64}$/.test(latest.description.slice(prefix.length))) {
+        throw new Error('No owner approval for this commit. Run release:verify and release:approve, or dispatch Eval on this commit.');
     }
-    return { reuse: true, reason: 'the release dry run passed on this commit', runId: run.id };
+    return latest.description;
 }
 
 async function getJson(url, token) {
     const response = await globalThis.fetch(url, {
         headers: {
             accept: 'application/vnd.github+json',
-            authorization: `Bearer ${token}`,
-            'x-github-api-version': '2022-11-28',
+            authorization: 'Bearer ' + token,
             'user-agent': 'release-rehearsal',
         },
+        redirect: 'error',
         signal: globalThis.AbortSignal.timeout(20000),
     });
-    if (!response.ok) throw new Error(`${response.status} from ${new URL(url).pathname}`);
+    if (!response.ok) throw new Error(response.status + ' from ' + new URL(url).pathname);
     return response.json();
 }
 
-/** The Eval runs of a commit, each with the jobs of its latest attempt. */
-async function readRuns(repository, sha, token, api = 'https://api.github.com') {
-    const base = `${api}/repos/${repository}/actions`;
-    const listed = await getJson(`${base}/workflows/eval.yml/runs?head_sha=${sha}&per_page=100`, token);
-    const runs = [];
-    for (const run of listed.workflow_runs || []) {
-        const jobs = await getJson(`${base}/runs/${run.id}/jobs?filter=latest&per_page=100`, token);
-        runs.push({ ...run, jobs: jobs.jobs || [] });
+// Scope every lookup to the repository being published. The manual fallback
+// must cover the whole planned job set in the latest attempt, including all
+// language shards for a full recovery. Skipped jobs cannot prove coverage.
+async function verifyBoards({ repository, sha, version, defaultBranch }, get) {
+    if (!SHA.test(sha) || !/^[-.\w]+\/[-.\w]+$/.test(repository) || !version || !defaultBranch) {
+        throw new Error('Missing or invalid release identity.');
     }
-    return runs;
+    const root = '/repos/' + repository;
+    const workflow = root + '/actions/workflows/eval.yml/runs?';
+    async function runs(event, query) {
+        const data = await get(workflow + 'event=' + event + '&' + query);
+        if (!Array.isArray(data?.workflow_runs) || !Number.isSafeInteger(data.total_count) ||
+            data.total_count < data.workflow_runs.length || (data.total_count && !data.workflow_runs.length)) {
+            throw new Error('Incomplete Eval history.');
+        }
+        for (const run of data.workflow_runs) {
+            if (run.path !== EVAL_WORKFLOW || run.event !== event || !SHA.test(run.head_sha) ||
+                !Number.isSafeInteger(run.id) || !Number.isSafeInteger(run.run_number)) {
+                throw new Error('Unexpected Eval run identity.');
+            }
+        }
+        return data.workflow_runs;
+    }
+    async function passed(run, full) {
+        if (run.status !== 'completed' || run.conclusion !== 'success') {
+            throw new Error('Eval run ' + run.id + ' must finish successfully before publication.');
+        }
+        const data = await get(root + '/actions/runs/' + run.id + '/jobs?filter=latest&per_page=100');
+        const expected = evaluationMatrix('workflow_dispatch', full).include.map(row => 'Eval (' + row.id + ')');
+        if (!Array.isArray(data.jobs) || data.total_count !== data.jobs.length || !expected.every(name => {
+            const matches = data.jobs.filter(job => job.name === name);
+            return matches.length === 1 && matches[0].status === 'completed' && matches[0].conclusion === 'success';
+        })) throw new Error('Eval run ' + run.id + ' lacks required passing jobs.');
+    }
+
+    const [weekly] = await runs('schedule', 'per_page=1');
+    const attempts = await runs('workflow_dispatch', 'head_sha=' + sha + '&per_page=100');
+    if (attempts.some(run => run.head_sha !== sha)) throw new Error('Eval commit mismatch.');
+    const [manual] = attempts;
+    if (manual) {
+        await passed(manual, manual.display_title === FULL_TITLE);
+    }
+    let board = weekly;
+    if (weekly && weekly.status !== 'completed') throw new Error('Wait for the weekly Eval to finish.');
+    if (weekly?.conclusion === 'success') {
+        await passed(weekly, true);
+    } else {
+        // A release-only rehearsal cannot clear a failed weekly board.
+        const newerFull = run => run?.display_title === FULL_TITLE && (!weekly ||
+            (run.run_number > weekly.run_number && Date.parse(run.created_at) > Date.parse(weekly.updated_at)));
+        // A later release-only rehearsal of the same commit must not hide
+        // an earlier full recovery on its release branch.
+        const history = await runs('workflow_dispatch', 'branch=' + encodeURIComponent(defaultBranch) + '&per_page=100');
+        board = [...attempts, ...history.filter(run => run.head_branch === defaultBranch)]
+            .filter(newerFull).sort((a, b) => b.run_number - a.run_number)[0];
+        if (!board) throw new Error('Weekly Eval missing or unsuccessful. Run Eval with full=true on the default branch or this commit.');
+        if (board.id !== manual?.id) await passed(board, true);
+    }
+    return { manual, board };
 }
 
-/** The commit this job checked out: what it tests is what it answers for. */
-function checkedOutCommit() {
-    try {
-        return execFileSync('git', ['rev-parse', 'HEAD^{commit}'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    } catch {
-        return null;
-    }
+async function verifyRelease(identity, get) {
+    const { repository, sha, version, ownerId } = identity;
+    const { manual, board } = await verifyBoards(identity, get);
+    if (manual) return 'Manual Eval ' + manual.id + ' passed for ' + sha + '. Full board ' + board.id + '.';
+    const statuses = await get('/repos/' + repository + '/commits/' + sha + '/statuses?per_page=100');
+    const evidence = localApproval(statuses, ownerId, version);
+    return 'Owner approval for ' + sha + '. ' + evidence + '. Full board ' + board.id + '.';
 }
 
 async function main() {
-    const repository = process.env.GITHUB_REPOSITORY;
-    const sha = checkedOutCommit() || process.env.GITHUB_SHA;
-    const token = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
-    let decision;
-    try {
-        if (!repository || !sha || !token) throw new Error('the repository, the commit or a token is missing');
-        decision = rehearsalDecision(sha, await readRuns(repository, sha, token));
-    } catch (error) {
-        decision = { reuse: false, reason: `the lookup failed (${error.message})`, runId: null };
+    const env = process.env;
+    if (!env.GH_TOKEN || env.GITHUB_REF_TYPE !== 'tag' || !SHA.test(env.GITHUB_SHA)) {
+        throw new Error('Publish requires a tag and read access to GitHub Actions and commit statuses.');
     }
-    const server = process.env.GITHUB_SERVER_URL || 'https://github.com';
-    const where = decision.runId && repository ? ` ${server}/${repository}/actions/runs/${decision.runId}` : '';
-    const line = decision.reuse
-        ? `Release gate: not repeated, ${decision.reason}:${where}`
-        : `Release gate: runs in this job, ${decision.reason}${where ? `:${where}` : ''}`;
-    console.log(line);
-    if (process.env.GITHUB_OUTPUT) {
-        fs.appendFileSync(process.env.GITHUB_OUTPUT, `reuse=${decision.reuse}\nrun=${decision.runId ?? ''}\n`);
-    }
-    if (process.env.GITHUB_STEP_SUMMARY) fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${line}\n`);
+    const rev = ref => execFileSync('git', ['rev-parse', '--verify', ref + '^{commit}'],
+        { cwd: ROOT, encoding: 'utf8' }).trim();
+    const sha = rev('HEAD');
+    if (rev(env.GITHUB_SHA) !== sha) throw new Error('Checked-out commit differs from the tag event.');
+    const version = releaseVersion(ROOT, env.GITHUB_REF_NAME);
+    const message = await verifyRelease({
+        repository: env.GITHUB_REPOSITORY, sha, version,
+        ownerId: env.RELEASE_OWNER_ID, defaultBranch: env.RELEASE_DEFAULT_BRANCH,
+    }, route => getJson((env.GITHUB_API_URL || 'https://api.github.com') + route, env.GH_TOKEN));
+    console.log(message);
+    if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, message + '\n');
 }
 
-if (require.main === module) {
-    main().catch(error => {
-        // Unreachable by design; still never a reason to skip the gate.
-        console.log(`Release gate: runs in this job, the lookup failed (${error.message})`);
-        if (process.env.GITHUB_OUTPUT) fs.appendFileSync(process.env.GITHUB_OUTPUT, 'reuse=false\nrun=\n');
-    });
-}
+if (require.main === module) main().catch(error => {
+    console.error('Publication blocked. ' + error.message);
+    process.exitCode = 1;
+});
 
-module.exports = { rehearsalDecision, readRuns, EVAL_WORKFLOW, RELEASE_JOB };
+module.exports = { verifyRelease, verifyBoards, releaseVersion, localApproval, EVAL_WORKFLOW, LOCAL_CONTEXT, FULL_TITLE };

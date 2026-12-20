@@ -30,9 +30,7 @@ const QUALIFIED_COMMANDS = [...MATRIX_COMMANDS, 'node eval/run-outcome-eval.js -
 const MATRIX_RUNNER = /eval\/run-(?:deletion|check|test-unit)-matrix\.js/;
 const QUALIFIED_RUNNER = /eval\/run-(?:(?:deletion|check|test-unit)-matrix|outcome-eval)\.js/;
 const TOOLCHAIN_ACTION = './.github/actions/matrix-toolchains';
-// The one condition a step of the publish test job may carry: no passed
-// release dry run of the tagged commit was found.
-const REHEARSAL_REUSE_OFF = "steps.rehearsal.outputs.reuse != 'true'";
+const SHARD_COMMAND = 'npm run trust:gate:semantic -- --repo "$EVAL_REPOS"';
 // The test-unit matrix alone starts a test runner about two thousand times.
 const MATRIX_MINUTES = 120;
 const EVAL_TRIGGERS = [['schedule', false], ['workflow_dispatch', false], ['workflow_dispatch', true]];
@@ -113,7 +111,8 @@ function leafCommands(commands, scripts, stack = [], enforced = false) {
         }
         // Never discard an operator: || can skip a gate or swallow its failure;
         // newlines/semicolon/background/pipelines need shell semantics we do not model.
-        const chain = text.split('&&');
+        // The only dynamic argument is the shard's validated repository list.
+        const chain = (text === SHARD_COMMAND ? text.replace('"$EVAL_REPOS"', 'shard') : text).split('&&');
         assert.ok(chain.every(command => command.trim()) &&
             !/[\n\r;&|]/.test(chain.join('')), `unsupported gate command syntax: ${text}`);
         for (const part of chain) {
@@ -163,7 +162,7 @@ function stepActive(step, context) {
     if (step.condition === null) return true;
     return Boolean(vm.runInNewContext(step.condition, {
         github: { event_name: context.event }, inputs: { full: context.full }, matrix: context.row,
-        steps: { dependencies: { outcome: 'success' }, rehearsal: { outputs: { reuse: context.reuse ?? 'false' } } },
+        steps: { dependencies: { outcome: 'success' } },
         cancelled: () => false, failure: () => false, success: () => true, always: () => true,
     }));
 }
@@ -200,13 +199,6 @@ function assertQualifiedWhole(label, commands) {
     assert.deepStrictEqual(
         commands.filter(command => QUALIFIED_RUNNER.test(command) && !QUALIFIED_COMMANDS.includes(command)), [],
         `${label} runs a qualified gate other than as qualified`);
-}
-
-/** A job beside the release gate holds every qualified gate or none of them. */
-function assertEnrolledTogether(label, commands) {
-    const missing = QUALIFIED_COMMANDS.filter(command => !commands.includes(command));
-    assert.ok(missing.length === 0 || missing.length === QUALIFIED_COMMANDS.length,
-        `${label} holds some of the qualified gates and not: ${missing.join(', ')}`);
 }
 
 /** The release gate holds every qualified gate. */
@@ -361,14 +353,14 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         assert.match(ci, /node-version: \[20, 22, 24, '\^26\.15\.1'\]/);
         const checks = [
             ['ci', workflowJobs(ci).get('test'), 'matrix.node-version == 24'],
-            ['eval', workflowJobs(workflow('eval')).get('eval'), "matrix.kind == 'release'"],
-            ['publish', workflowJobs(workflow('publish')).get('test'), null],
+            ['eval', workflowJobs(workflow('eval')).get('eval'), "matrix.kind == 'release' || matrix.kind == 'checks'"],
+            ['publish', workflowJobs(workflow('publish')).get('approval'), null],
         ];
         for (const [label, job, condition] of checks) {
             assertRequiredJob(label, job);
             const install = job.steps.findIndex(step => step.commands.includes('npm ci'));
             const audit = job.steps.findIndex(step => step.commands.includes('npm audit --omit=dev'));
-            assert.ok(audit >= 0 && audit < install, `${label} must audit the lockfile before npm ci`);
+            assert.ok(audit >= 0 && (label === 'publish' ? install === -1 : audit < install), `${label} must audit the lockfile before npm ci`);
             assert.strictEqual(job.steps[audit].condition, condition, label);
             assert.strictEqual(job.steps[audit].continueOnError, null, label);
         }
@@ -406,9 +398,9 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         'fast performance gate must also run before oracle output');
         const publish = fs.readFileSync(path.join(ROOT, '.github/workflows/publish.yml'), 'utf8');
         const weekly = fs.readFileSync(path.join(ROOT, '.github/workflows/eval.yml'), 'utf8');
-        assert.match(publish, /npm run trust:gate/);
+        assert.match(publish, /run: npm run trust:gate:fast\n/);
         assert.match(publish, /clangd-18/);
-        assert.match(publish, /setup-dotnet@v5/);
+        assert.doesNotMatch(publish, /setup-dotnet|setup-java|setup-go|matrix-toolchains|run: npm run trust:gate\s*$/m);
         assert.match(weekly, /trust:gate:consistency/);
         assert.match(weekly, /trust:gate:performance/);
         assert.match(weekly, /clangd-18/);
@@ -451,14 +443,19 @@ describe('command trust matrix: fail-closed proof coverage', () => {
             assert.deepStrictEqual(names.sort(), REPOS.map(repo => repo.name).sort());
             assert.strictEqual(new Set(rows.map(row => row.id)).size, rows.length);
             assert.strictEqual(rows.filter(row => row.kind === 'checks').length, 1);
-            assert.strictEqual(rows.filter(row => row.kind === 'release').length, event === 'workflow_dispatch' ? 1 : 0);
+            assert.strictEqual(rows.filter(row => row.kind === 'matrices').length, 1);
+            assert.ok(!rows.some(row => row.kind === 'release'));
+            const oracles = rows.filter(row => row.kind === 'oracle');
+            const split = key => oracles.flatMap(row => row[key].split(',').filter(Boolean)).sort();
+            assert.deepStrictEqual(split('releaseRepos'), [...RELEASE_REPO_NAMES].sort());
+            assert.deepStrictEqual([...split('releaseRepos'), ...split('otherRepos')].sort(), names.sort());
+            for (const row of oracles) {
+                const members = [row.releaseRepos, row.otherRepos].flatMap(list => list.split(',').filter(Boolean));
+                assert.deepStrictEqual(members.sort(), row.repos.split(',').sort());
+            }
         }
-        assert.deepStrictEqual(evaluationMatrix('workflow_dispatch', false).include.map(row => row.kind),
-            ['checks', 'matrices', 'release']);
-        for (const [event, full] of [['schedule', false], ['workflow_dispatch', false], ['workflow_dispatch', true]]) {
-            assert.strictEqual(evaluationMatrix(event, full).include.filter(row => row.kind === 'matrices').length, 1,
-                `${event} judges the matrices on one runner`);
-        }
+        assert.deepStrictEqual(evaluationMatrix('workflow_dispatch', false).include.map(row => row.kind), ['release']);
+        assert.deepStrictEqual(evaluationMatrix('workflow_dispatch', true), evaluationMatrix('schedule', false));
         assert.deepStrictEqual(evaluationMatrix('schedule', false), evaluationMatrix('schedule', true));
         assert.throws(() => evaluationMatrix('push', true), /Unsupported/);
         assert.throws(() => evaluationMatrix('schedule', 'false'), /boolean/);
@@ -471,13 +468,17 @@ describe('command trust matrix: fail-closed proof coverage', () => {
     it('every planned arm survives earlier failures without running in another job', () => {
         const { evaluationMatrix } = require('../eval/run-ci-plan');
         const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/eval.yml'), 'utf8');
-        const arms = workflow.split(/\n      - name: /).slice(1).filter(step =>
-            /\n        run: (?:node eval\/|npm run trust:gate)/.test(step));
-        assert.strictEqual(arms.length, 12);
+        const arms = workflow.split(/\n {6}- name: /).slice(1).filter(step =>
+            /\n {8}run: (?:node eval\/|npm run trust:gate|npm run lint|npm test)/.test(step));
+        assert.strictEqual(arms.length, 16);
+        assert.match(workflow, /EVAL_REPOS: \$\{\{ matrix\.releaseRepos \}\}\n[^\n]*\/release\n {8}run: npm run trust:gate:semantic -- --repo "\$EVAL_REPOS"/);
+        assert.match(workflow, /EVAL_REPOS: \$\{\{ matrix\.otherRepos \}\}\n {8}run: node eval\/run-oracle-eval\.js --repo "\$EVAL_REPOS"/);
+        assert.match(workflow, /run: node eval\/run-deadcode-eval\.js --sample 300\n/);
+        assert.match(workflow, /run: npm run trust:gate:agent\n/);
         for (const [event, full] of [['schedule', false], ['workflow_dispatch', true], ['workflow_dispatch', false]]) {
             for (const matrix of evaluationMatrix(event, full).include) {
                 for (const step of arms) {
-                    const expression = step.match(/\n        if: \$\{\{ (.+) \}\}/)?.[1];
+                    const expression = step.match(/\n {8}if: \$\{\{ (.+) \}\}/)?.[1];
                     const title = step.split('\n')[0];
                     assert.ok(expression?.includes('!cancelled()'), title);
                     assert.doesNotMatch(step, /continue-on-error:/);
@@ -488,24 +489,28 @@ describe('command trust matrix: fail-closed proof coverage', () => {
                         // so one failed arm does not suppress later reports.
                         success: () => false,
                     });
-                    const kind = step.startsWith('"Pre-tag') ? 'release' :
-                        step.startsWith('"Oracle eval') ? 'oracle' :
-                            / matrix \(gate: /.test(title) || step.startsWith('"Check replay') ? 'matrices' : 'checks';
-                    const scheduled = !step.startsWith('"Outcome') && kind === 'checks';
-                    const expected = matrix.kind === kind && (!scheduled || event === 'schedule' || full);
+                    const command = step.match(/\n {8}run: (.+)/)[1];
+                    let expected;
+                    if (command === 'node eval/run-check-replay.js --gate') {
+                        expected = ['matrices', 'release'].includes(matrix.kind);
+                    } else if (command === 'npm run trust:gate') expected = matrix.kind === 'release';
+                    else if ([...MATRIX_COMMANDS, 'npm test', 'npm run lint'].includes(command)) expected = matrix.kind === 'matrices';
+                    else if (command === SHARD_COMMAND) expected = matrix.kind === 'oracle' && !!matrix.releaseRepos;
+                    else if (command.includes('$EVAL_REPOS')) expected = matrix.kind === 'oracle' && !!matrix.otherRepos;
+                    else expected = matrix.kind === 'checks';
                     assert.strictEqual(evaluate(false, 'success'), expected, `${event}/${matrix.id}/${title}`);
                     assert.strictEqual(evaluate(true, 'success'), false);
                     assert.strictEqual(evaluate(false, 'failure'), false);
                 }
             }
         }
-        assert.match(workflow, /- run: npm ci\n        id: dependencies/);
+        assert.match(workflow, /- run: npm ci\n {8}id: dependencies/);
         assert.match(workflow, /fail-fast: false/);
         assert.match(workflow, /max-parallel: 6/);
         assert.match(workflow, /UCN_EVAL_REPORTS_DIR: .*\$\{\{ matrix.id \}\}/);
-        assert.match(workflow, /name: Upload reports\n        if: always\(\)/);
+        assert.match(workflow, /name: Upload reports\n {8}if: always\(\)/);
         assert.match(workflow, /name: eval-reports-\$\{\{ matrix.id \}\}/);
-        assert.match(workflow, /needs: \[plan, eval\]\n    if: always\(\)/);
+        assert.match(workflow, /needs: \[plan, eval\]\n {4}if: always\(\)/);
         assert.match(workflow, /uses: actions\/upload-artifact\/merge@v6/);
         assert.match(workflow, /pattern: eval-reports-\*/);
     });
@@ -517,7 +522,9 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         const pkg = require('../package.json');
         const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/eval.yml'), 'utf8');
         const publish = fs.readFileSync(path.join(ROOT, '.github/workflows/publish.yml'), 'utf8');
-        const action = fs.readFileSync(path.join(ROOT, '.github/actions/matrix-toolchains/action.yml'), 'utf8');
+        const matrixTools = fs.readFileSync(path.join(ROOT, '.github/actions/matrix-toolchains/action.yml'), 'utf8');
+        assert.match(matrixTools, /^ {4}- uses: \.\/\.github\/actions\/python-witnesses$/m);
+        const action = matrixTools + '\n' + fs.readFileSync(path.join(ROOT, '.github/actions/python-witnesses/action.yml'), 'utf8');
         const lock = require('../package-lock.json');
 
         // Every qualified gate is one step of its own that runs whole (no
@@ -528,13 +535,19 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         assertRequiredJob('eval.yml eval', evalJob);
         const contexts = EVAL_TRIGGERS.flatMap(([event, full]) =>
             evaluationMatrix(event, full).include.map(row => ({ event, full, row })));
-        for (const command of QUALIFIED_COMMANDS) {
-            const own = evalJob.steps.filter(step => step.commands.length === 1 && step.commands[0] === command);
-            assert.strictEqual(own.length, 1, `the Eval workflow runs \`${command}\` as one step of its own`);
-            for (const [event, full] of EVAL_TRIGGERS) {
-                const rows = contexts.filter(context => context.event === event && context.full === full &&
-                    stepActive(own[0], context));
-                assert.strictEqual(rows.length, 1, `\`${command}\` runs on one runner of ${event}${full ? ' (full)' : ''}`);
+        for (const [event, full] of EVAL_TRIGGERS) {
+            const rows = contexts.filter(c => c.event === event && c.full === full);
+            for (const command of ['npm test', 'npm run lint']) {
+                const active = rows.flatMap(c => evalJob.steps.filter(step => stepActive(step, c) &&
+                    step.commands.includes(command)).map(() => c.row.id));
+                assert.deepStrictEqual(active, event === 'schedule' || full ? ['matrices'] : [], command);
+            }
+            const leaves = rows.flatMap(c => evalJob.steps.filter(step => stepActive(step, c))
+                .flatMap(step => leafCommands(step.commands, pkg.scripts)));
+            for (const command of [...QUALIFIED_COMMANDS, 'node eval/run-check-replay.js --gate',
+                pkg.scripts['trust:gate:agent'], pkg.scripts['trust:gate:performance'], pkg.scripts['trust:gate:consistency']]) {
+                assert.strictEqual(leaves.filter(leaf => leaf === command).length, 1,
+                    `${event} (full=${full}) must run exactly once: ${command}`);
             }
         }
         assert.doesNotMatch(workflow, /--allow-missing|--only|--pin/);
@@ -547,7 +560,7 @@ describe('command trust matrix: fail-closed proof coverage', () => {
             ts: () => lock.packages['node_modules/typescript'],
             py: () => lock.packages['node_modules/pyright'],
             go: () => /uses: actions\/setup-go@/.test(workflow),
-            rs: () => /\n        rustc --version\n/.test(action),
+            rs: () => /\n {8}rustc --version\n/.test(action),
             java: () => /uses: actions\/setup-java@/.test(workflow),
             cs: () => /uses: actions\/setup-dotnet@/.test(workflow),
             cpp: () => /echo "CXX=clang\+\+-18" >> "\$GITHUB_ENV"/.test(action),
@@ -557,9 +570,9 @@ describe('command trust matrix: fail-closed proof coverage', () => {
             vitest: () => /npm install .* vitest@\d+\.\d+\.\d+/.test(action),
             mocha: () => /npm install .* mocha@\d+\.\d+\.\d+/.test(action),
             'go-test': () => /uses: actions\/setup-go@/.test(workflow),
-            'cargo-test': () => /\n        cargo --version\n/.test(action),
+            'cargo-test': () => /\n {8}cargo --version\n/.test(action),
             'dotnet-test': () => /uses: actions\/setup-dotnet@/.test(workflow),
-            maven: () => /\n        mvn --version\n/.test(action) && /uses: actions\/setup-java@/.test(workflow),
+            maven: () => /\n {8}mvn --version\n/.test(action) && /uses: actions\/setup-java@/.test(workflow),
         };
         for (const name of [...Object.keys(TOOLCHAINS), ...Object.keys(RUNNERS)]) {
             assert.ok(provided[name], `no declared source for the ${name} toolchain`);
@@ -572,9 +585,6 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         // runs only after the toolchain action, with the time the matrices
         // need. In the Eval job the action also precedes the dependencies
         // every arm waits for, so a failed install skips the arms.
-        const publishJobs = workflowJobs(publish);
-        assertRequiredJob('publish.yml test', publishJobs.get('test'));
-        assertRequiredJob('publish.yml publish-npm', publishJobs.get('publish-npm'));
         for (const [name, job] of jobs) {
             assertMatricesProvided(`eval.yml ${name}`, job, pkg.scripts, name === 'eval' ? contexts : [{}]);
             assertQualifiedWhole(`eval.yml ${name}`, job.steps.flatMap(step => leafCommands(step.commands, pkg.scripts)));
@@ -583,73 +593,55 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         const dependenciesAt = evalJob.steps.findIndex(step => step.id === 'dependencies');
         assert.ok(toolsAt >= 0 && dependenciesAt >= 0 && toolsAt < dependenciesAt);
 
-        // The release gate: the script, and the publish test job as it runs
-        // it. Both hold every qualified gate, each as qualified. Another
-        // publish job holds all of them or none.
+        // A release-only dispatch must exercise the complete retained gate.
         const gate = leafCommands(['npm run trust:gate'], pkg.scripts);
         assertQualifiedWhole('trust:gate', gate);
         assertEnrolled('trust:gate', gate);
-        for (const [name, job] of publishJobs) {
-            const commands = job.steps.flatMap(step => leafCommands(step.commands, pkg.scripts));
-            assertMatricesProvided(`publish.yml ${name}`, job, pkg.scripts, [{}]);
-            assertQualifiedWhole(`publish.yml ${name}`, commands);
-            if (name === 'test') assertEnrolled(`publish.yml ${name}`, commands);
-            else assertEnrolledTogether(`publish.yml ${name}`, commands);
+        const rehearsal = contexts.find(c => c.row.kind === 'release');
+        assert.ok(evalJob.steps.some(step => stepActive(step, rehearsal) && step.commands.includes('npm run trust:gate')));
+        for (const c of contexts.filter(c => ['release', 'matrices'].includes(c.row.kind))) {
+            for (const action of ['setup-go', 'setup-dotnet', 'setup-java']) {
+                assert.ok(evalJob.steps.some(step => step.uses?.startsWith('actions/' + action + '@') &&
+                    stepActive(step, c)), c.row.id + ' ' + action);
+            }
         }
-        // Publishing waits for the job that runs the release gate. That step
-        // fails the job when it fails, and is left out on one condition only:
-        // the Eval workflow's release job passed on the tagged commit.
-        const publishTest = publishJobs.get('test');
-        const gateSteps = publishTest.steps.filter(step => step.commands.includes('npm run trust:gate'));
-        assert.strictEqual(gateSteps.length, 1, 'the publish test job runs the release gate');
-        assert.strictEqual(gateSteps[0].condition, REHEARSAL_REUSE_OFF);
-        assert.strictEqual(gateSteps[0].continueOnError, null);
-        assert.strictEqual(publishJobs.get('publish-npm').needs, 'test');
-        assert.strictEqual(stepActive(gateSteps[0], { reuse: 'true' }), false);
-        assert.strictEqual(stepActive(gateSteps[0], { reuse: 'false' }), true);
-        assert.strictEqual(stepActive(gateSteps[0], { reuse: '' }), true, 'a lookup that gave no answer runs the gate');
-
-        // The lookup is one unconditional step before the gate, and the job
-        // may read the runs it asks about.
-        const lookupAt = publishTest.steps.findIndex(step => step.id === 'rehearsal');
-        assert.ok(lookupAt >= 0 && lookupAt < publishTest.steps.indexOf(gateSteps[0]),
-            'the dry-run lookup precedes the release gate');
-        assert.deepStrictEqual(publishTest.steps[lookupAt].commands, ['node scripts/release-rehearsal.js']);
-        assert.strictEqual(publishTest.steps[lookupAt].condition, null);
-        assert.strictEqual(publishTest.steps[lookupAt].continueOnError, null);
-        assert.strictEqual(publishTest.steps.filter(step => step.id === 'rehearsal').length, 1);
-        assert.match(publish, /\n  test:\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read\n      actions: read/);
-
-        // No other condition exists in the job: the toolchains the gate
-        // judges by are installed whenever it runs, and the dependency
-        // install, lint and the test suite run on every release.
-        for (const step of publishTest.steps) {
-            assert.ok(step.condition === null || step.condition === REHEARSAL_REUSE_OFF,
-                `the publish test job has a step under another condition: ${step.condition}`);
-            assert.strictEqual(step.continueOnError, null);
-        }
-        assert.strictEqual(publishTest.steps.find(step => step.uses === TOOLCHAIN_ACTION).condition, REHEARSAL_REUSE_OFF);
-        for (const command of ['npm ci', 'npm run lint', 'npm test']) {
-            const own = publishTest.steps.filter(step => step.commands.length === 1 && step.commands[0] === command);
-            assert.strictEqual(own.length, 1, `the publish test job runs \`${command}\` as one step`);
-            assert.strictEqual(own[0].condition, null, `\`${command}\` runs on every release`);
-        }
-
-        // The pre-tag dry run rehearses what the publish job enforces, in
-        // the job and the workflow file the lookup reads.
-        const qualifiedIn = steps => QUALIFIED_COMMANDS.filter(command =>
-            steps.flatMap(step => leafCommands(step.commands, pkg.scripts)).includes(command));
-        const dryRun = contexts.find(context => context.row.kind === 'release');
-        const { RELEASE_JOB, EVAL_WORKFLOW } = require('../scripts/release-rehearsal');
-        assert.ok(fs.existsSync(path.join(ROOT, EVAL_WORKFLOW)));
+        const { EVAL_WORKFLOW, FULL_TITLE } = require('../scripts/release-rehearsal');
         assert.strictEqual(EVAL_WORKFLOW, '.github/workflows/eval.yml');
-        assert.match(workflow, /\n    name: Eval \(\$\{\{ matrix\.id \}\}\)\n/);
-        assert.strictEqual(RELEASE_JOB, `Eval (${dryRun.row.id})`);
-        assert.deepStrictEqual(qualifiedIn(evalJob.steps.filter(step => stepActive(step, dryRun))),
-            qualifiedIn(publishJobs.get('test').steps),
-            'the pre-tag dry run and the publish job hold the same qualified gates');
-        assert.ok(evalJob.steps.some(step => stepActive(step, dryRun) && step.commands.includes('npm run trust:gate')),
-            'the job the lookup reads runs the release gate');
+        assert.match(workflow, /\n {4}name: Eval \(\$\{\{ matrix\.id \}\}\)\n/);
+        assert.ok(workflow.split('\n').find(line => line.startsWith('run-name: ')).includes(FULL_TITLE));
+
+        // Publication consumes evidence. It must never silently escalate a
+        // failed lookup into a heavy evaluation, or publish a rewritten tree.
+        const publishJobs = workflowJobs(publish);
+        const proof = 'node scripts/release-rehearsal.js';
+        for (const [name, needs, required] of [
+            ['approval', null, [proof, 'npm audit --omit=dev']],
+            ['test', 'approval', ['npm ci', 'npm run lint', 'npm test']],
+            ['fast', 'approval', ['npm ci', 'npm run trust:gate:fast']],
+            ['publish-npm', '[test, fast]', ['npm ci', proof, 'npm publish']],
+            ['publish-mcp', 'publish-npm', []], ['release', 'publish-npm', []],
+        ]) {
+            const job = publishJobs.get(name);
+            assertRequiredJob(name, job);
+            assert.strictEqual(job.needs, needs, name);
+            const commands = job.steps.flatMap(step => step.commands);
+            assert.deepStrictEqual(commands.filter(cmd => required.includes(cmd)), required);
+            for (const step of job.steps) {
+                assert.strictEqual(step.continueOnError, null);
+                assert.strictEqual(step.condition, null);
+            }
+            if (name === 'publish-npm') {
+                assert.strictEqual(commands[commands.indexOf('npm publish') - 1], proof);
+            }
+        }
+        for (const job of publishJobs.values()) {
+            const commands = job.steps.flatMap(step => leafCommands(step.commands, pkg.scripts));
+            assert.ok(!commands.some(command => QUALIFIED_RUNNER.test(command) ||
+                command.includes('--release') || command.includes('run-check-replay.js')));
+        }
+        assert.strictEqual((publish.match(/actions: read\n {6}statuses: read/g) || []).length, 2);
+        assert.strictEqual((publish.match(/RELEASE_OWNER_ID: \$\{\{ github.repository_owner_id \}\}/g) || []).length, 2);
+        assert.doesNotMatch(publish, /npm version|sed -i|release:approve|statuses: write|matrix-toolchains/);
     });
 
     it('keeps one machine-readable release board across gates and documentation', () => {

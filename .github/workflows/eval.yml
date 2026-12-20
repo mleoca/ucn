@@ -1,4 +1,5 @@
 name: Eval
+run-name: ${{ github.event_name == 'schedule' && 'Eval (weekly)' || inputs.full && 'Eval (full)' || 'Eval (release)' }}
 
 # Reliability/accuracy evaluation on pinned real repos:
 #  - conservation: account invariant + engine-gap metrics (every pinned repo,
@@ -19,15 +20,16 @@ name: Eval
 #    rejects or BLOCKED for one it accepts; test-unit: a listed test the
 #    runner never executes or a printed command that runs something else)
 # Separate from ci.yml: heavier, network-dependent, weekly + on demand. A push
-# does not start it. A manual dispatch on the release commit is the pre-tag
-# dry run: when its release job passes, the Publish workflow does not repeat
-# the trust gate for that commit.
+# does not start it. The default manual dispatch is a pre-tag rehearsal.
+# A full dispatch runs the same parallel board as the weekly schedule.
+# Publish identifies a full dispatch by its run name and checks the
+# completed jobs against the plan for the selected board.
 
 on:
   workflow_dispatch:
     inputs:
       full:
-        description: "Also run the schedule-only arms (full-board conservation/oracle/fresh/deadcode/consistency/performance) — rehearses the Monday board on demand"
+        description: "Run the full weekly board. Leave unchecked for a pre-tag release rehearsal."
         type: boolean
         default: false
   schedule:
@@ -53,8 +55,8 @@ jobs:
     name: Eval (${{ matrix.id }})
     needs: plan
     runs-on: ubuntu-latest
-    # The test-unit matrix starts a test runner about two thousand times; the
-    # release row runs the matrices after the release board.
+    # The release rehearsal runs the matrices inside the trust gate.
+    # The full board runs them on a separate worker.
     timeout-minutes: ${{ matrix.kind == 'release' && 150 || matrix.kind == 'matrices' && 120 || 45 }}
     strategy:
       fail-fast: false
@@ -72,25 +74,32 @@ jobs:
           cache: npm
 
       - name: Audit production dependencies
-        if: matrix.kind == 'release'
+        if: matrix.kind == 'release' || matrix.kind == 'checks'
         run: npm audit --omit=dev
 
+      # Only the release and checks rows use every language server. The
+      # matrices use compilers and test runners. Oracle shards install just
+      # their own language tools.
       - uses: actions/setup-go@v6
+        if: matrix.kind != 'oracle' || matrix.id == 'oracle-mixed'
         with:
           go-version: stable
           cache: false
 
       - name: Install gopls (Go oracle)
+        if: matrix.kind == 'release' || matrix.kind == 'checks' || matrix.id == 'oracle-mixed'
         run: |
           go install golang.org/x/tools/gopls@latest
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: Install rust-analyzer (Rust oracle)
+        if: matrix.kind == 'release' || matrix.kind == 'checks' || matrix.id == 'oracle-rust'
         run: |
           rustup component add rust-analyzer rust-src
           rust-analyzer --version
 
       - name: Install clangd 18 (C/C++ oracle)
+        if: matrix.kind != 'oracle' || matrix.id == 'oracle-c-family'
         run: |
           sudo apt-get update
           sudo apt-get install -y clangd-18
@@ -100,12 +109,14 @@ jobs:
       # projects under, the newest installed SDK (9.0 floor); 10.0 restores
       # and compiles net10.0 projects (tests, samples) the 9.0 SDK cannot.
       - uses: actions/setup-dotnet@v5
+        if: matrix.kind != 'oracle' || matrix.id == 'oracle-mixed'
         with:
           dotnet-version: |
             9.0.x
             10.0.x
 
       - uses: actions/setup-java@v5
+        if: matrix.kind != 'oracle' || matrix.id == 'oracle-java'
         with:
           distribution: temurin
           java-version: 21
@@ -114,7 +125,7 @@ jobs:
       # their dependencies across runs, never Maven's failed-transfer markers
       # or a language server's workspace. The projects are cloned later.
       - name: Cache Java oracle dependencies
-        if: ${{ (matrix.id == 'oracle-java' || matrix.kind == 'checks') && (github.event_name == 'schedule' || inputs.full) }}
+        if: matrix.id == 'oracle-java' || matrix.kind == 'checks'
         uses: actions/cache@v5
         with:
           path: |
@@ -125,6 +136,7 @@ jobs:
           restore-keys: jdtls-maven-${{ runner.os }}-
 
       - name: Install jdtls (Java oracle)
+        if: matrix.kind == 'release' || matrix.kind == 'checks' || matrix.id == 'oracle-java'
         run: |
           # Eclipse prunes old milestones (only the latest is served) — when this
           # 404s, repin: list https://download.eclipse.org/jdtls/milestones/,
@@ -134,59 +146,89 @@ jobs:
           mkdir -p "$HOME/jdtls" && tar -xzf /tmp/jdtls.tar.gz -C "$HOME/jdtls"
           echo "UCN_EVAL_JDTLS=$HOME/jdtls/bin/jdtls" >> "$GITHUB_ENV"
 
-      # pytest, jest, vitest, mocha and the C++ compiler, for the matrices: on
-      # their own runner and on the release row, whose gate runs them too.
+      # The matrix toolchain action already selects this Python version on
+      # both the matrices worker and the release rehearsal.
+      - uses: actions/setup-python@v6
+        if: matrix.kind == 'checks' || matrix.id == 'oracle-mixed'
+        with:
+          python-version: '3.14'
+
       - name: Matrix toolchains
         if: ${{ matrix.kind == 'matrices' || matrix.kind == 'release' }}
         uses: ./.github/actions/matrix-toolchains
 
+      - name: Configure git identity for tests
+        if: matrix.kind == 'matrices'
+        run: |
+          git config --global user.email "ci@github.com"
+          git config --global user.name "CI"
+
       - run: npm ci
         id: dependencies
 
+      - name: Lint
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
+        run: npm run lint
+
+      - name: Test
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
+        run: npm test
+
       # Measure before compiler servers and verbose reports perturb timing.
       - name: "Performance gate (cold build, warm cache, semantic query p95)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' && (github.event_name == 'schedule' || inputs.full) }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: npm run trust:gate:performance
 
       # An earlier failed arm must not hide the other independent reports.
       # Failed steps still fail the job; cancellation and setup failure stop work.
       - name: Conservation eval (pinned repos)
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' && (github.event_name == 'schedule' || inputs.full) }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: node eval/conservation-real.js
 
-      - name: "Oracle eval (gate: missing-unexplained = 0)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'oracle' }}
+      # Each shard partitions its repositories by policy. Separate report
+      # roots keep rollups with different review thresholds independent.
+      - name: "Oracle eval (release precision, coverage and review budgets)"
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'oracle' && matrix.releaseRepos != '' }}
         env:
-          EVAL_REPOS: ${{ matrix.repos }}
+          EVAL_REPOS: ${{ matrix.releaseRepos }}
+          UCN_EVAL_REPORTS_DIR: ${{ github.workspace }}/eval/reports/${{ matrix.id }}/release
+        run: npm run trust:gate:semantic -- --repo "$EVAL_REPOS"
+
+      - name: "Oracle eval (remaining pinned repos)"
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'oracle' && matrix.otherRepos != '' }}
+        env:
+          EVAL_REPOS: ${{ matrix.otherRepos }}
         run: node eval/run-oracle-eval.js --repo "$EVAL_REPOS"
 
       - name: "Fresh-repo oracle eval (2 unpinned repos, weekly rotation — generalization gate)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' && (github.event_name == 'schedule' || inputs.full) }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: node eval/run-oracle-eval.js --fresh 2 --max-unscored-ratio 0.10
 
+      # Each repository and arm uses its own seeded shuffle. The first
+      # 100 claims in the default arm cover the release sample.
       - name: "Deadcode eval (gate: default-arm false-dead = 0)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' && (github.event_name == 'schedule' || inputs.full) }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: node eval/run-deadcode-eval.js --sample 300
 
       - name: "Cross-command consistency (gate: disagreements = 0)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' && (github.event_name == 'schedule' || inputs.full) }}
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: npm run trust:gate:consistency
+
+      - name: "Agent benchmark (public command surfaces)"
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
+        run: npm run trust:gate:agent
 
       # Task-outcome gate on the PINNED tuned set (websocket/flask/serde_json —
       # the repos whose outcome findings drove fixes #293-#298; pinned commit +
       # fixed seed → deterministic tasks). Thresholds: judge/proposal errors 0,
       # contract delete falseSafe 0, contract rename <= grep baseline. Runs on
-      # every trigger, and inside npm run trust:gate, which the publish job and
-      # the pre-tag dry run execute.
+      # the checks worker or inside the release rehearsal's trust gate.
       - name: "Outcome gate (pinned tuned set, toolchain-judged)"
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'checks' }}
         run: node eval/run-outcome-eval.js --gate
 
-      # Toolchain-judged matrices, on every trigger, on their own runner. A
-      # toolchain that is not installed fails its matrix: a case that was not
-      # judged is never a pass. Like the outcome gate above they also run
-      # inside npm run trust:gate, in the publish job and the pre-tag dry run,
-      # with the same toolchain action.
+      # Independent steps on the full board keep a failed matrix from
+      # hiding the others. The release rehearsal runs these via trust:gate.
       - name: "Deletion matrix (gate: false-safe = 0)"
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
         run: node eval/run-deletion-matrix.js
@@ -195,10 +237,6 @@ jobs:
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
         run: node eval/run-check-matrix.js
 
-      - name: "Check replay (measurement: BLOCKED on accepted upstream commits, READY share)"
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
-        run: node eval/run-check-replay.js
-
       - name: "Test-unit matrix (gate: every listed test and printed command judged by its runner)"
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'matrices' }}
         run: node eval/run-test-unit-matrix.js
@@ -206,6 +244,10 @@ jobs:
       - name: "Pre-tag release dry run (publish-blocking board)"
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && matrix.kind == 'release' }}
         run: npm run trust:gate
+
+      - name: "Check replay (gate: no false blocks on accepted upstream commits)"
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' && (matrix.kind == 'matrices' || matrix.kind == 'release') }}
+        run: node eval/run-check-replay.js --gate
 
       - name: Upload reports
         if: always()

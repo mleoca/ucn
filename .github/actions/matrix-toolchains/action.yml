@@ -12,13 +12,7 @@ description: >-
 runs:
   using: composite
   steps:
-    - uses: actions/setup-python@v6
-      with:
-        python-version: '3.14'
-
-    - name: Install pytest
-      shell: bash
-      run: python -m pip install --disable-pip-version-check pytest==9.2.0
+    - uses: ./.github/actions/python-witnesses
 
     # The test-unit matrix links this directory into every JavaScript case.
     - name: Install jest, vitest and mocha

@@ -1,106 +1,199 @@
 'use strict';
 
 const { describe, it } = require('node:test');
-const assert = require('node:assert');
-const fs = require('fs');
-const os = require('os');
-const path = require('path');
-const { spawnSync } = require('child_process');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawnSync } = require('node:child_process');
+const { tmp, rm } = require('./helpers');
+const { evaluationMatrix } = require('../eval/run-ci-plan');
+const { approve } = require('../scripts/release-approve');
+const { verifyRelease, releaseVersion, LOCAL_CONTEXT, FULL_TITLE, EVAL_WORKFLOW } = require('../scripts/release-rehearsal');
 
-const { rehearsalDecision, EVAL_WORKFLOW, RELEASE_JOB } = require('../scripts/release-rehearsal');
+const ROOT = path.join(__dirname, '..');
+const version = require('../package.json').version;
+const sha = 'a'.repeat(40), other = 'b'.repeat(40), digest = '3'.repeat(64);
+const identity = { repository: 'acme/ucn', ownerId: '44', defaultBranch: 'main', sha, version };
+const valid = {
+    context: LOCAL_CONTEXT, state: 'success', creator: { id: 44, type: 'User' },
+    description: 'Verified v' + version + ' sha256=' + digest,
+};
 
-const SCRIPT = path.join(__dirname, '..', 'scripts', 'release-rehearsal.js');
-const SHA = 'a'.repeat(40);
-const OTHER = 'b'.repeat(40);
+function run(number, mode, overrides = {}) {
+    return {
+        id: 100 + number, run_number: number, status: 'completed', conclusion: 'success',
+        path: EVAL_WORKFLOW, head_branch: 'main', head_sha: mode === 'weekly' ? other : sha,
+        event: mode === 'weekly' ? 'schedule' : 'workflow_dispatch', display_title: 'Eval (' + mode + ')',
+        created_at: '2026-03-0' + number + 'T09:00:00Z', updated_at: '2026-03-0' + number + 'T11:00:00Z',
+        ...overrides,
+    };
+}
+const weekly = run(2, 'weekly');
+const red = run(2, 'weekly', { conclusion: 'failure' });
+const manual = run(3, 'release');
+const full = run(4, 'full');
+function jobsFor(record) {
+    return evaluationMatrix(record.event, record.display_title === FULL_TITLE).include.map(row => ({
+        name: 'Eval (' + row.id + ')', status: 'completed', conclusion: 'success',
+    }));
+}
 
-const job = (name, conclusion, status = 'completed') => ({ name, status, conclusion });
-const run = (overrides = {}) => ({
-    id: 100,
-    path: EVAL_WORKFLOW,
-    head_sha: SHA,
-    status: 'completed',
-    conclusion: 'success',
-    created_at: '2026-01-02T10:00:00Z',
-    run_attempt: 1,
-    jobs: [job('plan', 'success'), job('Eval (matrices)', 'success'), job(RELEASE_JOB, 'success')],
-    ...overrides,
+// Match the GitHub REST response envelopes, including separate queries
+// for the scheduled board and a dispatch on the exact candidate commit.
+function verify({ schedule = weekly, dispatch, recovery, statuses = [valid], jobRows = jobsFor,
+    info = identity, intercept = () => undefined } = {}) {
+    const runs = entries => ({ total_count: entries.length, workflow_runs: entries });
+    return verifyRelease(info, async route => {
+        const response = intercept(route);
+        if (response !== undefined) return response;
+        assert.ok(route.startsWith('/repos/acme/ucn/'));
+        if (route.endsWith('/workflows/eval.yml/runs?event=schedule&per_page=1')) return runs(schedule ? [schedule] : []);
+        if (route.endsWith('/workflows/eval.yml/runs?event=workflow_dispatch&head_sha=' + sha + '&per_page=100')) {
+            return runs(dispatch ? [dispatch].flat() : []);
+        }
+        if (route.endsWith('/workflows/eval.yml/runs?event=workflow_dispatch&branch=main&per_page=100')) {
+            return runs(recovery ? [recovery] : []);
+        }
+        if (route.endsWith('/commits/' + sha + '/statuses?per_page=100')) return statuses;
+        const id = route.match(/\/actions\/runs\/(\d+)\/jobs\?filter=latest&per_page=100$/)?.[1];
+        const record = [schedule, dispatch, recovery].flat().find(x => x && String(x.id) === id);
+        assert.ok(record, route);
+        const jobs = jobRows(record);
+        return { total_count: jobs.length, jobs };
+    });
+}
+
+describe('fix #1042: authorization of the exact release commit', () => {
+    it('requires an owner status, exact version and receipt digest, with the newest matching context decisive', async () => {
+        assert.match(await verify({ statuses: [{ context: 'other' }, valid] }), new RegExp(digest));
+        for (const patch of [
+            { creator: { id: 45, type: 'User' } }, { creator: { id: 44, type: 'Bot' } },
+            { creator: undefined }, { description: 'ok' }, { description: valid.description + '0' },
+            { description: valid.description.replace('Verified v', 'Verified v1') },
+            { state: 'pending' }, { state: 'failure', context: LOCAL_CONTEXT.toUpperCase() },
+        ]) await assert.rejects(verify({ statuses: [{ ...valid, ...patch }, valid] }), /No owner approval/);
+        await assert.rejects(verify({ statuses: [] }), /No owner approval/);
+        await assert.rejects(verify({ info: { ...identity, ownerId: undefined } }), /No owner approval/);
+    });
+
+    it('accepts a passing full or release-only GitHub rehearsal and never hides a failed one', async () => {
+        for (const dispatch of [manual, full]) assert.match(await verify({ dispatch, statuses: [] }), /Manual Eval/);
+        for (const patch of [
+            { conclusion: 'failure' }, { conclusion: 'cancelled' }, { status: 'in_progress' }, { head_sha: other },
+            { path: '.github/workflows/other.yml' }, { event: 'pull_request' }, { id: null },
+        ]) await assert.rejects(verify({ dispatch: { ...manual, ...patch } }));
+        for (const record of [weekly, manual, full]) {
+            for (const replace of [jobs => jobs.slice(1), jobs => [...jobs, jobs[0]],
+                jobs => [{ ...jobs[0], conclusion: 'skipped' }, ...jobs.slice(1)],
+                jobs => [{ ...jobs[0], status: 'in_progress' }, ...jobs.slice(1)]]) {
+                await assert.rejects(verify({
+                    dispatch: record === weekly ? undefined : record,
+                    jobRows: r => r === record ? replace(jobsFor(r)) : jobsFor(r),
+                }), /required passing jobs/);
+            }
+        }
+    });
+
+    it('only a newer full run can clear a failed weekly evaluation', async () => {
+        for (const schedule of [red, null, { ...red, conclusion: 'cancelled' }]) {
+            await assert.rejects(verify({ schedule }), /full=true/);
+            await assert.rejects(verify({ schedule, dispatch: manual }), /full=true/);
+            assert.match(await verify({ schedule, dispatch: full, statuses: [] }), /Manual Eval/);
+            assert.match(await verify({ schedule, recovery: { ...full, head_sha: other } }), /Owner approval/);
+        }
+        for (const recovery of [run(1, 'full'), { ...full, head_branch: 'elsewhere' }, manual,
+            { ...full, conclusion: 'failure' }, { ...full, created_at: red.created_at }]) {
+            await assert.rejects(verify({ schedule: red, recovery }));
+        }
+        await assert.rejects(verify({ schedule: { ...weekly, status: 'queued' } }), /Wait/);
+        await assert.rejects(verify({ schedule: red, recovery: full, statuses: [] }), /No owner approval/);
+        const attempts = [run(5, 'release'), { ...full, head_branch: 'release-next' }];
+        assert.match(await verify({ schedule: red, dispatch: attempts }), /Manual Eval 105 .*Full board 104/);
+        await assert.rejects(verify({ schedule: red, dispatch: attempts,
+            recovery: run(6, 'full', { conclusion: 'failure', head_sha: other }) }), /must finish/);
+    });
+
+    it('stops on missing or incomplete API data, regardless of earlier successes', async () => {
+        for (const response of [{}, { total_count: 1, workflow_runs: [] }, null]) {
+            await assert.rejects(verify({ intercept: () => response }));
+        }
+        for (const step of ['schedule', 'head_sha', 'statuses', 'jobs']) {
+            await assert.rejects(verify({ intercept(route) {
+                if (route.includes(step)) throw new Error('offline');
+            } }), /offline/);
+        }
+        await assert.rejects(verify({ intercept: r => r.includes('/jobs?') ?
+            { total_count: 101, jobs: jobsFor(weekly) } : undefined }), /required passing jobs/);
+        await assert.rejects(verify({ info: { ...identity, sha: 'abc' } }), /identity/);
+        const result = spawnSync(process.execPath, [path.join(ROOT, 'scripts/release-rehearsal.js')],
+            { env: { PATH: process.env.PATH }, encoding: 'utf8' });
+        assert.strictEqual(result.status, 1);
+        assert.match(result.stderr, /Publication blocked/);
+    });
+
+    it('rejects tag, lock, plugin or registry version drift before publishing', () => {
+        assert.strictEqual(releaseVersion(ROOT, 'v' + version), version);
+        assert.throws(() => releaseVersion(ROOT, 'v0.0.0-other'), /must agree/);
+        const files = ['package.json', 'package-lock.json', 'server.json', 'plugins/ucn/.mcp.json',
+            'plugins/ucn/.claude-plugin/plugin.json', 'plugins/ucn/.codex-plugin/plugin.json'];
+        const tree = Object.fromEntries(files.map(file => [file, fs.readFileSync(path.join(ROOT, file), 'utf8')]));
+        for (const file of files) {
+            const dir = tmp({ ...tree, [file]: tree[file].replaceAll(version, '0.0.0-other') });
+            try { assert.throws(() => releaseVersion(dir, 'v' + version), /must agree/); } finally { rm(dir); }
+        }
+    });
 });
 
-describe('release dry-run reuse: the publish job skips the gate only for a commit that passed it', () => {
-    it('reuses a completed release job that passed on the exact commit', () => {
-        assert.deepStrictEqual(rehearsalDecision(SHA, [run()]),
-            { reuse: true, reason: 'the release dry run passed on this commit', runId: 100 });
+describe('fix #1042: explicit local release approval', () => {
+    function fixture({ owner = '44', tag = sha, remote = 'git@github.com:acme/ucn.git', commit = sha, read,
+        schedule = weekly, dispatch } = {}) {
+        const writes = [];
+        const send = () => approve({
+            read: read || (() => ({ sha, version, digest })),
+            run(program, args) {
+                if (program === 'git') return args[0] === 'remote' ? remote : tag;
+                assert.deepStrictEqual([program, ...args.slice(0, 3)], ['gh', 'api', '--hostname', 'github.com']);
+                if (args.includes('POST')) { writes.push(args); return owner; }
+                if (args.includes('user')) return '44';
+                if (args.includes('repos/acme/ucn')) return args.includes('.default_branch') ? 'main' : owner;
+                if (args.includes('repos/acme/ucn/commits/' + sha)) return commit;
+                const route = args[3];
+                if (route.includes('/actions/workflows/eval.yml/runs?')) {
+                    const records = (route.includes('event=schedule') ? [schedule] : [dispatch]).filter(Boolean);
+                    return JSON.stringify({ total_count: records.length, workflow_runs: records });
+                }
+                if (route.includes('/actions/runs/')) {
+                    const jobs = jobsFor(route.includes('/' + schedule.id + '/') ? schedule : dispatch);
+                    return JSON.stringify({ total_count: jobs.length, jobs });
+                }
+                throw Error('Unexpected request');
+            },
+        });
+        return { writes, send };
+    }
+    it('posts only the status, version and digest for the verified GitHub commit', async () => {
+        const { send, writes } = fixture();
+        assert.match(await send(), /Approved/);
+        assert.deepStrictEqual(writes, [['api', '--hostname', 'github.com', '--method', 'POST',
+            'repos/acme/ucn/statuses/' + sha, '-f', 'state=success', '-f', 'context=' + LOCAL_CONTEXT,
+            '-f', 'description=' + valid.description, '--jq', '.creator.id']]);
     });
-
-    it('reads the release job, not the conclusion of the whole run', () => {
-        // Another shard failed: the board the publish job enforces passed.
-        const mixed = run({ conclusion: 'failure', jobs: [job('Eval (checks)', 'failure'), job(RELEASE_JOB, 'success')] });
-        assert.strictEqual(rehearsalDecision(SHA, [mixed]).reuse, true);
-        // The run is green because the release row never ran.
-        const noRelease = run({ jobs: [job('plan', 'success'), job('Eval (checks)', 'success')] });
-        assert.strictEqual(rehearsalDecision(SHA, [noRelease]).reuse, false);
+    it('checks board health before the tag push and avoids redundant approvals', async () => {
+        const blocked = fixture({ schedule: red });
+        await assert.rejects(blocked.send(), /full=true/);
+        assert.deepStrictEqual(blocked.writes, []);
+        const covered = fixture({ schedule: red, dispatch: full });
+        assert.match(await covered.send(), /Already approved/);
+        assert.deepStrictEqual(covered.writes, []);
     });
-
-    it('runs the gate for another commit, another workflow file or an unfinished run', () => {
-        for (const other of [
-            run({ head_sha: OTHER }),
-            run({ path: '.github/workflows/other.yml' }),
-            run({ path: undefined }),
-            run({ status: 'in_progress' }),
-            run({ jobs: [job(RELEASE_JOB, null, 'in_progress')] }),
-            run({ jobs: undefined }),
-        ]) {
-            const decision = rehearsalDecision(SHA, [other]);
-            assert.strictEqual(decision.reuse, false);
-            assert.strictEqual(decision.reason, 'no completed release dry run of this commit');
-        }
-    });
-
-    it('runs the gate for every conclusion of the release job but success', () => {
-        for (const conclusion of ['failure', 'cancelled', 'skipped', 'timed_out', 'neutral', null]) {
-            const decision = rehearsalDecision(SHA, [run({ jobs: [job(RELEASE_JOB, conclusion)] })]);
-            assert.strictEqual(decision.reuse, false, String(conclusion));
-            assert.strictEqual(decision.runId, 100);
-        }
-    });
-
-    it('lets the newest release job of the commit decide', () => {
-        const older = run({ id: 100, created_at: '2026-01-02T10:00:00Z' });
-        const newerFailed = run({ id: 200, created_at: '2026-01-03T10:00:00Z', jobs: [job(RELEASE_JOB, 'failure')] });
-        const failedThenPassed = [run({ id: 100, jobs: [job(RELEASE_JOB, 'failure')] }),
-            run({ id: 200, created_at: '2026-01-03T10:00:00Z' })];
-        assert.strictEqual(rehearsalDecision(SHA, [older, newerFailed]).reuse, false);
-        assert.strictEqual(rehearsalDecision(SHA, [newerFailed, older]).reuse, false);
-        assert.deepStrictEqual(rehearsalDecision(SHA, failedThenPassed),
-            { reuse: true, reason: 'the release dry run passed on this commit', runId: 200 });
-        // A newer run without a release job (the weekly schedule) decides nothing.
-        const weekly = run({ id: 300, created_at: '2026-01-04T10:00:00Z', jobs: [job('Eval (checks)', 'failure')] });
-        assert.strictEqual(rehearsalDecision(SHA, [older, weekly]).reuse, true);
-    });
-
-    it('never reuses on input it cannot read', () => {
-        assert.strictEqual(rehearsalDecision(SHA, null).reuse, false);
-        assert.strictEqual(rehearsalDecision(SHA, [null, 7, {}]).reuse, false);
-        assert.strictEqual(rehearsalDecision('abc1234', [run({ head_sha: 'abc1234' })]).reuse, false);
-        assert.strictEqual(rehearsalDecision(undefined, [run()]).reuse, false);
-        assert.strictEqual(rehearsalDecision(SHA, [run({ jobs: [job(RELEASE_JOB, 'success'), job(RELEASE_JOB, 'success')] })]).reuse, false);
-        assert.strictEqual(rehearsalDecision(SHA, [run({ jobs: [job('eval (release)', 'success')] })]).reuse, false);
-    });
-
-    it('answers reuse=false and exits 0 when the lookup cannot be made', () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-rehearsal-'));
-        try {
-            const output = path.join(dir, 'output');
-            const summary = path.join(dir, 'summary');
-            const env = { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, GITHUB_SHA: SHA };
-            // No repository and no token: nothing is asked of any server.
-            const result = spawnSync(process.execPath, [SCRIPT], { cwd: dir, env, encoding: 'utf8' });
-            assert.strictEqual(result.status, 0, result.stderr);
-            assert.match(result.stdout, /^Release gate: runs in this job, the lookup failed/);
-            assert.strictEqual(fs.readFileSync(output, 'utf8'), 'reuse=false\nrun=\n');
-            assert.match(fs.readFileSync(summary, 'utf8'), /^Release gate: runs in this job/);
-        } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
+    it('never posts on a receipt, tag, origin, account or commit mismatch', async () => {
+        let reads = 0;
+        for (const input of [{ owner: '43' }, { tag: other }, { commit: other }, { remote: 'git@example.org:acme/ucn.git' },
+            { read: () => { throw Error('stale'); } }, { read: () => ({ sha, version, digest: 'short' }) },
+            { read: () => ({ sha, version, digest: reads++ ? 'f'.repeat(64) : digest }) }]) {
+            const { send, writes } = fixture(input);
+            await assert.rejects(send);
+            assert.deepStrictEqual(writes, []);
         }
     });
 });

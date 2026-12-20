@@ -182,7 +182,8 @@ A rotating sample adds codebases that UCN has never been tuned against.
 
 The [repository manifest](eval/lib/repos.js) records the exact revisions.
 To reproduce the checks with the required toolchains installed, run
-`npm run verify` and `npm run trust:gate`.
+`npm run verify` and `npm run trust:gate`. For a release, follow the
+[local verification and approval steps](RELEASING.md).
 
 </details>
 

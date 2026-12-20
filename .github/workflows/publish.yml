@@ -6,111 +6,94 @@ on:
 
 permissions:
   contents: read
-  id-token: write  # Required for MCP Registry OIDC authentication
 
 jobs:
-  test:
+  approval:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
-      actions: read  # Reads the Eval runs of the tagged commit
+      actions: read
+      statuses: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-      - name: Configure git identity for tests
-        run: |
-          git config --global user.email "ci@github.com"
-          git config --global user.name "CI"
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: Verify the release commit and latest full evaluation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_OWNER_ID: ${{ github.repository_owner_id }}
+          RELEASE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/release-rehearsal.js
+
+      # Advisories can change after the commit is verified.
+      - run: npm audit --omit=dev
+
+  test:
+    needs: approval
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v5
         with:
           node-version: 24
           cache: npm
 
-      # Advisories can change after a successful rehearsal.
-      - name: Audit production dependencies
-        run: npm audit --omit=dev
-
-      # The Eval workflow's release job runs the same `npm run trust:gate` as
-      # this job. When it passed on the exact commit this tag names, the gate
-      # and the toolchains only it needs are not run again; in every other
-      # case, a failed lookup included, they run here. Lint and the test
-      # suite always run.
-      - name: Look for a passed release dry run of this commit
-        id: rehearsal
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/release-rehearsal.js
-
-      - uses: actions/setup-go@v6
-        if: steps.rehearsal.outputs.reuse != 'true'
-        with:
-          go-version: stable
-          cache: false
-
-      - name: Install gopls (Go release oracle)
-        if: steps.rehearsal.outputs.reuse != 'true'
+      - name: Configure git identity for tests
         run: |
-          go install golang.org/x/tools/gopls@latest
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@github.com"
+          git config --global user.name "CI"
 
-      - name: Install rust-analyzer (Rust release oracle)
-        if: steps.rehearsal.outputs.reuse != 'true'
-        run: rustup component add rust-analyzer rust-src
-
-      - name: Install clangd 18 (C/C++ release oracle)
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clangd-18
-          sudo ln -sf /usr/bin/clangd-18 /usr/local/bin/clangd
-
-      - uses: actions/setup-dotnet@v5
-        if: steps.rehearsal.outputs.reuse != 'true'
-        with:
-          dotnet-version: 9.0.x
-
-      - uses: actions/setup-java@v5
-        if: steps.rehearsal.outputs.reuse != 'true'
-        with:
-          distribution: temurin
-          java-version: 21
-
-      - name: Install jdtls (Java release oracle)
-        if: steps.rehearsal.outputs.reuse != 'true'
-        run: |
-          curl -fsSL -o /tmp/jdtls.tar.gz "https://download.eclipse.org/jdtls/milestones/1.60.0/jdt-language-server-1.60.0-202606262232.tar.gz"
-          echo "e94c303d8198f977930803582738771fd18c52c5492878410bf222b1aa81ef1d  /tmp/jdtls.tar.gz" | sha256sum -c
-          mkdir -p "$HOME/jdtls" && tar -xzf /tmp/jdtls.tar.gz -C "$HOME/jdtls"
-          echo "UCN_EVAL_JDTLS=$HOME/jdtls/bin/jdtls" >> "$GITHUB_ENV"
-
-      # pytest, jest, vitest, mocha and the C++ compiler for the matrices of
-      # the release gate: the action the Eval workflow qualifies them with.
-      - uses: ./.github/actions/matrix-toolchains
-        if: steps.rehearsal.outputs.reuse != 'true'
-
-      # npm test runs even when a successful rehearsal supplies the gate.
       - uses: ./.github/actions/python-witnesses
-
       - run: npm ci
+
+      - name: Provide clangd for the C and C++ reference test
+        run: |
+          if ! command -v clangd-18 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y clangd-18
+          fi
+          sudo ln -sf /usr/bin/clangd-18 /usr/local/bin/clangd
+          clangd --version
+
       - run: npm run lint
       - run: npm test
-      - name: Release trust gate (ten repos across seven external oracles, the toolchain matrices, the outcome gate)
-        if: steps.rehearsal.outputs.reuse != 'true'
-        run: npm run trust:gate
 
-  publish-npm:
-    needs: test
+  fast:
+    needs: approval
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
-      - name: Set version from tag
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          # --allow-same-version: the release flow (npm version + push --follow-tags)
-          # commits the real version, so the tag usually EQUALS package.json already
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
-          sed -i "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" server.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run trust:gate:fast
+
+  publish-npm:
+    needs: [test, fast]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      statuses: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@v5
         with:
@@ -118,6 +101,13 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - run: npm ci
+      # Recheck on retries of this job, even when earlier jobs were reused.
+      - name: Verify the release commit and latest full evaluation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_OWNER_ID: ${{ github.repository_owner_id }}
+          RELEASE_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: node scripts/release-rehearsal.js
       - run: npm publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -165,11 +155,6 @@ jobs:
       id-token: write
     steps:
       - uses: actions/checkout@v5
-
-      - name: Set version from tag
-        run: |
-          VERSION="${GITHUB_REF_NAME#v}"
-          sed -i "s/\"version\": \".*\"/\"version\": \"$VERSION\"/" server.json
 
       - uses: actions/setup-node@v5
         with:

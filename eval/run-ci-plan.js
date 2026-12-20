@@ -1,7 +1,7 @@
 'use strict';
 
 const fs = require('fs');
-const { REPOS } = require('./lib/repos');
+const { REPOS, RELEASE_REPO_NAMES } = require('./lib/repos');
 
 // Separate runners keep compiler servers away from timing measurements.
 // Language groups balance the pinned board while keeping every repository
@@ -16,32 +16,40 @@ const ORACLE_GROUPS = {
 function evaluationMatrix(event, full, repos = REPOS) {
     if (!['schedule', 'workflow_dispatch'].includes(event)) throw new Error(`Unsupported evaluation event: ${event}`);
     if (typeof full !== 'boolean') throw new Error('full must be a boolean');
-    // The matrices are judged by compilers and test runners on projects they
-    // write themselves, not on the pinned board: their own runner, on every
-    // trigger, so their toolchains never share a job with a timing or an
-    // oracle arm.
+    // The default dispatch is the exact publish rehearsal. Its trust gate
+    // already runs the matrices, outcome and the other release checks.
+    if (event === 'workflow_dispatch' && !full) {
+        return { include: [{ id: 'release', kind: 'release', repos: '' }] };
+    }
+
+    // Weekly and full manual runs share the same board. Keep the release
+    // subset inside each oracle shard so it gets the publish thresholds
+    // without a second run or another round of toolchain installation.
     const include = [
         { id: 'checks', kind: 'checks', repos: '' },
         { id: 'matrices', kind: 'matrices', repos: '' },
     ];
-    if (event === 'schedule' || full) {
-        const groups = new Map(Object.keys(ORACLE_GROUPS).map(group => [group, []]));
-        const names = new Set();
-        for (const repo of repos) {
-            if (typeof repo.name !== 'string' || !/^[a-zA-Z0-9_-]+$/.test(repo.name) || names.has(repo.name)) {
-                throw new Error(`Invalid or duplicate evaluation repository: ${repo.name}`);
-            }
-            names.add(repo.name);
-            const group = Object.keys(ORACLE_GROUPS).find(key => ORACLE_GROUPS[key].includes(repo.language));
-            if (!group) throw new Error(`No oracle group for ${repo.name}: ${repo.language}`);
-            groups.get(group).push(repo.name);
+    const groups = new Map(Object.keys(ORACLE_GROUPS).map(group => [group, []]));
+    const names = new Set();
+    for (const repo of repos) {
+        if (typeof repo.name !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_-]*$/.test(repo.name) || names.has(repo.name)) {
+            throw new Error(`Invalid or duplicate evaluation repository: ${repo.name}`);
         }
-        if (names.size === 0) throw new Error('The oracle board is empty');
-        for (const [group, members] of groups) {
-            if (members.length) include.push({ id: `oracle-${group}`, kind: 'oracle', repos: members.join(',') });
-        }
+        names.add(repo.name);
+        const group = Object.keys(ORACLE_GROUPS).find(key => ORACLE_GROUPS[key].includes(repo.language));
+        if (!group) throw new Error(`No oracle group for ${repo.name}: ${repo.language}`);
+        groups.get(group).push(repo.name);
     }
-    if (event === 'workflow_dispatch') include.push({ id: 'release', kind: 'release', repos: '' });
+    if (names.size === 0) throw new Error('The oracle board is empty');
+    const release = new Set(RELEASE_REPO_NAMES);
+    for (const [group, members] of groups) {
+        if (!members.length) continue;
+        include.push({
+            id: `oracle-${group}`, kind: 'oracle', repos: members.join(','),
+            releaseRepos: members.filter(name => release.has(name)).join(','),
+            otherRepos: members.filter(name => !release.has(name)).join(','),
+        });
+    }
     return { include };
 }
 
