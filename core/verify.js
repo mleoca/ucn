@@ -4215,7 +4215,10 @@ function plan(index, name, options = {}) {
     // A rename plan is repository-wide. The caller sweep already includes
     // tests; the import/reference sweep must not silently hide them via
     // usages()' navigation-oriented default test exclusion.
-    const planUsages = options.renameTo && index.usages(name, {
+    // Let call edits consult cached physical positions first. Reading usages
+    // earlier can materialize a query tree and bypass the token cache.
+    let planUsages;
+    const readPlanUsages = () => planUsages ??= index.usages(name, {
         codeOnly: false,
         includeTests: true,
         internalEvidence: !valueReferenceRename,
@@ -4464,7 +4467,7 @@ function plan(index, name, options = {}) {
         // `exports.render = ..`) is not what an import of the name binds.
         const renameTargetFiles = _moduleExposesTarget(index, def.file, name, [def])
             ? new Set([def.file]) : new Set();
-        const usages = planUsages;
+        const usages = readPlanUsages();
         const importUsages = usages.filter(u => u.usageType === 'import' && !u.isDefinition);
         // Import identity (fix #359, starlette-measured): an import binds a
         // module-level name. A MEMBER pin (method/field of a class, struct,
@@ -6198,7 +6201,7 @@ function plan(index, name, options = {}) {
         // reflection keys, protocol names, snapshots, or documentation. AST
         // identifier replacement must never rewrite them automatically, but a
         // complete plan must list them as explicit review work.
-        for (const textRef of planUsages.filter(usage => usage.usageType === 'text')) {
+        for (const textRef of readPlanUsages().filter(usage => usage.usageType === 'text')) {
             const rel = textRef.relativePath || textRef.file;
             if (reviewItems.some(item =>
                 item.file === rel && item.line === textRef.line)) continue;
@@ -6551,8 +6554,7 @@ function plan(index, name, options = {}) {
             }
         }
         if (!renamedDefs.includes(def)) renamedDefs.push(def);
-        _methodGroupPass(index, name, options.renameTo, renamedDefs, changes,
-            planUsages || index.usages(name, { codeOnly: false, includeTests: true, internalEvidence: true }));
+        _methodGroupPass(index, name, options.renameTo, renamedDefs, changes, readPlanUsages());
     }
 
     // Test functions the toolchain binds to a renamed declaration by NAME
