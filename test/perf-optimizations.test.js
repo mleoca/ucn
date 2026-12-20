@@ -44,6 +44,63 @@ module.exports = { main };
 `,
 };
 
+describe('fix #941: reuse module binding scans within one JavaScript tree', () => {
+    const { getParser, safeParse } = require('../languages');
+    const { jsImportBinding, jsBoundValue, jsIsParameter, jsRequiredMember, jsUnbound } = require('../core/loaded-modules');
+
+    it('does bounded work across distinct named imports in both lookup orders', () => {
+        const ids = Array.from({ length: 64 }, (_, i) => 'local' + i);
+        const source = [
+            'import { ' + ids.map((id, i) => 'handler' + i + ' as ' + id).join(', ') + ' } from "./api";',
+            'use(' + ids.join(', ') + ');',
+        ].join('\n');
+        const tree = safeParse(getParser('typescript'), source);
+        const args = tree.rootNode.descendantsOfType('arguments')[0].namedChildren;
+        let reads = 0;
+        const importBindings = ids.map((id, i) => ({
+            kind: 'named', name: 'handler' + i, get alias() { reads++; return id; },
+        }));
+        const ctx = { tree, sites: new Map(), entry: { importBindings } };
+        for (const order of [args, [...args].reverse()]) {
+            for (const ref of order) {
+                assert.strictEqual(jsImportBinding(ref, ctx), importBindings[ids.indexOf(ref.text)]);
+                assert.strictEqual(jsImportBinding(ref, ctx, true), null);
+            }
+        }
+        assert.ok(reads <= ids.length * 2, reads + ' import reads');
+        assert.ok(ctx.sites.size < ids.length, 'one scope should not allocate a separate cache per name');
+    });
+
+    it('keeps shadows, duplicate parameters, globals and destructured imports distinct', () => {
+        const source = [
+            'import * as fx from "./api";',
+            'const { show: picked } = require("./api");',
+            'const stable = 3;',
+            'function left(fx, fx) { use(fx, stable); }',
+            'function right(fx) { var fx; use(fx, stable); }',
+            'function read() { use(fx, stable, picked, require); }',
+            'function hidden() { const require = loader; use(require); }',
+        ].join('\n');
+        const tree = safeParse(getParser('javascript'), source);
+        const imported = { name: '*', alias: 'fx', module: './api', kind: 'namespace' };
+        const calls = tree.rootNode.descendantsOfType('call_expression')
+            .filter(call => call.childForFieldName('function').text === 'use')
+            .map(call => call.childForFieldName('arguments').namedChildren);
+        const [[left], [right], [fx, stable, picked, loader], [hidden]] = calls;
+        for (const order of [[left, right, fx], [fx, right, left]]) {
+            const ctx = { tree, sites: new Map(), entry: { importBindings: [imported] } };
+            for (const ref of order) {
+                assert.strictEqual(jsImportBinding(ref, ctx, true), ref.startIndex === fx.startIndex ? imported : null);
+                assert.strictEqual(jsIsParameter(ref, ctx), ref.startIndex === left.startIndex);
+            }
+            assert.strictEqual(jsBoundValue(stable, ctx).text, '3');
+            assert.deepStrictEqual(jsRequiredMember(picked, ctx), { module: './api', name: 'show' });
+            assert.ok(jsUnbound(loader, ctx));
+            assert.ok(!jsUnbound(hidden, ctx));
+        }
+    });
+});
+
 describe('fix #564: bounded test recognition work', () => {
     const { createTestModel, linkFiles } = require('../core/test-units');
 

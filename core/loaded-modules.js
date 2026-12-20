@@ -1163,16 +1163,23 @@ function jsEnclosingScope(node) {
 }
 
 /**
- * Every site in the scope's own code (nested functions and classes left
- * out, their names kept) that binds `name`: { kind, node } with kind
- * 'declarator' (the plain name of a variable declarator), 'param',
- * 'import' or 'other' (patterns, functions, classes, catch and loop
- * bindings).
+ * Index the declarations of a function or program once per tree. A read
+ * needs just its binding token, whether it is unique, and whether every
+ * duplicate is a parameter. Nested scopes contribute their names only.
  */
-function jsScopeSites(scope, name, ctx) {
-    const key = `${scope.type}:${scope.startIndex}:${scope.endIndex}\0${name}`;
-    if (ctx.sites.has(key)) return ctx.sites.get(key);
-    const sites = [];
+function jsScopeBinding(scope, name, ctx) {
+    const key = `bindings:${scope.type}:${scope.startIndex}:${scope.endIndex}`;
+    if (ctx.sites.has(key)) return ctx.sites.get(key).get(name);
+    const bindings = new Map();
+    const add = (kind, node) => {
+        const key = node.text;
+        const prior = bindings.get(key);
+        if (!prior) bindings.set(key, { kind, node });
+        else {
+            prior.multiple = true;
+            if (kind !== 'param') prior.kind = 'other';
+        }
+    };
     const patternNames = (pattern, out) => {
         if (!pattern) return;
         if (pattern.type === 'identifier' || pattern.type === 'shorthand_property_identifier_pattern') { out.push(pattern); return; }
@@ -1185,10 +1192,10 @@ function jsScopeSites(scope, name, ctx) {
         const params = scope.childForFieldName('parameters') || scope.childForFieldName('parameter');
         const names = [];
         patternNames(params, names);
-        for (const node of names) if (node.text === name) sites.push({ kind: 'param', node });
+        for (const node of names) add('param', node);
         const own = scope.childForFieldName('name');
-        if (own?.text === name && scope.type !== 'function_declaration' && scope.type !== 'generator_function_declaration') {
-            sites.push({ kind: 'other', node: own });
+        if (own && scope.type !== 'function_declaration' && scope.type !== 'generator_function_declaration') {
+            add('other', own);
         }
     }
     const body = scope.type === 'program' ? scope : scope.childForFieldName('body');
@@ -1200,37 +1207,37 @@ function jsScopeSites(scope, name, ctx) {
             // A declaration's name binds here; an expression's or a
             // method's does not.
             const own = node.childForFieldName('name');
-            if (own?.text === name && ['function_declaration', 'generator_function_declaration',
-                'class_declaration', 'abstract_class_declaration'].includes(node.type)) sites.push({ kind: 'other', node: own });
+            if (own && ['function_declaration', 'generator_function_declaration',
+                'class_declaration', 'abstract_class_declaration'].includes(node.type)) add('other', own);
             continue;
         }
         if (node.type === 'variable_declarator') {
             const target = node.childForFieldName('name');
             if (target?.type === 'identifier') {
-                if (target.text === name) sites.push({ kind: 'declarator', node: target });
+                add('declarator', target);
             } else {
                 const names = [];
                 patternNames(target, names);
-                for (const found of names) if (found.text === name) sites.push({ kind: 'other', node: found });
+                for (const found of names) add('other', found);
             }
         } else if (node.type === 'import_statement') {
             for (const found of node.descendantsOfType(['identifier'])) {
-                if (found.text === name && found.parent?.type !== 'string') sites.push({ kind: 'import', node: found });
+                if (found.parent?.type !== 'string') add('import', found);
             }
             continue;
         } else if (node.type === 'catch_clause') {
             const names = [];
             patternNames(node.childForFieldName('parameter'), names);
-            for (const found of names) if (found.text === name) sites.push({ kind: 'other', node: found });
+            for (const found of names) add('other', found);
         } else if (node.type === 'for_in_statement') {
             const names = [];
             patternNames(node.childForFieldName('left'), names);
-            for (const found of names) if (found.text === name) sites.push({ kind: 'other', node: found });
+            for (const found of names) add('other', found);
         }
         for (const child of node.namedChildren) stack.push(child);
     }
-    ctx.sites.set(key, sites);
-    return sites;
+    ctx.sites.set(key, bindings);
+    return bindings.get(name);
 }
 
 const JS_WRITTEN = new WeakMap();
@@ -1337,10 +1344,9 @@ function jsBoundDeclarator(identifier, ctx, destructured) {
     const name = identifier.text;
     if (jsWrittenNames(ctx.tree).has(name)) return null;
     for (let scope = jsEnclosingScope(identifier); scope; scope = jsEnclosingScope(scope)) {
-        const sites = jsScopeSites(scope, name, ctx);
-        if (sites.length === 0) continue;
-        if (sites.length !== 1) return null;
-        const site = sites[0];
+        const site = jsScopeBinding(scope, name, ctx);
+        if (!site) continue;
+        if (site.multiple) return null;
         let declarator = site.node.parent;
         let member;
         if (destructured) {
@@ -1382,7 +1388,7 @@ function jsUnbound(identifier, ctx) {
     const name = identifier.text;
     if (jsWrittenNames(ctx.tree).has(name)) return false;
     for (let scope = jsEnclosingScope(identifier); scope; scope = jsEnclosingScope(scope)) {
-        if (jsScopeSites(scope, name, ctx).length > 0) return false;
+        if (jsScopeBinding(scope, name, ctx)) return false;
     }
     return true;
 }
@@ -1392,12 +1398,25 @@ function jsImportBinding(identifier, ctx, namespace = false) {
     const program = ctx.tree.rootNode;
     if (jsWrittenNames(ctx.tree).has(identifier.text)) return null;
     for (let scope = jsEnclosingScope(identifier); scope && !sameNode(scope, program); scope = jsEnclosingScope(scope)) {
-        if (jsScopeSites(scope, identifier.text, ctx).length > 0) return null;
+        if (jsScopeBinding(scope, identifier.text, ctx)) return null;
     }
-    const sites = jsScopeSites(program, identifier.text, ctx);
-    if (sites.length !== 1 || sites[0].kind !== 'import') return null;
-    const bindings = (ctx.entry?.importBindings || []).filter(binding =>
-        (binding.alias || binding.name) === identifier.text && (!namespace || binding.kind === 'namespace'));
+    const site = jsScopeBinding(program, identifier.text, ctx);
+    const imports = ctx.entry?.importBindings;
+    if (site?.kind !== 'import' || site.multiple || !imports?.length) return null;
+    // Keep namespace-only lookups independent of named imports with the
+    // same local spelling. The import records are shared with the entry.
+    let byName = ctx.sites.get(imports);
+    if (!byName) {
+        byName = new Map();
+        for (const binding of imports) {
+            const name = binding.alias || binding.name;
+            if (!byName.has(name)) byName.set(name, []);
+            byName.get(name).push(binding);
+        }
+        ctx.sites.set(imports, byName);
+    }
+    const matches = byName.get(identifier.text) || [];
+    const bindings = namespace ? matches.filter(binding => binding.kind === 'namespace') : matches;
     return bindings.length === 1 ? bindings[0] : null;
 }
 
@@ -1563,8 +1582,7 @@ function jsResolve(values) {
 function jsIsParameter(identifier, ctx) {
     const scope = jsEnclosingScope(identifier);
     if (!scope || scope.type === 'program') return false;
-    const sites = jsScopeSites(scope, identifier.text, ctx);
-    return sites.length > 0 && sites.every(site => site.kind === 'param');
+    return jsScopeBinding(scope, identifier.text, ctx)?.kind === 'param';
 }
 
 /** The files a JavaScript load names (see `place`). */
