@@ -7329,7 +7329,7 @@ function plan(index, name, options = {}) {
             'Check the fallback import at ' + unresolvedPythonImport + ' before renaming "' + name + '".');
     } else if (receiverRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
-            'Check which module the receiver names at ' + receiverRisk.file + ':' + receiverRisk.line +
+            'Check which module supplies this name at ' + receiverRisk.file + ':' + receiverRisk.line +
             ' before renaming "' + name + '".');
     } else if (unresolvedPythonExports) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',

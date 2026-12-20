@@ -16,6 +16,57 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #992: Python callable imports with competing local bindings', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const base = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4\ndef second(x): return x + 5',
+        'app.py': 'from relay import choose\nimport relay\ncallbacks = (choose, relay.choose)',
+    };
+    const plan = dir => execute(idx(dir), 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+
+    it('holds every partial edit when another provider can replace the exported binding', () => {
+        for (const source of [
+            'from api import choose\nfrom other import choose',
+            'from api import choose; from other import choose',
+            'from api import choose; from other import choose as local',
+            'from api import choose\nfrom other import second as choose',
+            'from api import choose\nif flag:\n    from other import choose',
+            'from api import choose\nfrom other import *',
+            'from api import choose\nimport other\nchoose = other.choose',
+            'from api import choose\nimport other\ndef replace():\n    global choose\n    choose = other.choose',
+            'from api import choose\nfrom other import choose as choosｅ',
+            'from api import choose\ndef choose(x): return x',
+        ]) {
+            const dir = tmp({ ...base, 'relay.py': source + '\n__all__ = ["choose"]' });
+            try {
+                const result = plan(dir);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), source);
+                assert.ok(result.changes.every(c => !c.newExpression), source);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('keeps unconditional leading imports and independent local bindings editable', () => {
+        for (const source of [
+            'from other import choose\nfrom api import choose',
+            'from other import *\nfrom api import choose',
+            'from api import choose\nfrom api import choose',
+            'from api import choose\ndef callback(choose): return choose(1)',
+            'from api import choose\ndef callback():\n    global choose\n    return choose(1)',
+        ]) {
+            const dir = tmp({ ...base, 'relay.py': source });
+            try {
+                const { contents } = applyRenamePlan(dir, plan(dir));
+                assert.ok(contents['relay.py']?.includes('from api import deliver'), source);
+                assert.ok(contents['app.py']?.includes('callbacks = (deliver, relay.deliver)'), source);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #976: keep Python fallback names at references and import only the renamed source', () => {
     const { applyRenamePlan } = require('./helpers');
     const replacements = [

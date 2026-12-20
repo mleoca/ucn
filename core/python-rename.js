@@ -74,6 +74,69 @@ function pythonAlternativeImports(index, name, renameTo, sourceBindsPin, changes
     return { rows, conflict };
 }
 
+// A renamed import can change the binding observed by every consumer
+// downstream. Check it even when the importing file has no other edit.
+// Consecutive unconditional imports at the start of a module leave the last
+// provider in place. A later write, a deferred read or a branch cannot get
+// that guarantee from source order alone (fix #992).
+function competingPythonImport(index, file, tree, name, edits) {
+    const { pythonScopeBindings, pythonSourceName } = require('./python-binding-identity');
+    const { pythonNameEscapes } = require('./loaded-modules');
+    // Two statements can share a physical row, even when their aliases
+    // differ. A whole-line token edit must not cross provider boundaries.
+    for (const edit of edits) {
+        if (edit._edit.columns.length < 2) continue;
+        let provider;
+        for (const column of edit._edit.columns) {
+            let item = tree.rootNode.descendantForPosition({ row: edit.line - 1, column });
+            while (item && ['identifier', 'dotted_name', 'aliased_import'].includes(item.type)) item = item.parent;
+            if (item?.type !== 'import_from_statement') continue;
+            const source = item.childForFieldName('module_name')?.text;
+            if (provider && source !== provider) return edit;
+            provider = source;
+        }
+    }
+    const table = pythonScopeBindings(tree.rootNode);
+    const bindings = table.get(name) || [];
+    const collision = [...table.keys()].some(key => key !== name && pythonSourceName(key) === pythonSourceName(name));
+    const stars = tree.rootNode.descendantsOfType('wildcard_import');
+    const escaped = pythonNameEscapes(tree, name) && tree.rootNode.descendantsOfType('global_statement')
+        .some(stmt => stmt.namedChildren.some(node => pythonSourceName(node.text) === pythonSourceName(name) &&
+            pythonScopeBindings(stmt).has(node.text)));
+    if (!escaped && !collision && !stars.length && bindings.length <= 1) return null;
+    const statements = [];
+    for (const binding of bindings) {
+        if (binding.kind !== 'import') continue;
+        const part = binding.node.parent;
+        if (part.type !== 'aliased_import' && part.type !== 'dotted_name') continue;
+        const token = part.type === 'aliased_import' ? part.childForFieldName('name') : part;
+        const statement = part.parent;
+        if (!token || !statement) continue;
+        const change = edits.find(c => c.line === token.startPosition.row + 1 &&
+            c._edit?.columns?.includes(token.startPosition.column));
+        statements.push({ statement, change, token });
+    }
+    const selected = statements.filter(s => s.change && s.token.text === name);
+    if (!selected.length) return null;
+    const first = selected[0].change;
+    if (escaped || collision) return first;
+    // A competing local definition can deliberately retain its name via
+    // "from api import new as old". No edit may then follow that alias.
+    if (first.keepsLocalName && edits.length === 1 && first._edit.columns.length === 1 &&
+        !index.exportGraph.get(file)?.size) return null;
+    if (statements.length !== bindings.length) return first;
+    const last = statements.at(-1);
+    if (!last.change || last.token.text !== name || last.statement.parent.type !== 'module') return first;
+    if (stars.some(star => star.startIndex > last.statement.startIndex)) return first;
+    const module = last.statement.childForFieldName('module_name')?.text;
+    if (!module || selected.some(s => s.statement.childForFieldName('module_name')?.text !== module)) return first;
+    for (const stmt of tree.rootNode.namedChildren) {
+        if (sameNode(stmt, last.statement)) break;
+        if (!['import_statement', 'import_from_statement', 'comment', 'future_import_statement'].includes(stmt.type)) return first;
+    }
+    return null;
+}
+
 // A file-wide import match cannot authorize rewriting a different module's
 // attribute (fix #967). Check the binding visible at each edited occurrence,
 // including bare method values. Several imports of one local name are safe
@@ -108,9 +171,16 @@ function pythonReceiverRenameRisk(index, def, changes) {
                     ? spec : binding.module + '.' + binding.name));
             }
         }
-        if (!names.size) continue;
+        const checkImport = edits.some(c => c.editKind === 'import') && entry.importBindings?.some(b =>
+            b.kind === 'from' && b.name === def.name);
+        if (!names.size && !checkImport) continue;
         const tree = fileTree(index, abs, entry);
         if (!tree) return edits[0];
+        if (checkImport) {
+            const risk = competingPythonImport(index, abs, tree, def.name, edits);
+            if (risk) return risk;
+        }
+        if (!names.size) continue;
         const memo = new Map();
         for (const change of edits) {
             for (const column of change._edit.columns) {
