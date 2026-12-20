@@ -327,6 +327,41 @@ describe('fix #912: cached CommonJS forwards', () => {
     });
 });
 
+describe('fix #962: adjacent script regions across cache generations', () => {
+    it('preserves same-line binding evidence in worker, saved and changed documents', () => {
+        const page = module => [
+            module ? '<script type="module">' : '<script>',
+            'function first(){return 1}// comment</script>',
+            '<script type="module">function next(){return first()}</script>',
+        ].join('');
+        const dir = tmp({ 'app.html': page(true), 'a.js': 'function other(){}', 'b.js': 'other()' });
+        const read = index => {
+            const incoming = index.context('first');
+            const outgoing = index.context('next');
+            assert.ok(incoming.meta.account.conserved);
+            assert.ok(outgoing.meta.calleeAccount.conserved);
+            return [incoming.callers.length, incoming.unverifiedCallers.length,
+                outgoing.callees.length, outgoing.unverifiedCallees.length];
+        };
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(parallel.lastBuildWorkerCount, 2);
+            assert.deepStrictEqual(read(parallel), [0, 1, 0, 1]);
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(read(cached), read(parallel));
+            for (const module of [false, true]) {
+                fs.writeFileSync(path.join(dir, 'app.html'), page(module));
+                cached.build(null, { quiet: true, workers: 1 });
+                assert.deepStrictEqual(read(cached), module ? [0, 1, 0, 1] : [1, 0, 1, 0]);
+                assert.deepStrictEqual(read(cached), read(idx(dir)));
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #850: CommonJS writes across index generations', () => {
     it('updates ownership when only a different importer changes', () => {
         const writer = key => "require('../api.js')." + key + '=()=>{};';

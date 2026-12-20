@@ -1549,6 +1549,66 @@ describe('fix #542: search disclosures follow the requested file scope', () => {
     });
 });
 
+describe('fix #962: adjacent inline scripts retain their own source positions', () => {
+    const { getParser } = require('../languages');
+    const { extractScriptBlocks, buildVirtualJSContent } = require('../languages/html');
+    const project = text => buildVirtualJSContent(text, extractScriptBlocks(text, getParser('html')));
+
+    it('keeps every block on its original row and column, ending a trailing comment in the tag gap', () => {
+        const page = [
+            '<div>😀</div><script>function first(){return 1}// hi</script><script>function second(){',
+            'return first()}</script>🏡<script>function third(){return second()}</script>',
+        ].join('\n');
+        const original = page.split('\n'), script = project(page).split('\n');
+        assert.strictEqual(script.length, 2);
+        for (const [row, token] of [[0, 'function first'], [0, 'function second'], [1, 'first()'], [1, 'function third']]) {
+            assert.strictEqual(script[row].indexOf(token), original[row].indexOf(token), token);
+        }
+        const dir = tmp({ 'page.html': page });
+        try {
+            const index = idx(dir);
+            for (const [name, caller] of [['first', 'second'], ['second', 'third']]) {
+                const incoming = index.context(name);
+                assert.ok(incoming.meta.account.conserved);
+                assert.deepStrictEqual(incoming.callers.map(r => r.callerName), [caller]);
+                assert.deepStrictEqual(index.findCallees(caller).map(r => r.name), [name]);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not form calls across tags or execute data and external scripts', () => {
+        const page = [
+            '<script>first</script>',
+            '<script type="application/json">{"text":"ghost()"}</script>',
+            '<script src="remote.js">external()</script>',
+            '<script>(second())</script>',
+        ].join('');
+        const dir = tmp({ 'page.html': page });
+        try {
+            const index = idx(dir);
+            const calls = index.getCachedCalls(path.join(dir, 'page.html'));
+            assert.deepStrictEqual(calls.map(c => [c.name, c.callStart]), [['second', page.indexOf('second()')]]);
+        } finally { rm(dir); }
+    });
+
+    it('retains a parse warning when a malformed region would swallow a neighbor', () => {
+        for (const damaged of ['function broken(){', '/* open', 'const value = `open', 'lost(', 'first()}']) {
+            const good = '<script>function kept(){return invoke()}</script>';
+            const bad = '<script>' + damaged + '</script>';
+            for (const page of [bad + good, good + bad]) {
+                const dir = tmp({ 'page.html': page });
+                try {
+                    const index = idx(dir);
+                    const file = path.join(dir, 'page.html');
+                    assert.strictEqual(index.files.get(file).parseRecovery, true, page);
+                    assert.strictEqual(index.find('kept', { exact: true }).length, 1, page);
+                    assert.deepStrictEqual(index.getCachedCalls(file).map(c => c.name), ['invoke'], page);
+                } finally { rm(dir); }
+            }
+        }
+    });
+});
+
 describe('fix #963: a virtual HTML file does not share every script binding', () => {
     const classic = '<script>', moduleTag = '<script type="module">';
     const probe = (owner, reader, body, expected) => {

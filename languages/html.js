@@ -125,24 +125,44 @@ function extractScriptBlocks(htmlContent, htmlParser, { includeScopes = false } 
  * @returns {string}
  */
 function buildVirtualJSContent(htmlContent, blocks) {
-    const totalLines = htmlContent.split('\n').length;
-    const lines = new Array(totalLines).fill('');
+    return projectScripts(htmlContent, blocks).virtualJS;
+}
 
-    for (const block of blocks) {
-        const blockLines = block.text.split('\n');
-        for (let i = 0; i < blockLines.length; i++) {
+function projectScripts(htmlContent, blocks) {
+    const { safeParse, getParseOptions } = require('./index');
+    const lines = new Array(htmlContent.split('\n').length).fill('');
+    let previousEnd = -1;
+    let parseRecovery = false;
+    for (let b = 0; b < blocks.length; b++) {
+        const block = blocks[b];
+        const rows = block.text.split('\n');
+        const shared = previousEnd === block.startRow;
+        previousEnd = block.startRow + rows.length - 1;
+        if (shared || blocks[b + 1]?.startRow === previousEnd) {
+            // Neighboring scripts cannot close one another's open comment,
+            // literal or declaration. Preserve a recovery warning while
+            // keeping an invalid fragment out of the combined program.
+            const tree = safeParse(getParser('javascript'), block.text, undefined, getParseOptions(block.text.length));
+            if (!tree || tree.rootNode.hasError) {
+                parseRecovery = true;
+                continue;
+            }
+        }
+        for (let i = 0; i < rows.length; i++) {
             const row = block.startRow + i;
-            if (row >= totalLines) break;
+            if (row >= lines.length) break;
             if (i === 0 && block.startCol > 0) {
-                // Pad first line to match column offset
-                lines[row] = ' '.repeat(block.startCol) + blockLines[i];
+                // In the gap occupied by tags, terminate a trailing line
+                // comment and separate expressions. CR is a JS line break
+                // but does not advance tree-sitter's LF-based source row.
+                const prefix = shared ? lines[row] + '\r;' : '';
+                lines[row] = prefix.padEnd(block.startCol) + rows[i];
             } else {
-                lines[row] = blockLines[i];
+                lines[row] = rows[i];
             }
         }
     }
-
-    return lines.join('\n');
+    return { virtualJS: lines.join('\n'), parseRecovery };
 }
 
 // A module's declarations are private to its own script. Classic scripts
@@ -201,23 +221,32 @@ function scriptCallVisibility(content, parser) {
     };
 }
 
+// Symbols, imports, calls and usages request the same projection.
+// Remember one document's source and recovery flag, never parse trees.
+// Bound the combined retained input and output to 8 MiB of UTF-16 text.
+const MAX_PROJECTION_CHARS = 4 * 1024 * 1024;
+let lastProjection;
+
 /**
  * Extract JavaScript from HTML and prepare for JS parsing.
  * Returns null if no inline scripts found.
  *
  * @param {string} htmlContent - Raw HTML source
  * @param {object} htmlParser - tree-sitter parser configured for HTML
- * @returns {{virtualJS: string, jsParser: object, jsModule: object}|null}
+ * @returns {{virtualJS: string, jsParser: object, jsModule: object, parseRecovery: boolean}|null}
  */
 function extractJS(htmlContent, htmlParser) {
-    const blocks = extractScriptBlocks(htmlContent, htmlParser);
-    if (blocks.length === 0) return null;
-
-    const virtualJS = buildVirtualJSContent(htmlContent, blocks);
-    const jsParser = getParser('javascript');
-    const jsModule = getLanguageAdapter('javascript');
-
-    return { virtualJS, jsParser, jsModule };
+    let source;
+    if (lastProjection?.content === htmlContent && lastProjection.parser === htmlParser) {
+        source = lastProjection.source;
+    } else {
+        const blocks = extractScriptBlocks(htmlContent, htmlParser);
+        source = blocks.length ? projectScripts(htmlContent, blocks) : null;
+        lastProjection = htmlContent.length + (source?.virtualJS.length || 0) <= MAX_PROJECTION_CHARS
+            ? { content: htmlContent, parser: htmlParser, source } : null;
+    }
+    if (!source) return null;
+    return { ...source, jsParser: getParser('javascript'), jsModule: getLanguageAdapter('javascript') };
 }
 
 /**
@@ -320,7 +349,7 @@ function parse(code, parser) {
     const jsResult = result.jsModule.parse(result.virtualJS, result.jsParser);
     jsResult.language = 'html';
     jsResult.totalLines = code.split('\n').length;
-    if (htmlRecovery) jsResult.parseRecovery = true;
+    if (htmlRecovery || result.parseRecovery) jsResult.parseRecovery = true;
     return jsResult;
 }
 
