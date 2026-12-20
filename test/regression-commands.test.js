@@ -8829,3 +8829,81 @@ describe('fix #840: stacktrace path evidence beats a stale function name', () =>
         } finally { rm(dir); }
     });
 });
+
+describe('fix #841: parse runtime positions from the end of the frame', () => {
+    it('keeps Windows separators and URL paths, including spaces, parentheses and scoped packages', () => {
+        const dir = tmp({
+            'new/name.js': 'function run() { return 1; }',
+            'src/a (copy).js': 'function run() { return 2; }',
+            'src/@lib/a (copy).js': 'function run() { return 3; }',
+        });
+        try {
+            const index = idx(dir);
+            const url = require('node:url').pathToFileURL(path.join(dir, 'src/a (copy).js')).href;
+            const cases = [
+                ['at run (C:\\new\\name.js:1:19)', 'new/name.js'],
+                ['at async run (C:\\work\\src\\a (copy).js:1:19)', 'src/a (copy).js'],
+                ['at run (' + url + ':1:19)', 'src/a (copy).js'],
+                ['at eval (eval at run (' + url + ':1:19), <anonymous>:9:4)', 'src/a (copy).js'],
+                ['at run (http://localhost:3000/src/a%20(copy).js?cache=23:1:19)', 'src/a (copy).js'],
+                ['run@https://host:8080/src/@lib/a%20(copy).js:1:19', 'src/@lib/a (copy).js'],
+            ];
+            for (const separator of ['\n', '\r\n', '\\n    ']) {
+                const stack = cases.map(([text]) => text).join(separator);
+                const result = execute(index, 'stacktrace', { stack }).result;
+                assert.deepStrictEqual(result.frames.map(f => [f.function, f.resolvedFile, f.line, f.column]),
+                    cases.map(([, file]) => ['run', file, 1, 19]), JSON.stringify(separator));
+                assert.strictEqual(result.skippedFrames, undefined);
+            }
+            const [anonymous] = index.parseStackTrace('@https://host:8080/new/name.js:1').frames;
+            assert.strictEqual(anonymous.function, null);
+            assert.strictEqual(anonymous.resolvedFile, 'new/name.js');
+            assert.strictEqual(anonymous.column, null);
+        } finally { rm(dir); }
+    });
+
+    it('keeps split names with the following frame of the matching runtime only', () => {
+        const dir = tmp({
+            'src/a b.go': 'package main\nfunc Run() {}',
+            'src/a b.rs': 'fn run() {}',
+            'src/Main.java': 'class Main { void run() {} }',
+            'src/a b.cpp': 'void run() {}',
+            'src/a b.cs': 'class Main { void Run() {} }',
+            'src/a b.py': 'def run(): pass',
+        });
+        try {
+            const stack = [
+                'main.(*Thing).Run[...](0x123)', '\tC:\\new\\src\\a b.go:2 +0x123',
+                'thread \'main\' panicked at src/a b.rs:1:4:',
+                '3: crate::run', '    at ./src/a b.rs:1:6',
+                'at example.Main.run(Main.java:1)',
+                '#1 0x123 in lib::run () at src/a b.cpp:1:6',
+                'at Demo.Main.Run() in C:\\new\\src\\a b.cs:line 1',
+                'main.other()', '  File "src/a b.py", line 1',
+            ].join('\n');
+            const frames = idx(dir).parseStackTrace(stack).frames;
+            assert.deepStrictEqual(frames.map(f => [f.function, f.resolvedFile, f.line, f.column]), [
+                ['Run', 'src/a b.go', 2, null], [null, 'src/a b.rs', 1, 4], ['crate::run', 'src/a b.rs', 1, 6],
+                ['run', 'src/Main.java', 1, null], ['run', 'src/a b.cpp', 1, 6],
+                ['Run', 'src/a b.cs', 1, null], [null, 'src/a b.py', 1, null],
+            ]);
+        } finally { rm(dir); }
+    });
+
+    it('does not use ports, malformed URLs, internal runtime paths or invalid line numbers as project locations', () => {
+        const dir = tmp({ 'src/a.js': 'function run() {}' });
+        try {
+            const lines = [
+                'at http://localhost:8000',
+                'at run (https://host:3000/src%2fa.js:1:1)',
+                'at run (file:///broken/%EE/a.js:1:1)',
+                'at fs (node:internal/a.js:1:2)',
+                'at run (src/a.js:0:1)',
+                'at run (src/a.js:9999999999999999999999:1)',
+            ];
+            const result = idx(dir).parseStackTrace(lines.join('\n'));
+            assert.strictEqual(result.frameCount, 0);
+            assert.strictEqual(result.skippedFrames, lines.length);
+        } finally { rm(dir); }
+    });
+});

@@ -271,6 +271,106 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
     return frame;
 }
 
+// Runtime frames end in :line[:column]. Take the numbers from the end so
+// drive letters, URL ports and parentheses in a path stay in the path.
+function runtimePosition(value, funcName = null) {
+    const pos = /:(\d+)(?::(\d+))?$/.exec(value);
+    if (!pos) return null;
+    let file = value.slice(0, pos.index).trim();
+    if (/^(?:node:|<anonymous>$)/.test(file)) return null;
+    if (/^[a-z][\w+.-]*:\/\//i.test(file)) {
+        // Only use the pathname for local matching. Never fetch a URL or
+        // mistake a port (no path) for a source line.
+        try {
+            const url = new URL(file);
+            if (!url.pathname || url.pathname.endsWith('/') || /%2f|%5c/i.test(url.pathname)) return null;
+            file = decodeURIComponent(url.pathname);
+            if (/^\/[a-z]:\//i.test(file)) file = file.slice(1);
+        } catch { return null; }
+    }
+    if (!file || /[\0\r\n]/.test(file)) return null;
+    return { file, funcName, line: Number(pos[1]), col: pos[2] ? Number(pos[2]) : null };
+}
+
+function atPosition(text) {
+    const body = text.replace(/^at\s+(?:async\s+)?/, '');
+    if (!body.endsWith(')')) return runtimePosition(body);
+    // Nested eval carries a real outer source and an anonymous position.
+    // Keep the outer source, including any parentheses in its path (#251).
+    const evalAt = body.lastIndexOf('eval at ');
+    const end = body.indexOf('), ', evalAt);
+    const call = evalAt >= 0 && end > evalAt
+        ? body.slice(evalAt + 'eval at '.length, end + 1) : body;
+    const open = call.indexOf('(');
+    if (open < 0) return null;
+    let name = call.slice(0, open).trim();
+    // Java stacks join the qualified method directly to "(File.java:N)".
+    if (open && !/\s/.test(call[open - 1]) && /\.java:\d+\)$/.test(call)) {
+        name = name.slice(name.lastIndexOf('.') + 1);
+    }
+    return runtimePosition(call.slice(open + 1, -1), name || null);
+}
+
+// Parse the runtime's notation only. Symbol attribution always comes from
+// the indexed syntax tree in createStackFrame.
+function runtimeFrame(text) {
+    let m;
+    if (text.startsWith('at ') || text.startsWith('at\t')) {
+        // .NET: "at Namespace.Type.Method(...) in C:\src\File.cs:line 42"
+        m = /^at\s+([^\s(]+)(?:\(.*\))?\s+in\s+(.+):line\s+(\d+)$/.exec(text);
+        if (m) return { funcName: m[1].split('.').pop(), file: m[2], line: Number(m[3]), col: null };
+        return atPosition(text);
+    }
+    m = /^(?:\|\s*)?File\s+"([^"]+)",\s+line\s+(\d+)(?:,\s+in\s+(.+))?/.exec(text);
+    if (m) return { file: m[1], line: Number(m[2]), funcName: m[3] || null, col: null };
+
+    if (text.startsWith('#')) {
+        // GDB or a sanitizer. Retain the column in either style.
+        // Separate the prefix first so repeated "at" fragments don't
+        // cause a fresh search of the whole remaining line.
+        m = /^#\d+\s+(?:0x[0-9a-f]+\s+)?(?:in\s+)?([^\s(]+)(.*)$/i.exec(text);
+        if (m) {
+            const rest = m[2].replace(/^\([^)]*\)/, '').trim();
+            const at = /(?:^|\s)at\s+/.exec(rest);
+            const source = at ? rest.slice(at.index + at[0].length) : rest;
+            const loc = /^(.+\.(?:c|cc|cpp|cxx|h|hpp):\d+(?::\d+)?)/i.exec(source);
+            if (loc) return runtimePosition(loc[1], m[1].split('::').pop());
+        }
+    }
+    // MSVC native exception locations and diagnostics.
+    m = /^(.+\.(?:c|cc|cpp|cxx|h|hpp|cs))\((\d+)(?:,(\d+))?\)/i.exec(text);
+    if (m) return { file: m[1], line: Number(m[2]), col: m[3] ? Number(m[3]) : null, funcName: null };
+
+    // Rust panic headers, including the older quoted-message form (#251).
+    const panic = text.indexOf('panicked at ');
+    if (panic >= 0) {
+        const source = text.slice(panic + 'panicked at '.length).replace(/^'(?:[^'\\]|\\.)*',\s+/, '');
+        m = /^(.+\.rs:\d+(?::\d+)?)/.exec(source);
+        if (m) return runtimePosition(m[1]);
+    }
+    m = /^(.+\.go:\d+(?::\d+)?)(?:\s+\+0x[0-9a-f]+)?$/i.exec(text);
+    if (m) return runtimePosition(m[1]);
+
+    // Firefox and Safari allow an empty function and @ in the URL itself.
+    const at = text.indexOf('@');
+    if (at >= 0 && !/[\\/]/.test(text.slice(0, at))) {
+        return runtimePosition(text.slice(at + 1), text.slice(0, at) || null);
+    }
+    if (/^[a-z][\w+.-]*:\/\//i.test(text)) return runtimePosition(text);
+    // A standalone source location or one embedded in a diagnostic.
+    m = /(?:^|\s)((?:[a-z]:)?[^\s:]+\.\w+:\d+(?::\d+)?)/i.exec(text);
+    return m ? runtimePosition(m[1]) : null;
+}
+
+function goFrameName(text) {
+    if (!text.endsWith(')')) return null;
+    // The receiver may be parenthesized. Ignore generic instantiation
+    // markers before looking for the final dot (fix #251).
+    const name = /^([^\s(]+(?:\([^)]*\)\.[^\s(]+)?)\(/.exec(text);
+    if (!name) return null;
+    return name[1].replace(/\[[^\]]*\]$/, '').split('.').pop() || null;
+}
+
 /**
  * Parse a stack trace and show code for each frame
  * @param {object} index - ProjectIndex instance
@@ -280,137 +380,35 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
 function parseStackTrace(index, stackText) {
     const frames = [];
     const lookup = {};
-    const lines = stackText.split(/\\n|\n/);
-
-    // Stack trace patterns for different languages/runtimes
-    // Order matters - more specific patterns first
-    const patterns = [
-        // .NET: "at Namespace.Type.Method(...) in /src/File.cs:line 42"
-        // and Windows drive-letter paths.
-        { regex: /at\s+([^\s(]+)(?:\([^)]*\))?\s+in\s+(.+?):line\s+(\d+)/, extract: (m) => ({ funcName: m[1].split('.').pop(), file: m[2], line: parseInt(m[3]), col: null }) },
-        // Native sanitizers: "#0 0x... in ns::func /src/file.cpp:42:7"
-        { regex: /#\d+\s+(?:0x[0-9a-f]+\s+)?in\s+([^\s(]+)(?:\([^)]*\))?\s+(.+\.(?:c|cc|cpp|cxx|h|hpp)):(\d+)(?::(\d+))?/i, extract: (m) => ({ funcName: m[1].split('::').pop(), file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // GDB/lldb: "#0 ns::func (...) at src/file.cpp:42"
-        { regex: /#\d+\s+(?:0x[0-9a-f]+\s+in\s+)?([^\s(]+).*?\bat\s+(.+\.(?:c|cc|cpp|cxx|h|hpp)):(\d+)/i, extract: (m) => ({ funcName: m[1].split('::').pop(), file: m[2], line: parseInt(m[3]), col: null }) },
-        // MSVC diagnostics and native exception locations: "src\\file.cpp(42)"
-        { regex: /(.+\.(?:c|cc|cpp|cxx|h|hpp|cs))\((\d+)(?:,(\d+))?\)/i, extract: (m) => ({ file: m[1], line: parseInt(m[2]), col: m[3] ? parseInt(m[3]) : null, funcName: null }) },
-        // Rust pre-1.65 panic header: "panicked at 'message', src/main.rs:150:9"
-        // MUST precede the Node pattern — its [^():]+ file group has no
-        // space/comma guard, so the quoted message glued into the file field
-        // and the panic-location frame never resolved (fix #251).
-        { regex: /panicked at '(?:[^'\\]|\\.)*',\s+([^\s:]+):(\d+)(?::(\d+))?/, extract: (m) => ({ file: m[1], line: parseInt(m[2]), col: m[3] ? parseInt(m[3]) : null, funcName: null }) },
-        // V8 nested eval: "at eval (eval at createProcessor (file.js:10:5), <anonymous>:1:20)"
-        // Attribute to the outer function — the inner <anonymous> position
-        // has no project file (fix #251: the name parsed as "eval (eval at …").
-        { regex: /at\s+.*?\beval at\s+(.+?)\s+\(([^():]+):(\d+)(?::(\d+))?\)/, extract: (m) => ({ funcName: m[1], file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // JavaScript Node.js: "at functionName (file.js:line:col)" or "at file.js:line:col"
-        { regex: /at\s+(?:async\s+)?(?:(.+?)\s+\()?([^():]+):(\d+)(?::(\d+))?\)?/, extract: (m) => ({ funcName: m[1] || null, file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // Deno: "at functionName (file:///path/to/file.ts:line:col)"
-        { regex: /at\s+(?:async\s+)?(?:(.+?)\s+\()?file:\/\/([^:]+):(\d+)(?::(\d+))?\)?/, extract: (m) => ({ funcName: m[1] || null, file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // Bun: "at functionName (file.js:line:col)" - similar to Node but may have different formatting
-        { regex: /^\s+at\s+(.+?)\s+\[as\s+\w+\]\s+\(([^:]+):(\d+):(\d+)\)/, extract: (m) => ({ funcName: m[1], file: m[2], line: parseInt(m[3]), col: parseInt(m[4]) }) },
-        // Browser Chrome/V8: "at functionName (http://... or file:// ...)"
-        { regex: /at\s+(?:async\s+)?(?:(.+?)\s+\()?(?:https?:\/\/[^/]+)?([^():]+):(\d+)(?::(\d+))?\)?/, extract: (m) => ({ funcName: m[1] || null, file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // Firefox: "functionName@file:line:col"
-        { regex: /^(.+)@(.+):(\d+):(\d+)$/, extract: (m) => ({ funcName: m[1] || null, file: m[2], line: parseInt(m[3]), col: parseInt(m[4]) }) },
-        // Safari: "functionName@file:line:col" (similar to Firefox)
-        { regex: /^(.+)@(?:https?:\/\/[^/]+)?([^:]+):(\d+)(?::(\d+))?$/, extract: (m) => ({ funcName: m[1] || null, file: m[2], line: parseInt(m[3]), col: m[4] ? parseInt(m[4]) : null }) },
-        // Python: "File \"file.py\", line N, in function"
-        { regex: /File\s+"([^"]+)",\s+line\s+(\d+)(?:,\s+in\s+(.+))?/, extract: (m) => ({ file: m[1], line: parseInt(m[2]), funcName: m[3] || null, col: null }) },
-        // Go: "file.go:line" or "package/file.go:line +0x..."
-        { regex: /^\s*([^\s:]+\.go):(\d+)(?:\s|$)/, extract: (m) => ({ file: m[1], line: parseInt(m[2]), funcName: null, col: null }) },
-        // Go with function: "package.FunctionName()\n\tfile.go:line"
-        // Also handles method syntax: "package.(*Type).Method(...)"
-        { regex: /^\s*((?:[^\s(]|\([^)]*\))+)\(.*\)$/, extract: null }, // Skip function-only lines
-        // Java: "at package.Class.method(File.java:line)"
-        { regex: /at\s+([^(]+)\(([^:]+):(\d+)\)/, extract: (m) => ({ funcName: m[1].split('.').pop(), file: m[2], line: parseInt(m[3]), col: null }) },
-        // Rust: "at src/main.rs:line:col" or panic location
-        { regex: /(?:at\s+)?([^\s:]+\.rs):(\d+)(?::(\d+))?/, extract: (m) => ({ file: m[1], line: parseInt(m[2]), col: m[3] ? parseInt(m[3]) : null, funcName: null }) },
-        // Generic: "file:line" as last resort
-        { regex: /([^\s:]+\.\w+):(\d+)(?::(\d+))?/, extract: (m) => ({ file: m[1], line: parseInt(m[2]), col: m[3] ? parseInt(m[3]) : null, funcName: null }) }
-    ];
-
-    // Track Go function names that appear on a line before the file:line
-    let pendingGoFuncName = null;
-    // Rust backtraces likewise split `N: crate::path` and `at file.rs:L:C`
-    // across two physical lines.
-    let pendingRustFuncName = null;
-    let skippedFrames = 0;
-
+    // Also accept escaped newlines from single-line pastes before a frame.
+    // A Windows path such as C:\new\name.js must stay intact.
+    const lines = stackText.split(/\r?\n|\\n(?=\s|at\s|File\s|#\d|goroutine\s|\d+:\s)/);
+    let pendingGo = null, pendingRust = null, skippedFrames = 0;
     for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-
-        const rustName = trimmed.match(/^\d+:\s+(.+)$/);
+        const text = line.trim();
+        if (!text) continue;
+        const rustName = /^\d+:\s+(.+)$/.exec(text);
         if (rustName && !/\.rs:\d+/.test(rustName[1])) {
-            pendingRustFuncName = rustName[1].trim();
-            pendingGoFuncName = null;
+            pendingRust = rustName[1].trim();
+            pendingGo = null;
             continue;
         }
-
-        // Try each pattern until one matches
-        let matched = false;
-        for (const pattern of patterns) {
-            const match = pattern.regex.exec(trimmed);
-            if (match) {
-                if (pattern.extract === null) {
-                    // Go function-only line (e.g. "package.FunctionName()")
-                    // Extract the function name and carry it forward to the next file:line
-                    // Generic instantiation markers first: "pkg.MapKeys[...]"
-                    // — lastIndexOf('.') landed inside the brackets and the
-                    // frame name parsed as "]" (fix #251).
-                    const fullName = match[1].replace(/\[[^\]]*\]$/, '');
-                    // Go uses fully-qualified names: pkg/path.FuncName or pkg/path.(*Type).Method
-                    const lastDot = fullName.lastIndexOf('.');
-                    pendingGoFuncName = lastDot >= 0 ? fullName.slice(lastDot + 1) : fullName;
-                    // Strip Go method receiver syntax: (*Type).Method → Method
-                    if (pendingGoFuncName.startsWith('(*')) {
-                        const parenClose = pendingGoFuncName.indexOf(').');
-                        if (parenClose >= 0) pendingGoFuncName = pendingGoFuncName.slice(parenClose + 2);
-                    }
-                    matched = true;
-                    break;
-                }
-                const extracted = pattern.extract(match);
-                if (extracted && extracted.file && extracted.line) {
-                    // Use pending Go function name if no function name extracted
-                    if (!extracted.funcName && pendingGoFuncName) {
-                        extracted.funcName = pendingGoFuncName;
-                    }
-                    if (!extracted.funcName && pendingRustFuncName &&
-                        /\.rs$/i.test(extracted.file)) {
-                        extracted.funcName = pendingRustFuncName;
-                    }
-                    pendingGoFuncName = null;
-                    pendingRustFuncName = null;
-                    frames.push(createStackFrame(
-                        index,
-                        extracted.file,
-                        extracted.line,
-                        extracted.funcName,
-                        extracted.col,
-                        trimmed,
-                        lookup
-                    ));
-                    matched = true;
-                    break; // Move to next line
-                }
-            }
+        const frame = runtimeFrame(text);
+        if (frame && Number.isSafeInteger(frame.line) && frame.line > 0 &&
+            (frame.col === null || Number.isSafeInteger(frame.col))) {
+            if (!frame.funcName && frame.file.endsWith('.go')) frame.funcName = pendingGo;
+            if (!frame.funcName && frame.file.endsWith('.rs')) frame.funcName = pendingRust;
+            frames.push(createStackFrame(index, frame.file, frame.line, frame.funcName, frame.col, text, lookup));
+            pendingGo = null;
+        } else {
+            // Unknown Source, Native Method, and zero-position frames.
+            if (/^at\s/.test(text)) skippedFrames++;
+            pendingGo = goFrameName(text);
         }
-        if (!matched) {
-            // Frame-shaped lines without a resolvable file:line — Java
-            // "(Unknown Source)"/"(Native Method)", zero-position frames —
-            // used to vanish without a trace (fix #251: inconsistent with
-            // unfound-file frames, which render found=false).
-            if (/^at\s/.test(trimmed)) skippedFrames++;
-            pendingGoFuncName = null; // Reset if line doesn't match any pattern
-            pendingRustFuncName = null;
-        }
+        pendingRust = null;
     }
 
     return {
-        // Advisory command (v4 two-tier surface): frames matched by path
-        // similarity scoring, not verified identity.
         advisory: 'best-effort-frame-matching',
         frameCount: frames.length,
         ...(skippedFrames > 0 && { skippedFrames }),
