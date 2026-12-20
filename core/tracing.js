@@ -267,6 +267,43 @@ function traceVisits() {
     return { owners, first, labelRepeats };
 }
 
+// One construction may have both a class edge and a resolved constructor
+// body. Under a cap, first spend one slot on the body (which also names
+// the class). Defer the class row only for an exact match of call sites.
+// A class with other references or undecided constructors keeps its slot.
+function traceChildren(callees, limit) {
+    if (callees.length <= limit) return callees;
+    const bodies = new Map();
+    for (const edge of callees) {
+        const id = edge.siteProvenance?.[0]?.siteId;
+        if (edge.initializerOf && Number.isInteger(id)) bodies.set(id, edge);
+    }
+    if (!bodies.size) return callees.slice(0, limit);
+    const chosen = new Set();
+    const deferred = [];
+    for (const edge of callees) {
+        if (chosen.size === limit) break;
+        const sites = edge.siteProvenance;
+        const body = bodies.get(sites?.[0]?.siteId);
+        if (body && (edge.type === 'class' || edge.type === 'struct') && body.initializerOf === edge.name &&
+            body.relativePath === edge.relativePath && sites.length === edge.callCount &&
+            body.callCount === edge.callCount && body.siteProvenance.length === sites.length &&
+            sites.every((site, i) => Number.isInteger(site.siteId) && site.siteId === body.siteProvenance[i].siteId)) {
+            chosen.add(body);
+            deferred.push(edge);
+        } else {
+            chosen.add(edge);
+        }
+    }
+    for (const edge of deferred) {
+        if (chosen.size === limit) break;
+        chosen.add(edge);
+    }
+    // Keep the public frequency / declaration order, even when the
+    // constructor follows the class in the original list.
+    return callees.filter(edge => chosen.has(edge));
+}
+
 /**
  * Trace execution flow — build a tree of callees (down), callers (up), or both.
  *
@@ -360,7 +397,7 @@ function trace(index, name, options = {}) {
         if (callees.initializerReviews && callees.initializerReviews.length > 0) {
             node.initializerReviews = callees.initializerReviews;
         }
-        for (const callee of callees.slice(0, maxChildren)) {
+        for (const callee of traceChildren(callees, maxChildren)) {
             // callee already has the best-matched definition from findCallees
             const child = makeNode(callee, currentDepth + 1);
             Object.assign(child, {

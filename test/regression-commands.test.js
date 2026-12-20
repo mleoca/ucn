@@ -9158,6 +9158,62 @@ describe('fix #868: expanding an uncertain caller respects the displayed child c
     });
 });
 
+describe('fix #918: a capped trace spends its slots on distinct calls first', () => {
+    const checks = Array.from({ length: 8 }, (_, i) => 'check' + i);
+    const run = checks.map(name => name + '()').join(';');
+    const classes = ['Box', 'Bag'];
+    const params = { name: 'start', direction: 'callees', depth: 1 };
+    for (const ext of ['js', 'ts', 'py', 'java', 'cs', 'cpp']) it('keeps constructor bodies in .' + ext, () => {
+        const cpp = ext === 'cpp';
+        const lines = ext === 'py' ? [
+            ...classes.map(c => 'class ' + c + ':\n    def __init__(self): pass'),
+            ...checks.map(n => 'def ' + n + '(): pass'),
+            'def start(): Box(); Bag(); ' + run,
+        ] : ext === 'js' || ext === 'ts' ? [
+            ...classes.map(c => 'class ' + c + ' { constructor(){} }'),
+            ...checks.map(n => 'function ' + n + '(){}'),
+            'function start(){ new Box(); new Bag(); ' + run + '; }',
+        ] : [
+            ...classes.map(c => 'class ' + c + ' { public' + (cpp ? ':' : '') + ' ' + c + '(){} }' + (cpp ? ';' : '')),
+            cpp ? '' : 'class App {',
+            ...checks.map(n => 'static void ' + n + '(){}'),
+            'static void start(){ new Box(); new Bag(); ' + run + '; }',
+            cpp ? '' : '}',
+        ];
+        const dir = tmp({ ['app.' + ext]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const preview = execute(index, 'trace', params).result.tree;
+            const full = execute(index, 'trace', { ...params, all: true }).result.tree;
+            const identify = child => child.constructs ? 'new ' + child.constructs : child.name;
+            assert.deepStrictEqual(preview.children.map(identify), ['new Box', 'new Bag', ...checks]);
+            assert.deepStrictEqual(full.children.map(identify), ['Box', 'new Box', 'Bag', 'new Bag', ...checks]);
+            assert.strictEqual(preview.truncatedChildren, 2);
+            assert.deepStrictEqual(preview.calleeAccount, full.calleeAccount);
+        } finally { rm(dir); }
+    });
+
+    it('fills spare slots and preserves complete small neighborhoods', () => {
+        for (const count of [6, 7]) {
+            const dir = tmp({ 'app.js': [
+                ...classes.map(c => 'class ' + c + ' { constructor(){} }'),
+                ...checks.map(n => 'function ' + n + '(){}'),
+                'function start(){ new Box(); new Bag(); ' + checks.slice(0, count).map(n => n + '();').join('') + ' }',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                const preview = execute(index, 'trace', params).result.tree;
+                assert.strictEqual(preview.children.length, 10);
+                assert.deepStrictEqual(preview.children.filter(c => c.constructs).map(c => c.constructs), classes);
+                assert.strictEqual(preview.truncatedChildren || 0, count - 6);
+                if (count === 6) {
+                    assert.deepStrictEqual(preview, execute(index, 'trace', { ...params, all: true }).result.tree);
+                }
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #866: callee frequency ties break at the declaration', () => {
     it('agrees across raw, account, context and trace results regardless of call order', () => {
         for (const body of ['other();h();f();g();g();', 'g();g();f();other();h();']) {

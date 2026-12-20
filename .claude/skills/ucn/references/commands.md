@@ -145,6 +145,8 @@ Default test exclusions follow language conventions. Python `spec.py` and `*_spe
 
 Caller traces count affected caller nodes. A node may represent a named function, a module-level call or an anonymous scope.
 
+A downward trace shows up to ten children per node by default. When a class and its constructor represent the same calls, the preview gives the constructor body priority so more distinct calls fit. Use `--all` to see both edges and any other omitted children.
+
 For `show` callers and symbol `impact`, unresolved sites with exact syntax-tree positions can carry `receiverExpression`. UCN groups the available sites by the receiver expression as written, after query filters. JSON gives `data.context.unverifiedReceivers` on `show` and `data.unverifiedReceivers` on `impact`. Missing receiver text leaves a site outside the groups. Identical spellings can refer to different objects.
 
 When every grouped `factory()` expression points to the same candidate function in its own file under supported lexical scopes, `inspect` gives the declaration handle. Read it with `ucn source <handle>` and verify the binding and returned value at each use. The hint does not establish either one or change any evidence tier. `--lines` skips navigation hints. For more detail in compact `show` reports use `--no-compact` or `--all`.
