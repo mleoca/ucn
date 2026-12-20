@@ -3651,20 +3651,12 @@ function auditAsync(index, options = {}) {
         const rustProducers = () => {
             if (!rustContext) {
                 const futureTypes = producers.rustProjectFutureTypes(index);
-                const candidateNames = new Set();
-                for (const [name, defs] of index.symbols) {
-                    if (defs.some(def => isCallableDef(def) && producers.rustDefFuture(def, futureTypes))) {
-                        candidateNames.add(name);
-                    }
-                }
-                rustContext = { futureTypes, candidateNames,
-                    futureDefs: producers.rustFutureDefIndex(index, futureTypes) };
+                rustContext = { futureTypes, futureDefs: producers.rustFutureDefIndex(index, futureTypes) };
             }
             return rustContext;
         };
-        const isCallableDef = producers.isCallableDef;
         function processRustFile(filePath, fileEntry) {
-            const { futureTypes, candidateNames, futureDefs } = rustProducers();
+            const { futureTypes, futureDefs } = rustProducers();
             // Local future closures (`let f = || async {..}`) are a parser
             // fact of the file; with neither those nor any project producer
             // there is nothing to audit.
@@ -3716,7 +3708,7 @@ function auditAsync(index, options = {}) {
             } catch (_) { return; }
             if (!tree) return;
             for (const issue of producers.auditRustFile({
-                index, futureTypes, candidateNames, futureDefs, fileEntry, filePath, tree, calls,
+                index, futureTypes, futureDefs, fileEntry, filePath, tree, calls,
                 asyncClosures, skipped: skippedFutures, calleeMemo,
             })) issues.push(issue);
         }

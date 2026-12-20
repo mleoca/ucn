@@ -633,6 +633,50 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
 }
 
 /**
+ * Enclosing callable for a producer site (#889). Neighboring functions
+ * can occupy a single line, including an inner function and its caller.
+ * Search the indexed UTF-16 spans, walking out of earlier siblings via
+ * their parent links. Only declarations without spans use line ranges.
+ */
+function createSiteOwner(fileEntry) {
+    const ranges = [];
+    const lineOnly = [];
+    for (const symbol of fileEntry.symbols || []) {
+        if (!isCallableDef(symbol) || !symbol.startLine || !symbol.endLine) continue;
+        const span = symbol.sourceSpan;
+        if (Number.isInteger(span?.start) && span.end > span.start) {
+            ranges.push({ start: span.start, end: span.end, symbol, parent: null });
+        } else {
+            lineOnly.push(symbol);
+        }
+    }
+    ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+    let last = null;
+    for (const range of ranges) {
+        while (last && last.end <= range.start) last = last.parent;
+        range.parent = last;
+        last = range;
+    }
+    return (line, start, end) => {
+        let low = 0, high = ranges.length;
+        while (low < high) {
+            const mid = (low + high) >>> 1;
+            if (ranges[mid].start <= start) low = mid + 1;
+            else high = mid;
+        }
+        let range = ranges[low - 1];
+        while (range && (start >= range.end || end > range.end)) range = range.parent;
+        let owner = range?.symbol;
+        for (const symbol of lineOnly) {
+            if (symbol.startLine <= line && symbol.endLine >= line &&
+                (!owner || symbol.startLine > owner.startLine ||
+                    (!range && symbol.startLine === owner.startLine))) owner = symbol;
+        }
+        return owner;
+    };
+}
+
+/**
  * The producers an import-bound bare call reaches: the engine's confirmed
  * callees at that call site whose evidence establishes the target, from one
  * restricted findCallees run per enclosing callable (module-level calls run
@@ -640,14 +684,16 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
  * reach is never borrowed.
  */
 function createImportedProducerResolver(index, filePath, fileEntry, calls) {
-    const symbols = (fileEntry.symbols || []).filter(isCallableDef);
+    if (!calls.length) return () => [];
+    const siteOwner = createSiteOwner(fileEntry);
     const moduleOwner = { file: filePath, startLine: 1, endLine: Infinity, name: '<module>' };
-    const ownerOf = line => rustSiteOwner(symbols, line) || moduleOwner;
     const byOwner = new Map();
+    const byStart = new Map();
     for (const call of calls) {
         const start = call.callStart ?? call.callSite?.start;
         if (!Number.isInteger(start)) continue;
-        const owner = ownerOf(call.line);
+        const owner = siteOwner(call.line, start, call.callEnd ?? call.callSite?.end) || moduleOwner;
+        byStart.set(start, owner);
         if (!byOwner.has(owner)) byOwner.set(owner, new Set());
         byOwner.get(owner).add(start);
     }
@@ -656,8 +702,8 @@ function createImportedProducerResolver(index, filePath, fileEntry, calls) {
     // records, the method name token's for a record that keeps only the
     // token (Python method calls).
     return (callNode, start = callNode.startIndex) => {
-        const owner = ownerOf(callNode.startPosition.row + 1);
-        if (!byOwner.has(owner)) return [];
+        const owner = byStart.get(start);
+        if (!owner) return [];
         if (!memo.has(owner)) {
             memo.set(owner, index.findCallees(owner, {
                 collectAccount: true, siteStarts: byOwner.get(owner),
@@ -1296,6 +1342,30 @@ function rustFutureDefIndex(index, futureTypes) {
         }
         if (entry) byName.set(name, entry);
     }
+    // A public rename may be re-exported through another module, or
+    // imported under yet another alias (#889). Compute spelling reachability
+    // once, only for the open-call prefilter. This is never target evidence.
+    if (!byName.size) return byName;
+    const aliases = new Map();
+    for (const file of index.files.values()) {
+        if (!langTraits(file.language)?.itemScopeResolution) continue;
+        for (const binding of file.importBindings || []) {
+            if (binding.kind !== 'use' || !binding.alias || binding.alias === '_') continue;
+            if (!aliases.has(binding.name)) aliases.set(binding.name, new Set());
+            aliases.get(binding.name).add(binding.alias);
+        }
+    }
+    const pending = [...aliases.keys()].filter(name => byName.get(name)?.defs.some(entry => !entry.owner));
+    while (pending.length) {
+        const name = pending.pop();
+        for (const alias of aliases.get(name) || []) {
+            if (!byName.has(alias)) byName.set(alias, { defs: [] });
+            const entry = byName.get(alias);
+            if (entry.mayAlias) continue;
+            entry.mayAlias = true;
+            pending.push(alias);
+        }
+    }
     return byName;
 }
 
@@ -1351,6 +1421,12 @@ function rustProducerReturnsSyncOwner(index, producer, name, owners) {
 function rustRecordMayReachFuture(record, futureDefs, index, filePath) {
     const all = record?.name ? futureDefs.get(record.name) : null;
     if (!all) return false;
+    if (all.mayAlias && !record.isMethod && !record.localShadow) {
+        const file = index?.files.get(filePath);
+        if (!file || file.importBindings?.some(binding => binding.kind === 'use' &&
+            (binding.alias || binding.name) === record.name) ||
+            file.importDetails?.some(detail => detail.type === 'use-glob')) return true;
+    }
     const visible = filePath ? all.defs.filter(entryDef => rustDefVisibleFrom(entryDef, filePath)) : all.defs;
     if (visible.length === 0) return false;
     const entry = {
@@ -1432,7 +1508,7 @@ function rustEnclosingName(node) {
  */
 function rustMemberMayMisuse(index, futureDefs, futureTypes, name, member) {
     const entry = futureDefs?.get(name);
-    if (!entry) return true;
+    if (!entry || entry.mayAlias) return true;
     return entry.defs.some(({ def }) => {
         const future = rustDefFuture(def, futureTypes);
         return !future || future.kind === 'named' ||
@@ -1451,20 +1527,6 @@ function rustRecordValueConsumed(index, futureDefs, futureTypes, record) {
         !rustMemberMayMisuse(index, futureDefs, futureTypes, record.name, record.consumingMethod);
 }
 
-function rustCallableSymbols(fileEntry) {
-    return (fileEntry.symbols || []).filter(sym => isCallableDef(sym) && sym.startLine && sym.endLine);
-}
-
-/** The innermost callable definition enclosing a line (the callee-query owner). */
-function rustSiteOwner(symbols, line) {
-    let owner = null;
-    for (const sym of symbols) {
-        if (sym.startLine <= line && sym.endLine >= line &&
-            (!owner || sym.startLine >= owner.startLine)) owner = sym;
-    }
-    return owner;
-}
-
 /**
  * Engine targets of the call named `name` starting at `start`, read from the
  * owner's findCallees result: confirmed callees at that site, plus the
@@ -1472,10 +1534,19 @@ function rustSiteOwner(symbols, line) {
  * implementation must match it). [] when a dispatch trait has no declared
  * member of that name.
  */
-function rustSiteTargets(index, callees, start, line, name) {
+function rustSiteTargets(index, callees, record) {
+    const { callStart: start, callEnd: end, line, name } = record;
     const atSite = callee => callee.name === name && (callee.siteProvenance || []).some(site =>
-        site.start === start || (!Number.isInteger(site.start) && site.line === line));
-    const targets = callees.filter(atSite);
+        (site.start === start && (!Number.isInteger(site.end) || site.end === end)) ||
+        (!Number.isInteger(site.start) && site.line === line));
+    // A differently spelled free function is the target only when the
+    // engine resolved this exact bare call through Rust's item scopes.
+    // No line fallback, possible dispatch or import-graph guess (#889).
+    const targets = callees.filter(callee => atSite(callee) || (
+        !record.isMethod && !record.localShadow && callee.name !== name &&
+        callee.type === 'function' && !callee.className && !callee.receiver &&
+        callee.siteProvenance?.some(site => site.start === start && site.end === end &&
+            site.provenance?.rules?.includes('item-scope'))));
     for (const entry of callees.unverifiedCallees || []) {
         if (entry.reason !== 'possible-dispatch' || !entry.dispatchVia || !atSite(entry)) continue;
         const declared = rustOwnedMethods(index, name, entry.dispatchVia);
@@ -1493,10 +1564,10 @@ function rustSiteTargets(index, callees, start, line, name) {
  */
 function rustResolveCandidates(ctx, records) {
     const { index, futureTypes, fileEntry, filePath } = ctx;
-    const symbols = rustCallableSymbols(fileEntry);
+    const siteOwner = createSiteOwner(fileEntry);
     const byOwner = new Map();
     for (const record of records) {
-        const owner = rustSiteOwner(symbols, record.line);
+        const owner = siteOwner(record.line, record.callStart, record.callEnd);
         if (!owner) continue;
         if (!byOwner.has(owner)) byOwner.set(owner, new Set());
         byOwner.get(owner).add(record.callStart);
@@ -1513,9 +1584,9 @@ function rustResolveCandidates(ctx, records) {
     }
     let needsTree = false;
     for (const record of records) {
-        const owner = rustSiteOwner(symbols, record.line);
+        const owner = siteOwner(record.line, record.callStart, record.callEnd);
         if (!owner) continue;
-        const targets = rustSiteTargets(index, calleeMemo.get(owner), record.callStart, record.line, record.name);
+        const targets = rustSiteTargets(index, calleeMemo.get(owner), record);
         if (targets.length > 0 && targets.every(def => rustTargetTypeNamed(index, filePath, record, def) &&
             rustDefFuture(def, futureTypes))) {
             needsTree = true;
@@ -1526,19 +1597,15 @@ function rustResolveCandidates(ctx, records) {
 }
 
 /**
- * Audit one Rust file. `ctx`: { index, futureTypes, candidateNames,
+ * Audit one Rust file. `ctx`: { index, futureTypes, futureDefs,
  * fileEntry, filePath, tree, calls }. Returns issue records.
  */
 function auditRustFile(ctx) {
-    const { index, futureTypes, candidateNames, fileEntry, filePath, tree } = ctx;
+    const { index, futureTypes, futureDefs, fileEntry, filePath, tree } = ctx;
     const issues = [];
     const relativePath = fileEntry.relativePath || filePath;
     const calls = Array.isArray(ctx.calls) ? ctx.calls : [];
-    const callsByStart = new Map();
-    for (const call of calls) {
-        if (Number.isInteger(call?.callStart)) callsByStart.set(call.callStart, call);
-    }
-    const symbols = rustCallableSymbols(fileEntry);
+    const siteOwner = createSiteOwner(fileEntry);
     // Engine resolution is batched per enclosing function and restricted to
     // the sites that need it (fix #371): a collecting pass records them, one
     // findCallees run per function resolves exactly those sites. A caller
@@ -1546,14 +1613,13 @@ function auditRustFile(ctx) {
     const calleeMemo = ctx.calleeMemo || new Map();
     let pendingSites = null;
     const lostCandidates = [];
-    const confirmedTargets = (callNode, name) => {
-        const line = callNode.startPosition.row + 1;
-        const owner = rustSiteOwner(symbols, line);
+    const confirmedTargets = record => {
+        const owner = siteOwner(record.line, record.callStart, record.callEnd);
         if (!owner) return null;
         if (pendingSites) {
             if (!calleeMemo.has(owner)) {
                 if (!pendingSites.has(owner)) pendingSites.set(owner, new Set());
-                pendingSites.get(owner).add(callNode.startIndex);
+                pendingSites.get(owner).add(record.callStart);
             }
             return null;
         }
@@ -1566,9 +1632,9 @@ function auditRustFile(ctx) {
             }
             calleeMemo.set(owner, callees);
         }
-        return rustSiteTargets(index, calleeMemo.get(owner), callNode.startIndex, line, name);
+        return rustSiteTargets(index, calleeMemo.get(owner), record);
     };
-    const futureOfCall = (callNode, fnNode) => {
+    const futureOfCall = (callNode, fnNode, record) => {
         let target = fnNode;
         if (target.type === 'generic_function') target = target.childForFieldName('function');
         if (!target) return null;
@@ -1582,11 +1648,8 @@ function auditRustFile(ctx) {
             if (local?.shadowed) return null;
             if (local?.future) return { name, future: local.future };
         }
-        if (!candidateNames.has(name)) return null;
-        const record = callsByStart.get(callNode.startIndex);
-        if (!record || record.name !== name ||
-            (ctx.futureDefs && !rustRecordMayReachFuture(record, ctx.futureDefs, index, filePath))) return null;
-        const targets = confirmedTargets(callNode, name);
+        if (record.name !== name || !rustRecordMayReachFuture(record, futureDefs, index, filePath)) return null;
+        const targets = confirmedTargets(record);
         if (!targets || targets.length === 0) return null;
         if (targets.some(def => !rustTargetTypeNamed(index, filePath, record, def))) return null;
         const futures = targets.map(def => rustDefFuture(def, futureTypes));
@@ -1612,7 +1675,7 @@ function auditRustFile(ctx) {
         const call = parent?.parent;
         if (!(call?.type === 'call_expression' && fieldIs(call, 'function', parent))) return true;
         const member = parent.childForFieldName('field')?.text;
-        return rustMemberMayMisuse(index, ctx.futureDefs, futureTypes, name, member);
+        return rustMemberMayMisuse(index, futureDefs, futureTypes, name, member);
     };
     const mayBeLost = (node, name) => {
         const flow = rustValueFlow(index, node, null);
@@ -1625,23 +1688,24 @@ function auditRustFile(ctx) {
         const misuseFlow = rustValueFlow(index, use.misuse, null);
         return misuseFlow.kind !== 'member' || memberMayMisuse(name, misuseFlow.node);
     };
-    const visit = node => {
+    const visit = site => {
+        const { node, record } = site;
         if (node.type === 'call_expression') {
             const fnNode = node.childForFieldName('function');
             const target = fnNode?.type === 'generic_function' ? fnNode.childForFieldName('function') : fnNode;
             const quickName = target?.type === 'identifier' ? target.text
                 : (target?.childForFieldName('name') || target?.childForFieldName('field'))?.text;
-            const plausible = quickName && (candidateNames.has(quickName) ||
+            const plausible = quickName && (futureDefs.has(quickName) ||
                 (target.type === 'identifier' && ctx.asyncClosures?.has(quickName)));
             if (pendingSites) {
                 // Collecting pass: record the sites that need resolution.
                 if (plausible && mayBeLost(node, quickName)) {
-                    lostCandidates.push(node);
-                    futureOfCall(node, fnNode);
+                    lostCandidates.push(site);
+                    futureOfCall(node, fnNode, record);
                 }
                 return;
             }
-            const resolved = plausible && mayBeLost(node, quickName) ? futureOfCall(node, fnNode) : null;
+            const resolved = plausible && mayBeLost(node, quickName) ? futureOfCall(node, fnNode, record) : null;
             if (resolved) {
                 const { name, future } = resolved;
                 const flow = rustValueFlow(index, node, future);
@@ -1682,14 +1746,15 @@ function auditRustFile(ctx) {
     const starts = [];
     for (const record of calls) {
         if (!Number.isInteger(record?.callStart) || !Number.isInteger(record?.callEnd) || record.inMacro) continue;
-        if (!(record.localShadow && ctx.asyncClosures?.has(record.name)) && !(ctx.futureDefs
-            ? rustRecordMayReachFuture(record, ctx.futureDefs, index, filePath)
-            : candidateNames.has(record.name))) continue;
-        if (seen.has(record.callStart)) continue;
-        seen.add(record.callStart);
+        if (!(record.localShadow && ctx.asyncClosures?.has(record.name)) &&
+            !rustRecordMayReachFuture(record, futureDefs, index, filePath)) continue;
+        // The inner and outer calls in `make().read()` share a start.
+        const key = record.callStart + ':' + record.callEnd;
+        if (seen.has(key)) continue;
+        seen.add(key);
         // Awaited, passed on, or the receiver of a method that cannot take
         // it for its Output (parser facts): nothing to resolve (fix #371).
-        if (rustRecordValueConsumed(index, ctx.futureDefs, futureTypes, record)) continue;
+        if (rustRecordValueConsumed(index, futureDefs, futureTypes, record)) continue;
         starts.push(record);
     }
     starts.sort((a, b) => a.callStart - b.callStart);
@@ -1698,12 +1763,12 @@ function auditRustFile(ctx) {
         let node = root.descendantForIndex(record.callStart, record.callEnd);
         while (node && !(node.type === 'call_expression' && node.startIndex === record.callStart &&
             node.endIndex === record.callEnd)) node = node.parent;
-        if (node) nodes.push(node);
+        if (node) nodes.push({ node, record });
     }
     // Collect the sites whose producer needs engine resolution, resolve them
     // per enclosing function, then audit in source order.
     pendingSites = new Map();
-    for (const node of nodes) visit(node);
+    for (const site of nodes) visit(site);
     const batches = pendingSites;
     pendingSites = null;
     for (const [owner, siteStarts] of batches) {
@@ -1716,7 +1781,7 @@ function auditRustFile(ctx) {
         }
         calleeMemo.set(owner, callees);
     }
-    for (const node of lostCandidates) visit(node);
+    for (const site of lostCandidates) visit(site);
     return issues;
 }
 

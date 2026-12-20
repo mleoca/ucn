@@ -16532,6 +16532,50 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #889: audit-async assigns receiver calls to their enclosing source spans', () => {
+    const audit = (file, lines) => {
+        const dir = tmp({ [file]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.callerName, r.calleeName]);
+        } finally { rm(dir); }
+    };
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' keeps same-line owners distinct', () => {
+        const lines = [
+            'class API { async read(){} }',
+            'class Sync { read(){} }',
+            'const svc = new API(), syn = new Sync();',
+            'const tag = "你好😸"; async function alpha(){ svc.read(); } function zulu(){}',
+            'async function beta(){ svc.read(); } async function gamma(){ svc.read(); }',
+            'async function delta(){ syn.read(); } async function echo(){ await svc.read(); }',
+            'async function outer(){ const inner=async()=>{ svc.read(); }; svc.read(); }',
+            'async function earlier(){ svc.read(); } function later(){ const bad = ; }',
+        ];
+        if (ext === 'html') {
+            lines[0] = '<script>' + lines[0];
+            lines.push('</script>');
+        }
+        assert.deepStrictEqual(audit('app.' + ext, lines), [
+            [4, 'alpha', 'read'], [5, 'beta', 'read'], [5, 'gamma', 'read'],
+            [7, 'inner', 'read'], [7, 'outer', 'read'], [8, 'earlier', 'read'],
+        ]);
+    });
+
+    it('Python method-token sites still resolve with adjacent lambda expressions', () => {
+        assert.deepStrictEqual(audit('app.py', [
+            'class API:',
+            '    async def read(self): return 1',
+            'class Sync:',
+            '    def read(self): return 2',
+            'async def run(svc: API, syn: Sync): tag="🙃"; svc.read(); syn.read(); tail=lambda:1',
+            'async def keep(svc: API): await svc.read(); tail=lambda:1',
+        ]), [[5, 'run', 'read']]);
+    });
+});
+
 describe('fix #851: async protocol consumers need the result of a coroutine', () => {
     const audit = (file, lines) => {
         const dir = tmp({ [file]: lines.join('\n') });

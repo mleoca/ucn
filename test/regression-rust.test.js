@@ -6940,6 +6940,78 @@ describe('fix #369: Rust crate aliases, re-export paths, blanket traits, std rec
     });
 });
 
+describe('fix #889: audit-async resolves Rust imports at their exact call sites', () => {
+    const files = {
+        'Cargo.toml': '[package]\nname="alias-test"\nversion="0.1.0"\nedition="2021"\n',
+        'src/network.rs': 'pub async fn read() -> u32 { 1 }',
+        'src/cache.rs': 'pub fn read() -> u32 { 2 }',
+        'src/api.rs': 'pub use crate::network::read as load;',
+    };
+    function inspect(lines, check) {
+        const dir = tmp({ ...files, 'src/lib.rs': ['mod network; mod cache; mod api;', ...lines].join('\n') });
+        try {
+            const index = idx(dir);
+            const reads = new Set();
+            const readFile = index._readFile.bind(index);
+            index._readFile = file => { reads.add(file); return readFile(file); };
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            check(result.issues.map(r => [r.line, r.callerName, r.calleeName, r.reason]), reads);
+        } finally { rm(dir); }
+    }
+
+    it('follows renamed exports but keeps the written name and lexical owner', () => {
+        inspect([
+            'use crate::api::load as fetch;',
+            'pub async fn run() {',
+            '    fetch().await; fetch();',
+            '    { use crate::cache::read as fetch; fetch(); }',
+            '    let f = fetch(); f.await;',
+            '    { let fetch = || 2; fetch(); }',
+            '    { use crate::network::read as other; other(); }',
+            '    let task = fetch();',
+            '}',
+            '/* 你好🦀 */ fn alpha() { fetch(); } fn zulu() { let fetch = || 2; fetch(); }',
+            'fn local() { async fn work() {} work(); }',
+        ], issues => assert.deepStrictEqual(issues, [
+            [4, 'run', 'fetch', 'future-discarded'], [8, 'run', 'other', 'future-discarded'],
+            [9, 'run', 'fetch', 'future-unused'], [11, 'alpha', 'fetch', 'future-discarded'],
+            [12, 'local', 'work', 'future-discarded'],
+        ]));
+    });
+
+    it('separates same-line aliases, including an output member sharing the call start', () => {
+        inspect([
+            'struct User; impl User { fn show(&self) {} }',
+            'async fn open() -> User { User }',
+            'pub fn run() {',
+            '    { use crate::cache::read as get; get(); } { use crate::network::read as get; get(); }',
+            '    { use crate::open as start; start().show(); }',
+            '}',
+        ], issues => assert.deepStrictEqual(issues, [
+            [5, 'run', 'get', 'future-discarded'], [6, 'run', 'start', 'async-result-used-as-value'],
+        ]));
+    });
+
+    it('avoids parsing consumed values and unproven or non-future targets', () => {
+        inspect([
+            'use crate::network::read as fetch;',
+            'pub async fn run() {',
+            '    fetch().await;',
+            '    { use crate::cache::read as fetch; fetch(); }',
+            '    { let fetch = || 1; fetch(); }',
+            '    { use std::mem::size_of as fetch; fetch::<u8>(); }',
+            '    #[cfg(test)] use crate::network::read as candidate;',
+            '    #[cfg(not(test))] use crate::cache::read as candidate;',
+            '    candidate();',
+            '}',
+        ], (issues, reads) => {
+            assert.deepStrictEqual(issues, []);
+            assert.strictEqual(reads.size, 0);
+        });
+    });
+});
+
 describe('fix #852: audit-async follows local future-producing closures', () => {
     function inspect(lines, check) {
         const dir = tmp({ 'src/lib.rs': ['pub async fn run() {', ...lines, '}'].join('\n') });
