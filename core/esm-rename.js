@@ -15,18 +15,28 @@ const { esmTables, esmSpelling: publicName, inJsNamespace } = require('./esm-api
 // Follow *every* forwarding route for this key. Two stars can deliver
 // the same declaration today but disagree on its spelling after an edit.
 // A direct explicit export takes precedence even over an earlier star.
-function aliasLookup(index, name, lookup = esmTables(index)) {
+function aliasLookup(index, name, lookup = esmTables(index), def) {
     const answers = new Map();
     return entry => {
         if (!entry) return null;
         if (answers.has(entry)) return answers.get(entry);
         const pending = new Set([entry]);
-        let fixed = false, moves = false, incomplete = false;
+        let fixed = false, other = false, moves = false, incomplete = false;
         for (const file of pending) {
             const table = lookup(file);
             if (!table) continue;
             const route = table.explicit.get(name);
             const link = table.members.get(name);
+            // The public key can belong to another declaration even
+            // when the source and local spellings are both identical.
+            // In particular a named export shadows an earlier star.
+            if (def && !file.parseRecovery && !link?.typeOnly && link?.origin.symbols.length &&
+                link.origin.symbols.every(s => (s.type === 'function' || s.type === 'class') &&
+                    s.file !== def.file && s.name === name)) {
+                if (table.open && !route) incomplete = true;
+                other = true;
+                continue;
+            }
             if (file.parseRecovery || link === null || link?.typeOnly) incomplete = true;
             if (route) {
                 if (route.typeOnly || route.spec && !route.source) incomplete = true;
@@ -45,7 +55,7 @@ function aliasLookup(index, name, lookup = esmTables(index)) {
                 }
             }
         }
-        const verdict = !fixed ? null : incomplete || moves ? 'mixed' : 'fixed';
+        const verdict = !fixed && !other ? null : incomplete || moves ? 'mixed' : fixed ? 'fixed' : 'other';
         answers.set(entry, verdict);
         return verdict;
     };
@@ -56,12 +66,13 @@ function protectPublicAliases(index, def, changes, retain) {
     const origin = index.files.get(def.file);
     if (!origin || def.lexicalScopeStartLine != null || inJsNamespace(origin, def)) return null;
     // Avoid constructing an export inventory for ordinary rename queries.
-    if (![...index.files.values()].some(entry =>
+    if (!changes.some(c => c.file !== origin.relativePath && c.newExpression) &&
+        ![...index.files.values()].some(entry =>
         entry.exportDetails?.some(e => publicName(e.alias || e.name) === name &&
             (e.name !== name || e.alias && e.alias !== name)) ||
         entry.importBindings?.some(b => b.kind === 'named' && b.alias === name && b.name !== name))) return null;
 
-    const lookup = aliasLookup(index, name);
+    const lookup = aliasLookup(index, name, esmTables(index), def);
     const files = new Map(), pending = new Map();
     for (const change of changes) {
         if (!change.newExpression) continue;
@@ -85,8 +96,11 @@ function protectPublicAliases(index, def, changes, retain) {
             }
             const dynamic = entry.importDetails?.some(i => i.type === 'dynamic' && provider(i.module));
             const local = entry.exportDetails?.some(e => e.alias === name && e.name !== name);
-            files.set(file, fixed.size || dynamic || local ?
-                { entry, provider, fixed, dynamic, memo: new Map() } : null);
+            const separate = file !== def.file && entry.importBindings?.some(b =>
+                b.kind === 'named' && b.alias && b.alias !== name && publicName(b.name) === name) &&
+                entry.symbols.some(s => s.name === name && s.type === 'state' && s.lexicalScopeStartLine == null);
+            files.set(file, fixed.size || dynamic || local || separate ?
+                { entry, provider, fixed, dynamic, separate, memo: new Map() } : null);
         }
         const info = files.get(file);
         if (!info) continue;
@@ -113,11 +127,14 @@ function protectPublicAliases(index, def, changes, retain) {
                 if (stmt) {
                     const route = provider(publicName(stmt.childForFieldName('source').text));
                     if (route === 'mixed') return risk;
-                    if (route === 'fixed') continue;
+                    if (route === 'fixed' || route === 'other') continue;
                     keep.push(column);
                     continue;
                 }
             }
+            // A local binding can collide with an imported name on
+            // one line. The import columns alone cannot authorize it.
+            if (info.separate) return risk;
             let member = node;
             if (parent.type === 'string') member = parent;
             const access = member.parent;
@@ -138,7 +155,10 @@ function protectPublicAliases(index, def, changes, retain) {
             if (skip) continue;
             const independent = receiver && entry.importBindings?.some(b =>
                 b.kind === 'namespace' && b.name === receiver.text && !fixed.has(b));
-            if (dynamic || receiver && !independent && [...fixed.keys()].some(b => !b.isReExport)) return risk;
+            // An unrelated named export says nothing about a nested
+            // namespace (api.group.f). Let namespaceSites check that path.
+            if (dynamic || receiver && !independent &&
+                [...fixed].some(([b, route]) => !b.isReExport && route !== 'other')) return risk;
             keep.push(column);
         }
         if (keep.length !== change._edit.columns.length) pending.set(change, keep);

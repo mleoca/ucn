@@ -17212,6 +17212,68 @@ describe('fix #940: TypeScript locals initialized and advanced through declared 
     });
 });
 
+describe('fix #1031: renames follow the actual ESM declaration behind an identical key', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const { pathToFileURL } = require('node:url');
+    const source = {
+        'package.json': '{"type":"module"}',
+        'a.js': 'export function read(){return "first"}',
+        'b.js': 'export function read(){return "second"}',
+    };
+    const exercise = async (barrel, consumer, target) => {
+        const files = { ...source, 'index.js': barrel, 'client.js': consumer };
+        const dir = tmp(files);
+        try {
+            const answer = execute(idx(dir), 'plan', { name: target + ':1:read', renameTo: 'replaced' });
+            assert.ok(answer.ok, answer.error);
+            const { contents } = applyRenamePlan(dir, answer.result);
+            assert.strictEqual(contents[target], files[target].replace('read', 'replaced'));
+            if (target === 'a.js') assert.strictEqual(contents['client.js'] ?? consumer, consumer);
+            const changed = tmp({ ...files, ...contents });
+            try {
+                const mod = await import(pathToFileURL(path.join(changed, 'client.js')).href);
+                assert.strictEqual(mod.run(), 'second');
+            } finally { rm(changed); }
+            return contents;
+        } finally { rm(dir); }
+    };
+
+    for (const first of [true, false]) it('preserves the explicit export over a competing star, explicit first ' + first, async () => {
+        const direct = 'export {read} from "./b.js";';
+        const star = 'export * from "./a.js";';
+        const barrel = first ? direct + star : star + direct;
+        const consumer = [
+            'import {read as invoke} from "./index.js";',
+            'import * as api from "./index.js";',
+            'export function run(){return invoke() === (api.read)() ? invoke() : "wrong"}',
+        ].join('\n');
+        for (const target of ['a.js', 'b.js']) await exercise(barrel, consumer, target);
+    });
+
+    it('edits only the matching specifier on a shared import and re-export line', async () => {
+        const a = 'import {read as first} from "./a.js";';
+        const b = 'import {read} from "./b.js";export {read};';
+        const consumer = 'import * as api from "./index.js";\nexport function run(){return api["read"]()}';
+        for (const target of ['a.js', 'b.js']) {
+            const contents = await exercise(a + b, consumer, target);
+            assert.strictEqual(contents['index.js'], target === 'a.js'
+                ? a.replace('read', 'replaced') + b : a + b.replaceAll('read', 'replaced'));
+        }
+    });
+
+    it('withholds token edits when a separate local binding shares the import line', () => {
+        const dir = tmp({ ...source,
+            'index.ts': 'import {read as own} from "./a.js";export const read=own;',
+            'client.ts': 'import {read} from "./index";\nexport function run(){return read()}',
+        });
+        try {
+            const plan = execute(idx(dir), 'plan', { name: 'a.js:1:read', renameTo: 'replaced' }).result;
+            assert.ok(plan.changes.length);
+            assert.ok(plan.changes.every(c => c.newExpression === undefined && c.reviewReason === 'ambiguous-binding'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #969: a fixed ESM public alias keeps its name when the source changes', () => {
     const { applyRenamePlan } = require('./helpers');
     const source = 'export function load(s) { return s + 1; }\nexport function other(s) { return s + 7; }';
