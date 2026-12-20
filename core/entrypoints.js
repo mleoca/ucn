@@ -718,16 +718,19 @@ function buildCallbackEntrypointMap(index) {
             let hasInlineNames;
             const http = relevantCallPatterns.find(p => p.id === 'go-http');
             const mux = http && require('./bridge').serveMuxRegistrations(fileEntry, calls);
+            const express = relevantCallPatterns.find(p => p.id === 'express-route');
+            const chains = express && require('./bridge').expressRouteChains(index, filePath, calls);
             for (const call of calls) {
+                const chain = chains?.get(call);
                 const registration = mux?.get(call);
-                const pattern = registration ? http : call.receiver && relevantCallPatterns.find(p =>
+                const pattern = chain ? express : registration ? http : call.receiver && relevantCallPatterns.find(p =>
                     p.receiverPattern.test(call.receiver) && p.methodPattern.test(call.name));
                 if (!pattern) continue;
                 // Dynamic paths cannot establish a route. Express's
                 // one-argument app.get('env') reads a setting.
-                if (call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
-                if (pattern.framework === 'express' && call.argCount < 2) continue;
-                const route = registration?.path || call.firstStringArg;
+                if (!chain && call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
+                if (!chain && pattern.framework === 'express' && call.argCount < 2) continue;
+                const route = chain?.firstStringArg || registration?.path || call.firstStringArg;
                 // Most routes use anonymous functions. The parser already
                 // records that shape, so inspect the tree only where an
                 // inline name or a handler expression could be present.
@@ -742,7 +745,7 @@ function buildCallbackEntrypointMap(index) {
                     ? aspNetMethods(args?.[1])?.join(', ') || 'HTTP'
                     : registration?.method || (pattern.id === 'aspnet-minimal-route'
                         ? call.name.slice(3).toUpperCase() : call.name.toUpperCase());
-                const first = call.name === 'use' && !call.firstStringArg ? 0
+                const first = chain || (call.name === 'use' && !call.firstStringArg) ? 0
                     : lastOnly && args?.length ? args.length - 1 : call.name === 'MapMethods' ? 2 : 1;
                 // Keep parser evidence when no source view is available.
                 // A function expression is named by its own name token,
@@ -774,7 +777,7 @@ function buildCallbackEntrypointMap(index) {
                 }
                 if (!attributed && route && !call.firstStringArgInterp) {
                     const pos = call.callStart ?? call.callSite?.start ?? call.line;
-                    const key = `<anonymous>@${filePath}:${pos}`;
+                    const key = `<anonymous>@${filePath}:${pos}:${call.callEnd ?? ''}`;
                     const last = args?.at(-1);
                     const unresolved = !anonymous && !['arrow_function', 'function_expression', 'generator_function',
                         'func_literal', 'lambda_expression', 'anonymous_method_expression'].includes(last?.type);

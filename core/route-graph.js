@@ -1171,7 +1171,8 @@ class RouteGraph {
             const method = field(fn, 'property')?.text;
             const obj = field(fn, 'object');
             if (!method || !obj) return;
-            if (JS_ROUTE_VERBS.has(method) && args.length >= 2) {
+            if ((JS_ROUTE_VERBS.has(method) && args.length >= 2) ||
+                (method === 'route' && args.length === 1 && isStringLiteral(args[0]))) {
                 const key = this.jsRouterKey(file, obj, 0);
                 if (key) this.addSite(file, node, key, method, args[0]);
                 return;

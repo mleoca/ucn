@@ -789,6 +789,7 @@ function extractServerRoutes(index) {
         if (!calls || calls.length === 0) continue;
         const routerReceivers = collectRouterReceivers(calls, lang);
         const serveMux = lang === 'go' ? serveMuxRegistrations(fileEntry, calls, sess) : null;
+        const expressChains = JS_LANGS.has(lang) ? expressRouteChains(index, filePath, calls) : null;
         // The framework the file's imports prove (fix #383): its label, its
         // join rule, and its parameter syntax. Read on the file's first
         // route or mount.
@@ -870,14 +871,17 @@ function extractServerRoutes(index) {
             // router VALUE (scope-aware), proves it is a router, and folds a
             // non-literal route path.
             if (!call.isMethod && !call.receiver) continue;
-            const site = walked && call.callStart != null
-                ? graph.sites.get(`${filePath}:${call.callStart}:${call.callEnd}`) : null;
+            const chain = expressChains?.get(call);
+            const registration = chain || call;
+            const site = walked && registration.callStart != null
+                ? graph.sites.get(`${filePath}:${registration.callStart}:${registration.callEnd}`) : null;
             // fix #383: `Handle(method, path, h)` / `Add` / `Match` take the
             // method first; the parser records the path it names.
             const routeCall = call.methodFirstRoute
                 ? { ...call, firstStringArg: call.methodFirstRoute.path, firstStringArgInterp: !!call.methodFirstRoute.interp }
                 : (!call.firstStringArg && site?.path != null ? { ...call, firstStringArg: site.path } : call);
-            let r = serveMux?.get(call) || matchCallPatternRoute(routeCall, lang, routerReceivers);
+            let r = chain ? { method: call.name.toUpperCase(), path: chain.firstStringArg, framework: 'express' }
+                : serveMux?.get(call) || matchCallPatternRoute(routeCall, lang, routerReceivers);
             // A method-first registration (`e.Add(http.MethodGet, "/x", h)`)
             // on a router receiver: the method and path settle the route.
             if (!r && call.methodFirstRoute && call.receiver && (routerReceivers.has(call.receiver) ||
@@ -907,8 +911,8 @@ function extractServerRoutes(index) {
             // handler's body is not the handler).
             let handlerName = null;
             let methods = call.methodFirstRoute?.methods;
-            if (r.framework === 'aspnet-minimal') {
-                // ASP.NET passes the delegate last. A callback in an
+            if (chain || r.framework === 'aspnet-minimal') {
+                // Both forms pass the delegate last. A callback in an
                 // adjacent invocation, or called inside a lambda, is not
                 // that delegate. Use the same argument as entrypoints.
                 readArgs ||= routeGraph.registrationReader(index, filePath);
@@ -941,7 +945,7 @@ function extractServerRoutes(index) {
                     ? methods.map(method => ({ method, handler: handlerName }))
                     : [{ method: r.method, handler: handlerName }];
 
-            const prefixes = routerPrefixesOf(call);
+            const prefixes = routerPrefixesOf(registration);
             if (call.callStart != null && call.isMethod) routeSpans.set(`${call.callStart}:${call.callEnd}`, prefixes);
             for (const prefix of prefixes) {
                 const fullPath = prefix ? joinRoutePath(prefix, r.path, fileRule()) : r.path;
@@ -964,7 +968,7 @@ function extractServerRoutes(index) {
                     // when the file was walked, else computed on demand.
                     if (JS_LANGS.has(lang) && call.callStart != null) {
                         Object.defineProperty(route, 'jsRouterSite', {
-                            value: { key: site?.key || null, start: call.callStart, end: call.callEnd },
+                            value: { key: site?.key || null, start: registration.callStart, end: registration.callEnd },
                             enumerable: false,
                         });
                     }
@@ -1371,6 +1375,40 @@ const JS_ROUTER_TYPE_NAMES = new Set(['Hono', 'Router', 'Koa', 'FastifyInstance'
 const PROVEN_ROUTE_NAME = /^(get|post|put|delete|patch|options|head|all|GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All)$/;
 const PROVEN_JS_VERBS = /^(get|post|put|delete|patch|options|head|all)$/;
 const PROVEN_GO_VERBS = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All)$/;
+
+// Express route(path) returns a Route. Each subsequent verb takes only
+// handlers. Inner calls end first, so follow the exact receiver spans
+// without consulting unrelated calls on the same line. Hono's route(path,
+// router) mount and Fastify's route(options) have different argument shapes.
+function expressRouteChains(index, file, calls) {
+    if (!calls.some(c => c.receiverCall === 'route' && PROVEN_JS_VERBS.test(c.name))) return null;
+    const framework = routeFrameworkOfFile(index, file);
+    if (framework && framework !== 'express') return null;
+    const receivers = collectRouterReceivers(calls, index.files.get(file).language);
+    const chains = new Map();
+    const registrations = new Map();
+    for (const c of calls) {
+        if (c.name !== 'route' || !c.isMethod || c.callStart == null || c.argCount !== 1 ||
+            !c.firstStringArg?.startsWith('/') || c.firstStringArgInterp || !receivers.has(c.receiver)) continue;
+        if (c.receiverType && !c.receiverTypeGuessed && !['Router', 'Express', 'Application'].includes(c.receiverType)) continue;
+        chains.set(`${c.callStart}:${c.callEnd}`, c);
+    }
+    if (!chains.size) return null;
+    const readArgs = routeGraph.registrationReader(index, file);
+    const verbs = calls.filter(c => c.isMethod && c.receiverCallStart != null && c.callEnd != null &&
+        c.argCount > 0 && !c.firstStringArg && PROVEN_JS_VERBS.test(c.name));
+    for (const c of verbs.sort((a, b) => a.callEnd - b.callEnd)) {
+        const root = chains.get(`${c.receiverCallStart}:${c.receiverCallEnd}`);
+        if (!root) continue;
+        // Express throws on non-callable literal arguments, including a
+        // later argument after a valid middleware function.
+        if (readArgs(c)?.some(a => ['null', 'undefined', 'true', 'false', 'number', 'string',
+            'template_string', 'object', 'regex'].includes(a?.type))) continue;
+        registrations.set(c, root);
+        chains.set(`${c.callStart}:${c.callEnd}`, root);
+    }
+    return registrations;
+}
 
 // Go 1.22 ServeMux patterns include an optional method. Only split the
 // literal when the receiver belongs to net/http: other Go frameworks also
@@ -3274,6 +3312,7 @@ function endpoints(index, options = {}) {
 module.exports = {
     ENDPOINT_FRAMEWORKS,
     serveMuxRegistrations,
+    expressRouteChains,
     endpoints,
     extractServerRoutes,
     extractClientRequests,

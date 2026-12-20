@@ -2939,6 +2939,75 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #860: Express chained route registrations', () => {
+    const { execute } = require('../core/execute');
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) {
+        it(`keeps each verb, callback and mounted prefix together in .${ext}`, () => {
+            const dir = tmp({
+                ['routes.' + ext]: [
+                    'import express from "express";',
+                    'const app = express();',
+                    'const router = express.Router();',
+                    'function read() {}',
+                    'function save() {}',
+                    'function remove() {}',
+                    'function middleware() {}',
+                    'router.route("/orders/:id")',
+                    '    .get(read)',
+                    '    .put(middleware, save)',
+                    '    .delete(remove);',
+                    'app.use("/v1", router);',
+                    'app.route("/other").get(() => 1).post(() => 2);',
+                ].join('\n'),
+                'clients.js': [
+                    'fetch("/v1/orders/7", {method:"PUT"});',
+                    'fetch("/orders/7");',
+                    'fetch("/other", {method:"POST"});',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const { routes, bridges } = execute(index, 'endpoints', { bridge: true }).result;
+                assert.deepStrictEqual(routes.map(r => [r.line, r.method, r.path, r.handler]), [
+                    [9, 'GET', '/v1/orders/:id', 'read'],
+                    [10, 'PUT', '/v1/orders/:id', 'save'],
+                    [11, 'DELETE', '/v1/orders/:id', 'remove'],
+                    [13, 'GET', '/other', '<anonymous>'],
+                    [13, 'POST', '/other', '<anonymous>'],
+                ]);
+                assert.deepStrictEqual(bridges.map(b => b.request.line), [1, 3]);
+                const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+                assert.deepStrictEqual(entries.filter(e => e.name !== '<anonymous>').map(e => e.name),
+                    ['read', 'save', 'remove', 'middleware']);
+                assert.deepStrictEqual(entries.filter(e => e.line === 13).map(e => e.evidence[0].split(' ')[0]).sort(),
+                    ['GET', 'POST']);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not convert a foreign receiver, a mount, dynamic path or interrupted chain into a route', () => {
+        const dir = tmp({ 'routes.js': [
+            'function emit() {}',
+            'other.route("/cache").get(emit);',
+            'router.route("/mount", other).get(emit);',
+            'router.route(`/orders/${id}`).get(emit);',
+            'router.route("/break").configure().post(emit);',
+            'router.route("/empty").get();',
+            'router.route("/invalid").get(emit, null).put(emit);',
+            'router.route("/undefined").all(undefined);',
+            'router.route("/options").get({});',
+            'class Storage { route() { return this; } get() {} }',
+            'const app = new Storage();',
+            'app.route("/unrelated").get(emit);',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(execute(index, 'endpoints', {}).result.routes, []);
+            assert.strictEqual(execute(index, 'entrypoints', { type: 'http' }).result.length, 0);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #857: associate HTTP entrypoints with the exact registration arguments', () => {
     const { execute } = require('../core/execute');
     function list(index) {
