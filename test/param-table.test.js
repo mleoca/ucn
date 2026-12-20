@@ -758,11 +758,26 @@ describe('parameter table: the engine takes the table\'s values and applies its 
                 assert.equal(response.ok, true, `endpoints method=${spelling}: ${response.error}`);
             }
         }
-        // The kinds and labels are those of the entry-point patterns themselves.
+        // The Go HTTP pattern can also identify the router by its module
+        // import. Method-first calls without that evidence print go-http.
         const { FRAMEWORK_PATTERNS } = require('../core/entrypoints');
+        const { GO_ROUTER_MODULES } = require('../core/route-graph');
         assert.deepEqual([...paramValues('type', 'entrypoints')], [...new Set(FRAMEWORK_PATTERNS.map(p => p.type))].sort());
-        assert.deepEqual([...paramValues('framework', 'entrypoints')],
-            [...new Set(FRAMEWORK_PATTERNS.map(p => p.framework.toLowerCase()))].sort());
+        const expected = new Set(FRAMEWORK_PATTERNS.map(p => p.framework.toLowerCase()));
+        for (const [, framework] of GO_ROUTER_MODULES) expected.add(framework);
+        expected.add('go-http');
+        assert.deepEqual([...paramValues('framework', 'entrypoints')], [...expected].sort());
+    });
+
+    it('fix #930: a method-first registration without a router import can be selected by its printed label', () => {
+        const dir = tmp({ 'routes.go': 'package routes\nfunc serve() {}\nfunc install(){ r.Method("GET", "/x", serve) }\n' });
+        try {
+            const routes = idx(dir);
+            const all = execute(routes, 'entrypoints', { type: 'http' });
+            assert.deepStrictEqual(all.result.map(e => e.framework), ['go-http']);
+            assert.deepStrictEqual(execute(routes, 'entrypoints', { framework: 'go-http' }).result, all.result);
+            assert.strictEqual(execute(routes, 'entrypoints', { framework: 'go-unknown' }).ok, false);
+        } finally { rm(dir); }
     });
 
     it('filters endpoints by every label an answer prints, and refuses a stranger with the known ones', () => {
