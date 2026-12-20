@@ -1655,6 +1655,6 @@ function jsPatternTail(body, rest) {
 module.exports = {
     pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
     jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
-    jsRequiredSpecifier, jsRequiredMember, jsPathOf, jsUnwrap, isExact,
+    jsRequiredSpecifier, jsRequiredMember, requiredMemberWritten, jsPathOf, jsUnwrap, isExact,
     jsIsParameter, jsWrittenNames,
 };

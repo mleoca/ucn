@@ -37,6 +37,7 @@ const { getParser, safeParse, langTraits } = require('../languages');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const {
     jsImportBinding, jsBoundValue, jsRequiredMember, jsRequiredSpecifier, jsObjectMembersWritten, jsWrittenNames,
+    requiredMemberWritten,
 } = require('./loaded-modules');
 
 const MAX_DEPTH = 8;
@@ -2110,15 +2111,20 @@ function importedRegistrationHandler(sess, file, arg) {
         nested = true;
     }
     const entry = sess.entry(file);
-    if (id?.type !== 'identifier' || !entry.importBindings?.length) return undefined;
+    const callee = id?.type === 'call_expression' && unwrap(field(id, 'function'));
+    const inline = callee?.type === 'identifier' && callee.text === 'require';
+    if (!inline && (id?.type !== 'identifier' || !entry.importBindings?.length)) return undefined;
     const ctx = sess.once(`http-imports\0${file}`, null, () => ({
-        tree: id.tree, entry, sites: new Map(), names: new Set(entry.importBindings.map(b => b.alias || b.name)),
+        tree: id.tree, entry, sites: new Map(), names: new Set(entry.importBindings?.map(b => b.alias || b.name)),
     }));
-    if (!ctx.names.has(id.text)) return undefined;
+    if (!inline && !ctx.names.has(id.text)) return undefined;
     if (nested) return null;
-    const binding = jsImportBinding(id, ctx);
+    const binding = !inline && jsImportBinding(id, ctx);
     let source, name;
-    if (binding) {
+    if (inline) {
+        source = jsRequiredSpecifier(id, ctx);
+        name = field(arg, 'property')?.text;
+    } else if (binding) {
         if (jsObjectMembersWritten(id, ctx)) return null;
         source = binding.module;
         if (member && binding.kind === 'default') {
@@ -2139,8 +2145,14 @@ function importedRegistrationHandler(sess, file, arg) {
             name = member ? field(arg, 'property')?.text : selected ? field(value, 'property')?.text : 'default';
         }
     }
-    const target = source && resolveJsSpecifier(sess, file, source);
-    return target && name ? exportedHandler(sess, target, name, 0) : null;
+    const rel = source && entry.moduleResolved?.[source];
+    if (typeof rel !== 'string' || !rel || !name) return null;
+    // A named or namespace import reads a snapshot of CommonJS exports.
+    // A default import used as an object, like require(), reads its live
+    // properties. Another file may have installed a different handler.
+    const snapshot = !!binding && !(member && binding.kind === 'default');
+    if (requiredMemberWritten(sess.index, rel, name, snapshot, snapshot ? file : null)) return null;
+    return exportedHandler(sess, path.join(sess.index.root, rel), name, 0);
 }
 
 function registrationHandler(node) {

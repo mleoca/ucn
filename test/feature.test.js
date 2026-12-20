@@ -2939,6 +2939,108 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #925: do not attribute imported HTTP handlers after shared module writes', () => {
+    const { execute } = require('../core/execute');
+    function list(index) {
+        const response = execute(index, 'entrypoints', { type: 'http' });
+        assert.ok(response.ok, response.error);
+        return response.result;
+    }
+
+    it('checks each property across sibling aliases, inline reads and namespace re-exports', () => {
+        const dir = tmp({
+            'api.cjs': 'exports.show = function() {};\nexports.keep = function() {};',
+            'nested/api.cjs': 'exports.show = function() {};',
+            'stable.mjs': 'export function read() {}',
+            'forward.cjs': 'module.exports = require("./api.cjs");',
+            'barrel.mjs': 'export {show as send} from "./api.cjs";',
+            'writer.cjs': [
+                'const target = require("./forward.cjs");',
+                'const alias = target;',
+                'alias.show = replacement;',
+                'require("./stable.mjs").read = other;',
+            ].join('\n'),
+            'routes.js': [
+                'import * as users from "./api.cjs";',
+                'import live from "./api.cjs";',
+                'import { send } from "./barrel.mjs";',
+                'import { read } from "./stable.mjs";',
+                'const table = require("./api.cjs");',
+                'const {show: retrieved} = require("./api.cjs");',
+                'const picked = require("./api.cjs").show;',
+                'app.get("/direct", table.show);',
+                'app.get("/alias", retrieved);',
+                'app.get("/property", picked);',
+                'app.get("/inline", require("./api.cjs").show);',
+                'app.get("/snapshot", users.show);',
+                'app.get("/live", live.show);',
+                'app.get("/barrel", send);',
+                'app.get("/keep", table.keep);',
+                'app.get("/other", require("./nested/api.cjs").show);',
+                'app.get("/esm", read);',
+                'function configure(require) { app.get("/shadow", require("./nested/api.cjs").show); }',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const direct = require('../core/entrypoints').detectEntrypoints(index, { type: 'http' });
+            const entries = list(index);
+            assert.deepStrictEqual(direct, entries);
+            const uncertain = entries.filter(e => e.name === '<anonymous>');
+            assert.deepStrictEqual(uncertain.map(e => e.line), [8, 9, 10, 11, 12, 13, 14, 18]);
+            for (const e of uncertain) assert.match(e.evidence[0], /handler unresolved/);
+            assert.deepStrictEqual(entries.filter(e => e.name !== '<anonymous>').map(e => [e.file, e.name]), [
+                ['api.cjs', 'keep'], ['nested/api.cjs', 'show'], ['stable.mjs', 'read'],
+            ]);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(list(cached), entries);
+        } finally { rm(dir); }
+    });
+
+    it('retains the static CommonJS namespace snapshot when its own reader writes later', () => {
+        const dir = tmp({
+            'api.cjs': 'exports.show = function() {};\nexports.keep = function() {};',
+            'routes.mjs': [
+                'import { createRequire } from "node:module";',
+                'import live from "./api.cjs";',
+                'import * as snapshot from "./api.cjs";',
+                'import { keep as captured } from "./api.cjs";',
+                'const require = createRequire(import.meta.url);',
+                'const handlers = require("./api.cjs");',
+                'handlers.show = other; handlers.keep = other;',
+                'app.get("/changed", live.show);',
+                'app.get("/snapshot", snapshot.show);',
+                'app.get("/named", captured);',
+            ].join('\n'),
+        });
+        try {
+            assert.deepStrictEqual(list(idx(dir)).map(e => [e.name, e.registeredAt.line]), [
+                ['show', 9], ['keep', 10], ['<anonymous>', 8],
+            ]);
+        } finally { rm(dir); }
+    });
+
+    it('invalidates and restores the handler after an unknown-key write is introduced and removed', () => {
+        const dir = tmp({
+            'api.cjs': 'exports.show = function () {};',
+            'routes.cjs': 'app.get("/users", require("./api.cjs").show);',
+            'install.cjs': '',
+        });
+        try {
+            const index = idx(dir);
+            for (const changed of [false, true, false]) {
+                fs.writeFileSync(path.join(dir, 'install.cjs'), changed ? 'require("./api.cjs")[key] = replacement;' : '');
+                index.build(null, { quiet: true, workers: 0 });
+                const expected = changed ? '<anonymous>' : 'show';
+                assert.deepStrictEqual(list(index).map(e => e.name), [expected]);
+                assert.deepStrictEqual(list(index).map(e => e.name), [expected]);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #907: HTTP entrypoints follow imported handler declarations', () => {
     const { execute } = require('../core/execute');
     function list(index) {

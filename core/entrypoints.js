@@ -678,6 +678,14 @@ function matchDecoratorOrModifier(symbol, language, fileEntry = null, index = nu
  * @returns {Map<string, { framework, type, patternId, method, file, line }>}
  */
 function buildCallbackEntrypointMap(index) {
+    // All handlers in a module share the same writer graph. Programmatic
+    // callers may arrive outside execute's operation scope.
+    index._beginOp?.();
+    try { return scanCallbackEntrypoints(index); }
+    finally { index._endOp?.(); }
+}
+
+function scanCallbackEntrypoints(index) {
     const callPatterns = FRAMEWORK_PATTERNS.filter(p => p.detection === 'callPattern');
     const compositePatterns = FRAMEWORK_PATTERNS.filter(p => p.detection === 'compositePattern');
     if (callPatterns.length === 0 && compositePatterns.length === 0) return new Map();
