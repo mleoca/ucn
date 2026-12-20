@@ -4920,6 +4920,51 @@ describe('fix #538: member writes are collected once per JavaScript scope', () =
     }
 });
 
+describe('fix #890: reuse Rust invocation rows only while the parsed tree is live', () => {
+    it('shares one walk across names, preserves duplicate lines and sees edited invocations', () => {
+        const source = [
+            'pub struct Widget;',
+            'macro_rules! left { () => { Widget } }',
+            'macro_rules! right { () => { Widget } }',
+            'fn run() { left!(); right!(); left!(); }',
+            'fn other() { crate::right /* nested /* comment */ */ !(); }',
+        ].join('\n');
+        const { SyntaxNode } = require('tree-sitter');
+        const { TypeReferenceResolver } = require('../core/type-references');
+        const original = SyntaxNode.prototype.descendantsOfType;
+        const dir = tmp({ 'lib.rs': source });
+        try {
+            const index = idx(dir);
+            let walks = 0;
+            SyntaxNode.prototype.descendantsOfType = function (type, ...args) {
+                if (type === 'macro_invocation') walks++;
+                return original.call(this, type, ...args);
+            };
+            const query = name => {
+                index._beginOp();
+                try {
+                    const def = index.symbols.get('Widget')[0];
+                    return new TypeReferenceResolver(index, def, 'Widget')
+                        .rustMacroInvocations(name).map(s => s.line);
+                } finally { index._endOp(); }
+            };
+            assert.deepStrictEqual(query('left'), [4, 4]);
+            assert.deepStrictEqual(query('right'), [4, 5]);
+            assert.deepStrictEqual(query('left'), [4, 4]);
+            assert.strictEqual(walks, 1);
+            fs.writeFileSync(path.join(dir, 'lib.rs'), source.replace('crate::right', 'crate::left'));
+            index.build(null, { quiet: true });
+            walks = 0;
+            assert.deepStrictEqual(query('right'), [4]);
+            assert.deepStrictEqual(query('left'), [4, 4, 5]);
+            assert.strictEqual(walks, 1);
+        } finally {
+            SyntaxNode.prototype.descendantsOfType = original;
+            rm(dir);
+        }
+    });
+});
+
 describe('fix #611: reuse reference syntax without sharing ownership decisions', () => {
     it('reuses grammatical roles on a repeated type query and recomputes them on a fresh tree', () => {
         const dir = tmp({ 'lib.rs': 'pub struct Token;\nfn echo(item: Token) -> Token {item}\n' });

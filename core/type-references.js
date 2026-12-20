@@ -1095,6 +1095,28 @@ function spelledBeforeBang(source, name) {
     return false;
 }
 
+// One immutable Rust tree can be queried for many templates. Retain
+// only each invocation's final path segment and start row, including
+// repeated invocations on a line. Each query intersects the current
+// ground set and resolves bindings in its own project.
+const invocationRowsByTree = new WeakMap();
+function rustInvocationRows(tree, name) {
+    let rows = invocationRowsByTree.get(tree);
+    if (!rows) {
+        rows = new Map();
+        const invocations = tree.rootNode.descendantsOfType('macro_invocation');
+        for (const current of invocations) {
+            const macro = current.childForFieldName('macro');
+            if (!macro) continue;
+            const last = macro.text.split('::').pop();
+            if (!rows.has(last)) rows.set(last, []);
+            rows.get(last).push(current.startPosition.row);
+        }
+        if (invocations.length <= 4096) invocationRowsByTree.set(tree, rows);
+    }
+    return rows.get(name) || [];
+}
+
 // The innermost class around a line by the index's declarations.
 function enclosingClassIn(index, file, line) {
     const entry = index.files.get(file);
@@ -1738,17 +1760,13 @@ class TypeReferenceResolver {
             // A cleanly parsed file holds an invocation of the macro only
             // where its name token is followed by `!` (fix #435: every file
             // spelling a type-like macro name was parsed and walked).
-            if (!entry.parseErrorRegions && indexedContent(this.index, file, entry, content) &&
-                !spelledBeforeBang(content, macroName)) continue;
+            if (!entry.parseErrorRegions && !spelledBeforeBang(content, macroName) &&
+                indexedContent(this.index, file, entry, content)) continue;
             const tree = this.index._getParsedTree?.(file, content, 'rust') || safeParse(getParser('rust'), content);
             if (!tree) continue;
             const rows = new Set(lineNumbers.map(n => n - 1));
-            for (const current of tree.rootNode.descendantsOfType('macro_invocation')) {
-                if (!rows.has(current.startPosition.row)) continue;
-                const macro = current.childForFieldName('macro');
-                if (macro && macro.text.split('::').pop() === macroName) {
-                    sites.push({ file, line: current.startPosition.row + 1 });
-                }
+            for (const row of rustInvocationRows(tree, macroName)) {
+                if (rows.has(row)) sites.push({ file, line: row + 1 });
             }
         }
         this.memo.set(key, sites);
