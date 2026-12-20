@@ -14,6 +14,41 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1030: C# explicit namespace qualifiers and competing nested types', () => {
+    for (const [label, declaration, receiver, line] of [
+        ['generic', '', 'Gate.reader<int>', 2],
+        ['static', '', 'Gate.reader', 3],
+        ['nested value', 'public class Gate { public static Active reader => new Active(); }', 'Gate.reader', 4],
+        ['direct', 'public class Reader { public int Read()=>2; }', 'new Hidden.Reader()', 5],
+    ]) it(label, () => {
+        const dir = tmp({ 'Calls.cs': [
+            'namespace Project {',
+            'namespace Gate { public class reader<T> { public static int Read()=>1; } }',
+            'namespace Gate { public class reader { public static int Read()=>2; } }',
+            'public class Active { public int Read()=>3; }',
+            'namespace Hidden { public class Reader { public int Read()=>4; } }',
+            'class Client {',
+            declaration,
+            'public int Run()=>' + receiver + '.Read();',
+            '} }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const target of index.symbols.get('Read')) {
+                const name = 'Calls.cs:' + target.startLine + ':Read';
+                const context = execute(index, 'show', { name }).result.context;
+                assert.ok(context.meta.account.conserved);
+                assert.deepStrictEqual(context.callers.map(c => c.line), target.startLine === line ? [8] : []);
+                const plan = execute(index, 'plan', { name, renameTo: 'ReadNext' }).result;
+                assert.strictEqual(plan.changes.some(c => c.line === 8 && c.newExpression?.includes('ReadNext')),
+                    target.startLine === line);
+            }
+            const out = execute(index, 'show', { name: 'Run' }).result.context;
+            assert.deepStrictEqual(out.callees.filter(c => c.name === 'Read').map(c => c.startLine), [line]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1028: C# type aliases with nested decoys and generic target types', () => {
     for (const [type, call, modifier] of [
         ['Alpha', 'Reader.Read()', 'static '],
@@ -54,10 +89,10 @@ describe('fix #1017: C# static receivers honor scoped aliases and nearer declara
         ['Reader = R.Alpha', 'namespace Inner { class Reader { @ } }', 'Reader', 3],
         ['reader = R.Alpha', 'namespace Inner { class reader { @ } }', 'reader', 3],
         ['Ns = R', 'namespace Inner { class Beta { @ } }', 'Ns.Alpha', 3],
-        // Two same-named declarations can still need review after
-        // expanding the alias. Neither can claim or edit the other's call.
-        ['Ns = R', 'namespace Inner { class Alpha { @ } }', 'Ns.Alpha', null],
-        ['reader = R', 'class Parent { public class reader { public class Alpha { @ } } }', 'reader.Alpha', null],
+        // The resolved owner distinguishes the two declarations even
+        // when they have the same name and live in the same file.
+        ['Ns = R', 'namespace Inner { class Alpha { @ } }', 'Ns.Alpha', 3],
+        ['reader = R', 'class Parent { public class reader { public class Alpha { @ } } }', 'reader.Alpha', 4],
         ['Reader = R.Alpha', 'class Parent { public class Reader { @ } }', 'Reader', 4],
     ]) it(alias + ' with ' + scope, () => {
         const method = 'public static int Read()=>1;';
@@ -79,14 +114,12 @@ describe('fix #1017: C# static receivers honor scoped aliases and nearer declara
                 assert.deepStrictEqual(incoming.callers.map(c => c.line), target === line ? [6] : []);
                 const plan = execute(index, 'plan', { name, renameTo: 'ReadNext' }).result;
                 assert.strictEqual(plan.changes.some(c => c.line === 6 && c.newExpression?.includes('ReadNext')), target === line);
-                if (!line) {
-                    assert.deepStrictEqual(incoming.unverifiedCallers.map(c => c.line), [6]);
-                    assert.strictEqual(plan.unverifiedCount, 1);
-                }
+                assert.deepStrictEqual(incoming.unverifiedCallers.map(c => c.line), []);
+                assert.strictEqual(plan.unverifiedCount, 0);
             }
             const outgoing = execute(index, 'show', { name: 'Run' }).result.context;
             assert.ok(outgoing.meta.calleeAccount.conserved);
-            assert.deepStrictEqual(outgoing.callees.filter(c => c.name === 'Read').map(c => c.startLine), line ? [line] : []);
+            assert.deepStrictEqual(outgoing.callees.filter(c => c.name === 'Read').map(c => c.startLine), [line]);
         } finally { rm(dir); }
     });
 });
