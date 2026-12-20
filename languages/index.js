@@ -2064,6 +2064,7 @@ const LANGUAGES = {
                     return html.buildVirtualJSContent(content, html.extractScriptBlocks(content, parser));
                 },
                 searchToken: () => require('./html').createSearchTokenClassifier(),
+                callVisibility: (content, parser) => require('./html').scriptCallVisibility(content, parser),
             },
             constructorInheritance: { ...STRUCTURAL_TRAITS.constructorInheritance, syntaxLanguage: 'javascript',
                 source: (content, parser) => {

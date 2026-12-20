@@ -145,6 +145,62 @@ function buildVirtualJSContent(htmlContent, blocks) {
     return lines.join('\n');
 }
 
+// A module's declarations are private to its own script. Classic scripts
+// share globals, including with event handlers, and a module may use an
+// unshadowed classic global. Never infer visibility from the virtual file.
+function scriptCallVisibility(content, parser) {
+    const blocks = extractScriptBlocks(content, parser, { includeScopes: true });
+    if (!blocks.length || (blocks.length === 1 && !blocks[0].module)) return null;
+    const blockAt = (line, column) => {
+        if (!Number.isInteger(line) || !Number.isInteger(column)) return null;
+        const row = line - 1;
+        let lo = 0, hi = blocks.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1, block = blocks[mid];
+            if (block.startRow < row || block.startRow === row && block.startCol <= column) lo = mid + 1;
+            else hi = mid;
+        }
+        const block = blocks[lo - 1];
+        return block && (row < block.endRow || row === block.endRow && column < block.endCol) ? block : null;
+    };
+    // Indexed call offsets refer to the script projection. Its rows can
+    // have fewer characters than the original markup.
+    let starts;
+    const callColumn = call => {
+        if (Number.isInteger(call.column)) return call.column;
+        if (!Number.isInteger(call.callStart)) return null;
+        if (!starts) {
+            starts = [0];
+            for (const line of buildVirtualJSContent(content, blocks).split('\n')) {
+                starts.push(starts.at(-1) + line.length + 1);
+            }
+        }
+        return call.callStart - starts[call.line - 1];
+    };
+    return (target, call) => {
+        const span = target.sourceSpan;
+        const owner = blockAt(span?.startLine, span?.startColumn);
+        if (!owner) return false;
+        if (call.isEventHandler) return !owner.module;
+        const column = callColumn(call);
+        const use = blockAt(call.line, column);
+        if (!use) return false;
+        if (owner === use) return true;
+        if (owner.module) return false;
+        if (call.isMethod || target.className) return !use.module;
+        if (target.lexicalScopeStartLine) return false;
+        if (!use.tree) {
+            const { safeParse, getParseOptions } = require('./index');
+            use.tree = safeParse(getParser('javascript'), use.text, undefined, getParseOptions(use.text.length));
+        }
+        const root = use.tree?.rootNode;
+        if (!root || root.hasError) return false;
+        const row = call.line - 1 - use.startRow;
+        const node = root.descendantForPosition({ row, column: column - (row === 0 ? use.startCol : 0) });
+        return require('./static-js').jsReadsGlobal(node, target.name);
+    };
+}
+
 /**
  * Extract JavaScript from HTML and prepare for JS parsing.
  * Returns null if no inline scripts found.
@@ -378,6 +434,7 @@ module.exports = {
     // Exported for testing
     extractScriptBlocks,
     createSearchTokenClassifier,
+    scriptCallVisibility,
     buildVirtualJSContent,
     extractEventHandlerCalls
 };

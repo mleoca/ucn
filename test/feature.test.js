@@ -1549,6 +1549,73 @@ describe('fix #542: search disclosures follow the requested file scope', () => {
     });
 });
 
+describe('fix #963: a virtual HTML file does not share every script binding', () => {
+    const classic = '<script>', moduleTag = '<script type="module">';
+    const probe = (owner, reader, body, expected) => {
+        const dir = tmp({ 'page.html': [
+            owner + 'function pulse(){return 1}</script>',
+            '<div>😀</div>',
+            reader + body + '</script>',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const incoming = index.context('pulse', { file: 'page.html', line: 1 });
+            const outgoing = index.context('caller');
+            assert.ok(incoming.meta.account.conserved);
+            assert.ok(outgoing.meta.calleeAccount.conserved);
+            assert.strictEqual(incoming.callers.some(r => r.callerName === 'caller'), expected);
+            assert.strictEqual(outgoing.callees.some(r => r.name === 'pulse' && r.startLine === 1), expected);
+            if (!expected) {
+                const inReview = incoming.unverifiedCallers.find(r => r.callerName === 'caller');
+                const reviews = [inReview];
+                if (body.startsWith('import ')) {
+                    assert.strictEqual(outgoing.meta.calleeAccount.external.count, 1);
+                } else {
+                    const written = body.includes('const alias') ? 'alias' : 'pulse';
+                    reviews.push(outgoing.unverifiedCallees.find(r => r.name === written));
+                }
+                for (const row of reviews) {
+                    assert.strictEqual(row?.reason, 'ambiguous-binding');
+                    assert.notStrictEqual(row.provenance.validation, 'establishes-target');
+                }
+                assert.strictEqual(index.findCallees('caller').some(r => r.name === 'pulse' && r.startLine === 1), false);
+            }
+        } finally { rm(dir); }
+    };
+
+    it('keeps global calls but reviews module-private names in both directions', () => {
+        for (const reader of [classic, moduleTag]) {
+            for (const call of ['return pulse()', 'const alias=pulse; return alias()', 'return [1].map(pulse)']) {
+                const caller = 'function caller(){' + call + '}';
+                probe(classic, reader, caller, true);
+                probe(moduleTag, reader, caller, false);
+            }
+        }
+    });
+    it('does not use a global when a module binds the same name', () => {
+        const caller = 'function caller(){return pulse()}';
+        for (const binding of [
+            'import {pulse} from "elsewhere";',
+            'import {other as pulse} from "elsewhere";',
+            'const p\\u0075lse=()=>2;',
+        ]) probe(classic, moduleTag, binding + caller, false);
+    });
+    it('event handlers can read classic globals but not module-private declarations', () => {
+        for (const owner of [classic, moduleTag]) {
+            const dir = tmp({ 'event.html': [
+                owner + 'function pulse(){}</script>',
+                '<button onclick="pulse()">Go</button>',
+            ].join('\n') });
+            try {
+                const incoming = idx(dir).context('pulse');
+                assert.ok(incoming.meta.account.conserved);
+                assert.strictEqual(incoming.callers.length, owner === classic ? 1 : 0);
+                assert.strictEqual(incoming.unverifiedCallers.length, owner === classic ? 0 : 1);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #961: code-only search classifies individual HTML script and handler regions', () => {
     const { execute } = require('../core/execute');
     const page = [

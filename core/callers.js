@@ -850,6 +850,19 @@ function _canonicalFileOrder(paths) {
     return paths;
 }
 
+// Limit same-document binding evidence to the host's actual script
+// scope. Failure to establish the region is a review, never an exclusion.
+function _embeddedCallVisibility(index, file, language) {
+    const read = langTraits(language)?.embeddedSyntax?.callVisibility;
+    if (!read) return null;
+    const memo = index._opMemo?.('embeddedCallVisibility') || new Map();
+    if (!memo.has(file)) {
+        try { memo.set(file, read(index._readFile(file), getParser(language))); }
+        catch { memo.set(file, () => false); }
+    }
+    return memo.get(file);
+}
+
 /** One file's pending caller sites by (line, column), stable, sorted in place
  * only when a pair is out of order (fix #407). */
 function _sortPendingSites(pending) {
@@ -1666,6 +1679,7 @@ function findCallers(index, name, options = {}) {
         if (!hasAliasSurfaces && !targetIsTypeQuery &&
             lazyCallNameCacheModule().absent(index, filePath, name)) continue;
         try {
+            const scriptVisible = _embeddedCallVisibility(index, filePath, fileEntry.language);
             const typedViews = csharpTargetTypedByFile.get(filePath);
             // A record that cannot match below is skipped by the loop's first
             // test: a file whose macro expansions' calls are not derived yet
@@ -3541,6 +3555,10 @@ function findCallers(index, name, options = {}) {
                         (!cbPackageQualified && callerSymbol && Array.isArray(callerSymbol.paramsStructured) &&
                             callerSymbol.paramsStructured.some(p => p && p.name === call.name))) {
                         recordExcluded(filePath, call.line, 'local-shadow');
+                        continue;
+                    }
+                    if (scriptVisible && cbTargetDefs.some(d => d.file === filePath && !scriptVisible(d, call))) {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
                         continue;
                     }
                     if (routeMethodReferenceOverload(filePath, fileEntry, call, calledAs, cbTargetDefs)) continue;
@@ -8496,6 +8514,11 @@ function findCallers(index, name, options = {}) {
                     if (!exact) continue;
                 }
 
+                if (scriptVisible && targetDefs.some(d => d.file === filePath && !scriptVisible(d, call))) {
+                    routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
+                    continue;
+                }
+
                 if (!pendingByFile.has(filePath)) pendingByFile.set(filePath, []);
                 pendingByFile.get(filePath).push({
                     call, fileEntry, callerSymbol,
@@ -9050,6 +9073,7 @@ function findCallees(index, definition, options = {}) {
         // Get file language for smart method call handling
         const fileEntry = index.files.get(def.file);
         const language = fileEntry?.language;
+        const scriptVisible = _embeddedCallVisibility(index, def.file, language);
         const structuralCallee = langTraits(language)?.typeSystem === 'structural';
 
         // Build list of inner class/struct method ranges to exclude from callee detection.
@@ -12508,6 +12532,29 @@ function findCallees(index, definition, options = {}) {
                     if (calleeFileEntry && isTestFile(calleeFileEntry.relativePath, calleeFileEntry.language)) {
                         claimSites('excluded', 'test-file-no-import-link');
                         continue;
+                    }
+                }
+
+                if (scriptVisible && callee.file === def.file) {
+                    const kept = siteIds.filter(siteId => {
+                        const { call } = siteEvidence.get(siteId);
+                        if (scriptVisible(callee, call)) return true;
+                        if (collectAccount) {
+                            // The virtual file's binding ID is precisely the
+                            // evidence that failed. Do not retain it as proof.
+                            const facts = _confirmationFacts(index, def.file, call, [callee]);
+                            const score = scoreEdge({ isUncertain: true, reason: 'ambiguous-binding', facts });
+                            noteUnverified(siteId, call, 'ambiguous-binding', {}, {
+                                ...occurrenceIdentity(fileEntry.relativePath, call, siteId), provenance: score.provenance,
+                            });
+                        }
+                        return false;
+                    });
+                    if (!kept.length) continue;
+                    if (kept.length !== siteIds.length) {
+                        siteIds = kept;
+                        sites = kept.map(siteId => siteEvidence.get(siteId).call.line);
+                        count = siteIds.length;
                     }
                 }
 

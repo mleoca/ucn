@@ -283,6 +283,24 @@ function jsConstValue(node, constructedMutable = false) {
     return null;
 }
 
+// A bare read, or one stable alias of it, can see an earlier classic
+// script's global only when this script neither binds nor writes that
+// name. Use the same decoded names and scope inventories as static keys.
+function jsReadsGlobal(node, name) {
+    if (node?.type !== 'identifier') return false;
+    if (decodeJsSpelling(node.text, false) !== name) node = unwrapValueExpression(jsConstValue(node), true);
+    if (node?.type !== 'identifier' || decodeJsSpelling(node.text, false) !== name ||
+        jsMayWriteModuleName(node, name)) return false;
+    const state = scopeState(node.tree);
+    for (let scope = node.parent; scope; scope = scope.parent) {
+        if (scope.type === 'with_statement') return false;
+        if (!SCOPES.has(scope.type)) continue;
+        if (bindingsOf(scope, state).has(name) || state.dynamic.has(scope.id)) return false;
+        if (scope.type === 'program') return true;
+    }
+    return false;
+}
+
 function jsStaticKey(node) {
     const key = unwrapValueExpression(node, true);
     return jsString(key) ?? jsString(unwrapValueExpression(jsConstValue(key), true));
@@ -302,6 +320,6 @@ function jsMemberName(member) {
 }
 
 module.exports = {
-    decodeJsSpelling, jsString, jsConstValue, jsMayWriteModuleName, jsStaticKey, jsMemberName,
+    decodeJsSpelling, jsString, jsConstValue, jsReadsGlobal, jsMayWriteModuleName, jsStaticKey, jsMemberName,
     JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword, starExport, jsTypeImportNames,
 };
