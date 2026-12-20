@@ -228,6 +228,83 @@ function pythonModuleAliasImport(index, file, call) {
     return result;
 }
 
+// A package member is statically owned only while its package and
+// submodules stay on the import path. Retain one access inventory per
+// source file, including the lexical scope of each terminal identifier.
+// The operation memo never retains syntax nodes.
+function pythonPackageEvidence(index, entry) {
+    const memo = index._opMemo?.('pythonPackageEvidence');
+    if (memo?.has(entry.path)) return memo.get(entry.path);
+    let code;
+    try { code = index._readFile(entry.path); } catch { return null; }
+    const result = withTree(index, entry.path, code, entry.language, tree => {
+        if (namespaceWritten(tree) || tree.rootNode.hasError) return null;
+        const scope = tree.rootNode;
+        // A module registry lookup can access any package under a
+        // dynamic name, bypassing its ordinary import bindings.
+        for (const member of scope.descendantsOfType('attribute')) {
+            if (member.childForFieldName('attribute')?.text === 'modules' &&
+                member.childForFieldName('object')?.text === 'sys') return null;
+        }
+        const defs = new Set(), imports = new Map(), sites = new Map(), exposed = new Set();
+        for (const [name, bindings] of pythonScopeBindingTable(scope)) {
+            if (bindings.length !== 1 || escapes(tree, name)) continue;
+            const [binding] = bindings;
+            let source = binding.node.parent;
+            if (binding.kind === 'def' && source.type === 'function_definition' &&
+                source.parent?.type === 'module') defs.add(name);
+            if (binding.kind !== 'import') continue;
+            while (source && !['import_statement', 'import_from_statement'].includes(source.type)) source = source.parent;
+            if (source?.parent?.type === 'module') imports.set(name, source.endIndex);
+        }
+        const scopes = new Map();
+        for (const id of scope.descendantsOfType('identifier')) {
+            const name = pythonSourceName(id.text);
+            if (!imports.has(name)) continue;
+            const parent = id.parent;
+            if (parent?.type === 'attribute' && sameNode(parent.childForFieldName('attribute'), id)) continue;
+            if (parent?.type === 'dotted_name' || parent?.type === 'aliased_import') continue;
+            if (!sameNode(referenceScopeNode(id, name, scopes), scope)) continue;
+            const inScope = id.startIndex >= imports.get(name) || crossesFunction(id, scope);
+            let expression = id, dotted = name;
+            for (;;) {
+                while (expression.parent?.type === 'parenthesized_expression') expression = expression.parent;
+                const attr = expression.parent;
+                if (attr?.type !== 'attribute' || !sameNode(attr.childForFieldName('object'), expression)) break;
+                const property = attr.childForFieldName('attribute');
+                if (!property || pythonSourceName(property.text) === '__dict__') break;
+                dotted += '.' + pythonSourceName(property.text);
+                if (inScope) sites.set(property.startIndex, dotted);
+                expression = attr;
+            }
+            // Anything other than calling the final attribute could
+            // write the name or pass a module object to another owner.
+            if (expression.parent?.type !== 'call' ||
+                !sameNode(expression.parent.childForFieldName('function'), expression)) exposed.add(dotted);
+        }
+        return { defs, imports, sites, exposed };
+    });
+    memo?.set(entry.path, result);
+    return result;
+}
+
+function pythonPackageMemberStable(index, entry, chains, terminal, site) {
+    const evidence = pythonPackageEvidence(index, entry);
+    if (!evidence) return false;
+    if (terminal && !evidence.defs.has(terminal)) return false;
+    if (site && evidence.sites.get(site.start) !== chains[0].join('.')) return false;
+    for (const [name, ...parts] of chains) {
+        if (!evidence.imports.has(name)) return false;
+        let path = name;
+        if (evidence.exposed.has(path)) return false;
+        for (const part of parts) {
+            path += '.' + part;
+            if (evidence.exposed.has(path)) return false;
+        }
+    }
+    return true;
+}
+
 /** The identifier `mod` of `mod.name(..)` at the record's site. */
 function receiverNode(tree, call) {
     const site = call.callSite;
@@ -1412,7 +1489,7 @@ function jsPatternTail(body, rest) {
 }
 
 module.exports = {
-    loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
+    pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
     jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
     jsRequiredSpecifier, jsRequiredMember, jsPathOf, jsUnwrap, isExact,
     jsIsParameter, jsWrittenNames,

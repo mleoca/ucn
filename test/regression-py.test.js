@@ -12047,3 +12047,76 @@ describe('fix #610: Python call risks on inserted lines', () => {
         assertRisks(source(''), source('    count(1 - 2)\n    measure(1 + 2j)\n'), []);
     });
 });
+
+describe('fix #883: a package explicitly imports a submodule used as a receiver', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const base = {
+        'pyproject.toml': '[project]\nname="probe"\n',
+        'parcel/__init__.py': 'from . import wire\n',
+        'parcel/wire.py': 'def send(): return 7\n',
+        'another.py': 'class Client:\n    def send(self): return 9\n',
+    };
+
+    for (const [prefix, statement, member] of [
+        ['import parcel', 'from . import wire', 'parcel.wire'],
+        ['import parcel as p', 'from . import wire as port', 'p.port'],
+        ['import parcel\nfrom parcel import wire', 'from . import wire as wire', 'parcel.wire'],
+    ]) it('agrees in both directions and edits a call through ' + member, () => {
+        const dir = tmp({ ...base,
+            'parcel/__init__.py': statement + '\n',
+            'client.py': prefix + '\ndef invoke(): return ' + member + '.send()\n',
+        });
+        try {
+            const index = idx(dir);
+            const target = 'parcel/wire.py:1:send';
+            const context = execute(index, 'context', { name: target }).result;
+            assert.ok(context.meta.account.conserved);
+            assert.deepStrictEqual(context.callers.map(c => c.callerName), ['invoke']);
+            const invoke = index.symbols.get('invoke')[0];
+            const out = index.findCallees(invoke, { collectAccount: true, includeMethods: true });
+            assert.ok(out.calleeAccount.conserved);
+            assert.deepStrictEqual(out.map(e => [e.relativePath, e.startLine]), [['parcel/wire.py', 1]]);
+            const plan = execute(index, 'plan', { name: target, renameTo: 'deliver' }).result;
+            const { reviews, contents } = applyRenamePlan(dir, plan);
+            assert.deepStrictEqual(reviews, []);
+            assert.ok(contents['client.py'].includes(member + '.deliver()'));
+            assert.strictEqual(contents['parcel/wire.py'], 'def deliver(): return 7\n');
+            const other = execute(index, 'context', { name: 'another.py:2:send' }).result;
+            assert.ok(other.meta.account.conserved);
+            assert.deepStrictEqual(other.callers, []);
+        } finally { rm(dir); }
+    });
+
+    for (const [label, patch, body, header] of [
+        ['root rebinding', {}, 'parcel = replacement'],
+        ['member assignment', {}, 'parcel.wire.send = replacement'],
+        ['submodule alias', {}, 'from parcel import wire as w\nw.send = replacement'],
+        ['module alias', {}, 'p = parcel\np.wire.send = replacement'],
+        ['passing a module', {}, 'change(parcel.wire)'],
+        ['loop write', {}, 'for parcel.wire.send in items: pass'],
+        ['registry lookup', {}, 'import sys\nsys.modules["parcel.wire"].send = replacement'],
+        ['initializer writes through an alias', {
+            'parcel/__init__.py': 'from . import wire\nfrom . import wire as alias\nalias.send = replacement\n',
+        }],
+        ['competing module name', { 'parcel/__init__.py': 'from . import wire\nwire = replacement\n' }],
+        ['module attribute only', { 'parcel/__init__.py': 'wire = replacement\n' }],
+        ['parameter shadow', {}, '', 'def invoke(parcel):'],
+        ['potentially conditional import', { 'parcel/__init__.py': 'if enabled:\n    from . import wire\n' }],
+        ['sibling writes', { 'patch.py': 'import parcel as p\np.wire.send = replacement\n' }, 'import patch'],
+        ['sibling wildcard', { 'patch.py': 'from parcel import *\nwire.send = replacement\n' }, 'import patch'],
+    ]) it('does not confirm through ' + label, () => {
+        const dir = tmp({ ...base, ...patch, 'client.py': [
+            'import parcel', body || '', header || 'def invoke():', '    return parcel.wire.send()',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const context = execute(index, 'context', { name: 'parcel/wire.py:1:send' }).result;
+            assert.ok(context.meta.account.conserved);
+            assert.strictEqual(context.callers.length, 0);
+            assert.ok(context.unverifiedCallers.some(c => c.callerName === 'invoke'));
+            const out = index.findCallees(index.symbols.get('invoke')[0], { collectAccount: true, includeMethods: true });
+            assert.ok(out.calleeAccount.conserved);
+            assert.ok(!out.some(c => c.relativePath === 'parcel/wire.py'));
+        } finally { rm(dir); }
+    });
+});

@@ -5767,7 +5767,7 @@ function findCallers(index, name, options = {}) {
                 // that path and no other.
                 const recvLoaded = ((!bindingId || recvExportedNamespace) && !resolvedBySameClass &&
                     !recvSubmoduleRel && !recvExportedNamespace)
-                    ? lazyLoadedModules().loadedModuleOfReceiver(index, filePath, call) : null;
+                    ? _moduleAtReceiver(index, fileEntry, call) : null;
                 // A named/default import can itself be an exported namespace
                 // object: `import { z } from './index'; z.string()`, where
                 // index does `import * as z from './api'; export { z }`.
@@ -9770,9 +9770,9 @@ function findCallees(index, definition, options = {}) {
             // not read keeps the site visible with its reason. A module
             // receiver is read only when its import is such a load (fix
             // #513, `loadedModuleOfReceiver`).
-            if (call.isMethod && call.receiver && !call.receiverField &&
+            if (call.isMethod && (call.receiver || call.receiverRoot) &&
                 langTraits(language)?.loadedModule) {
-                const loaded = lazyLoadedModules().loadedModuleOfReceiver(index, def.file, call);
+                const loaded = _moduleAtReceiver(index, fileEntry, call);
                 if (loaded) {
                     const meta = { dispatchVia: loaded.via };
                     if (loaded.kind === 'file') {
@@ -16428,6 +16428,69 @@ function _defaultBindingReaches(index, startAbs, targetFiles, maxDepth = 4, visi
         }
     }
     return unknown ? 'unknown' : 'no';
+}
+
+// A plain package import also exposes submodules its initializer
+// explicitly binds. Follow only uniquely bound submodule imports to a
+// single module-level function. A coincidentally named file is not proof.
+function _moduleAtReceiver(index, entry, call) {
+    if (!call.receiverField) return lazyLoadedModules().loadedModuleOfReceiver(index, entry.path, call);
+    if (!call.isMethod || !call.receiverRoot || call.receiverRootType || call.receiverModuleSpecifier ||
+        !langTraits(entry.language)?.submoduleImports) return null;
+    const root = call.receiverRoot;
+    const bindings = (entry.importBindings || []).filter(b => (b.alias || b.name) === root);
+    if (bindings.length !== 1 || bindings[0].kind !== 'import') return null;
+    let rel = entry.moduleResolved?.[bindings[0].module];
+    if (!rel) return null;
+    const fields = call.receiverFields || [call.receiverField];
+    const checks = [];
+    const chain = [root, ...fields, call.name];
+    const owners = [rel];
+    for (const [i, field] of fields.entries()) {
+        const parent = index.files.get(path.resolve(index.root, rel));
+        if (!parent || !langTraits(parent.language)?.submoduleImports) return null;
+        const imports = _moduleImportBindings(parent).filter(b => (b.alias || b.name) === field);
+        if (_competingModuleBinding(index, parent, field, imports)) return null;
+        const sub = imports[0];
+        if (sub.kind !== 'relative' || sub.module !== '.' || sub.deferred || sub.conditional) return null;
+        rel = _submoduleOfImportBinding(index, parent, sub);
+        if (!rel) return null;
+        checks.push([parent, [chain.slice(i + 1)]]);
+        owners.push(rel);
+    }
+    const file = path.resolve(index.root, rel);
+    const target = index.files.get(file);
+    if (!target || target.importNames?.includes('*') || !_uniqueModuleOwner(index, target, call.name)) return null;
+    const members = definitionsInFile(index, call.name, file).filter(d => !d.className && !d.isNested);
+    if (members.length !== 1 || members[0].type !== 'function') return null;
+    const via = [root, ...fields].join('.');
+    if (call.callSite?.start == null) return null;
+    const { pythonPackageMemberStable } = lazyLoadedModules();
+    if (!pythonPackageMemberStable(index, entry, [chain], null, call.callSite) ||
+        !pythonPackageMemberStable(index, target, [], call.name) ||
+        checks.some(([owner, paths]) => !pythonPackageMemberStable(index, owner, paths))) return null;
+
+    // The package may be imported under other names in the initializer
+    // or a sibling module the caller loads for its side effects. Check the
+    // aliases of the very same objects, not arbitrary receiver spellings.
+    const sources = new Set([entry, target, ...checks.map(([owner]) => owner)]);
+    for (const imported of index.importGraph?.get(entry.path) || []) {
+        const sibling = index.files.get(imported);
+        if (sibling && langTraits(sibling.language)?.submoduleImports) sources.add(sibling);
+    }
+    for (const source of sources) {
+        if (source.importNames?.includes('*') &&
+            Object.values(source.moduleResolved || {}).some(rel => owners.includes(rel))) return null;
+        const aliases = [];
+        for (const b of source.importBindings || []) {
+            const parent = source.moduleResolved?.[b.module];
+            const imported = b.kind === 'import' ? parent : _submoduleOfImportBinding(index, source, b);
+            const pos = imported ? owners.indexOf(imported) : -1;
+            if (pos !== -1) aliases.push([b.alias || b.name, ...chain.slice(pos + 1)]);
+        }
+        if (aliases.length && !pythonPackageMemberStable(index, source, aliases)) return null;
+    }
+    return { kind: 'file', file, via };
 }
 
 /**
