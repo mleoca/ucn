@@ -1028,7 +1028,8 @@ function clearAllCaches() {
 // v364 (fix #819): module receivers require evidence reaching their own binding.
 // v365 (fix #813): Rust imports and inline modules carry exact lexical positions.
 // v366 (fix #817): JavaScript aliases carry use-site ownership and write uncertainty.
-const CACHE_FORMAT_VERSION = 366;
+// v367 (fix #848): Rust expansions retain physical neighbors and distinct synthetic spans.
+const CACHE_FORMAT_VERSION = 367;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

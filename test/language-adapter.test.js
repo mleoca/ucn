@@ -387,3 +387,21 @@ describe('fix #839: distinct declarations on a shared source line', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #848: synthetic macro source ranges', () => {
+    it('never promotes arbitrary fractional offsets to distinct declaration evidence', () => {
+        const { sameLineDeclarationCollision } = require('../core/ir');
+        const def = { name: 'same', type: 'function', startLine: 3, endLine: 3, file: 'a.rs' };
+        const written = { ...def, sourceSpan: { start: 10, end: 12 } };
+        const expansion = { macro: 'make', definition: 'a.rs:1', origin: 'template', line: 3 };
+        const generated = (start, end, macroExpansion) => ({ ...def, sourceSpan: { start, end }, macroExpansion });
+        for (const other of [
+            generated(4.1, 4.9), generated(4.1, 4.9, {}), generated(4.1, 4.9, { origin: 'template' }),
+            generated(4.1, 4.9, { ...expansion, origin: 'unknown' }), generated(4.1, 4.9, { ...expansion, line: 4 }),
+            generated(4.1, 4.9, { origin: 'argument', line: 3 }), generated(4, 4.9, expansion),
+            generated(4.1, 5, expansion), generated(4.1, 5.2, expansion), generated(4.9, 4.1, expansion),
+            generated(-0.9, -0.5, expansion), generated(4.1, Infinity, expansion),
+        ]) assert.strictEqual(sameLineDeclarationCollision(written, other), false);
+        assert.strictEqual(sameLineDeclarationCollision(written, generated(4.1, 4.9, expansion)), true);
+    });
+});

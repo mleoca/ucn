@@ -11058,3 +11058,121 @@ describe('fix #813: Rust module ownership follows exact source positions', () =>
         }, { 'src/unused.rs': 'fn unrelated(){}' });
     });
 });
+
+describe('fix #848: Rust macro expansions respect adjacent declaration spans', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const cargo = '[package]\nname="adjacent_macros"\nversion="1.0.0"\nedition="2021"\n';
+    const shadow = 'macro_rules! shadow {($f:ident)=>{pub fn $f()->i32{3}}}\n';
+    const pair = 'macro_rules! pair { ($a:ident, $b:ident)=>{pub mod $a {pub fn compute()->i32{1}} ' +
+        'pub mod $b {pub fn compute()->i32{2}}} }\npair!(a,b);';
+    function fixture(source, run) {
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/main.rs': source, 'src/unused.rs': 'fn unrelated(){}' });
+        try { run(dir, idx(dir)); }
+        finally { rm(dir); }
+    }
+
+    it('does not replace a neighboring function or its module with a generated name', () => {
+        const row = 'mod a {use crate::one::*; shadow!(compute); pub fn left()->i32{compute()}} ' +
+            'mod b {use crate::one::*; pub fn right()->i32{compute()}}';
+        fixture('mod one {pub fn compute()->i32{1}}\n' + shadow + row + '\nfn main(){let _=a::left()+b::right();}',
+            (dir, index) => {
+                for (const name of ['left', 'right', 'a', 'b']) assert.strictEqual(index.symbols.get(name).length, 1);
+                const defs = index.symbols.get('compute');
+                assert.strictEqual(defs.length, 2);
+                for (const def of defs) {
+                    const callers = index.findCallers('compute', { targetDefinitions: [def], collectAccount: true });
+                    assert.deepStrictEqual(callers.map(c => c.callerName), [def.macroExpansion ? 'left' : 'right']);
+                    assert.deepStrictEqual(callers.unverifiedEntries, []);
+                }
+                const answer = execute(index, 'plan', { name: 'src/main.rs:1:compute', renameTo: 'finish' });
+                assert.ok(answer.ok, answer.error);
+                assert.ok(answer.result.account.conserved);
+                const edit = applyRenamePlan(dir, answer.result).contents['src/main.rs'];
+                assert.strictEqual(edit.split('\n')[2], row.replace('right()->i32{compute()', 'right()->i32{finish()'));
+            });
+    });
+
+    for (const [label, invocation] of [
+        ['a single line', 'shadow!(compute);'],
+        ['both boundary lines', 'shadow!(\ncompute\n);'],
+    ]) it('keeps declarations on ' + label + ' after non-ASCII text', () => {
+        const source = shadow + 'fn left()->i32{let _="🎯é";2} ' + invocation + ' fn right()->i32{4}\n' +
+            'fn main(){let _=left()+right()+compute();}';
+        fixture(source, (dir, index) => {
+            const start = source.indexOf('shadow!');
+            const generated = index.symbols.get('compute')[0];
+            assert.strictEqual(generated.macroExpansion.origin, 'argument');
+            assert.ok(generated.sourceSpan.start > start && generated.sourceSpan.end < start + 1);
+            for (const name of ['left', 'right']) {
+                const [def] = index.symbols.get(name);
+                assert.strictEqual(def.sourceSpan.start, source.indexOf('fn ' + name));
+                assert.strictEqual(def.macroExpansion, undefined);
+            }
+            const calls = index.findCallees(index.symbols.get('main')[0], { collectAccount: true });
+            assert.ok(calls.calleeAccount.conserved);
+            assert.deepStrictEqual(calls.map(c => c.name).sort(), ['compute', 'left', 'right']);
+        });
+    });
+
+    for (const [label, declarations, origins] of [
+        ['separate invocations', shadow + 'mod a {shadow!(compute);} mod b {shadow!(compute);}', ['argument', 'argument']],
+        ['a single expansion', pair, ['template', 'template']],
+        ['ordinary and generated declarations', shadow + 'mod b {pub fn compute()->i32{2}} mod a {shadow!(compute);}',
+            [undefined, 'argument']],
+    ]) it('keeps distinct owners and an ambiguous line pin for ' + label, () => {
+        fixture(declarations + '\nfn main(){let _=a::compute()+b::compute();}', (dir, index) => {
+            const defs = index.symbols.get('compute');
+            assert.deepStrictEqual(defs.map(d => d.macroExpansion?.origin), origins);
+            assert.notStrictEqual(defs[0].bindingId, defs[1].bindingId);
+            const receivers = defs.map(def => index.findCallers('compute',
+                { targetDefinitions: [def], collectAccount: true }).map(c => c.receiver));
+            assert.deepStrictEqual(receivers, origins[0] ? [['a'], ['b']] : [['b'], ['a']]);
+            const callees = index.findCallees(index.symbols.get('main')[0], { collectAccount: true });
+            assert.ok(callees.calleeAccount.conserved);
+            assert.deepStrictEqual(callees.map(c => c.bindingId).sort(), defs.map(d => d.bindingId).sort());
+            const plan = execute(index, 'plan', { name: 'src/main.rs:2:compute', renameTo: 'finish' });
+            assert.strictEqual(plan.ok, false);
+            assert.match(plan.error, /separate source lines/);
+        });
+    });
+
+    it('walks an enclosing impl for a single generated member and retains its real neighbors', () => {
+        const row = 'struct S; impl S {pub fn left()->i32{2} shadow!(compute); pub fn right()->i32{4}}';
+        fixture(shadow + row + '\nfn main(){let _=S::left()+S::compute()+S::right();}', (dir, index) => {
+            for (const name of ['left', 'compute', 'right']) {
+                const defs = index.symbols.get(name);
+                assert.strictEqual(defs.length, 1);
+                assert.strictEqual(defs[0].className, 'S');
+                assert.strictEqual(!!defs[0].macroExpansion, name === 'compute');
+            }
+            const plan = execute(index, 'plan', { name: 'src/main.rs:2:compute', className: 'S', renameTo: 'finish' });
+            assert.ok(plan.ok, plan.error);
+            assert.strictEqual(plan.result.changeSummary.reviewRequired, 0);
+            const edit = applyRenamePlan(dir, plan.result).contents['src/main.rs'];
+            assert.strictEqual(edit, shadow + row.replace('compute', 'finish') + '\nfn main(){let _=S::left()+S::finish()+S::right();}');
+        });
+    });
+
+    it('preserves generated identities across worker parses, saved indexes and repeated builds', () => {
+        const source = pair + '\nfn main(){let _=a::compute()+b::compute();}';
+        const snapshot = index => index.symbols.get('compute').map(d =>
+            [d.bindingId, d.sourceSpan.start, d.sourceSpan.end,
+                index.findCallers('compute', { targetDefinitions: [d] }).map(c => c.receiver)]);
+        fixture(source, (dir, index) => {
+            const expected = snapshot(index);
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(snapshot(worker), expected);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(snapshot(cached), expected);
+            for (const text of [source.replace('pair!(a,b)', 'pair!(b,a)'), source]) {
+                fs.writeFileSync(path.join(dir, 'src/main.rs'), text);
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(snapshot(cached), snapshot(idx(dir)));
+            }
+            assert.deepStrictEqual(snapshot(cached), expected);
+        });
+    });
+});

@@ -1240,8 +1240,9 @@ function declarationWalkTypesOf() {
 }
 
 /**
- * (startLine\0name) keys of declarations whose name was produced inside a
- * region. `within`: the roots spanning the regions and their walked
+ * Exact synthetic spans of declarations whose names came from an
+ * expansion. Multiple invocations can supply the same name on one line.
+ * `within`: the roots spanning the regions and their walked
  * descendants, when every such declaration lies inside one (else the whole
  * tree is searched).
  */
@@ -1263,7 +1264,7 @@ function generatedDeclarations(root, regions, within = null) {
         const mark = markAt(region.layout.marks, nameNode.startIndex - region.synthStart, false);
         const origin = mark?.leaf.src === 'arg' ? 'argument' : 'template';
         const text = node.type === 'impl_item' ? typeNameOf(nameNode) : nameNode.text;
-        out.set(`${node.startPosition.row + 1}\0${text}`, {
+        out.set(`${node.startIndex}\0${node.endIndex}\0${text}`, {
             region, origin,
             ...(origin === 'argument' && { nameLine: mark.leaf.line }),
         });
@@ -1444,7 +1445,14 @@ function expandFile(state, filePath, mode = 'symbols') {
         // Declarations of the regions only: the smallest nodes spanning each.
         const spanning = regions.map(region => (region.synthEnd > region.synthStart
             ? synthTree.rootNode.descendantForIndex(region.synthStart, region.synthEnd - 1) : null))
-            .filter(Boolean).sort((a, b) => a.startIndex - b.startIndex || b.endIndex - a.endIndex);
+            .filter(Boolean).map(node => {
+                // Methods are extracted by their impl or trait, not as free
+                // functions. Include that owner when the expansion supplies
+                // a single method or several members of one list.
+                const body = node.type === 'declaration_list' ? node : node.parent;
+                const owner = body?.type === 'declaration_list' && body.parent;
+                return owner?.type === 'impl_item' || owner?.type === 'trait_item' ? owner : node;
+            }).sort((a, b) => a.startIndex - b.startIndex || b.endIndex - a.endIndex);
         const roots = [];
         for (const node of spanning) {
             const last = roots[roots.length - 1];
@@ -1801,16 +1809,11 @@ function generatedSymbols(filePath, parsed, { regions, mapper, generated }) {
     const { createFileIR } = require('./ir');
     const ir = createFileIR({ language: 'rust', file: filePath, parsed, calls: [] });
     const symbols = [];
-    const seen = new Set();
     let ordinal = 0;
     for (const item of ir.symbols) {
-        const origin = generated.get(`${item.startLine}\0${item.name}`);
+        const span = item.sourceSpan;
+        const origin = span && generated.get(`${span.start}\0${span.end}\0${item.name}`);
         if (!origin) continue;
-        // Declarations a repetition generates identically at one line.
-        const key = `${item.kind}\0${item.name}\0${item.owner || ''}\0${item.startLine}\0${item.traitName || ''}\0` +
-            `${item.params || ''}\0${item.returnType || ''}`;
-        if (seen.has(key)) continue;
-        seen.add(key);
         const symbol = { ...item };
         remapOffsets(symbol, mapper);
         symbol.macroExpansion = macroFact(origin.region, origin.origin);
@@ -1821,6 +1824,7 @@ function generatedSymbols(filePath, parsed, { regions, mapper, generated }) {
     return {
         symbols,
         spans: regions.map(region => ({
+            start: region.start, end: region.end,
             startLine: region.startLine, endLine: region.endLine, ancestors: [...region.ancestors],
         })),
     };
@@ -1844,8 +1848,14 @@ function applyGeneratedSymbols(index, filePath, result) {
     // them (item bodies): those give way to what the expansion declares.
     // The declarations enclosing an invocation stay.
     const spans = result.spans.map(span => ({ ...span, ancestors: new Set(span.ancestors) }));
-    const insideSpan = symbol => spans.some(span => symbol.startLine >= span.startLine &&
-        symbol.endLine <= span.endLine && !span.ancestors.has(`${symbol.startLine}\0${symbol.name}`));
+    const insideSpan = symbol => spans.some(span => {
+        if (symbol.startLine < span.startLine || symbol.endLine > span.endLine) return false;
+        const source = symbol.sourceSpan;
+        if (Number.isFinite(source?.start) && Number.isFinite(source.end)) {
+            return source.start >= span.start && source.end <= span.end;
+        }
+        return !span.ancestors.has(`${symbol.startLine}\0${symbol.name}`);
+    });
     for (const symbol of previous) {
         if (insideSpan(symbol)) continue;
         fileEntry.symbols.push(symbol);

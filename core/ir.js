@@ -110,15 +110,25 @@ function declarationShape(symbol, kind = symbol.type, owner = null) {
     ]);
 }
 
-function hasSourceRange(span) {
-    return Number.isInteger(span?.start) && Number.isInteger(span.end) &&
-        span.start >= 0 && span.end > span.start;
+function hasSourceRange(symbol) {
+    const span = symbol.sourceSpan;
+    if (!Number.isFinite(span?.start) || !Number.isFinite(span.end) ||
+        span.start < 0 || span.end <= span.start) return false;
+    if (Number.isInteger(span.start) && Number.isInteger(span.end)) return true;
+    // Macro expansion maps synthetic tokens strictly inside the first
+    // source unit of their invocation. Ordinary spans stay integral.
+    const expansion = symbol.macroExpansion;
+    return (expansion?.origin === 'template' || expansion?.origin === 'argument') &&
+        typeof expansion.macro === 'string' && expansion.macro.length > 0 &&
+        typeof expansion.definition === 'string' && expansion.definition.length > 0 &&
+        Number.isInteger(expansion.line) && expansion.line > 0 && expansion.line <= symbol.startLine &&
+        !Number.isInteger(span.start) && Math.floor(span.start) === Math.floor(span.end);
 }
 
 function disjointDeclarations(left, right) {
     if (left.bindingId && left.bindingId === right.bindingId) return false;
     const a = left.sourceSpan, b = right.sourceSpan;
-    return hasSourceRange(a) && hasSourceRange(b) && (a.end <= b.start || b.end <= a.start);
+    return hasSourceRange(left) && hasSourceRange(right) && (a.end <= b.start || b.end <= a.start);
 }
 
 // A line pin cannot select one of these, even by qualifying its owner.
