@@ -15,8 +15,8 @@ const { esmTables, esmSpelling: publicName, inJsNamespace } = require('./esm-api
 // Follow *every* forwarding route for this key. Two stars can deliver
 // the same declaration today but disagree on its spelling after an edit.
 // A direct explicit export takes precedence even over an earlier star.
-function aliasLookup(index, name) {
-    const lookup = esmTables(index), answers = new Map();
+function aliasLookup(index, name, lookup = esmTables(index)) {
+    const answers = new Map();
     return entry => {
         if (!entry) return null;
         if (answers.has(entry)) return answers.get(entry);
@@ -154,4 +154,144 @@ function protectPublicAliases(index, def, changes, retain) {
     return null;
 }
 
-module.exports = { protectPublicAliases };
+// In a destructuring parameter the only direct binding evidence is an
+// argument of a call to that very function expression. An earlier spread
+// erases its position. Comments do not count as arguments or parameters.
+function patternInput(pattern) {
+    const parent = pattern?.parent;
+    if (parent?.type === 'variable_declarator') return parent.childForFieldName('value');
+    if (parent?.type !== 'formal_parameters') return null;
+    let fn = parent.parent;
+    if (fn?.type !== 'arrow_function' && fn?.type !== 'function_expression') return null;
+    while (fn.parent?.type === 'parenthesized_expression') fn = fn.parent;
+    const call = fn.parent;
+    if (call?.type !== 'call_expression' || !sameNode(call.childForFieldName('function'), fn)) return null;
+    const pos = parent.namedChildren.filter(c => c.type !== 'comment').findIndex(c => sameNode(c, pattern));
+    const args = call.childForFieldName('arguments')?.namedChildren.filter(c => c.type !== 'comment');
+    if (pos < 0 || !args || args.slice(0, pos + 1).some(c => c.type === 'spread_element')) return null;
+    return args[pos];
+}
+
+// A namespace import denotes one module, including when that module
+// forwards a namespace of its own. Resolve the key on the exact receiver,
+// without using the imported module as evidence for unrelated members.
+function namespaceSites(index, def, usages, changes) {
+    const name = def.name, sites = [];
+    const origin = index.files.get(def.file);
+    if (!origin || def.lexicalScopeStartLine != null || inJsNamespace(origin, def)) return { sites };
+    const tables = esmTables(index), alias = aliasLookup(index, name, tables);
+    function namespace(source, key, depth) {
+        if (!source || depth > 12) return null;
+        const table = tables(source), link = table?.members.get(key);
+        if (!link?.origin.namespace || link.typeOnly || table.open || source.parseRecovery) return null;
+        const { route } = link;
+        return route.imported === '*' ? route.source : namespace(route.source, route.imported || key, depth + 1);
+    }
+    const rows = new Map(), edits = new Map();
+    for (const change of changes) {
+        if (change.newExpression) edits.set(change.file + ':' + change.line, change);
+    }
+    for (const u of usages) {
+        if (!u.line || u.isDefinition || !['text', 'reference', 'call'].includes(u.usageType)) continue;
+        const entry = index.files.get(u.file);
+        if (!entry || langTraits(entry.language)?.nameReferenceFamily !== 'js' ||
+            !entry.importDetails?.length) continue;
+        if (!rows.has(u.file)) rows.set(u.file, new Set());
+        rows.get(u.file).add(u.line);
+    }
+    for (const [file, lines] of rows) {
+        const entry = index.files.get(file);
+        const provider = spec => {
+            const rel = entry.moduleResolved?.[spec];
+            return rel && index.files.get(path.resolve(index.root, rel));
+        };
+        const bindings = new Map();
+        let bare = null;
+        for (const b of entry.importBindings || []) {
+            if (b.isReExport || b.typeOnly) continue;
+            const source = provider(b.module);
+            if (!source) continue;
+            const local = b.alias || b.name;
+            if (b.kind === 'named' && local === name && b.name === name) bare = source;
+            if (b.kind === 'namespace' || b.kind === 'named') bindings.set(local, { b, source });
+        }
+        if (!bindings.size && !bare && !entry.importDetails.some(i => i.type === 'dynamic')) continue;
+        const content = index._readFile(file);
+        const tree = index._getParsedTree?.(file, content, entry.language) ||
+            safeParse(getParser(entry.language), content);
+        if (!tree) continue;
+        const memo = new Map();
+        function receiver(node, depth = 0) {
+            if (!node || depth > 12) return null;
+            if (node.type === 'identifier') {
+                const binding = bindings.get(node.text);
+                if (!binding || referenceScope(node, entry.language, memo) !== 'module') return null;
+                const { b, source } = binding;
+                return b.kind === 'namespace' ? source : namespace(source, publicName(b.name), 0);
+            }
+            if (node.type === 'member_expression') {
+                return namespace(receiver(node.childForFieldName('object'), depth + 1),
+                    node.childForFieldName('property')?.text, 0);
+            }
+            if (node.type === 'parenthesized_expression') return receiver(node.firstNamedChild, depth + 1);
+            if (node.type === 'await_expression') {
+                const call = node.firstNamedChild;
+                if (call?.childForFieldName('function')?.type === 'import') {
+                    const arg = call.childForFieldName('arguments')?.firstNamedChild;
+                    if (arg?.type === 'string') return provider(publicName(arg.text));
+                }
+            }
+            return null;
+        }
+        // Usages can group several references on one line. Visit all
+        // key tokens on those lines, including a quoted key counted
+        // as text, while preserving comments and unrelated strings.
+        const types = ['string', 'property_identifier', 'shorthand_property_identifier',
+            'shorthand_property_identifier_pattern'];
+        const candidates = lines.size < 16
+            ? [...lines].flatMap(line => tree.rootNode.descendantsOfType(types,
+                { row: line - 1, column: 0 }, { row: line, column: 0 })
+                .filter(t => t.startPosition.row === line - 1))
+            : tree.rootNode.descendantsOfType(types).filter(t => lines.has(t.startPosition.row + 1));
+        for (const token of candidates) {
+            if ((token.type === 'string' ? token.text.slice(1, -1) : token.text) !== name) continue;
+            const { row, column: start } = token.startPosition;
+            const line = row + 1, column = start + (token.type === 'string' ? 1 : 0);
+            const risk = entry.relativePath + ':' + line;
+            const covered = edits.get(risk)?._edit?.columns.includes(column);
+            const parent = token.parent?.type === 'computed_property_name' ? token.parent.parent : token.parent;
+            let source, shorthand = null;
+            if (parent.type === 'member_expression' && token.type === 'property_identifier' ||
+                parent.type === 'subscript_expression' && token.type === 'string' &&
+                sameNode(parent.childForFieldName('index'), token)) {
+                source = receiver(parent.childForFieldName('object'));
+            } else if (parent.type === 'pair_pattern' && sameNode(parent.childForFieldName('key'),
+                token.parent.type === 'computed_property_name' ? token.parent : token) ||
+                token.type === 'shorthand_property_identifier_pattern') {
+                const pattern = parent.type === 'pair_pattern' ? parent.parent : parent;
+                source = receiver(patternInput(pattern));
+                if (parent.type !== 'pair_pattern') shorthand = 'binding';
+            } else if (token.type === 'shorthand_property_identifier' && bare &&
+                referenceScope(token, entry.language, memo) === 'module') {
+                source = bare;
+                shorthand = 'property';
+            }
+            if (!source) continue;
+            const table = tables(source);
+            const link = table?.members.get(name);
+            const stable = alias(source);
+            if (stable === 'fixed') {
+                if (covered) return { risk };
+                continue;
+            }
+            if (!link?.origin.symbols.some(s => s.file === def.file && s.startLine === def.startLine &&
+                s.name === name && s.type === def.type) || covered) continue;
+            if (stable || table.open || link.typeOnly || source.parseRecovery || entry.parseRecovery ||
+                link.origin.symbols.length !== 1) return { risk };
+            sites.push({ file, line, column, shorthand, risk });
+        }
+    }
+    return { sites };
+}
+
+module.exports = { protectPublicAliases, namespaceSites };

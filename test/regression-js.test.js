@@ -17172,3 +17172,77 @@ describe('fix #969: a fixed ESM public alias keeps its name when the source chan
         });
     });
 });
+
+describe('fix #971: a namespace rename checks the exact receiver and token', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const source = 'export function load(s) {return s+1}\nexport function other(s) {return s+7}';
+    function plan(files) {
+        const dir = tmp({ 'source.js': source, ...files });
+        try {
+            const answer = execute(idx(dir), 'plan', { name: 'source.js:1:load', renameTo: 'replacement' });
+            assert.ok(answer.ok, answer.error);
+            return { changes: answer.result.changes, ...applyRenamePlan(dir, answer.result) };
+        } finally { rm(dir); }
+    }
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' merges members through a namespace export', () => {
+        const file = 'consumer.' + ext;
+        const lines = [
+            'import * as p from "./barrel.js";',
+            'import {group as x} from "./barrel.js";',
+            'import * as other from "./other.js";',
+            'export function run(){return p.group.load(3)+(0,x.load)(3)+[3].map(p.group.load)[0]}',
+            'export function wrapped(){return (x.load)(3)+p.group.load?.(3)}',
+            'export function shadow(x){return (x.load)(3)+other.load(3)}',
+            'export function use(){return p.group["load"](3)}',
+        ];
+        const { contents } = plan({
+            'barrel.js': 'export * as group from "./source.js";',
+            'other.js': 'export function load(s){return s+9}',
+            [file]: lines.join('\n'),
+        });
+        assert.strictEqual(contents['source.js'], source.replace('load', 'replacement'));
+        assert.strictEqual(contents[file], lines.map((s, i) => [3, 4, 6].includes(i)
+            ? s.replaceAll('load', 'replacement') : s).join('\n'));
+    });
+
+    it('preserves local bindings, string keys, immediate arguments and unrelated prose', () => {
+        const lines = [
+            'import * as api from "./source.js";',
+            'const {load:local}=api;',
+            'const {load}=api;',
+            'const {["load"]:computed}=api;',
+            'const text="load";',
+            'export function use(){return ((x,{load})=>load(x))(1,api)}',
+            'export function spread(...args){return ((x,{load})=>load(x))(...args,api)}',
+            'export function shadow(api){const {load:local}=api;return local(1)}',
+            'export async function lazy(){return (await import("./source.js")).load(3)}',
+        ];
+        const { contents } = plan({ 'consumer.js': lines.join('\n') });
+        const expected = [...lines];
+        expected[1] = 'const {replacement:local}=api;';
+        expected[2] = 'const {replacement: load}=api;';
+        expected[3] = 'const {["replacement"]:computed}=api;';
+        expected[5] = 'export function use(){return ((x,{replacement: load})=>load(x))(1,api)}';
+        expected[8] = lines[8].replace('.load', '.replacement');
+        assert.strictEqual(contents['consumer.js'], expected.join('\n'));
+    });
+
+    it('keeps object shorthand keys when the imported binding moves', () => {
+        const { contents } = plan({
+            'consumer.js': 'import {load} from "./source.js";\nexport function use(){return ({load}).load(1)}',
+        });
+        assert.strictEqual(contents['consumer.js'],
+            'import {replacement} from "./source.js";\nexport function use(){return ({load: replacement}).load(1)}');
+    });
+
+    it('never renames an explicit namesake behind a namespace forwarder', () => {
+        const consumer = 'import * as outer from "./barrel.js";\nexport function use(){return outer.inner.load(3)}';
+        const { contents } = plan({
+            'barrel.js': 'export * as inner from "./fixed.js";',
+            'fixed.js': 'export {other as load} from "./source.js";',
+            'consumer.js': consumer,
+        });
+        assert.strictEqual(contents['consumer.js'] ?? consumer, consumer);
+    });
+});

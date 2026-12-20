@@ -7317,14 +7317,38 @@ function plan(index, name, options = {}) {
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
         require('./python-rename').pythonReceiverRenameRisk(index, def, changes);
-    const esmRisk = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className &&
-        require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
+    const esmPin = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className;
+    let esmRisk = esmPin && require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
             const edit = change._edit;
             const renamed = renameColumns(edit.rawSource, columns, edit.oldName, edit.newName, edit.aliasColumns).trim();
             change.suggestion = change.suggestion?.replace(change.newExpression, () => renamed);
             change.newExpression = renamed;
             tagTokenEdit(change, { ...edit, columns, renamed, count: columns.length });
         });
+    if (esmPin && !esmRisk && !valueReferenceRename && !typePass) {
+        const { sites, risk } = require('./esm-rename').namespaceSites(index, def, readPlanUsages(), changes);
+        esmRisk = risk;
+        const lines = new Map();
+        for (const c of changes) if (c.newExpression) lines.set(c.file + ':' + c.line, c);
+        for (const site of sites || []) {
+            const { file, line, column, shorthand } = site;
+            const existing = lines.get(site.risk);
+            const renamed = shorthand === 'binding' ? options.renameTo + ': ' + name :
+                shorthand === 'property' ? name + ': ' + options.renameTo : options.renameTo;
+            const edit = renameIdentifierTokens(index, file, line, name, renamed, [column]);
+            if (edit.count !== 1 || existing && !mergeTokenEdit(existing, edit)) {
+                esmRisk = site.risk;
+                break;
+            }
+            if (existing) continue;
+            const change = tagTokenEdit({
+                file: index.files.get(file).relativePath, line, expression: edit.source, newExpression: edit.renamed,
+                suggestion: 'Update reference: ' + edit.renamed, editKind: 'reference',
+            }, edit);
+            lines.set(site.risk, change);
+            changes.push(change);
+        }
+    }
     const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
         def.className && changes.some(change => change.newExpression) &&
         rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
