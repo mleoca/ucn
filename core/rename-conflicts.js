@@ -269,14 +269,68 @@ function fileConflict(index, file, changes, def, name, renameTo) {
     return null;
 }
 
+// A JavaScript member is indexed under its written spelling. Quoted,
+// escaped and stable computed keys can all occupy an identifier's slot.
+// Only inspect a computed declaration after its owner could conflict.
+function jsMemberCandidates(index, exact) {
+    const alternates = [];
+    for (const [name, defs] of index.symbols) {
+        if (name[0] !== '[' && name[0] !== '"' && name[0] !== "'" && !name.includes('\\')) continue;
+        for (const def of defs) if (def.className) alternates.push(def);
+    }
+    return exact.concat(alternates.sort((a, b) => codeUnitCompare(a.file, b.file) || a.startLine - b.startLine));
+}
+
+function jsMemberSyntax(index) {
+    const trees = new Map();
+    const nodes = new Map();
+    return member => {
+        if (nodes.has(member)) return nodes.get(member);
+        const { file, sourceSpan } = member;
+        if (!sourceSpan) return null;
+        if (!trees.has(file)) trees.set(file, syntaxFor(index, file, '')?.tree);
+        const tree = trees.get(file);
+        const { startLine, endLine, startColumn, endColumn } = sourceSpan;
+        if (![startLine, startColumn, endLine, endColumn].every(Number.isInteger)) return null;
+        const node = tree?.rootNode.descendantForPosition(
+            { row: startLine - 1, column: startColumn }, { row: endLine - 1, column: endColumn });
+        nodes.set(member, node);
+        return node;
+    };
+}
+
+function jsWrittenKey(member) {
+    const { decodeJsSpelling, jsStaticKey } = require('../languages/static-js');
+    const key = member?.childForFieldName('name') || member?.childForFieldName('property');
+    if (!key) return null;
+    if (key.type === 'computed_property_name') return jsStaticKey(key.namedChildren.find(n => n.type !== 'comment'));
+    if (key.type === 'string') return jsStaticKey(key);
+    return decodeJsSpelling(key.text, false);
+}
+
 function declarationConflict(index, def, renameTo) {
-    const candidates = index.symbols.get(renameTo);
-    if (!candidates?.length) return null;
     const traits = langTraits(index.files.get(def.file)?.language);
     const owner = ownerRefOf(index, def);
     if (!owner && traits?.packageScope !== 'directory' && !(traits?.textualIncludes && def.namespace)) return null;
-    const isStatic = member => member.type === 'static' || member.modifiers?.includes('static') === true;
     const privateName = traits?.privateMemberName?.(renameTo);
+    const jsMember = owner && !privateName && traits?.nameReferenceFamily === 'js' && jsMemberSyntax(index);
+    const isStatic = member => {
+        const node = jsMember && jsMember(member);
+        if (node?.parent?.type === 'class_body') return node.children.some(token => token.type === 'static');
+        return member.type === 'static' || member.modifiers?.includes('static') === true;
+    };
+    if (jsMember && (renameTo === 'constructor' || renameTo === 'prototype')) {
+        // A static method named constructor is ordinary in JavaScript,
+        // but the TypeScript compiler reads it as a constructor (TS1089).
+        const declaration = jsMember(def);
+        if (declaration?.parent?.type === 'class_body' && (renameTo === 'constructor'
+            ? !isStatic(def) || def.type === 'field' || traits.callExpressionSyntax === 'typescript' : isStatic(def))) {
+            return { reason: CONFLICT, location: index.files.get(def.file).relativePath + ':' + def.startLine,
+                message: 'is reserved in this class declaration' };
+        }
+    }
+    const exact = index.symbols.get(renameTo) || [];
+    const candidates = jsMember ? jsMemberCandidates(index, exact) : exact;
     let syntax;
     for (const other of candidates) {
         const entry = index.files.get(other.file);
@@ -288,17 +342,15 @@ function declarationConflict(index, def, renameTo) {
         }
         const otherOwner = ownerRefOf(index, other);
         if (owner?.key && otherOwner?.key) {
+            const sameOwner = owner.key === otherOwner.key && !distinctOwnerDefinitions(index, def, other);
+            if (!sameOwner && (privateName || relationToTargets(index, owner, [other]) !== 'ancestor' &&
+                relationToTargets(index, otherOwner, [def]) !== 'ancestor')) continue;
+            if (jsMember && other.name !== renameTo && jsWrittenKey(jsMember(other)) !== renameTo) continue;
             if (traits.separateStaticStorage && !privateName && isStatic(def) !== isStatic(other)) continue;
             if (traits.fieldsAndMethodsSeparate && isCallableMember(def) !== isCallableMember(other)) continue;
             if (separateOverloads(traits, def, other)) continue;
-            if (owner.key === otherOwner.key && !distinctOwnerDefinitions(index, def, other)) {
-                return { reason: CONFLICT, location, message: 'is already a member of ' + owner.name };
-            }
-            if (privateName) continue;
-            if (relationToTargets(index, owner, [other]) === 'ancestor' ||
-                relationToTargets(index, otherOwner, [def]) === 'ancestor') {
-                return { reason: CAPTURE, location, message: 'could change dispatch through ' + otherOwner.name };
-            }
+            if (sameOwner) return { reason: CONFLICT, location, message: 'is already a member of ' + owner.name };
+            return { reason: CAPTURE, location, message: 'could change dispatch through ' + otherOwner.name };
         }
         if (owner || otherOwner) continue;
         if (traits?.packageScope === 'directory' &&

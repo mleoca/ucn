@@ -38,6 +38,44 @@ function editable(plan) {
     assert.ok(!plan.changes.some(change => change.reviewReason?.startsWith('rename-target-')), text);
 }
 
+describe('fix #876: JavaScript class destinations use their runtime names', () => {
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it('recognizes special, quoted and escaped members in .' + ext, () => {
+            const file = 'rates.' + ext;
+            const source = (body, to = 'run') => rename({
+                [file]: ext === 'html' ? '<header>💳</header>\n<script>' + body + '</script>' : body,
+            }, 'compute', to);
+            const firstLine = ext === 'html' ? 2 : 1;
+            const conflict = (plan, line = 0) => withheld(plan, 'rename-target-conflict', file + ':' + (firstLine + line));
+            conflict(source('class A { compute(){} }\nnew A().compute()', 'constructor'));
+            conflict(source('class A { static compute(){} }\nA.compute()', 'prototype'));
+            conflict(source('class A { static compute = 1; }', 'constructor'));
+            const staticConstructor = source('class A { static compute(){} }\nA.compute()', 'constructor');
+            if (ext === 'ts' || ext === 'tsx') conflict(staticConstructor);
+            else editable(staticConstructor);
+            editable(source('class A {compute(){} }\nnew A().compute()', 'prototype'));
+            editable(source('function compute(){}\ncompute()', 'constructor'));
+            for (const key of ['"run"', '["run"]', '[`run`]', 'r\\u0075n', '["r\\x75n"]']) {
+                conflict(source('class A { compute(){}\n' + key + '(){} }\nnew A().compute()'), 1);
+            }
+            conflict(source('const key = "run";\nclass A { compute(){}\n[key](){} }'), 2);
+            editable(source('const key = "other";\nclass A { compute(){}\n[key](){} }'));
+        });
+    }
+
+    it('checks both directions of inheritance while separating static, private and unrelated slots', () => {
+        const renameClass = (base, child) => rename({ 'base.js': 'export class A { ' + base + ' }',
+            'child.js': 'import {A} from "./base.js";\nexport class B extends A { ' + child + ' }' });
+        withheld(renameClass('compute(){}', '["run"](){}'), 'rename-target-capture', 'child.js:2');
+        withheld(renameClass('"run" = 1;', 'compute(){}'), 'rename-target-capture', 'base.js:1');
+        withheld(renameClass('static compute(){}', 'static get ["run"](){return 1}'),
+            'rename-target-capture', 'child.js:2');
+        editable(renameClass('compute(){}', 'static get ["run"](){return 1}'));
+        editable(renameClass('static compute(){}', 'get ["run"](){return 1}'));
+        editable(rename({ 'app.js': 'class A { compute(){} #run(){} }\nclass B { ["run"](){} }' }));
+    });
+});
+
 describe('fix #812: Java file moves require a free destination on disk', () => {
     it('protects paths excluded by the project or ignored by Git', () => {
         for (const config of [{ '.ucn.json': '{"exclude":["After.java"]}' }, { '.gitignore': 'After.java\n' }]) {
