@@ -272,6 +272,49 @@ class LineKeys {
     has(key) { return this.byFile.get(key.file)?.has(key.line) === true; }
 }
 
+// A claimed reference can share its line with an excluded call. Match
+// only the exact syntax already accounted for. A separate or nested
+// invocation without a claim still has to surface as call-not-resolved.
+function invocationKey(start, end) {
+    return Number.isInteger(start) && start >= 0 && Number.isInteger(end) && end > start
+        ? start + ':' + end : null;
+}
+
+function rememberSpan(spans, entry) {
+    const site = entry.callSite || entry.provenance?.facts?.site;
+    const key = invocationKey(site?.start, site?.end);
+    if (key) spans.add(key);
+}
+
+const INVOCATIONS = new Set(['call', 'call_expression', 'method_call_expression', 'method_invocation',
+    'invocation_expression', 'object_creation_expression', 'new_expression']);
+
+function explainedUsage(index, file, usage, row, syntax) {
+    if (!Number.isInteger(usage.column) || usage.column < 0 || !row.references.size && !row.excluded.size) return false;
+    if (syntax.tree === undefined) {
+        const { getParser, langTraits, safeParse } = require('../languages');
+        const language = index.files.get(file)?.language;
+        const embedded = langTraits(language)?.embeddedSyntax;
+        syntax.tree = null;
+        try {
+            const source = index._readFile(file);
+            syntax.tree = embedded
+                ? safeParse(getParser(embedded.language), embedded.source(source, getParser(language)))
+                : index._getParsedTree(file, source, language) || safeParse(getParser(language), source);
+        } catch { return false; }
+    }
+    const token = syntax.tree?.rootNode.descendantForPosition({ row: usage.line - 1, column: usage.column });
+    for (let node = token; node; node = node.parent) {
+        if (!INVOCATIONS.has(node.type)) continue;
+        const target = node.childForFieldName('function') || node.childForFieldName('name') ||
+            node.childForFieldName('method') || node.childForFieldName('constructor');
+        if (!target || token.startIndex < target.startIndex || token.endIndex > target.endIndex) return false;
+        const key = invocationKey(node.startIndex, node.endIndex);
+        return row.references.has(key) || row.excluded.has(key);
+    }
+    return false;
+}
+
 /**
  * Classify ground lines not claimed by engine results.
  *
@@ -292,7 +335,7 @@ class LineKeys {
  *   callNotResolved: Array<{file: string, relativePath: string, line: number}>
  * }}
  */
-function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys) {
+function classifyGroundLines(index, name, groundSet, claimedKeys, referenceRows) {
     const nonCall = { imports: 0, definitions: 0, references: 0, unclassifiedText: 0, total: 0 };
     const callNotResolved = [];
 
@@ -326,6 +369,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys)
         const unclaimedLines = new Set(unclaimed);
         const cachedCalls = getCachedCallsBearing(index, filePath, name, unclaimedLines);
         const { _recordIsNoCall: recordIsNoCall, callableReferenceUse } = require('./callers');
+        const rows = referenceRows?.get(filePath);
         const callLines = new Set();
         // `(T)(x)` casts: uses of the type, not calls (fix #427).
         let castLines = null;
@@ -347,6 +391,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys)
                     (castLines ||= new Set()).add(c.line);
                     continue;
                 }
+                if (rows?.get(String(c.line))?.excluded.has(invocationKey(c.callStart, c.callEnd))) continue;
                 callLines.add(c.line);
             }
         }
@@ -356,7 +401,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys)
         for (const line of unclaimed) {
             if (callLines.has(line)) {
                 callNotResolved.push({ file: filePath, relativePath, line });
-            } else if (castLines?.has(line) || referenceKeys?.has({ file: filePath, line })) {
+            } else if (castLines?.has(line)) {
                 nonCall.references++;
             } else if (defLines && defLines.has(line)) {
                 nonCall.definitions++;
@@ -379,7 +424,13 @@ function classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys)
         });
         const byLine = new Map();
         if (Array.isArray(usages)) {
+            const syntax = {};
             for (const u of usages) {
+                const row = rows?.get(String(u.line));
+                if (row && u.usageType === 'call' && explainedUsage(index, filePath, u, row, syntax)) {
+                    if (!byLine.has(u.line)) byLine.set(u.line, 'reference');
+                    continue;
+                }
                 const existing = byLine.get(u.line);
                 // call outranks import outranks definition outranks reference
                 if (!existing || RANK[u.usageType] < RANK[existing]) {
@@ -475,18 +526,30 @@ function buildAccount(index, name, parts) {
 
     // A value can name the target exactly without calling it. A line
     // containing both a reference and an invocation keeps the call claim.
-    const referenceKeys = new LineKeys();
+    const referenceRows = new Map();
     for (const e of sortedSites(parts.referenceEntries || [])) {
-        const key = referenceKeys.key(e.file, e.line);
-        if (groundKeys.has(key)) referenceKeys.add(key);
-        else claim(e, () => {}); // Alias beyond the literal-name ground set.
+        const key = claimedKeys.key(e.file, e.line);
+        if (claimedKeys.has(key)) continue;
+        if (!groundKeys.has(key)) {
+            claim(e, () => {}); // Alias beyond the literal-name ground set.
+            continue;
+        }
+        if (!referenceRows.has(key.file)) referenceRows.set(key.file, new Map());
+        const rows = referenceRows.get(key.file);
+        if (!rows.has(key.line)) rows.set(key.line, { references: new Set(), excluded: new Set() });
+        if (e.referenceUse === 'partial-application') rememberSpan(rows.get(key.line).references, e);
     }
 
     const excludedByReason = {};
     let excludedTotal = 0;
     for (const e of excludedEntries) {
         const key = claimedKeys.key(e.file, e.line);
-        if (claimedKeys.has(key) || referenceKeys.has(key)) continue;
+        if (claimedKeys.has(key)) continue;
+        const row = referenceRows.get(key.file)?.get(key.line);
+        if (row) {
+            rememberSpan(row.excluded, e);
+            continue;
+        }
         claimedKeys.add(key);
         if (!groundKeys.has(key)) continue; // excluded non-ground line: irrelevant to both grep and display
         excludedTotal++;
@@ -498,7 +561,7 @@ function buildAccount(index, name, parts) {
         }
     }
 
-    const { nonCall, callNotResolved } = classifyGroundLines(index, name, groundSet, claimedKeys, referenceKeys);
+    const { nonCall, callNotResolved } = classifyGroundLines(index, name, groundSet, claimedKeys, referenceRows);
     // Ground call-lines nobody claimed are unverified by contract: the engine
     // saw call syntax it didn't resolve. This converts engine misses into
     // visible entries instead of silent gaps.

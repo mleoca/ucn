@@ -22,6 +22,137 @@ const fs = require('fs');
 const { tmp, rm, idx, forEachLanguage } = require('./helpers');
 const { computeGroundSet, buildAccount } = require('../core/account');
 
+describe('fix #875: callable references can share a row with other invocations', () => {
+    const { execute } = require('../core/execute');
+    function checkAccounts(index, name, counts, unresolved = []) {
+        for (const command of ['impact', 'context', 'about', 'verify', 'plan', 'trace']) {
+            const result = execute(index, command, { name, className: 'Handler',
+                ...(command === 'plan' && { renameTo: 'deliver' }),
+                ...(command === 'trace' && { direction: 'callers', depth: 1 }),
+            });
+            assert.ok(result.ok, result.error);
+            const account = result.result.account || result.result.meta?.account;
+            assert.ok(account.conserved, command);
+            assert.deepStrictEqual([account.confirmed, account.unverified, account.nonCall.references], counts, command);
+            assert.deepStrictEqual(account.callNotResolved.map(site => site.line), unresolved, command);
+        }
+    }
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it('distinguishes confirmed, uncertain and unrelated calls next to a reference in .' + ext, () => {
+            const script = [
+                'class Handler { send(a, b) { return a + b; } }',
+                'class Other { send(a, b) { return a * b; } }',
+                'function run(unknown) {',
+                '  const h = new Handler(), other = new Other();',
+                '  const f = h.send.bind(h, 1, 2); other.send(3, 4);',
+                '  const g = h.send; other.send(5, 6); other.send(7, 8);',
+                '  const q = h.send.bind(h, 9); other.send(10, 11); unknown.send(12, 13);',
+                '  const p = h.send.bind(h, 14); h.send(15, 16);',
+                '  const label = "💳"; h["send"].bind(h, 17); other["send"](18, 19);',
+                '  other.send(h.send, 20);',
+                '}',
+            ].join('\r\n');
+            const source = ext === 'html' ? '<header>💳</header>\n<script type="module">' + script + '</script>' : script;
+            const dir = tmp({ ['rates.' + ext]: source });
+            try {
+                const index = idx(dir);
+                checkAccounts(index, 'send', [1, 1, 4]);
+                const impact = index.impact('send', { className: 'Handler' });
+                assert.strictEqual(impact.callableReferences.length, 6);
+                assert.deepStrictEqual(impact.unverifiedSites.map(site => site.reason), ['method-ambiguous']);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('uses physical columns after an HTML and Unicode prefix on the same row', () => {
+        const dir = tmp({ 'rates.html': [
+            '<script>class Handler { send(a) { return a; } } class Other { send(a) { return 2*a; } }</script>',
+            '<header>💳</header><script>const h = new Handler(), other = new Other(); ' +
+                'const f = h.send.bind(h, 1); other.send(2);</script>',
+        ].join('\n') });
+        try {
+            const impact = idx(dir).impact('send', { className: 'Handler' });
+            assert.deepStrictEqual(impact.callableReferences.map(site => site.line), [2]);
+            assert.strictEqual(impact.account.nonCall.references, 1);
+            assert.deepStrictEqual(impact.unverifiedSites, []);
+        } finally { rm(dir); }
+    });
+
+    it('matches the precise adapter span and retains a nested unresolved call', () => {
+        const dir = tmp({ 'rates.js': [
+            'class Handler { bind(a, b) { return a + b; } }',
+            'function run(unknown) {',
+            '  const h = new Handler();',
+            '  const f = h.bind.bind(h, 1, 2);',
+            '  const g = h["bind"]["bind"](h, 3, 4);',
+            '  const p = h.bind.bind(h, unknown.bind(5, 6), 7);',
+            '}',
+        ].join('\n') });
+        try { checkAccounts(idx(dir), 'bind', [0, 1, 2], [6]); } finally { rm(dir); }
+    });
+
+    it('retains the unresolved row when the exclusion has no span or covers just one other invocation', () => {
+        const dir = tmp({ 'rates.js': 'other.send(h.send); third.send(1);\nother.send(h.send);' });
+        try {
+            const index = idx(dir);
+            const file = path.join(dir, 'rates.js');
+            const call = index.getCachedCalls(file).find(c => c.receiver === 'other');
+            const site = { start: call.callStart, end: call.callEnd, line: 1 };
+            assert.ok(Number.isInteger(site.start) && site.end > site.start);
+            for (const exact of [false, true]) {
+                const account = buildAccount(index, 'send', {
+                    groundSet: computeGroundSet(index, 'send'),
+                    referenceEntries: [1, 2].map(line => ({ file, line, referenceUse: 'value-argument' })),
+                    excludedEntries: [{ file, line: 1, reason: 'receiver-type-mismatch',
+                        ...(exact && { provenance: { facts: { site } } }) },
+                    { file, line: 2, reason: 'receiver-type-mismatch' }],
+                });
+                assert.ok(account.conserved);
+                assert.deepStrictEqual(account.callNotResolved.map(row => row.line), [1, 2]);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not turn a Rust method pointer into an invocation of an unrelated method', () => {
+        const dir = tmp({ 'lib.rs': [
+            'struct Folder { nested: Vec<Folder> }',
+            'impl Folder {',
+            '    fn iter(&self) -> std::slice::Iter<\'_, Folder> {',
+            '        self.nested.iter()',
+            '    }',
+            '    fn count(&self) -> usize {',
+            '        self.nested.iter().flat_map(Folder::iter).count()',
+            '    }',
+            '}',
+        ].join('\n') });
+        try {
+            const impact = idx(dir).impact('iter', { className: 'Folder' });
+            assert.deepStrictEqual(impact.callableReferences.map(site => site.line), [7]);
+            assert.strictEqual(impact.account.nonCall.references, 1);
+            assert.strictEqual(impact.account.excluded.total, 1);
+            assert.deepStrictEqual(impact.unverifiedSites, []);
+            assert.ok(impact.account.conserved);
+        } finally { rm(dir); }
+    });
+
+    it('preserves Go method values next to a distinct receiver call', () => {
+        const dir = tmp({ 'rates.go': [
+            'package rates',
+            'type Handler struct{}',
+            'func (h Handler) Send(a, b int) int { return a + b }',
+            'type Other struct{}',
+            'func (h Other) Send(a, b int) int { return a * b }',
+            'func Run() {',
+            '  h, other := Handler{}, Other{}',
+            '  f := h.Send; other.Send(1, 2); _ = f',
+            '  g := h.Send; h.Send(3, 4); _ = g',
+            '}',
+        ].join('\n') });
+        try { checkAccounts(idx(dir), 'Send', [1, 0, 1]); } finally { rm(dir); }
+    });
+});
+
 describe('fix #789: display filters count unresolved ground calls', () => {
     const { execute } = require('../core/execute');
     const { formatPublicJson, formatPublicText } = require('../core/output/public');
