@@ -106,7 +106,65 @@ function privateTestPattern(a, b, name) {
     return tested;
 }
 
-function typescript(a, b) {
+// A dense array of string literals widens to string[] before the member
+// lookup. Changing its elements leaves the receiver type, join overload,
+// argument and explicitly declared result type intact. Do not apply this
+// to tuple assertions, sparse arrays, contextual elements or expressions.
+function joinedStrings(decl) {
+    const type = only(field(decl, 'type'));
+    if (type?.type !== 'predefined_type' || type.text !== 'string') return null;
+    const call = field(decl, 'value');
+    const fn = field(call, 'function'), args = field(call, 'arguments');
+    if (call?.type !== 'call_expression' || call.childCount !== 2 || fn?.type !== 'member_expression' ||
+        fn.childCount !== 3 || fn.child(1).type !== '.' || field(fn, 'property')?.text !== 'join' ||
+        args?.type !== 'arguments' || args.childCount !== 3 || only(args)?.type !== 'string') return null;
+    const array = field(fn, 'object');
+    if (array?.type !== 'array' || array.childCount > 512) return null;
+    const { decodeJsSpelling } = require('../languages/static-js');
+    let elements = 0, needValue = true;
+    for (const n of array.children) {
+        if (n.type === '[' || n.type === ']' || n.type === 'comment') continue;
+        if (needValue) {
+            if (n.type !== 'string' || decodeJsSpelling(n.text.slice(1, -1), true) == null) return null;
+            elements++;
+        } else if (n.type !== ',') return null;
+        needValue = !needValue;
+    }
+    return elements ? array : null;
+}
+
+// Permit changes to ordinary line comment text, preserving comment
+// boundaries and line endings around the array. Directives and unusual
+// line terminators can affect the type check, even on an adjacent line.
+function joinedContext(array) {
+    const root = array.tree.rootNode;
+    const text = root.text;
+    const parts = [];
+    let offset = 0, replaced = false;
+    const omit = (node, kind) => {
+        parts.push(text.slice(offset, node.startIndex - root.startIndex), kind);
+        offset = node.endIndex - root.startIndex;
+    };
+    for (const comment of root.descendantsOfType('comment')) {
+        const body = comment.text;
+        if (body.includes('@ts-') || body.includes('\u2028') || body.includes('\u2029')) return null;
+        if (comment.startIndex >= array.startIndex && comment.endIndex <= array.endIndex) {
+            if (body.includes('@') || body.startsWith('///')) return null;
+            continue;
+        }
+        if (!replaced && comment.startIndex >= array.endIndex) {
+            omit(array, 'array');
+            replaced = true;
+        }
+        if (body.startsWith('//') && !body.startsWith('///') && !body.includes('@') &&
+            !body.includes('#') && !body.includes('\r')) omit(comment, 'line');
+    }
+    if (!replaced) omit(array, 'array');
+    parts.push(text.slice(offset));
+    return parts;
+}
+
+function typescript(a, b, index) {
     const variable = stmt => {
         const decl = stmt.type === 'export_statement' ? field(stmt, 'declaration') : stmt;
         return decl?.type === 'lexical_declaration' && decl.firstChild.text === 'const' ? only(decl) : null;
@@ -116,6 +174,17 @@ function typescript(a, b) {
     if (field(current, 'value')?.type === 'regex' && privateTestPattern(previous, current, name)) return [key(name)];
     if (field(current, 'value')?.type === 'array' &&
         require('./inferred-result-proof').recordArray(previous, current)) return [key(name)];
+    if (field(current, 'value')?.type === 'call_expression') {
+        const x = joinedStrings(previous), y = joinedStrings(current);
+        if (!x || !y || x.text === y.text) return;
+        // A project may augment Array with its own overloads. Leave
+        // these declarations to the checker, even in a separate file.
+        if (index.symbols?.get('Array')?.some(s => s.type === 'interface' &&
+            langTraits(index.files.get(s.file)?.language)?.callExpressionSyntax === 'typescript')) return;
+        const left = joinedContext(x), right = joinedContext(y);
+        if (left && right && left.length === right.length && left.every((s, i) => s === right[i])) return [key(name)];
+        return;
+    }
     // Only an explicit primitive assertion widens a literal inside an
     // object marked as const. An unasserted neighbor keeps its exact type.
     function values(decl) {

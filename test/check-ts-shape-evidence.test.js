@@ -440,6 +440,31 @@ it('fix #732: sharing a namespace route still checks every exported member', () 
     } finally { rm(dir); }
 });
 
+describe('fix #973: TypeScript literals joined into a declared string', () => {
+    const make = values => 'const parts: string = [\n  ' + values + '\n].join("|");\n' +
+        'export const expression = new RegExp(parts); // initial pattern\n';
+    const before = make('"a", "b",');
+    const extra = { 'use.ts': 'import {expression} from "./lib";export const ok=expression.test("other");\n' };
+
+    it('widens dense string arrays before the unchanged member lookup', () => {
+        const after = make('"a", // literal\n  "b", "c\\\\d",').replace('initial pattern', 'extended pattern');
+        for (const file of ['lib.ts', 'lib.tsx']) compare({ file, before, after, extra, ready: true });
+        const global = 'export {}; declare global { interface Array<T> { join(s: string): T } }';
+        compare({ before, after, extra: { ...extra, 'custom.ts': global }, ready: false });
+    });
+
+    it('holds changes to element types, density, literal validity, directives and other code', () => {
+        const next = make('"x"');
+        for (const after of [
+            ...['', '"a",,', '"a",undefined', '"a",1', '"a", ...other', '"a", missing',
+                '"a", "\\01"', '"a", "\\u{110000}"', '"a", // @ts-ignore\n unknown'].map(make),
+            next.replace('.join', '.map'), next.replace('.join', '?.join'), next.replace('"|"', '2'),
+            next.replace(': string', ''), next.replace('initial pattern', '@ts-expect-error'),
+            next.replace('RegExp(parts)', 'RegExp(missing)'),
+        ]) compare({ before, after, extra, ready: false });
+    });
+});
+
 describe('fix #740: standalone TypeScript record arrays', () => {
     const a = '{ name: "red", count: 1, active: true }';
     const b = '{ name: "blue", count: 2, active: false }';
