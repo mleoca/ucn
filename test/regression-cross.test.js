@@ -16886,6 +16886,40 @@ describe('fix #889: audit-async assigns receiver calls to their enclosing source
     });
 });
 
+describe('fix #955: JavaScript declarations and replacement targets are not promise reads', () => {
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks parameter, loop and pattern roles', () => {
+        const text = [
+            'async function load(){return 1}',
+            'async function shadow(){const p=load(); return (p)=>({p})}',
+            'async function caught(){const p=load(); try{throw 1}catch(p){return {p}}}',
+            'async function iter(){const p=load(); for(const p of [2]) return {p}}',
+            'async function rebound(){let p=load(); for(p of [2]) return {p}}',
+            'async function overwrite(){let p=load(); (p)=other; return {p}}',
+            'async function pattern(){let p=load(); ({q:p}=other); return {p}}',
+            'async function defaults(){const p=load(); return (arg=p)=>arg}',
+            'async function key(){const p=load(); const {[p]:k}=other; return k}',
+            'async function replace(){let p=load(); p=await p; return p}',
+            'async function conditional(flag){let p=load(); if(flag) p=other; return {p}}',
+            'async function empty(){let p=load(); for(p of []){} return {p}}',
+            'async function deferred(){let p=load(); function set(){p=other} return {p}}',
+            'async function dense(){',
+            '  let p=load(); (p)=other; consume({p});',
+            '  p=load(); consume({p});',
+            '  const a=load(), b=load();',
+            '  return [(a)=>({a}), (arg=b)=>arg];',
+            '}',
+        ].join('\n');
+        const dir = tmp({ ['app.' + ext]: ext === 'html' ? '<script>' + text + '</script>' : text });
+        try {
+            const index = idx(dir);
+            const first = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), first);
+            assert.deepStrictEqual(first.issues.map(r => [r.line, r.calleeName, r.reason]),
+                [2, 3, 4, 5, 6, 7, 15, 17].map(line => [line, 'load', undefined]));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #950: JavaScript object shorthand hands on the stored promise', () => {
     const audit = (ext, rows) => {
         const text = rows.join('\n');

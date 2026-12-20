@@ -4211,12 +4211,13 @@ function auditAsync(index, options = {}) {
                                         } else if (flow.kind === 'used-as-value') {
                                             finding = { reason: 'async-result-used-as-value' };
                                         } else if (flow.kind === 'stored') {
-                                            finding = (langTraits(language)?.storedPromises
+                                            const promise = langTraits(language)?.storedPromises;
+                                            finding = (promise
                                                 ? storedPromiseMisuse(node, FN_NODE_TYPES, producers, language, stored) : null) ||
                                                 (langTraits(language)?.storedCoroutines
                                                     ? producers.storedCoroutineMisuse(node, flow.holder, flow.binding,
                                                         FN_NODE_TYPES, language, stored) : null) ||
-                                                (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES, stored)
+                                                (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES, stored, promise)
                                                     ? null : {});
                                         }
                                         if (finding) {

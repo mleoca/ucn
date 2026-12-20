@@ -1222,12 +1222,51 @@ function storedChildren(root, name, stored, after) {
     };
 }
 
+// A declaration or a plain assignment only binds the spelling. Defaults
+// and computed keys still read their operands. A compound assignment, too,
+// needs the previous value.
+function jsStoredWrite(token) {
+    const parent = token.parent;
+    if (!parent) return null;
+    if (parent.type === 'formal_parameters' ||
+        (['required_parameter', 'optional_parameter'].includes(parent.type) && fieldIs(parent, 'pattern', token)) ||
+        (['arrow_function', 'catch_clause'].includes(parent.type) && fieldIs(parent, 'parameter', token))) return parent;
+    let target = token;
+    if (parent.type.endsWith('_pattern')) {
+        const role = require('../languages/lexical-scope').jsPatternTarget(token);
+        if (!role) return null;
+        if (role === 'declaration') return parent;
+        while (target.parent && !['assignment_expression', 'for_in_statement'].includes(target.parent.type)) {
+            target = target.parent;
+        }
+    }
+    while (target.parent?.type === 'parenthesized_expression') target = target.parent;
+    const owner = target.parent;
+    return ['assignment_expression', 'for_in_statement'].includes(owner?.type) &&
+        fieldIs(owner, 'left', target) ? owner : null;
+}
+
+// A replacement inside a branch or closure may never run. Count a
+// write only on a straight path through a statement list containing the
+// shorthand read, or as the loop target on entry into the loop body.
+function jsReplacedBefore(write, read) {
+    if (write.type === 'for_in_statement' && !write.childForFieldName('kind')) {
+        const body = write.childForFieldName('body');
+        return body && body.startIndex <= read.startIndex && body.endIndex >= read.endIndex;
+    }
+    if (write.type !== 'assignment_expression' || write.endIndex > read.startIndex) return false;
+    let parent = write.parent;
+    while (parent?.type === 'parenthesized_expression') parent = parent.parent;
+    const block = parent?.type === 'expression_statement' && parent.parent;
+    return ['statement_block', 'program'].includes(block?.type) && block.endIndex >= read.endIndex;
+}
+
 // Object shorthand reads the local binding. A pattern with the same
 // spelling can instead declare or replace it. A later write must not
 // credit an earlier, unread promise just because its name is reused.
 function shorthandReadsStore(node, holder, root, name, stored) {
     if (node.parent?.type !== 'object') return false;
-    const { jsReachesScope, jsPatternTarget } = require('../languages/lexical-scope');
+    const { jsReachesScope } = require('../languages/lexical-scope');
     const scopes = storedScope(root, stored).scopes ||= new Map();
     const declaration = holder.parent;
     let boundary = declaration?.type === 'lexical_declaration' ? declaration.parent : root;
@@ -1242,19 +1281,8 @@ function shorthandReadsStore(node, holder, root, name, stored) {
     for (let i = firstAfter(tokens, holder.endIndex); i < tokens.length; i++) {
         const token = tokens[i];
         if (token.startIndex >= node.startIndex) break;
-        let target = token;
-        if (jsPatternTarget(token) === 'assignment') {
-            while (target.parent && !['assignment_expression', 'for_in_statement'].includes(target.parent.type)) {
-                target = target.parent;
-            }
-        }
-        while (target.parent?.type === 'parenthesized_expression') target = target.parent;
-        const parent = target.parent;
-        if (!parent || !fieldIs(parent, 'left', target)) continue;
-        if (parent.type === 'assignment_expression') {
-            if (parent.endIndex > node.startIndex) continue; // p = {p} reads the old value.
-        } else if (parent.type !== 'for_in_statement' || parent.childForFieldName('kind')) continue;
-        if (jsReachesScope(token, boundary, scopes, name)) return false;
+        const write = jsStoredWrite(token);
+        if (write && jsReplacedBefore(write, node) && jsReachesScope(token, boundary, scopes, name)) return false;
     }
     return true;
 }
@@ -1264,7 +1292,7 @@ function shorthandReadsStore(node, holder, root, name, stored) {
  * anywhere in its function (nested closures included) - a stored value that
  * is never read is as lost as a discarded one.
  */
-function storedValueRead(holder, name, functionTypes, stored = new Map()) {
+function storedValueRead(holder, name, functionTypes, stored = new Map(), promise = false) {
     let scope = holder.parent;
     while (scope && !functionTypes.has(scope.type)) scope = scope.parent;
     const root = scope ? (scope.childForFieldName('body') || scope) : null;
@@ -1277,7 +1305,7 @@ function storedValueRead(holder, name, functionTypes, stored = new Map()) {
         if (node.type === 'shorthand_property_identifier') {
             return shorthandReadsStore(node, holder, searchRoot, name, stored);
         }
-        if (node.type !== 'identifier') return false;
+        if (node.type !== 'identifier' || (promise && jsStoredWrite(node))) return false;
         const parent = node.parent;
         return !parent || !['assignment', 'assignment_expression', 'variable_declarator'].includes(parent.type) ||
             !(fieldIs(parent, 'left', node) || fieldIs(parent, 'name', node));
