@@ -112,6 +112,33 @@ describe('fix #1038: Python callers imported under aliases across @overload sign
     }
 });
 
+describe('fix #1041: Python registry eviction and member deletion', () => {
+    for (const [target, stable] of [
+        ['m["api"]', true],
+        ['(m["api"])', true],
+        ['m["api"], m["other"]', true],
+        ['(m["api"], m["other"])', true],
+        ['[m["api"], (m["other"])]', true],
+        ['m["api"].send', false],
+        ['m["api"].__dict__["send"]', false],
+    ]) it('del ' + target, () => {
+        const dir = tmp({
+            'api.py': 'def send(n): return n\n',
+            'other.py': 'def send(n): return 42\n',
+            'client.py': 'from sys import modules as m\nimport api, other\ndel ' + target +
+                '\nfrom api import send as deliver\ndef run(): return deliver(1)\n',
+        });
+        try {
+            const index = idx(dir);
+            const incoming = execute(index, 'show', { name: 'api.py:1:send' }).result.context;
+            const outgoing = execute(index, 'show', { name: 'run' }).result.context;
+            assert.strictEqual(incoming.callers.some(row => row.callerName === 'run'), stable);
+            assert.strictEqual(incoming.unverifiedCallers.some(row => row.callerName === 'run'), !stable);
+            assert.strictEqual(outgoing.callees.some(row => row.relativePath === 'api.py'), stable);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1038: Python namespace writes before an aliased import', () => {
     const table = 'import sys\nsys.modules["api"]';
     const globals = 'from api import send as fn\nfn.__globals__';

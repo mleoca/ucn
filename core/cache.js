@@ -1078,7 +1078,8 @@ function clearAllCaches() {
 // v414 (fix #1007): Distinguish imported Python module writes from reads for caller and callee routing.
 // v415 (fix #1037): Use the original Go type declaration as evidence for indexed, ranged and copied receivers.
 // v416 (fix #1038): Preserve aliased Python overload signatures and module namespace writes.
-const CACHE_FORMAT_VERSION = 416;
+// v417 (fix #1041): Omit Python registry evictions from persisted module replacement sites.
+const CACHE_FORMAT_VERSION = 417;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

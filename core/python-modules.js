@@ -208,6 +208,17 @@ function pythonTableWrites(tree, visit = null) {
         const { self, module } = key;
         let site = token;
         while (site.parent?.type === 'parenthesized_expression') site = site.parent;
+        // Eviction lets the next import load the same source again. It
+        // neither installs a replacement module nor mutates an existing
+        // reference. Stop at any member or subscript of the module so that
+        // deleting an attribute or a dictionary entry remains a write.
+        if (!call) {
+            let target = site;
+            while (['parenthesized_expression', 'expression_list', 'tuple', 'list'].includes(target.parent?.type)) {
+                target = target.parent;
+            }
+            if (target.parent?.type === 'delete_statement') continue;
+        }
         // The namespace collector can classify the exact attribute or
         // dictionary operation itself. Other readers treat escapes as writes.
         if (visit?.(site, { self, module })) continue;
