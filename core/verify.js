@@ -387,6 +387,7 @@ function callTokenColumnInTree(tree, content, range, name, line, site) {
         isPlainName(n.childForFieldName?.('name') || n.namedChild(0)));
     const nameColumn = n => (isPlainName(n) ? n : (n.childForFieldName?.('name') || n.namedChild(0))).startPosition.column;
     if (isName(node)) return nameColumn(node);
+    if (node.type === 'token_tree') return require('../languages/rust').tokenTreeCallColumn(node, range, name, line);
     // The callee part of the call node: its last same-name token outside
     // the argument list names the call (`x.run(y.run())` -> the outer run).
     const callee = node.childForFieldName?.('function') || node.childForFieldName?.('name') ||
@@ -1765,9 +1766,10 @@ function unverifiedSiteShape(u) {
 }
 
 /**
- * Does a planned change cover an unverified site (fix #422)? A change on
- * its line covers it unless the change edits known tokens and the site's
- * own token is another one.
+ * Does a planned change cover an unverified site (fixes #422, #956)?
+ * When both records identify tokens, a same-line edit must touch the
+ * site's own token. If its range has no recognizable head, require
+ * coverage of every same-spelling identifier on this line.
  */
 function siteCoveredByChanges(index, changes, site, name) {
     const change = changes.find(c => c.file === site.file && c.line === site.line);
@@ -1777,7 +1779,11 @@ function siteCoveredByChanges(index, changes, site, name) {
     if (!Array.isArray(columns) || !token) return true;
     const column = token.column ?? (token.range
         ? callTokenColumn(index, token.file, token.range, name, site.line) : null);
-    return column == null || columns.includes(column);
+    if (column != null) return columns.includes(column);
+    // A reference or declaration edit may have changed a neighboring
+    // token. An unrecognized head is not evidence that it is the caller.
+    const all = renameIdentifierTokens(index, token.file || site.file, site.line, name, name);
+    return !!all.count && all.columns.every(c => columns.includes(c));
 }
 
 /**

@@ -2500,6 +2500,22 @@ function _tokenTreeCallArgsAfter(children, nameIndex) {
     return args?.type === 'token_tree' && args.text.startsWith('(') ? args : null;
 }
 
+// The token tree flattens several calls into sibling tokens. Match the
+// argument tree's end to the recorded call, including a turbofish and
+// chained receivers. The line alone can refer to an unrelated edit.
+function tokenTreeCallColumn(tree, range, name, line) {
+    const children = tree.children;
+    for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (child.startIndex < range.start || child.endIndex > range.end ||
+            child.startPosition.row !== line - 1 || child.type === 'token_tree' || child.text !== name) continue;
+        const args = children[i + 1]?.type === '!'
+            ? children[i + 2] : _tokenTreeCallArgsAfter(children, i);
+        if (args?.type === 'token_tree' && args.endIndex === range.end) return child.startPosition.column;
+    }
+    return null;
+}
+
 // Extract the base type name from a Rust type node (strips &, &mut, Box<>, etc.)
 function extractTypeName(typeNode) {
     if (!typeNode) return null;
@@ -6833,6 +6849,7 @@ function isEntryPoint(symbol) {
 }
 
 module.exports = {
+    tokenTreeCallColumn,
     walkRustUseTree,
     rustBlockUsePath,
     rustBlockScopeBinding,

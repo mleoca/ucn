@@ -12633,3 +12633,73 @@ describe('fix #917: Rust unit values in standard expression macro arguments', ()
         }, { [extra]: '' });
     });
 });
+
+describe('fix #956: edits on a Rust macro line settle only their own call tokens', () => {
+    const file = 'src/lib.rs';
+    const cargo = '[package]\nname="probe_columns"\nversion="1.0.0"\nedition="2021"\n';
+    const first = 'let first=||{ Token.choose() };';
+    const other = 'struct Other;impl Other{fn choose(self)->u8{4}}';
+
+    function fixture(body, check, setup = '', generic = false, changeCalls = null) {
+        const head = generic ? 'choose<T>' : 'choose';
+        const code = [
+            '#[derive(Clone,Copy)]pub struct Token;',
+            'impl Token{pub fn ' + head + '(&self)->u8{1}}',
+            'trait Select{fn ' + head + '(&self)->u8;}impl Select for Token{fn ' + head + '(&self)->u8{2}}',
+            setup,
+            'pub fn run()->u8{' + body + '}',
+        ].join('\r\n');
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: code });
+        try {
+            const index = idx(dir);
+            if (changeCalls) changeCalls(index.callsCache.get(path.join(dir, file)).calls);
+            const response = execute(index, 'plan', { name: file + ':2:choose', renameTo: 'replacement' });
+            assert.ok(response.ok, response.error);
+            assert.ok(response.result.account.conserved);
+            check(response.result);
+        } finally { rm(dir); }
+    }
+
+    function held(plan) {
+        assert.ok(plan.unverifiedSites.some(s => s.line === 5 && s.reason === 'method-ambiguous'));
+        assert.ok(plan.changeSummary.reviewRequired > 0);
+        assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+    }
+
+    for (const [label, body] of [
+        ['a group', first + 'dbg!((Token.choose()))'],
+        ['a second macro', first + 'dbg!(dbg!(Token.choose()))'],
+        ['a qualified receiver', first + 'dbg!((crate::Token.choose()))'],
+        ['a local receiver', first + 'let item=Token;dbg!(item.choose())'],
+        ['an earlier uncertain call', 'let x=dbg!((Token.choose()));Token.choose()'],
+        ['a comment and Unicode', 'let text="😃";' + first + 'dbg!((Token.choose(/*here*/)))'],
+        ['a closure', first + 'dbg!((||Token.choose())())'],
+        ['a turbofish', 'let first=||Token.choose::<u8>();dbg!((Token.choose::<u8>()))'],
+    ]) it('keeps the second spelling visible with ' + label, () => {
+        fixture(body, held, '', label === 'a turbofish');
+    });
+
+    it('does not assume a coarse invocation range proves coverage', () => {
+        fixture(first + 'dbg!((Token.choose()))', held, '', false, calls => {
+            const inner = calls.find(c => c.inMacro && c.name === 'choose');
+            const outer = calls.find(c => c.name === 'dbg');
+            assert.ok(inner && outer);
+            inner.callStart = outer.callStart;
+            inner.callEnd = outer.callEnd;
+        });
+    });
+
+    for (const [expression, setup, expected] of [
+        ['Token.choose()+Other.choose()', other, 'Token.replacement()+Other.choose()'],
+        ['Token.choose()+Alias.choose()', other + ' use self::Other as Alias;', 'Token.replacement()+Alias.choose()'],
+        ['Other.choose()+Token.choose()', other, 'Other.choose()+Token.replacement()'],
+        ['Alias.choose()+Other.choose()', other + ' use self::Token as Alias;', 'Alias.replacement()+Other.choose()'],
+    ]) it('edits just the selected head of ' + expression, () => {
+        fixture('dbg!(' + expression + ')', plan => {
+            assert.strictEqual(plan.changeSummary.reviewRequired, 0);
+            assert.deepStrictEqual(plan.unverifiedSites, []);
+            assert.strictEqual(plan.changes.find(c => c.line === 5).newExpression,
+                'pub fn run()->u8{dbg!(' + expected + ')}');
+        }, setup);
+    });
+});
