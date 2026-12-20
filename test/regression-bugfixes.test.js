@@ -6,7 +6,7 @@
  * blast/affected-tests usages, and other individual fix regressions.
  */
 
-const { describe, it } = require('node:test');
+const { after, before, describe, it } = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const fs = require('fs');
@@ -2350,7 +2350,7 @@ describe('fix #158: search shows test file exclusion note', () => {
 describe('fix #35: impact/verify/context reject invalid class_name', () => {
     let dir, index;
 
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'requirements.txt': '',
             'api.py': `
@@ -2419,7 +2419,7 @@ def main():
         assert.ok(result.error.includes('JobRunner'), 'should mention available class');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 // ============================================================================

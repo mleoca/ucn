@@ -5,7 +5,7 @@
  * _beginOp/_endOp nesting, format fixes, CLI fixes, Bug Hunt blocks.
  */
 
-const { describe, it } = require('node:test');
+const { after, before, describe, it } = require('node:test');
 const assert = require('node:assert');
 const path = require('path');
 const fs = require('fs');
@@ -1309,11 +1309,14 @@ func main() {
 // ============================================================================
 describe('FIX #117 — formatPlan handles param-not-found error', () => {
     let dir;
-    it('formatPlan does not crash on error result', () => {
+    before(() => {
         dir = tmp({
             'package.json': '{}',
             'app.js': 'function greet(name) { return name; }\ngreet("world");',
         });
+    });
+
+    it('formatPlan does not crash on error result', () => {
         const index = idx(dir);
         const planResult = index.plan('greet', { removeParam: 'nonexistent' });
         assert.ok(planResult.found, 'function is found');
@@ -1333,7 +1336,7 @@ describe('FIX #117 — formatPlan handles param-not-found error', () => {
         assert.ok(parsed.error);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 // ============================================================================
@@ -1345,7 +1348,7 @@ describe('FIX #117 — formatPlan handles param-not-found error', () => {
 // ============================================================================
 describe('FIX #118 — plan --remove-param adjusts for Python self', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'requirements.txt': '',
             'handler.py': `class Handler:
@@ -1388,12 +1391,12 @@ def main():
         }
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX #118 — plan --remove-param adjusts for Rust &self', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'Cargo.toml': '[package]\nname = "test"',
             'src/lib.rs': `struct Server { port: u16 }
@@ -1423,12 +1426,12 @@ fn main() {
             `should say argument 1, got: ${change.suggestion}`);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX #118 — plan --remove-param unaffected for JS (no self)', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'package.json': '{}',
             'app.js': 'function process(data, mode) { return data; }\nprocess("hello", "fast");',
@@ -1448,12 +1451,12 @@ describe('FIX #118 — plan --remove-param unaffected for JS (no self)', () => {
             `should reference "hello", got: ${change.suggestion}`);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX #118 — plan --remove-param with Python cls', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'requirements.txt': '',
             'factory.py': `class Factory:
@@ -1477,7 +1480,7 @@ Factory.create("gadget", {"color": "blue"})`,
         }
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 // ============================================================================
@@ -1486,7 +1489,7 @@ Factory.create("gadget", {"color": "blue"})`,
 
 describe('FIX 115 — fuzzyScore camelCase word boundary split', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'lib.js': `
 function parseFileName() {}
@@ -1505,12 +1508,12 @@ function handleRequest() {}
         assert.ok(names.includes('fileParse'), `fileParse should match 'parse' via word boundary, got: ${names}`);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 116 — fileExports re-export-all cycle detection', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'a.js': `
 export * from './b';
@@ -1533,12 +1536,12 @@ export function fromB() {}
         assert.ok(names.includes('fromB'), 'should include re-exported symbols from b');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 117 — _beginOp/_endOp nesting support', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'main.js': `
 const { helper } = require('./utils');
@@ -1568,12 +1571,12 @@ module.exports = { helper };
         assert.strictEqual(index._opContentCache, null, 'cache should be cleared after outer _endOp');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 118 — _findCallNode handles multi-line call expressions', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'main.js': `
 function process(a, b, c) { return a + b + c; }
@@ -1601,7 +1604,7 @@ function caller() {
         }
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 119 — formatContextJson includes class type', () => {
@@ -1688,7 +1691,7 @@ describe('FIX 122 — formatTrace includeMethods strict check', () => {
 
 describe('FIX 123 — CLI searchFile context lines order', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'data.js': `// line 1
 function hello() {
@@ -1725,12 +1728,12 @@ function world() {
         }
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 124 — CLI --exclude captures multiple occurrences', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'src/main.js': `function main() {}`,
             'test/main.test.js': `function testMain() {}`,
@@ -1749,7 +1752,7 @@ describe('FIX 124 — CLI --exclude captures multiple occurrences', () => {
         assert.ok(!result.includes('vendor/'), `should exclude vendor dir, got: ${result}`);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 125 — Rust self:: resolution for lib.rs and main.rs', () => {
@@ -1853,7 +1856,7 @@ describe('FIX 127 — formatGraph truncation hints for both direction', () => {
 
 describe('FIX 128 — CLI show error exits with code 1', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'main.js': `function hello() {}`
         });
@@ -1876,12 +1879,12 @@ describe('FIX 128 — CLI show error exits with code 1', () => {
         assert.ok(exitedWithError, 'show with missing name should exit with non-zero code');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 130 — JS extractImplements/extractInterfaceExtends respects generics', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'main.ts': `
 interface Foo<A, B> {}
@@ -1919,7 +1922,7 @@ class MyClass implements Foo<string, number>, Baz {
         }
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 131 — _attrTypeCache invalidation on rebuild', () => {
@@ -1952,7 +1955,7 @@ class Helper:
 
 describe('FIX 132 — source exit code on not-found', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'main.js': `function hello() {}`
         });
@@ -1990,12 +1993,12 @@ describe('FIX 132 — source exit code on not-found', () => {
         assert.ok(exitedWithError, 'source with nonexistent class should exit with non-zero code');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('FIX 133 — Interactive --file value (space-separated)', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'src/parser.js': `function parse() { return 1; }`,
             'src/utils.js': `function parse() { return 2; }`
@@ -2016,7 +2019,7 @@ describe('FIX 133 — Interactive --file value (space-separated)', () => {
         assert.ok(result.includes('parser'), `should scope to parser.js file, got: ${result}`);
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 // ============================================================================
@@ -2043,7 +2046,7 @@ describe('Bug Hunt: find("*") bare wildcard returns all symbols', () => {
 
 describe('Bug Hunt: --in filter uses path-boundary matching', () => {
     let dir;
-    it('setup', () => {
+    before(() => {
         dir = tmp({
             'src/core/utils.js': 'function helper() { return 1; }\nmodule.exports = { helper };',
             'my-src-backup/old.js': 'function legacy() { return 2; }\nmodule.exports = { legacy };',
@@ -2068,7 +2071,7 @@ describe('Bug Hunt: --in filter uses path-boundary matching', () => {
         assert.ok(results.length > 0, 'should find inner in lib/src/');
     });
 
-    it('cleanup', () => { rm(dir); });
+    after(() => { rm(dir); });
 });
 
 describe('Bug Hunt: graph showAll not always true', () => {
