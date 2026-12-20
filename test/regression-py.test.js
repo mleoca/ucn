@@ -7318,6 +7318,81 @@ describe('fix #300: function-local subclass defs resolve by call-site scope', ()
     });
 });
 
+describe('fix #924: rename the module export entries that follow the selected Python binding', () => {
+    function plan(files) {
+        const dir = tmp({ 'pin.py': 'def run(): return 42\n', ...files });
+        try {
+            const r = execute(idx(dir), 'plan', { name: 'pin.py:1:run', renameTo: 'send' });
+            assert.ok(r.ok, r.error);
+            return r.result;
+        } finally { rm(dir); }
+    }
+
+    it('edits active literals only, including append, extend, concatenation and repeated names', () => {
+        const source = [
+            'def run(): return 42',
+            '__all__ = ["run"]',
+            '__all__.clear()',
+            '__all__.append(r"run"); label = "run"  # run',
+            '__all__.extend(["r" "un", """run"""])',
+            '__all__ += [*("run",), "run"]',
+            'class Box:',
+            '    __all__ = ["run"]',
+            'def local():',
+            '    __all__ = ["run"]',
+        ];
+        const p = plan({ 'pin.py': source.join('\n') });
+        assert.deepStrictEqual(p.changes.map(c => [c.line, c.newExpression]), [
+            [1, 'def send(): return 42'],
+            [4, '__all__.append(r"send"); label = "run"  # run'],
+            [5, '__all__.extend(["send", """send"""])'],
+            [6, '__all__ += [*("send",), "send"]'],
+        ]);
+        assert.ok(p.reviewItems.some(r => r.line === 4 && r.textDependency));
+    });
+
+    it('retains the active list across self-extension and forgets superseded literals', () => {
+        const p = plan({ 'pin.py': [
+            'def run(): return 42',
+            '__all__ = ["run"]',
+            'saved = tuple(__all__)',
+            '__all__ = ["run"]',
+            '__all__ = __all__ + ["run"]',
+        ].join('\n') });
+        assert.deepStrictEqual(p.changes.map(c => c.line), [1, 4, 5]);
+    });
+
+    it('merges a same-line import and preserves a differently named local alias', () => {
+        const p = plan({
+            'api.py': 'from pin import run; __all__ = ["run"]; tag = "run"',
+            'local.py': 'from pin import run as source\ndef run(): return source()\n__all__=["run"]',
+        });
+        assert.deepStrictEqual(p.changes.filter(c => c.file === 'api.py').map(c => c.newExpression),
+            ['from pin import send; __all__ = ["send"]; tag = "run"']);
+        assert.ok(!p.changes.some(c => c.file === 'local.py' && c.line === 3));
+    });
+
+    it('follows a chain of wildcard imports and stops at an explicit list omitting the target', () => {
+        const p = plan({
+            'api.py': 'from pin import *\n__all__ = ["r" "un"]',
+            'bridge.py': 'from api import *\n__all__ = ["run"]',
+            'closed.py': 'from bridge import *\n__all__ = []',
+            'local.py': 'from closed import *\ndef run(): return 1\n__all__ = ["run"]',
+        });
+        assert.deepStrictEqual(p.changes.filter(c => c.file !== 'pin.py').map(c => [c.file, c.newExpression]),
+            [['api.py', '__all__ = ["send"]'], ['bridge.py', '__all__ = ["send"]']]);
+    });
+
+    for (const list of ['["r\\x75n"]', 'choose()', '["r"\n"un"]']) {
+        it('withholds partial edits for ' + JSON.stringify(list), () => {
+            const p = plan({ 'api.py': 'from pin import run\n__all__ = ' + list });
+            assert.ok(p.changes.length >= 2);
+            assert.ok(p.changes.every(c => c.needsReview && !c.newExpression));
+            assert.ok(p.changes.some(c => c.suggestion.includes('__all__')));
+        });
+    }
+});
+
 describe('fix #300: plan renames Python __all__ string entries', () => {
     const dunderFixture = {
         'pkg/api.py': [

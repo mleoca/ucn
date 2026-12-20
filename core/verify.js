@@ -3850,6 +3850,107 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
     return first.def;
 }
 
+// __all__ entries refer to the module binding, not to any string that
+// happens to share a line with an entry. Use the same ordered list reader
+// as api. A dynamic list can hide the spelling entirely (escapes, calls,
+// aliases), so it cannot support a partial automatic rename.
+function planPythonExportEdits(index, def, name, renameTo, changes) {
+    const { pythonApiScope } = require('./graph');
+    const { pythonExportNameSites } = require('../languages/python');
+    const files = new Set();
+    const pin = index.files.get(def.file);
+    if (pin && !pythonApiScope(pin).local.has(def.nameLine || def.startLine)) files.add(def.file);
+    for (const change of changes) {
+        if (change.editKind !== 'import' || change.keepsLocalName) continue;
+        const abs = path.resolve(index.root, change.file);
+        const entry = index.files.get(abs);
+        if (entry?.importBindings?.some(b => b.name === name && (!b.alias || b.alias === name) &&
+            !b.deferred && b.line === change.line)) files.add(abs);
+    }
+    // A star import can feed another __all__ without any editable import
+    // token. Walk only importers of the changed module, once per file.
+    // Stop at an explicit list omitting the name. Overlapping stars or
+    // local bindings cannot establish a unique provider.
+    for (const file of files) {
+        const source = index.files.get(file);
+        if (!source || source.language !== 'python') continue;
+        const scope = pythonApiScope(source);
+        if (scope.dynamic) return source.relativePath;
+        if (scope.names ? !scope.names.has(name) : name.startsWith('_')) continue;
+        for (const next of index.exportGraph.get(file) || []) {
+            const entry = index.files.get(next);
+            if (entry?.language !== 'python' || files.has(next)) continue;
+            const stars = entry.importDetails.filter(d => d.names?.includes('*'));
+            const star = stars.find(d => entry.moduleResolved?.[d.module] === source.relativePath);
+            if (!star) continue;
+            const api = pythonApiScope(entry);
+            const conflict = key => entry.moduleAssignedNames?.includes(key) ||
+                entry.importBindings.some(b => (b.alias || b.name) === key) ||
+                entry.symbols.some(s => s.name === key && !s.className && !api.local.has(s.nameLine || s.startLine));
+            if (stars.length !== 1 || star.deferred || api.dynamic || conflict(name) || conflict(renameTo) ||
+                (!scope.names && renameTo.startsWith('_'))) return entry.relativePath + ':' + star.line;
+            const tree = index._getParsedTree(next, index._readFile(next), 'python');
+            if (!tree?.rootNode.namedChildren.some(node => node.type === 'import_from_statement' &&
+                node.startPosition.row + 1 === star.line && node.namedChildren.some(n => n.type === 'wildcard_import'))) {
+                return entry.relativePath + ':' + star.line;
+            }
+            files.add(next);
+        }
+    }
+    for (const file of files) {
+        const entry = index.files.get(file);
+        if (entry?.language !== 'python') continue;
+        const scope = pythonApiScope(entry);
+        const rel = entry.relativePath;
+        if (scope.dynamic) return rel;
+        if (!scope.names?.has(name)) continue;
+        const content = index._readFile(file);
+        const tree = index._getParsedTree(file, content, 'python');
+        const sites = tree && pythonExportNameSites(tree.rootNode, name);
+        if (!sites?.length) return rel;
+        const byLine = new Map();
+        for (const site of sites) {
+            const line = site.startPosition.row + 1;
+            if (site.endPosition.row !== line - 1) return rel + ':' + line;
+            if (!byLine.has(line)) byLine.set(line, []);
+            byLine.get(line).push(site);
+        }
+        const lines = content.split('\n');
+        for (const [line, spans] of byLine) {
+            const raw = lines[line - 1];
+            const columns = [];
+            let updated = raw;
+            for (const site of spans.sort((a, b) => b.startIndex - a.startIndex)) {
+                if (site.type === 'concatenated_string') {
+                    const { column } = site.startPosition;
+                    updated = updated.slice(0, column) + JSON.stringify(renameTo) + updated.slice(site.endPosition.column);
+                } else {
+                    const col = site.firstChild?.endPosition.column;
+                    if (col == null || raw.slice(col, col + name.length) !== name) return rel + ':' + line;
+                    columns.push(col);
+                    updated = updated.slice(0, col) + renameTo + updated.slice(col + name.length);
+                }
+            }
+            const edit = columns.length === spans.length && { rawSource: raw, oldName: name, newName: renameTo, columns };
+            let change = changes.find(c => c.file === rel && c.line === line);
+            if (change) {
+                if (change.needsReview || !mergeTokenEdit(change, edit)) return rel + ':' + line;
+            } else {
+                change = tagTokenEdit({
+                    file: rel, line, expression: raw.trim(), newExpression: updated.trim(),
+                    suggestion: 'Update __all__ entry: ' + updated.trim(), editKind: 'reference',
+                }, edit);
+                changes.push(change);
+            }
+            // Another string or comment on the line can still require review.
+            if (raw.split(name).length - 1 === columns.length) {
+                Object.defineProperty(change, 'dunderAllEntry', { value: true });
+            }
+        }
+    }
+    return null;
+}
+
 // A missed dot call can still compile after the rename: a different
 // impl may take the old spelling. Check the entire renamed trait slot,
 // including a provided method inherited without a written impl member.
@@ -4087,6 +4188,7 @@ function plan(index, name, options = {}) {
     // configuration alternatives (fix #419).
     const renameClosure = [def];
     let rustTraitSlot;
+    let unresolvedPythonExports;
     // Contract membership (fix #360): project slot roots the rename closed
     // over, and Go satisfaction sites the closure could not complete.
     const contractRootDefs = [];
@@ -4794,79 +4896,8 @@ function plan(index, name, options = {}) {
             }
         }
 
-        // Python __all__ string entries are rename edits (fix #300,
-        // requests-measured): `__all__ = (..., "put", ...)` names the
-        // module-level binding by STRING — after the def and the import that
-        // binds it are renamed, the dangling entry is a compiler-checked
-        // break (pyright reportUnsupportedDunderAll). grep sees inside
-        // strings; the plan must too. Scan exactly the files whose
-        // module-level binding of the name this plan renames: the pin's own
-        // module (module-level pins only) and every file receiving an
-        // [import] edit. AST-detected: string elements of an __all__
-        // assignment matching the name exactly; dynamic __all__ manipulation
-        // stays out of scope.
-        if (!def.className) {
-            const pathMod = require('path');
-            const dunderFiles = new Set([def.file]);
-            for (const change of changes) {
-                if (change.editKind !== 'import' || change.keepsLocalName) continue;
-                const abs = pathMod.isAbsolute(change.file)
-                    ? change.file : pathMod.join(index.root, change.file);
-                dunderFiles.add(abs);
-            }
-            for (const abs of dunderFiles) {
-                const fe = index.files.get(abs);
-                if (!fe || fe.language !== 'python') continue;
-                let content;
-                try { content = index._readFile(abs); } catch { continue; }
-                if (!content.includes('__all__')) continue;
-                const parser = getParser('python');
-                const tree = parser && (index._getParsedTree?.(abs, content, 'python') ||
-                    safeParse(parser, content));
-                if (!tree) continue;
-                const lines = content.split('\n');
-                const rel = fe.relativePath || abs;
-                const stack = [tree.rootNode];
-                while (stack.length > 0) {
-                    const node = stack.pop();
-                    if (node.type === 'assignment' || node.type === 'augmented_assignment') {
-                        const left = node.childForFieldName('left');
-                        if (left?.text !== '__all__') continue;
-                        const right = node.childForFieldName('right');
-                        if (!right) continue;
-                        const strStack = [right];
-                        while (strStack.length > 0) {
-                            const s = strStack.pop();
-                            if (s.type === 'string') {
-                                const inner = s.text.replace(/^[rbuf]*["']/i, '').replace(/["']$/, '');
-                                if (inner !== name) continue;
-                                const lineNo = s.startPosition.row + 1;
-                                if (changes.some(c => c.file === rel && c.line === lineNo)) continue;
-                                const sourceLine = lines[lineNo - 1] || '';
-                                const quoteRe = new RegExp(`(["'])${escapeRegExp(name)}\\1`, 'g');
-                                const newLine = sourceLine.replace(quoteRe, `$1${options.renameTo}$1`);
-                                if (newLine === sourceLine) continue;
-                                const entryChange = {
-                                    file: rel,
-                                    line: lineNo,
-                                    expression: sourceLine.trim(),
-                                    suggestion: `Update __all__ entry: ${newLine.trim()}`,
-                                    newExpression: newLine.trim(),
-                                    editKind: 'reference',
-                                };
-                                // The edited entry is no text dependency left
-                                // for review (fix #424).
-                                Object.defineProperty(entryChange, 'dunderAllEntry', { value: true });
-                                changes.push(entryChange);
-                            } else {
-                                for (let i = 0; i < s.namedChildCount; i++) strStack.push(s.namedChild(i));
-                            }
-                        }
-                        continue;
-                    }
-                    for (let i = 0; i < node.namedChildCount; i++) stack.push(node.namedChild(i));
-                }
-            }
+        if (planLang === 'python' && !def.className) {
+            unresolvedPythonExports = planPythonExportEdits(index, def, name, options.renameTo, changes);
         }
 
         // Overload signatures and their implementation are ONE callable
@@ -7199,6 +7230,10 @@ function plan(index, name, options = {}) {
     if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
+    } else if (unresolvedPythonExports) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check __all__ in ' + unresolvedPythonExports + ' before renaming "' + name +
+            '". A partial edit can break imports.');
     } else if (dispatchRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Confirm which implementation of "' + name + '" applies at ' + dispatchRisk.file + ':' + dispatchRisk.line +

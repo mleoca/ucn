@@ -458,7 +458,7 @@ function _processState(node, objects, lines) {
 // The module's public list has different semantics from the evidence that
 // keeps a possible import alive for deadcode. Read only direct, ordered
 // literal operations. Unknown control flow or mutation leaves a diagnostic.
-function pythonApiNames(root) {
+function pythonApiNames(root, track) {
     // Undefined means implicit, null means dynamic, an empty Set means
     // explicitly no exports. Repeated self-extensions must stay bounded.
     let names;
@@ -476,6 +476,11 @@ function pythonApiNames(root) {
         if (node?.type !== 'string' || node.firstChild?.text?.toLowerCase().includes('b') ||
             node.text.includes('\\')) return null;
         return literalStringValue(node);
+    };
+    const element = node => {
+        const name = literal(node);
+        if (track && name === track.name) track.sites.push(node);
+        return name;
     };
     const sequence = (node, depth = 0) => {
         if (!node || depth > 16) return null;
@@ -495,7 +500,7 @@ function pythonApiNames(root) {
                 if (!values) return null;
                 for (const value of values) out.add(value);
             } else {
-                const name = literal(item);
+                const name = element(item);
                 if (name == null) return null;
                 out.add(name);
             }
@@ -510,8 +515,13 @@ function pythonApiNames(root) {
         if (left?.type === 'identifier' && left.text === '__all__') {
             const value = expr.childForFieldName('right');
             if (!value) continue; // An annotation alone does not bind the name.
-            if (expr.type === 'assignment') names = sequence(value);
-            else if (expr.type === 'augmented_assignment' && expr.childForFieldName('operator')?.type === '+=') {
+            if (expr.type === 'assignment') {
+                // A new list supersedes previous references unless it
+                // incorporates the previous value (e.g. __all__ + [...]).
+                if (track && !value.descendantsOfType('identifier').some(n => n.text === '__all__') &&
+                    value.type !== 'identifier') track.sites.length = 0;
+                names = sequence(value);
+            } else if (expr.type === 'augmented_assignment' && expr.childForFieldName('operator')?.type === '+=') {
                 add(sequence(value));
             } else names = null;
             continue;
@@ -521,10 +531,12 @@ function pythonApiNames(root) {
         if (target?.type === 'identifier' && target.text === '__all__') {
             const method = fn.childForFieldName('attribute')?.text;
             const args = items(expr.childForFieldName('arguments'));
-            if (args.length === 0 && method === 'clear') names = new Set();
-            else if (args.length === 1 && method === 'extend') add(sequence(args[0]));
+            if (args.length === 0 && method === 'clear') {
+                names = new Set();
+                if (track) track.sites.length = 0;
+            } else if (args.length === 1 && method === 'extend') add(sequence(args[0]));
             else if (args.length === 1 && method === 'append') {
-                const name = literal(args[0]);
+                const name = element(args[0]);
                 add(name == null ? null : [name]);
             } else names = null;
             continue;
@@ -532,6 +544,7 @@ function pythonApiNames(root) {
         if (statement.type === 'delete_statement' && statement.namedChildCount === 1 &&
             statement.namedChild(0).type === 'identifier' && statement.namedChild(0).text === '__all__') {
             names = undefined;
+            if (track) track.sites.length = 0;
             continue;
         }
         // Iterating the list does not itself mutate it. Check the body
@@ -541,6 +554,14 @@ function pythonApiNames(root) {
             !(n.parent.type === 'for_statement' && sameNode(n.parent.childForFieldName('right'), n)))) names = null;
     }
     return names ? [...names].sort() : names;
+}
+
+// Reuse exactly the list semantics used by API and deletion analysis.
+// Keep the AST references in this operation only.
+function pythonExportNameSites(root, name) {
+    const track = { name, sites: [] };
+    const names = pythonApiNames(root, track);
+    return names === null ? null : names?.includes(name) ? track.sites : [];
 }
 
 function pythonApiVisibility(root, bindings, moduleAssigned) {
@@ -7650,6 +7671,7 @@ function checkedImportAt(root, line, module) {
 }
 
 module.exports = {
+    pythonExportNameSites,
     checkDirectiveComment,
     checkFileDirectiveComment,
     checkSuppressedAt,
