@@ -1044,7 +1044,8 @@ function clearAllCaches() {
 // v380 (fix #885): Record the identifier line for decorated JS methods and applied member usage kinds.
 // v381 (fix #857): Rebuild reachability with registration-specific entrypoint roots.
 // v382 (fix #900): Scope inferred receiver types to the parameters and declarations that own them.
-const CACHE_FORMAT_VERSION = 382;
+// v383 (fix #859): Regenerate reachable symbols for bound Python router decorators.
+const CACHE_FORMAT_VERSION = 383;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -16,7 +16,7 @@ const fs = require('fs');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const path = require('path');
 const { getCachedCalls } = require('./callers');
-const { AstSession, findDecl, registrationReader, registrationHandler, aspNetMethods } = require('./route-graph');
+const { AstSession, findDecl, pythonRouteBindings, registrationReader, registrationHandler, aspNetMethods } = require('./route-graph');
 const { getLanguageAdapter } = require('../languages');
 
 // ============================================================================
@@ -85,7 +85,7 @@ const FRAMEWORK_PATTERNS = [
         type: 'http',
         framework: 'flask',
         detection: 'decorator',
-        pattern: /^(app|bp|blueprint)\.(route|get|post|put|delete|patch)/,
+        pattern: /^(app|bp|blueprint)\.(route|get|post|put|delete|patch)(?:\s*\(|$)/,
         importSignal: /^flask\b/,
     },
 
@@ -96,7 +96,7 @@ const FRAMEWORK_PATTERNS = [
         type: 'http',
         framework: 'fastapi',
         detection: 'decorator',
-        pattern: /^(app|router)\.(get|post|put|delete|patch|options|head)/,
+        pattern: /^(app|router)\.(get|post|put|delete|patch|options|head)(?:\s*\(|$)/,
         importSignal: /^fastapi\b/,
     },
 
@@ -612,12 +612,13 @@ const ENTRYPOINT_FRAMEWORKS = Object.freeze(
  * @param {string} language - File language
  * @returns {{ pattern: object, matchedOn: string }|null}
  */
-function matchDecoratorOrModifier(symbol, language, fileEntry = null) {
+function matchDecoratorOrModifier(symbol, language, fileEntry = null, index = null) {
     const decorators = symbol.decorators || [];
     const modifiers = symbol.modifiers || [];
     const modules = (fileEntry?.imports || []).map(imp =>
         typeof imp === 'string' ? imp : String(imp?.module || ''));
 
+    const bindings = pythonRouteBindings(index, symbol);
     const matches = [];
     for (const fp of FRAMEWORK_PATTERNS) {
         if (!fp.languages.has(language)) continue;
@@ -625,7 +626,11 @@ function matchDecoratorOrModifier(symbol, language, fileEntry = null) {
             !modules.some(moduleName => fp.requireImportSignal.test(moduleName))) continue;
 
         if (fp.detection === 'decorator') {
-            const matched = decorators.find(d => fp.pattern.test(d));
+            const router = fp.id === 'flask-route' || fp.id === 'fastapi-route';
+            const matched = decorators.find(d => {
+                const binding = router && bindings?.get(d);
+                return binding ? !binding.shadow && fp.framework === binding.framework : fp.pattern.test(d);
+            });
             if (matched) matches.push({ pattern: fp, matchedOn: `@${matched}` });
         }
 
@@ -913,7 +918,7 @@ function detectEntrypoints(index, options = {}) {
             if (!fileEntry) continue;
 
             // Check decorator/modifier-based patterns
-            const match = matchDecoratorOrModifier(symbol, fileEntry.language, fileEntry);
+            const match = matchDecoratorOrModifier(symbol, fileEntry.language, fileEntry, index);
             if (match) {
                 const key = `${symbol.file}:${symbol.startLine}:${name}`;
                 if (seen.has(key)) continue;
@@ -1410,7 +1415,7 @@ function isFrameworkEntrypoint(symbol, index) {
     if (!fileEntry) return false;
 
     // Fast path: check decorator/modifier patterns (no index scan needed)
-    if (matchDecoratorOrModifier(symbol, fileEntry.language, fileEntry)) {
+    if (matchDecoratorOrModifier(symbol, fileEntry.language, fileEntry, index)) {
         return true;
     }
 

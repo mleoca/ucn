@@ -3823,6 +3823,84 @@ describe('Feature B: Python awaited flag + audit-async', () => {
 // endpoints command — Python (Flask + FastAPI)
 // ============================================================================
 
+describe('fix #859: Python route decorators follow their local Flask or FastAPI constructor', () => {
+    it('agrees across both surfaces for factory aliases, local imports and nonstandard receiver names', () => {
+        const dir = tmp({ 'api.py': [
+            'from fastapi import APIRouter as Routes',
+            'import flask as web',
+            'shop = Routes()',
+            'actualités = web.Blueprint("news", __name__)',
+            '@shop.get("/items")',
+            'def read_items(): pass',
+            '@actualités.route(rule="/latest", methods=["GET", "POST"])',
+            'def news(): pass',
+            'def install():',
+            '    from flask import Blueprint as Section',
+            '    import fastapi as fa',
+            '    local = Section("local", __name__)',
+            '    tasks = fa.APIRouter()',
+            '    @local.patch("/save")',
+            '    def save(): pass',
+            '    @tasks.api_route(path="/tasks", methods=["GET", "DELETE"])',
+            '    def task(): pass',
+            '    return local, tasks',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+            assert.deepStrictEqual(entries.map(e => [e.name, e.framework]), [
+                ['read_items', 'fastapi'], ['news', 'flask'], ['save', 'flask'], ['task', 'fastapi'],
+            ]);
+            const rows = execute(index, 'endpoints', { serverOnly: true }).result.routes;
+            assert.deepStrictEqual(rows.map(r => [r.handler, r.framework, r.method, r.path]), [
+                ['read_items', 'fastapi', 'GET', '/items'],
+                ['news', 'flask', 'GET', '/latest'], ['news', 'flask', 'POST', '/latest'],
+                ['save', 'flask', 'PATCH', '/save'],
+                ['task', 'fastapi', 'DELETE', '/tasks'], ['task', 'fastapi', 'GET', '/tasks'],
+            ]);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(execute(cached, 'entrypoints', { type: 'http' }).result, entries);
+            assert.deepStrictEqual(execute(cached, 'endpoints', {}).result.routes, rows);
+        } finally { rm(dir); }
+    });
+
+    it('withholds inherited prefixes and labels from parameters, dynamic paths and prefix-only method matches', () => {
+        const dir = tmp({ 'views.py': [
+            'from fastapi import APIRouter',
+            'from flask import Blueprint',
+            'router = APIRouter(prefix="/api")',
+            'bp = Blueprint("users", __name__, url_prefix="/members")',
+            '@router.get("/real")',
+            'def real(): pass',
+            '@bp.post("/create")',
+            'def create(): pass',
+            'def configure(router, bp):',
+            '    @router.get("/unknown")',
+            '    def unknown(): pass',
+            '    @bp.route("/other")',
+            '    def other(): pass',
+            '@router.get_data("/bad")',
+            'def not_a_route(): pass',
+            '@bp.postprocess("/bad")',
+            'def not_a_handler(): pass',
+            '@router.get("/prefix/" + suffix)',
+            'def dynamic(): pass',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+            assert.deepStrictEqual(entries.map(e => e.name), ['real', 'create', 'dynamic']);
+            const rows = execute(index, 'endpoints', {}).result.routes;
+            assert.deepStrictEqual(rows.map(r => [r.handler, r.framework, r.path]), [
+                ['real', 'fastapi', '/api/real'], ['create', 'flask', '/members/create'],
+                ['unknown', 'unknown-python', '/unknown'], ['other', 'unknown-python', '/other'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('endpoints command (Python)', () => {
     const FIXTURE = path.join(FIXTURES_PATH, 'endpoints', 'python');
 

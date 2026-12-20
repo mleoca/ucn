@@ -1864,6 +1864,80 @@ function locateSpan(root, start, end, type) {
     return node && node.type === type && node.startIndex === start && node.endIndex === end ? node : null;
 }
 
+// Constructor identity at the decorator's lexical read. Receiver spelling
+// alone is neither a framework label nor proof that a shadowed name denotes
+// the module-level router. Cache only the resulting facts, never AST nodes.
+const PY_ROUTE_FACTORIES = new Map([
+    ['fastapi.APIRouter', 'fastapi'], ['fastapi.routing.APIRouter', 'fastapi'],
+    ['fastapi.FastAPI', 'fastapi'], ['fastapi.applications.FastAPI', 'fastapi'],
+    ['flask.Blueprint', 'flask'], ['flask.blueprints.Blueprint', 'flask'],
+    ['flask.Flask', 'flask'], ['flask.app.Flask', 'flask'],
+]);
+
+function pythonRouteBindings(index, symbol) {
+    if (!index || !symbol.decorators?.length || !symbol.sourceSpan) return null;
+    const file = symbol.file;
+    const entry = index.files.get(file);
+    if (entry?.language !== 'python') return null;
+    const cache = index._endpointsCache || (index._endpointsCache = {});
+    const byFile = cache.pythonRouteBindings || (cache.pythonRouteBindings = new Map());
+    if (!byFile.has(file)) {
+        const facts = new Map();
+        byFile.set(file, facts);
+        if (!entry.importBindings?.some(b => ['fastapi', 'flask'].includes(b.module?.split('.')[0]))) return null;
+        const root = queryRoot(index, file);
+        if (!root) return null;
+        const session = new AstSession(index);
+        const { pythonPossibleValues, pythonIdentity } = require('./python-binding-identity');
+        const memo = new Map();
+        for (const sym of entry.symbols) {
+            if (!sym.decorators?.length || !sym.sourceSpan) continue;
+            const def = locateSpan(root, sym.sourceSpan.start, sym.sourceSpan.end, 'decorated_definition');
+            for (const dec of namedChildren(def)) {
+                if (dec.type !== 'decorator') continue;
+                const call = dec.namedChild(0);
+                const fn = field(call, 'function');
+                const receiver = field(fn, 'object');
+                const verb = field(fn, 'attribute')?.text;
+                if (receiver?.type !== 'identifier' || !['get', 'post', 'put', 'patch', 'delete', 'head',
+                    'options', 'route', 'api_route'].includes(verb)) continue;
+                const values = pythonPossibleValues(receiver, memo);
+                let framework;
+                const local = findDecl(session, file, receiver.text, receiver);
+                if (values?.length === 1 && values[0].type === 'call' && values[0].endIndex <= dec.startIndex) {
+                    const identity = pythonIdentity(field(values[0], 'function'), memo);
+                    framework = PY_ROUTE_FACTORIES.get(identity);
+                }
+                const shadow = local?.kind === 'param' || values?.length > 1;
+                if (!framework && !shadow) continue;
+                if (framework === 'flask' && ['head', 'options', 'api_route'].includes(verb)) continue;
+                if (verb === 'api_route' && framework !== 'fastapi') continue;
+                if (framework === 'fastapi' && verb === 'route') continue;
+                const key = sym.sourceSpan.start;
+                if (!facts.has(key)) facts.set(key, new Map());
+                const args = namedChildren(field(call, 'arguments')).filter(a => !isComment(a));
+                const keyword = framework === 'flask' ? 'rule' : 'path';
+                const named = args.find(a => a.type === 'keyword_argument' && field(a, 'name')?.text === keyword);
+                const pathArg = named ? field(named, 'value') : args[0];
+                const path = isStringLiteral(pathArg) && !pathArg.descendantsOfType('interpolation').length
+                    ? readLiteral(pathArg) : null;
+                facts.get(key).set(dec.text.slice(1), { framework, shadow, path, verb, receiver: receiver.text });
+            }
+        }
+    }
+    return byFile.get(file).get(symbol.sourceSpan.start);
+}
+
+function queryRoot(index, file) {
+    index._beginOp?.();
+    try {
+        const lang = index.files.get(file)?.language;
+        return index._getParsedTree?.(file, index._readFile(file), lang)?.rootNode || null;
+    } catch (_) { return null; }
+    finally { index._endOp?.(); }
+}
+
+
 // Resolve the exact registration argument list once per call, sharing the
 // operation's language-specific view of the file (including C# directives).
 // JS and Go record the whole call span. C# records the selected member token.
@@ -1871,14 +1945,7 @@ function locateSpan(root, start, end, type) {
 function registrationReader(index, file) {
     let root;
     return call => {
-        if (root === undefined) {
-            index._beginOp?.();
-            try {
-                const lang = index.files.get(file)?.language;
-                root = index._getParsedTree?.(file, index._readFile(file), lang)?.rootNode || null;
-            } catch (_) { root = null; }
-            finally { index._endOp?.(); }
-        }
+        if (root === undefined) root = queryRoot(index, file);
         if (!root) return null;
         let node = null;
         if (call.callStart != null && call.callEnd != null) {
@@ -1983,6 +2050,7 @@ module.exports = {
     AstSession,
     buildRouteGraph,
     locateSpan,
+    pythonRouteBindings,
     registrationReader,
     registrationHandler,
     aspNetMethods,

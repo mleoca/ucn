@@ -1599,16 +1599,27 @@ function collectMethodRoutes(sess, sym, lang, classPrefix, fileEntry = null,
 
     // ── Python decorators (Flask, FastAPI) ───────────────────────────
     if (lang === 'python' && sym.decorators) {
+        const bindings = routeGraph.pythonRouteBindings(sess.index, sym);
         for (const decRaw of sym.decorators) {
+            const binding = bindings?.get(decRaw);
             // Decorator text in Python is the full source: "app.route('/users', methods=['GET'])"
+            if (binding?.framework && !binding.shadow) {
+                if (binding.path == null) continue;
+                const methods = binding.verb === 'route' || binding.verb === 'api_route'
+                    ? decoratorMethodsKwarg(sess, decRaw) || ['GET'] : [binding.verb.toUpperCase()];
+                for (const method of methods) {
+                    out.push({ method, path: binding.path, framework: binding.framework, receiver: binding.receiver });
+                }
+                continue;
+            }
             for (const r of parsePythonDecoratorFull(decRaw, fileEntry, pythonReceiverFramework, sess)) {
                 out.push({
                     method: r.method,
                     path: r.path,
-                    framework: r.framework,
+                    framework: binding?.shadow ? 'unknown-python' : r.framework,
                     // fix #282: the decorator's receiver variable keys the
                     // composed mount-prefix lookup in extractServerRoutes.
-                    receiver: r.receiver,
+                    receiver: binding?.shadow ? null : r.receiver,
                 });
             }
         }
