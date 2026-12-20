@@ -1420,7 +1420,17 @@ function declaredTypeParameterNames(...trees) {
     return [...names].sort();
 }
 
+// @obj.hook applies the terminal member to the declaration. Leave
+// @factory(arg) and the interior parts of longer paths to normal
+// classification. This is syntax evidence only, never receiver evidence.
+function appliedDecorator(member) {
+    let outer = member;
+    while (outer.parent?.type === 'parenthesized_expression') outer = outer.parent;
+    return outer.parent?.type === 'decorator';
+}
+
 module.exports = {
+    appliedDecorator,
     TYPE_PARAMETER_PARENTS,
     TYPE_PARAMETER_NAME_TOKENS,
     declaredTypeParameterNames,

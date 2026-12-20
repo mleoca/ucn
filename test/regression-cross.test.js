@@ -18,6 +18,72 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #885: applied decorator members are visible to callers and rename', () => {
+    const { clearProjectCache } = require('../core/cache');
+    function inspect(index, name, lines) {
+        const context = execute(index, 'context', { name }).result;
+        const plan = execute(index, 'plan', { name, renameTo: 'alternate' }).result;
+        assert.ok(context.meta.account.conserved && plan.account.conserved);
+        assert.deepStrictEqual(context.unverifiedCallers.map(s => s.line), lines);
+        assert.deepStrictEqual(plan.unverifiedSites.map(s => s.line), lines);
+        assert.ok(!plan.changes.some(c => lines.includes(c.line) && c.newExpression));
+        return { context, plan };
+    }
+
+    for (const ext of ['py', 'js', 'ts', 'tsx', 'html']) {
+        const py = ext === 'py';
+        const html = ext === 'html';
+        it('distinguishes an applied member from the same name on the declaration in .' + ext, () => {
+            const file = 'app.' + ext;
+            const lines = py ? [
+                'class Hooks:', '    def hook(self, f): return f', 'h = Hooks()',
+                '@h.hook', 'def hook(): pass', '@((h.hook))', 'class Wrapped: pass',
+                '@h.hook.extra', 'class Inner: pass', '@factory(h.hook)', 'class Argument: pass',
+            ] : [
+                'class Hooks { hook(m) { return m; } }', 'const h = new Hooks();',
+                'class C {', '@h.hook', 'hook() {}', '}',
+                '@h.hook.extra', 'class Inner {}', '@factory(h.hook)', 'class Argument {}',
+                '@((h.hook))', 'class Wrapped {}', '@(new Hooks().hook)', 'class Other {}',
+            ];
+            if (html) { lines.unshift('<script>'); lines.push('</script>'); }
+            const dir = tmp({ [file]: lines.join('\n') });
+            try {
+                const name = file + ':' + (py || html ? 2 : 1) + ':hook';
+                const applied = py ? [4, 6] : html ? [5, 12, 14] : [4, 11, 13];
+                const fresh = idx(dir);
+                const { context, plan } = inspect(fresh, name, applied);
+                assert.strictEqual(context.meta.account.nonCall.definitions, 2);
+                assert.strictEqual(context.meta.account.nonCall.references, 2);
+                assert.ok(!context.callers.some(s => applied.includes(s.line)));
+                fresh.saveCache();
+                const cached = new ProjectIndex(dir);
+                assert.ok(cached.loadCache());
+                assert.deepStrictEqual(inspect(cached, name, applied).plan, plan);
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+
+        if (html) continue;
+        it('keeps a namespace edit and leaves a parameter shadow unresolved in .' + ext, () => {
+            const file = 'api.' + ext;
+            const dir = tmp({
+                [file]: py ? 'def hook(f): return f' : 'export function hook(value, ctx) { return value; }',
+                ['client.' + ext]: (py ? [
+                    'import api as service', '@service.hook', 'class Remote: pass',
+                    'def install(service):', '    @service.hook', '    class Local: pass',
+                ] : [
+                    'import * as service from "./api";', '@service.hook', 'class Remote {}',
+                    'function install(service) {', '    @service.hook', '    class Local {}', '}',
+                ]).join('\n'),
+            });
+            try {
+                const { plan } = inspect(idx(dir), file + ':1:hook', [5]);
+                assert.deepStrictEqual(plan.changes.map(c => c.line), [1, 2]);
+                assert.strictEqual(plan.changes[1].newExpression, '@service.alternate');
+            } finally { rm(dir); }
+        });
+    }
+});
+
 describe('fix #846: proved references beside unverified calls', () => {
     const { applyRenamePlan } = require('./helpers');
     const { clearProjectCache } = require('../core/cache');

@@ -20,6 +20,7 @@ const {
     extractJSDocstring,
     buildTypeAnnotations,
     visitNameNodes,
+    appliedDecorator,
     sameNode,
     parseErrorRegions,
 } = require('./utils');
@@ -1804,6 +1805,7 @@ function extractClassMembers(classNode, codeOrLines) {
                     endLine,
                     sourceSpan,
                     memberType,
+                    ...(nameNode.startPosition.row + 1 !== startLine && { nameLine: nameNode.startPosition.row + 1 }),
                     ...(accessMatch && { modifiers: [accessMatch[1]] }),
                     isAsync,
                     isGenerator: isGen,
@@ -6259,14 +6261,27 @@ function findExportsInCode(code, parser) {
     return exports;
 }
 
-/**
- * Find all usages of a name in code using AST
- * @param {string} code - Source code
- * @param {string} name - Symbol name to find
- * @param {object} parser - Tree-sitter parser instance
- * @param {object} [tree] - Pre-parsed tree (per-operation cache); parsed here when absent
- * @returns {Array<{line: number, column: number, usageType: string}>}
- */
+// Preserve namespace references for module-aware rename. A same-named
+// parameter or a local instance does not inherit the import.
+function jsDecoratorMember(node) {
+    if (!appliedDecorator(node)) {
+        // The JS grammar can split @(x.hook) before a class into an
+        // isolated @ error followed by a parenthesized expression.
+        if (node.parent?.type !== 'parenthesized_expression') return false;
+        let expr = node.parent;
+        while (expr.parent?.type === 'parenthesized_expression') expr = expr.parent;
+        const stmt = expr.parent;
+        if (stmt?.type !== 'expression_statement' || stmt.nextNamedSibling?.type !== 'class_declaration') return false;
+        const marker = stmt.previousNamedSibling;
+        if (marker?.type !== 'ERROR' || marker.childCount !== 1 || marker.firstChild?.type !== '@') return false;
+    }
+    const receiver = node.childForFieldName('object');
+    if (receiver?.type !== 'identifier') return true;
+    const binding = declarationVisibleAt(receiver, receiver.text);
+    return binding?.spec?.type !== 'namespace_import' &&
+        !(binding?.kind === 'declarator' && isImportInitializerNode(binding.value));
+}
+
 /** A shorthand property of a module export object (`module.exports = { f }`, `export default { f }`). */
 function jsExportObjectShorthand(node) {
     const object = node.parent;
@@ -6280,6 +6295,14 @@ function jsExportObjectShorthand(node) {
         left.startsWith('module.exports.') || left.startsWith('exports.');
 }
 
+/**
+ * Find all usages of a name in code using AST
+ * @param {string} code - Source code
+ * @param {string} name - Symbol name to find
+ * @param {object} parser - Tree-sitter parser instance
+ * @param {object} [tree] - Pre-parsed tree (per-operation cache); parsed here when absent
+ * @returns {Array<{line: number, column: number, usageType: string}>}
+ */
 function findUsagesInCode(code, name, parser, tree, options = {}) {
     tree = tree || parseTree(parser, code);
     const usages = [];
@@ -6299,7 +6322,8 @@ function findUsagesInCode(code, name, parser, tree, options = {}) {
             const call = computed.parent;
             const receiver = computed.childForFieldName('object');
             usages.push({ line: node.startPosition.row + 1, column: node.startPosition.column,
-                usageType: call?.type === 'call_expression' && sameNode(call.childForFieldName('function'), computed) ? 'call' : 'reference',
+                usageType: (call?.type === 'call_expression' && sameNode(call.childForFieldName('function'), computed)) ||
+                    jsDecoratorMember(computed) ? 'call' : 'reference',
                 ...(['identifier', 'this', 'super'].includes(receiver?.type) && { receiver: receiver.text }) });
             return true;
         }
@@ -6351,6 +6375,14 @@ function findUsagesInCode(code, name, parser, tree, options = {}) {
             // Call: identifier is function in call_expression
             else if (parent.type === 'call_expression' &&
                      sameNode(parent.childForFieldName('function'), node)) {
+                usageType = 'call';
+            }
+            // TypeScript can recover the receiver of
+            // @(new Service().hook) as ERROR ending with the dot,
+            // leaving the applied name as its identifier sibling.
+            else if (node.type === 'identifier' && parent.type === 'parenthesized_expression' &&
+                parent.hasError && appliedDecorator(parent) && node.previousNamedSibling?.type === 'ERROR' &&
+                node.previousNamedSibling.lastChild?.type === '.') {
                 usageType = 'call';
             }
             // New expression: identifier is constructor
@@ -6443,7 +6475,7 @@ function findUsagesInCode(code, name, parser, tree, options = {}) {
                 const object = parent.childForFieldName('object');
                 // Check if this is a method call
                 const grandparent = parent.parent;
-                if (grandparent && grandparent.type === 'call_expression') {
+                if (grandparent?.type === 'call_expression' || jsDecoratorMember(parent)) {
                     usageType = 'call';
                 } else {
                     usageType = 'reference';

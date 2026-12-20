@@ -348,7 +348,7 @@ function classifyGroundLines(index, name, groundSet, claimedKeys, referenceRows)
     for (const def of index.symbols.get(name) || []) {
         if (!def.file) continue;
         if (!defLinesByFile.has(def.file)) defLinesByFile.set(def.file, new Set());
-        defLinesByFile.get(def.file).add(def.startLine);
+        defLinesByFile.get(def.file).add(def.nameLine || def.startLine);
     }
     let getCachedCallsBearing = null; // lazy require to avoid cycle at module load
 

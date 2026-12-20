@@ -19,6 +19,7 @@ const {
     extractPythonDocstring,
     paramTypesFromStructured,
     visitNameNodes,
+    appliedDecorator,
     sameNode,
     containsOwnNode,
     parseErrorRegions,
@@ -4917,13 +4918,13 @@ function findUsagesInTree(code, name, parser, tree, options = {}) {
             else if (parent.type === 'attribute' &&
                      sameNode(parent.childForFieldName('attribute'), node)) {
                 const grandparent = parent.parent;
-                if (grandparent && grandparent.type === 'call') {
-                    usageType = 'call';
-                } else {
-                    usageType = 'reference';
-                }
-                // Track receiver for member expressions (obj.name → receiver = 'obj')
                 const object = parent.childForFieldName('object');
+                // A reference through an imported module has its own binding
+                // evidence for rename. Parameter shadows still need review.
+                const decorator = appliedDecorator(parent);
+                const moduleMember = decorator && object?.type === 'identifier' &&
+                    moduleAliases.has(object.text) && !isPythonNameShadowedAt(object, object.text);
+                usageType = grandparent?.type === 'call' || (decorator && !moduleMember) ? 'call' : 'reference';
                 if (object && object.type === 'identifier') {
                     usages.push({
                         line,
