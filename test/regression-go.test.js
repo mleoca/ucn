@@ -4749,6 +4749,35 @@ describe('fix #856: Go ServeMux method-qualified registrations', () => {
     });
 });
 
+describe('fix #1018: ServeMux redirects unclean request paths before matching', () => {
+    it('distinguishes raw dot segments and empty interior segments from escaped literals', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import "net/http"',
+                'func serve(w http.ResponseWriter, r *http.Request) {}',
+                'func register(m *http.ServeMux) {',
+                '    m.HandleFunc("GET /fork/%2E", serve)',
+                '    m.HandleFunc("GET /fork/%2E%2E", serve)',
+                '    m.HandleFunc("GET /pages/", serve)',
+                '    m.HandleFunc("GET /user/{name}", serve)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/fork/.")', 'fetch("/fork/..")', 'fetch("/fork/%2e")', 'fetch("/fork/%2E%2e")',
+                'fetch("/pages/a/../b")', 'fetch("/pages/a//b")', 'fetch("/pages/./")',
+                'fetch("/pages/")', 'fetch("/pages/.well-known")', 'fetch("/pages/a?q=/../")',
+                'fetch("/user/.")', 'fetch("/user/..")', 'fetch("/user/...")', 'fetch("/user/%2E")',
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.bridges.map(b => b.request.line), [3, 4, 8, 9, 10, 13, 14]);
+        } finally { rm(dir); }
+    });
+});
+
+
 describe('fix #1011: ServeMux compares unescaped path segments once', () => {
     it('preserves escaped slashes, literal braces and wildcard bytes, and exact HEAD precedence', () => {
         const dir = tmp({

@@ -3108,6 +3108,11 @@ function matchPath(route, req) {
     if (route.serveMux) {
         if (route.serveMux.mount) return null;
         const literal = req.path.split(/[?#]/, 1)[0];
+        // ServeMux redirects an unclean request before dispatch (except
+        // CONNECT). Check the escaped path: %2E is a literal segment,
+        // whereas a raw dot or an empty interior segment is cleaned (#1018).
+        if (!req.interp && req.method !== 'CONNECT' && literal.startsWith('/') &&
+            /\/\/|\/\.{1,2}(?:\/|$)/.test(literal)) return null;
         if (!req.interp && literal.startsWith('/') &&
             (route.path.includes('%') || literal.includes('%') || literal.includes('{$}'))) {
             return matchMuxLiteral(route, req, literal);
