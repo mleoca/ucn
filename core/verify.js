@@ -4016,9 +4016,11 @@ function rustMethodRenameRisk(index, definitions, closure, slot, unverified, acc
     if (!conflict) return null;
     const { missing, overlap, hidden, root } = conflict;
     if (missing) return { file: missing.relativePath, line: missing.nameLine || missing.startLine };
+    // A literal method call in a macro transcriber can keep compiling
+    // through the competing trait after an inherent declaration changes.
     const uncertain = unverified.find(site => (!site.slotMember || overlap.has(site.slotMember)) &&
         ['overload-ambiguous', 'method-ambiguous', 'autoref-dispatch', 'provenance-incomplete',
-            'uncertain-receiver', 'single-owner', 'possible-dispatch'].includes(site.reason));
+            'macro-template', 'uncertain-receiver', 'single-owner', 'possible-dispatch'].includes(site.reason));
     if (uncertain || !hidden.size) return uncertain;
     // A type spelling can conceal a competing impl, even on a call
     // currently attributed to a single owner or excluded by type.

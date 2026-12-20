@@ -12634,6 +12634,31 @@ describe('fix #917: Rust unit values in standard expression macro arguments', ()
     });
 });
 
+describe('fix #966: a Rust macro template can switch method implementations', () => {
+    it('never applies only the declaration edit while a macro-generated call could select a trait', () => {
+        for (const body of ['apply!(Token)', 'Other.choose() + apply!(Token)', 'apply!(Token) + Other.choose()']) {
+            const dir = tmp({
+                'Cargo.toml': '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n',
+                'src/lib.rs': [
+                    'struct Token;',
+                    'impl Token { fn choose(&self) -> u8 { 1 } }',
+                    'trait Select { fn choose(&self) -> u8 { 2 } } impl Select for Token {}',
+                    'struct Other; impl Other { fn choose(&self) -> u8 { 4 } }',
+                    'macro_rules! apply { ($r:ident) => { $r.choose() } }',
+                    'pub fn run() -> u8 { ' + body + ' }',
+                ].join('\n'),
+            });
+            try {
+                const answer = execute(idx(dir), 'plan', { name: 'src/lib.rs:2:choose', renameTo: 'replacement' });
+                assert.ok(answer.ok, answer.error);
+                assert.ok(answer.result.changes.some(c => c.reviewReason === 'ambiguous-binding' &&
+                    c.suggestion.includes('src/lib.rs:5')), body);
+                assert.ok(answer.result.changes.every(c => c.needsReview && !c.newExpression), body);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #965: Rust raw identifiers and ordinary identifiers share a binding', () => {
     const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
     function plan(name, body, extra = '') {
