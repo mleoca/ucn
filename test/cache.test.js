@@ -4715,21 +4715,27 @@ describe('fix #354: cross-process build lock', () => {
 
     it('CLI: concurrent cold-cache invocations share one build', async () => {
         const dir = tmp(files);
+        const ownRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ucn-lock-cli-'));
+        const env = { ...process.env, UCN_CACHE_DIR: ownRoot };
         try {
-            fs.rmSync(getProjectCacheDir(dir), { recursive: true, force: true });
+            const cacheDir = getProjectCacheDir(dir, { env });
             const cli = path.join(__dirname, '..', 'cli', 'index.js');
             const runs = [1, 2, 3].map(() => new Promise((resolve, reject) => {
-                const p = spawn(process.execPath, [cli, dir, 'find', 'helper'], { stdio: ['ignore', 'pipe', 'pipe'] });
+                const p = spawn(process.execPath, [cli, dir, 'find', 'helper'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
                 let out = ''; let err = '';
                 p.stdout.on('data', d => { out += d; }); p.stderr.on('data', d => { err += d; });
-                p.on('exit', code => code === 0 ? resolve({ out, err }) : reject(new Error(err)));
+                // #1044: exit may precede the final stdout chunk. Close waits for both pipes.
+                p.once('error', reject);
+                p.once('close', (code, signal) => code === 0 ? resolve(out) :
+                    reject(new Error(`CLI failed (${signal || code}): ${err}`)));
             }));
             const results = await Promise.all(runs);
-            for (const r of results) assert.ok(r.out.includes('helper'), r.out);
-            assert.ok(!fs.existsSync(path.join(getProjectCacheDir(dir), 'build.lock')));
-            const single = execFileSync(process.execPath, [cli, dir, 'find', 'helper'], { encoding: 'utf8' });
+            assert.ok(!fs.existsSync(path.join(cacheDir, 'build.lock')));
+            const single = execFileSync(process.execPath, [cli, dir, 'find', 'helper'], { env, encoding: 'utf8' });
             assert.ok(single.includes('helper'));
+            for (const out of results) assert.strictEqual(out, single);
         } finally {
+            fs.rmSync(ownRoot, { recursive: true, force: true });
             rm(dir);
         }
     });
