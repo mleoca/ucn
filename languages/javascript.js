@@ -7,7 +7,7 @@
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
-const { jsMemberName, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
+const { jsMemberName, jsConstValue, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
 
 
 const {
@@ -2174,12 +2174,49 @@ function findStateObjects(code, parser) {
     return objects;
 }
 
-/**
- * Parse a JavaScript/TypeScript file completely
- * @param {string} code - Source code
- * @param {object} parser - Tree-sitter parser instance
- * @returns {ParseResult}
- */
+// A final, unconditional module.exports = require(...) forwards the object
+// itself. Object spread and named member exports copy values instead.
+function jsRequiredForward(root, assignedNames, escaped) {
+    if (root.hasError || assignedNames.some(name => decodeJsSpelling(name, false) === 'module')) return null;
+    // All candidates are top-level assignments in the same scope.
+    let shadowed;
+    const moduleExports = node => {
+        if (jsMemberName(node) !== 'exports') return false;
+        const base = unwrapValueExpression(node.childForFieldName('object'), true);
+        if (base?.type !== 'identifier' || base.text !== 'module') return false;
+        if (shadowed === undefined) {
+            const names = statementListBindings(root);
+            shadowed = names.has('module') || (escaped &&
+                [...names.keys()].some(name => decodeJsSpelling(name, false) === 'module'));
+        }
+        return !shadowed;
+    };
+    for (let stmt = root.lastNamedChild; stmt; stmt = stmt.previousNamedSibling) {
+        if (['comment', 'empty_statement', 'function_declaration'].includes(stmt.type)) continue;
+        if (stmt.type !== 'expression_statement') return null;
+        let value = unwrapValueExpression(stmt.namedChild(0), true);
+        if (value?.type !== 'assignment_expression') return null;
+        const target = unwrapValueExpression(value.childForFieldName('left'), true);
+        // Attaching another member does not replace the export object.
+        if (target?.type === 'member_expression' &&
+            ['number', 'string', 'true', 'false', 'null', 'function_expression', 'arrow_function']
+                .includes(value.childForFieldName('right')?.type) &&
+            moduleExports(unwrapValueExpression(target.childForFieldName('object'), true))) continue;
+        let forwarded = false;
+        while (value?.type === 'assignment_expression') {
+            const left = unwrapValueExpression(value.childForFieldName('left'), true);
+            if (moduleExports(left)) forwarded = true;
+            else if (left?.type !== 'identifier' || left.text !== 'exports') return null;
+            value = unwrapValueExpression(value.childForFieldName('right'), true);
+        }
+        if (!forwarded) return null;
+        // Every const must be fully declared before the use being followed.
+        while (value?.type === 'identifier') value = unwrapValueExpression(jsConstValue(value), true);
+        return jsLiteralRequireModule(value);
+    }
+    return null;
+}
+
 /**
  * Module-level `const` bindings of another name (fix #389): `const Alias =
  * Box;`, `export const Alias = models.Box;`. A const is bound once; query
@@ -2303,6 +2340,12 @@ function markAmbientAugmentations(root, groups) {
     }
 }
 
+/**
+ * Parse a JavaScript/TypeScript file completely
+ * @param {string} code - Source code
+ * @param {object} parser - Tree-sitter parser instance
+ * @returns {ParseResult}
+ */
 function parse(code, parser) {
     const tree = parseTree(parser, code);
     const lines = code.split('\n');
@@ -2416,6 +2459,8 @@ function parse(code, parser) {
     callableAliases.sort((a, b) => a.startLine - b.startLine);
     markAmbientAugmentations(tree.rootNode, [functions, classes, stateObjects]);
     const { aliases: moduleValueAliases, assignedNames: moduleAssignedNames } = jsModuleValueAliases(tree.rootNode);
+    const requiredForward = code.includes('require') &&
+        jsRequiredForward(tree.rootNode, moduleAssignedNames, code.includes('\\u'));
 
     return {
         language: 'javascript',
@@ -2424,6 +2469,7 @@ function parse(code, parser) {
         classes,
         stateObjects,
         callableAliases,
+        ...(requiredForward && { requiredForward }),
         ...(moduleValueAliases.length > 0 && { moduleValueAliases }),
         ...(moduleAssignedNames.length > 0 && { moduleAssignedNames }),
         ...(tree.rootNode.hasError && { parseRecovery: true, parseErrorRegions: parseErrorRegions(tree.rootNode) }),

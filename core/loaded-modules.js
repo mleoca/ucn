@@ -58,45 +58,151 @@ const NAMESPACE_WRITERS = new Set(['exec', 'eval', 'globals', 'vars', 'locals', 
 
 const WILD = null;
 
+// Group a writer touching N modules once, not once per module.
+function writesByRequiredFile(index, entry) {
+    const grouped = index._opMemo?.('writesByRequiredFile');
+    let byFile = grouped?.get(entry);
+    if (!byFile) {
+        byFile = new Map();
+        for (const write of entry.requiredWrites) {
+            const target = entry.moduleResolved?.[write.module];
+            if (!target) continue;
+            if (!byFile.has(target)) byFile.set(target, new Set());
+            for (const key of write.members) byFile.get(target).add(key);
+        }
+        grouped?.set(entry, byFile);
+    }
+    return byFile;
+}
+
+function forwardedModule(entry) {
+    const rel = entry?.requiredForward && entry.moduleResolved?.[entry.requiredForward];
+    return typeof rel === 'string' && rel;
+}
+
 // A CommonJS module is shared by its resolved file, even when two
-// importers use different local names or spellings. Read only the direct
-// importers, and retain no answer across edits to the graph or writers.
-function requiredMemberWritten(index, rel, name, namespace = false, staticReader = null) {
-    if (typeof rel !== 'string' || !rel) return false;
+// importers use different local names or spellings. Only a whole-object
+// forward shares writes in both directions. Visit each alias once, even
+// in cycles, and retain no answer across edits to the graph or writers.
+function sharedModuleWrites(index, rel) {
     const memo = index._opMemo?.('requiredMemberWrites');
-    let members = memo?.get(rel);
-    if (!members) {
-        members = new Map();
-        const grouped = index._opMemo?.('writesByRequiredFile');
-        for (const file of index.exportGraph?.get(path.join(index.root, rel)) || []) {
+    if (memo?.has(rel)) return memo.get(rel);
+    const members = new Map();
+    const connected = new Set([rel]);
+    for (const current of connected) {
+        const pathName = path.join(index.root, current);
+        const forward = forwardedModule(index.files.get(pathName));
+        if (forward) connected.add(forward);
+        for (const file of index.exportGraph?.get(pathName) || []) {
             const entry = index.files.get(file);
+            if (entry?.relativePath && forwardedModule(entry) === current) connected.add(entry.relativePath);
             if (!entry?.requiredWrites) continue;
-            // Group a writer touching N modules once, not once per module.
-            let byFile = grouped?.get(entry);
-            if (!byFile) {
-                byFile = new Map();
-                for (const write of entry.requiredWrites) {
-                    const target = entry.moduleResolved?.[write.module];
-                    if (!target) continue;
-                    if (!byFile.has(target)) byFile.set(target, new Set());
-                    for (const key of write.members) byFile.get(target).add(key);
-                }
-                grouped?.set(entry, byFile);
-            }
-            for (const key of byFile.get(rel) || []) {
-                members.set(key, members.has(key) ? null : file);
+            for (const key of writesByRequiredFile(index, entry).get(current) || []) {
+                if (!members.has(key)) members.set(key, file);
+                else if (members.get(key) !== file) members.set(key, null);
             }
         }
-        memo?.set(rel, members);
     }
-    if (!members.size) return false;
+    for (const target of connected) memo?.set(target, members);
+    return members;
+}
+
+// A namespace re-export snapshots a value, never writes back to its source.
+// Build the reachable export links once. Propagate only changed properties
+// along those links, including renames, until even cycles have settled.
+function namespaceWrites(index, rel) {
+    const memo = index._opMemo?.('namespaceWrites') || new Map();
+    if (memo.has(rel)) return memo.get(rel);
+    const files = new Set([rel]), links = new Map(), pending = [];
+    for (const file of files) {
+        if (memo.has(file)) continue;
+        const state = { members: new Map(), wild: new Map() };
+        memo.set(file, state);
+        const entry = index.files.get(path.join(index.root, file));
+        if (!entry) continue;
+        const hidden = new Set(['default']);
+        let commonJs = false;
+        for (const item of entry.exportDetails || []) {
+            if (item.type === 'exports' || item.type === 'module.exports') commonJs = true;
+            if (item.isTypeExport || item.type === 'default') continue;
+            const star = item.type === 're-export-all' && !item.alias;
+            if (!star) hidden.add(item.alias || item.name);
+            if (!star && item.type !== 're-export') continue;
+            const source = entry.moduleResolved?.[item.source];
+            if (typeof source !== 'string') continue;
+            files.add(source);
+            if (!links.has(source)) links.set(source, { named: new Map(), stars: [] });
+            const { named, stars } = links.get(source);
+            if (star) stars.push({ file, hidden });
+            else {
+                if (!named.has(item.name)) named.set(item.name, []);
+                named.get(item.name).push({ file, name: item.alias || item.name });
+            }
+        }
+        if (commonJs) {
+            for (const [name, writer] of sharedModuleWrites(index, file)) {
+                if (name === null) state.wild.set(writer, new Set());
+                else state.members.set(name, writer);
+            }
+        }
+    }
+    for (const file of links.keys()) {
+        const { members, wild } = memo.get(file);
+        for (const name of members.keys()) pending.push([file, name]);
+        for (const writer of wild.keys()) pending.push([file, null, writer]);
+    }
+    // A name can go from absent to one writer and then multiple writers.
+    const add = (file, name, writer) => {
+        const { members } = memo.get(file);
+        const prior = members.get(name);
+        if (prior === null || prior === writer) return;
+        members.set(name, prior === undefined ? writer : null);
+        pending.push([file, name]);
+    };
+    while (pending.length) {
+        const [file, name, owner] = pending.pop();
+        const incoming = links.get(file);
+        if (!incoming) continue;
+        const source = memo.get(file);
+        if (name !== null) {
+            const writer = source.members.get(name);
+            for (const edge of incoming.named.get(name) || []) add(edge.file, edge.name, writer);
+            for (const edge of incoming.stars) if (!edge.hidden.has(name)) add(edge.file, name, writer);
+            continue;
+        }
+        // A computed write can reach every property except explicit
+        // exports hiding it on every path from this writer.
+        const blocked = source.wild.get(owner);
+        for (const [key, edges] of incoming.named) {
+            if (!blocked.has(key)) for (const edge of edges) add(edge.file, edge.name, owner);
+        }
+        for (const edge of incoming.stars) {
+            const { wild } = memo.get(edge.file);
+            const prior = wild.get(owner);
+            const hidden = prior ? new Set([...prior].filter(key => blocked.has(key) || edge.hidden.has(key)))
+                : new Set([...blocked, ...edge.hidden]);
+            if (hidden.size === prior?.size) continue;
+            wild.set(owner, hidden);
+            pending.push([edge.file, null, owner]);
+        }
+    }
+    return memo.get(rel);
+}
+
+function requiredMemberWritten(index, rel, name, namespace = false, staticReader = null) {
+    if (typeof rel !== 'string' || !rel) return false;
+    if (!namespace) {
+        const members = sharedModuleWrites(index, rel);
+        return members.has(null) || members.has(name);
+    }
     // A static namespace snapshots CommonJS properties before the body of
     // its own file runs. A dynamic import or a writer elsewhere has no such
     // order guarantee. Keep a real ESM namespace independent of require.
-    const changed = key => members.has(key) && (!staticReader || members.get(key) !== staticReader);
-    if (!changed(null) && !changed(name)) return false;
-    return !namespace || !!index.files.get(path.join(index.root, rel))?.exportDetails?.some(
-        item => item.type === 'exports' || item.type === 'module.exports');
+    const { members, wild } = namespaceWrites(index, rel);
+    const changed = writer => !staticReader || writer !== staticReader;
+    if (members.has(name) && changed(members.get(name))) return true;
+    for (const [writer, hidden] of wild) if (changed(writer) && !hidden.has(name)) return true;
+    return false;
 }
 
 /** The module a call's receiver holds, or null (see the header). */

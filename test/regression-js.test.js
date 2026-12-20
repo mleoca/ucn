@@ -18,6 +18,65 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #912: writes through forwarded CommonJS objects and namespace snapshots', () => {
+    const api = 'function probe() {}\nmodule.exports={probe};';
+    const check = (files, changed) => {
+        const dir = tmp({ 'api.js': api, 'real.js': api, ...files });
+        try {
+            const index = idx(dir);
+            for (const file of ['api.js', 'real.js']) {
+                const c = index.context('probe', { file });
+                assert.ok(c.meta.account.conserved);
+                assert.strictEqual(c.callers.some(r => r.callerName === 'run'), !changed && file === 'api.js');
+                assert.strictEqual(c.unverifiedCallers.some(r => r.callerName === 'run' &&
+                    r.reason === 'possible-dispatch'), changed);
+            }
+            const calls = index.findCallees(index.symbols.get('run')[0], { includeMethods: true, collectAccount: true });
+            assert.deepStrictEqual(calls.filter(r => r.name === 'probe' && r.tier === 'confirmed')
+                .map(r => r.relativePath), changed ? [] : ['api.js']);
+        } finally { rm(dir); }
+    };
+
+    for (const [label, body, shared] of [
+        ['direct', "module.exports=require('./api.js');", true],
+        ['stable alias', "const a=require('./api'); const b=a; module.exports=b;", true],
+        ['assignment chain', "module.exports=exports=require('./api');", true],
+        ['earlier assignment', "module.exports={}; module.exports=require('./api');", true],
+        ['later assignment', "module.exports=require('./api'); module.exports={};", false],
+        ['later overwrite', "module.exports=require('./api'); module.exports.foo=(module.exports={});", false],
+        ['object spread', "module.exports={...require('./api')};", false],
+        ['shadowed module', "var mod\\u0075le={}; module.exports=require('./api');", false],
+        ['cycle', "module.exports=require('./facade');", false],
+    ]) it('checks whole-object identity for ' + label, () => {
+        check({ 'source.js': body, 'facade.js': "module.exports=require('./source');",
+            'app.js': [
+                "const api=require('./api');",
+                "require('./facade').probe=require('./real').probe;",
+                'function run(){ return api.probe(); }',
+            ].join('\n') }, shared);
+    });
+
+    it('follows a writer from the original module to a forwarding consumer', () => {
+        check({ 'facade.js': "module.exports=require('./api');",
+            'app.js': [
+                "const api=require('./facade');",
+                "require('./api').probe=require('./real').probe;",
+                'function run(){ return api.probe(); }',
+            ].join('\n') }, true);
+    });
+
+    for (const key of ["'probe'", 'name', "'other'"]) it('checks a renamed snapshot after writing ' + key, () => {
+        check({
+            'app.mjs': "import * as api from './relay.mjs';\nexport function run(){return api.probe();}",
+            'relay.mjs': "export * from './cycle.mjs';",
+            'cycle.mjs': "export * from './relay.mjs'; export {renamed as probe} from './names.mjs';",
+            'names.mjs': "export {probe as renamed} from './api.js';",
+            'install.js': "function install(name){ require('./api')[" + key + "] = require('./real').probe; }\n" +
+                "install('probe'); import('./app.mjs');",
+        }, key !== "'other'");
+    });
+});
+
 describe('fix #850: shared CommonJS objects across loads', () => {
     const source = 'function probe(){}\nmodule.exports={probe};';
     const defs = { 'api.js': source, 'real.js': source, 'nested/api.js': source + '\nmodule.exports.child={};' };

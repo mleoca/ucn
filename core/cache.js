@@ -1052,7 +1052,8 @@ function clearAllCaches() {
 // v388 (fix #850): Persist writes to members of shared CommonJS objects across modules.
 // v389 (fix #923): Recover final grouped Go declarations without dropping the syntax warning.
 // v390 (fix #896): Rebuild Go HTTP records with method-first literal and qualified verb support.
-const CACHE_FORMAT_VERSION = 390;
+// v391 (fix #912): Record whole-object CommonJS forwards for shared write analysis.
+const CACHE_FORMAT_VERSION = 391;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -266,6 +266,27 @@ describe('fix #529: discovery changes between cached requests', () => {
     });
 });
 
+describe('fix #912: cached CommonJS forwards', () => {
+    it('recomputes shared ownership when the facade switches to a copy', () => {
+        const dir = tmp({ 'api.js': 'function probe(){}\nmodule.exports={probe};',
+            'facade.js': "module.exports=require('./api');",
+            'app.js': "const plug=require('./api');\nrequire('./facade').probe=()=>{};\nfunction use(){ return plug.probe(); }" });
+        try {
+            const index = new ProjectIndex(dir);
+            index.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(index.lastBuildWorkerCount, 2);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            const read = () => cached.context('probe', { file: 'api.js' }).callers.map(r => r.line);
+            assert.deepStrictEqual(read(), []);
+            fs.writeFileSync(path.join(dir, 'facade.js'), "module.exports={...require('./api')};");
+            cached.build(null, { quiet: true, workers: 1 });
+            assert.deepStrictEqual(read(), [3]);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #850: CommonJS writes across index generations', () => {
     it('updates ownership when only a different importer changes', () => {
         const writer = key => "require('../api.js')." + key + '=()=>{};';

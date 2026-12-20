@@ -344,11 +344,13 @@ function createFileIR({
         ...(parsed.packageVars?.length > 0 && {
             packageVars: parsed.packageVars.map(item => ({ ...item, ...(item.origin && { origin: { ...item.origin } }) })),
         }),
-        // Module-level names bound once to another name (fix #389): class
-        // aliases when the target resolves to a class.
+        // CommonJS whole-object aliases and mutations of required members.
+        ...(parsed.requiredForward && { requiredForward: parsed.requiredForward }),
         ...(parsed.requiredWrites?.length > 0 && {
             requiredWrites: parsed.requiredWrites.map(write => ({ ...write, members: [...write.members] })),
         }),
+        // Module-level names bound once to another name (fix #389): class
+        // aliases when the target resolves to a class.
         ...(parsed.moduleValueAliases?.length > 0 && {
             moduleValueAliases: parsed.moduleValueAliases.map(item => ({ ...item })),
         }),
