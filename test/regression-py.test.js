@@ -13148,6 +13148,28 @@ describe('fix #1010: Python __all__ publishes a spelling without proving its own
     }
 });
 
+describe('fix #1016: Python namespace aliases can expose the dictionary behind a bound method', () => {
+    for (const mutation of [
+        'get = globals().get\nget.__self__["read"] = fast',
+        'keys = locals().keys\nkeys.__self__["read"] = fast',
+        'ns = vars()\nｎｓ["read"] = fast',
+        'ｎｓ = globals()\nns["read"] = fast',
+    ]) it(mutation.split('\n')[0], () => {
+        const dir = tmp({
+            'pkg/lib.py': 'async def slow(n): return n\ndef fast(n): return n',
+            'pkg/__init__.py': ['from .lib import slow as read, fast', mutation, '__all__ = ["read"]'].join('\n'),
+            'use.py': 'from pkg import read\nasync def invoke(): read(3)',
+        });
+        try {
+            const index = idx(dir);
+            const api = execute(index, 'api', { file: 'pkg/__init__.py' }).result;
+            assert.deepStrictEqual(api.map(row => [row.name, row.signature]), [['read', 'read (binding unresolved)']]);
+            assert.deepStrictEqual(index.auditAsync({}).issues, []);
+            assert.deepStrictEqual(index.context('slow').callers, []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1015: dynamic Python namespace writes withhold the imported API signature', () => {
     for (const [label, mutation, stable] of [
         ['namespace assignment', 'globals()["read"] = fast'],

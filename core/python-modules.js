@@ -61,6 +61,20 @@ function pythonRuntimeBindings(root) {
         }
         return names;
     }
+    // Index alias uses at most once, even when a generated module takes
+    // many local references to its own namespace (#1016).
+    let identifiers;
+    const aliasUses = target => {
+        if (!identifiers) {
+            identifiers = new Map();
+            for (const site of root.descendantsOfType('identifier')) {
+                const name = pythonSourceName(site.text);
+                if (!identifiers.has(name)) identifiers.set(name, []);
+                identifiers.get(name).push(site);
+            }
+        }
+        return identifiers.get(pythonSourceName(target.text));
+    };
     for (const token of root.descendantsOfType(['wildcard_import', 'global_statement', 'call'])) {
         if (token.type === 'global_statement') {
             let scope = token.parent;
@@ -87,7 +101,7 @@ function pythonRuntimeBindings(root) {
         // code. Without a closed key set the affected spelling is unknown.
         if (!['exec', 'globals', 'vars', 'locals'].includes(name)) continue;
         if (name === 'vars' && token.childForFieldName('arguments')?.namedChildCount) continue;
-        if (name !== 'exec' && namespaceReadOnly(root, token, names)) continue;
+        if (name !== 'exec' && namespaceReadOnly(token, names, aliasUses)) continue;
         if (name === 'locals' || name === 'vars') {
             let scope = token.parent;
             while (scope && !['module', 'function_definition', 'class_definition', 'lambda'].includes(scope.type)) {
@@ -102,10 +116,13 @@ function pythonRuntimeBindings(root) {
 
 // Reading namespace keys or getting a value is not a write. In the
 // alias form require every reference to be a direct subscript read.
-function namespaceReadOnly(root, token, names) {
+function namespaceReadOnly(token, names, aliasUses) {
     const { sameNode } = require('../languages/utils');
     const parent = token.parent;
-    if (parent?.type === 'attribute' &&
+    // Only the operation is read-only. Passing on the bound method
+    // exposes the original dictionary through method.__self__.
+    if (parent?.type === 'attribute' && parent.parent?.type === 'call' &&
+        sameNode(parent.parent.childForFieldName('function'), parent) &&
         ['get', 'keys', '__contains__'].includes(parent.childForFieldName('attribute')?.text)) return true;
     if (parent?.type === 'argument_list') {
         const owner = parent.parent?.childForFieldName('function');
@@ -114,8 +131,8 @@ function namespaceReadOnly(root, token, names) {
     }
     const target = parent?.type === 'assignment' && parent.childForFieldName('left');
     if (target?.type !== 'identifier' || parent.parent?.parent?.type !== 'module') return false;
-    return root.descendantsOfType('identifier').every(site => {
-        if (site.text !== target.text || sameNode(site, target)) return true;
+    return aliasUses(target).every(site => {
+        if (sameNode(site, target)) return true;
         const sub = site.parent;
         if (sub?.type !== 'subscript' || !sameNode(sub.childForFieldName('value'), site)) return false;
         // A call argument reads the stored value. Assignment, deletion,
