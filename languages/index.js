@@ -1861,7 +1861,7 @@ const LANGUAGES = {
             // `Color(1)` is a functional cast: one value, or none (`Color()`).
             calledDeclarations: { conversions: { enum: [0, 1] } },
             outOfClassMemberDefinitions: true,
-            constructorArgumentNodes: { direct: { nodeType: 'init_declarator', argsField: 'value' },
+            constructorArgumentNodes: { initializer: (...args) => require('./c-family').constructorInitializer(...args),
                 delegation: { nodeType: 'field_initializer', argsNodeType: 'argument_list' } },
             isInvokedName: (node, options) => require('./c-family').isInvokedName(node, options),
             nameReferenceFamily: 'c',
@@ -1965,7 +1965,10 @@ const LANGUAGES = {
             conditionalDefinitions: 'preprocessor',
             typeNameScoping: 'namespace-usings',
             platformTypeForms: { nullable: 'System.Nullable', tuple: 'System.ValueTuple' },
-            constructorArgumentNodes: { delegation: { nodeType: 'constructor_initializer', argsNodeType: 'argument_list' } },
+            constructorArgumentNodes: {
+                delegation: { nodeType: 'constructor_initializer', argsNodeType: 'argument_list' },
+                targetTyped: { nodeType: 'implicit_object_creation_expression', argsNodeType: 'argument_list', atStart: true },
+            },
             genericArityIsIdentity: true,
             typeArgumentsFromArgumentsOnly: true,
             selfParam: ['this', 'base'],

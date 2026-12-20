@@ -1806,7 +1806,7 @@ function computePlanCallSites(index, name, def, options = {}) {
             destructured: c.destructured,
             ownClassConstruction: c.ownClassConstruction,
             callSite: c.provenance?.facts?.site,
-            constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
+            constructorSyntax: constructionSyntaxOf(c),
         };
         const siteKey = `${c.file}:${c.line}:${c.calledAs || name}`;
         const occurrence = planLineSeen.get(siteKey) || 0;
@@ -1918,8 +1918,23 @@ function sharedParsedTree(index, file, content, language) {
     return index._getParsedTree(file, content, language);
 }
 
+// A class edge carries the written construction in the binding witness;
+// a projected constructor carries it in the call witness. Both describe
+// the same source position and must read the same arguments.
+function constructionSyntaxOf(call) {
+    if (call.targetTyped) return 'targetTyped';
+    if (call.constructorSyntax) return call.constructorSyntax;
+    const facts = call.provenance?.facts;
+    const constructor = facts?.constructorCall?.call;
+    if (constructor?.syntax) return constructor.syntax;
+    const query = facts?.constructionBinding?.query;
+    if (constructor?.isConstructor || (query?.construction && !query.functional)) return 'initializer';
+    return null;
+}
+
 function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded = false) {
-    if ((call.constructorSyntax || call.provenance?.facts?.constructorCall?.call?.syntax) === 'implicit') {
+    const constructionSyntax = constructionSyntaxOf(call);
+    if (constructionSyntax === 'implicit') {
         return { args: [], argCount: 0, isMethodCall: false, implicitConstruction: true };
     }
     try {
@@ -1962,23 +1977,31 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         const spelling = call.destructured?.local ||
             (call.calledAs && call.calledAs !== 'bound' ? call.calledAs : funcName);
         const site = call.callSite || call.provenance?.facts?.site;
-        const constructionSyntax = call.constructorSyntax || call.provenance?.facts?.constructorCall?.call?.syntax;
-        const constructionShape = langTraits(language)?.constructorArgumentNodes?.[constructionSyntax];
-        const constructionArguments = node => constructionShape?.argsField
-            ? node.childForFieldName(constructionShape.argsField)
-            : node.namedChildren.find(child => child.type === constructionShape?.argsNodeType);
-        let constructionNode = null;
-        if (constructionShape) {
-            if (site?.start != null) {
-                for (let node = tree.rootNode.descendantForIndex(site.start); node; node = node.parent) {
-                    if (node.type === constructionShape.nodeType && node.startIndex <= site.start &&
-                        node.endIndex >= (site.end ?? site.start) && constructionArguments(node)) {
-                        constructionNode = node;
-                        break;
-                    }
+        const shapes = langTraits(language)?.constructorArgumentNodes;
+        const constructionShape = shapes?.[constructionSyntax];
+        let constructionNode = null, constructionArgs = null;
+        if (shapes?.initializer && ['initializer', 'direct', 'default', 'list'].includes(constructionSyntax)) {
+            const found = shapes.initializer(tree.rootNode, site, spelling, targetRow);
+            if (!found?.node) return { args: null, argCount: 0,
+                ...(found?.uncertainReason && { uncertainReason: found.uncertainReason }) };
+            constructionNode = found.node;
+            constructionArgs = found.args;
+        } else if (constructionShape && site?.start != null) {
+            for (let node = tree.rootNode.descendantForIndex(site.start); node; node = node.parent) {
+                if (node.type !== constructionShape.nodeType || node.startIndex > site.start ||
+                    node.endIndex < (site.end ?? site.start)) continue;
+                if (constructionShape.atStart && (node.startIndex !== site.start ||
+                    node.startPosition.row !== targetRow || node.child(0)?.endIndex !== site.end)) break;
+                constructionArgs = constructionShape.argsField
+                    ? node.childForFieldName(constructionShape.argsField)
+                    : node.namedChildren.find(child => child.type === constructionShape.argsNodeType);
+                if (constructionArgs) {
+                    constructionNode = node;
+                    break;
                 }
             }
         }
+        if (constructionShape?.atStart && !constructionNode) return { args: null, argCount: 0 };
         // 'bound' labels Function.prototype indirection but can also be the
         // literal spelling of an import alias. Only accept that spelling at
         // the exact resolved site, never by ordinal on the same line.
@@ -2021,8 +2044,7 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         // access to the enclosing-function symbol.
         const ctx = classifyCallContext(callNode, language);
 
-        const argsNode = (constructionNode && constructionArguments(constructionNode)) ||
-            callNode.childForFieldName('arguments');
+        const argsNode = constructionNode ? constructionArgs : callNode.childForFieldName('arguments');
         if (!argsNode) return { args: [], argCount: 0, isMethodCall, ...ctx };
 
         // Map indirect calls before deriving facts, so the displayed
@@ -2081,7 +2103,8 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
             span: { start: callNode.startIndex, end: callNode.endIndex },
             args,
             argCount: forwarded ?? args.length,
-            hasSpread: args.some(a => a.startsWith('...')) || unpackingArgs > 0,
+            hasSpread: args.some(a => a.startsWith('...')) || unpackingArgs > 0 ||
+                (langTraits(language).packExpansionArguments && argumentFacts.some(arg => arg.nodeType === 'parameter_pack_expansion')),
             ...(unpackingArgs > 0 && { unpackingSpread: true }),
             ...(language === 'python' && { positionalCount: pyPositional, keywordArgNames }),
             hasVariable: args.some(a => /^[a-zA-Z_]\w*$/.test(a)),
@@ -2473,8 +2496,11 @@ function verify(index, name, options = {}, direct = null) {
     // A callable held by a binding with a written type is called as that
     // type says.
     const heldInterface = !ctorParamLists ? bindingCallInterface(index, def) : null;
+    const typeConstruction = langTraits(lang)?.functionalTypeConstruction && ['class', 'struct'].includes(def.type);
     const interfaceUnknown = heldInterface?.unknown
         ? `${def.name} is held by a binding typed ${heldInterface.unknown}; that type is the call interface and its signatures were not read`
+        : typeConstruction && !ctorParamLists
+            ? `${def.name} has no declared constructor here; aggregate initialization has no ordinary parameter list`
         : declaredShape?.unknown === true
             ? `${def.name} declares no parameter list (${def.type}); what a call of it takes is not read from the declaration`
             : null;
@@ -2609,7 +2635,7 @@ function verify(index, name, options = {}, direct = null) {
         destructured: c.destructured,
         ownClassConstruction: c.ownClassConstruction,
         callSite: c.provenance?.facts?.site,
-        constructorSyntax: c.provenance?.facts?.constructorCall?.call?.syntax,
+        constructorSyntax: constructionSyntaxOf(c),
         // Preserve receiver identity through the usage-shaped adapter. Go
         // permits a local value to have the same spelling as its type; only
         // a type-qualified call is a method expression with an explicit
@@ -2774,6 +2800,27 @@ function verify(index, name, options = {}, direct = null) {
             continue;
         }
         const countOk = countFits(receiverWritten);
+        // A class-level call has no selected constructor. The min/max of
+        // several overloads can contain gaps, and one expression may bind
+        // an implicit copy or move even when no declared constructor fits.
+        const ambiguousConstruction = typeConstruction && ctorParamLists?.length > 1 &&
+            arities.filter(arity => argCount >= arity.min && (arity.hasRest || argCount <= arity.max)).length !== 1;
+        const possibleCopy = (!countOk || call.invalidOverload) && argCount === 1 &&
+            (typeConstruction || (def.type === 'constructor' && langTraits(lang)?.functionalTypeConstruction)) &&
+            call.constructorSyntax !== 'delegation' &&
+            !['literal', 'string_literal', 'number_literal'].includes(analysis.argumentFacts?.[0]?.kind);
+        if (ambiguousConstruction || possibleCopy) {
+            uncertain.push(coded({
+                file: call.relativePath,
+                line: call.line,
+                expression: call.content.trim(),
+                reason: possibleCopy ? 'The argument may select an implicit copy or move constructor'
+                    : 'The argument count does not identify a unique declared constructor',
+                patterns: patternFlagsFrom(analysis),
+                ...carry,
+            }, 'call-interface-unverified'));
+            continue;
+        }
         if (call.rebind && call.rebind.kind !== 'no-overload' && (countOk || call.rebind.kind !== 'count')) {
             // Bound the base declaration; the new one may still take it, or
             // another overload may: the compiler decides (fix #394).

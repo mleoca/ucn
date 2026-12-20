@@ -14,6 +14,108 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #801: constructor arguments stay on the selected initializer', () => {
+    const { computePlanCallSites } = require('../core/verify');
+    for (const [file, lines, expected] of [
+        ['Service.cs', [
+            'class Service {',
+            ' public Service(int a=0) {}',
+            ' static void pair() { Service a = new(); Service b = new Service(2); Service c = new(3); }',
+            '}',
+        ], [[], ['2'], ['3']]],
+        ['service.cpp', [
+            'struct Service {',
+            ' Service(int a=0) {}',
+            '};',
+            'void pair() { const char *x="🍇"; Service a; Service b(2); auto c = new Service(3); auto d = Service(4); }',
+        ], [[], ['2'], ['3'], ['4']]],
+    ]) {
+        it(`${file} class and constructor handles agree for defaults and explicit values on one line`, () => {
+            const dir = tmp({ [file]: lines.join('\n') });
+            try {
+                const index = idx(dir);
+                for (const line of [1, 2]) {
+                    const { def } = index.resolveSymbol('Service', { file, line });
+                    const plan = computePlanCallSites(index, 'Service', def);
+                    assert.deepStrictEqual(plan.sites.map(s => s.args), expected);
+                    const impact = index.impact('Service', { file, line });
+                    assert.deepStrictEqual(impact.byFile[0].sites.map(s => s.args), expected);
+                    assert.ok(impact.account.conserved);
+                    assert.strictEqual(index.verify('Service', { file, line }).valid, expected.length);
+                }
+            } finally { rm(dir); }
+        });
+
+        it(`${file} reports only the empty construction when the parameter becomes required`, () => {
+            const dir = tmp({ [file]: lines.join('\n').replace('int a=0', 'int a') });
+            try {
+                const index = idx(dir);
+                for (const line of [1, 2]) {
+                    const result = index.verify('Service', { file, line });
+                    assert.strictEqual(result.valid, expected.length - 1);
+                    assert.deepStrictEqual(result.mismatchDetails.map(s => s.args), [[]]);
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('C# overloads stay pinned when another target-typed creation comes first', () => {
+        const dir = tmp({ 'Service.cs': [
+            'class Service {',
+            ' public Service(int a) {}',
+            ' public Service(string s) {}',
+            ' static void pair() { Service a=new(1); Service b=new("value"); Service c=new(3); }',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const args = line => index.impact('Service', { line }).byFile[0].sites.map(s => s.args);
+            assert.deepStrictEqual(args(2), [['1'], ['3']]);
+            assert.deepStrictEqual(args(3), [['"value"']]);
+        } finally { rm(dir); }
+    });
+
+    it('C++ type aliases and qualified names retain their own direct and new argument sites', () => {
+        const dir = tmp({ 'service.cpp': [
+            'namespace app { struct Service {',
+            ' Service(int x=0) {}',
+            '}; }',
+            'using Alias = app::Service;',
+            'void pair() { app::Service a(1); auto b = new app::Service(2); Alias c(3); auto d = new Alias(4); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const line of [1, 2]) {
+                const sites = index.impact('Service', { line }).byFile[0].sites;
+                assert.deepStrictEqual(sites.map(s => s.args), [['1'], ['2'], ['3'], ['4']]);
+            }
+        } finally { rm(dir); }
+    });
+
+    for (const [label, declaration, uses, expected] of [
+        ['initializer lists', 'Service(std::initializer_list<int> values) {}',
+            'void pair(){ Service a{1,2}; auto b = Service{3}; auto c = new Service{4,5}; }', 3],
+        ['aggregates', 'int x; int y;',
+            'void pair(){ Service a(1,2); auto b = Service(3,4); }', 2],
+        ['an implicit copy', 'Service(int x, int y) {}',
+            'void pair(const Service& other) { auto a = new Service(other); }', 1],
+        ['parameter packs', 'Service(int x, int y) {}',
+            'template<typename... T> Service make(T... xs) { auto a = new Service(xs...); return Service(xs...); }', 2],
+        ['a gap between overload counts', 'Service(int x) {}\n Service(int x, int y, int z) {}',
+            'void pair() { Service a(1,2); }', 1],
+    ]) it(`C++ keeps ${label} for review when the written count is inconclusive`, () => {
+        const dir = tmp({ 'service.cpp': [
+            '#include <initializer_list>', 'struct Service {', declaration, '};', uses,
+        ].join('\n') });
+        try {
+            const result = idx(dir).verify('Service', { line: 2 });
+            assert.strictEqual(result.uncertain, expected);
+            assert.strictEqual(result.mismatches, 0);
+            assert.strictEqual(result.valid, 0);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #486: qualified C++ standard string conversions', () => {
     const source = [
         '#include <string>', '#include <string_view>',

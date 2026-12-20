@@ -5626,6 +5626,42 @@ function typeName(node) {
     return parts[parts.length - 1].trim() || null;
 }
 
+// The parser records the entire declarator for T value(...), T value{...}
+// and T value, but the type token's column for new T(...). Bind that exact
+// location before reading arguments, even if another T call shares its row.
+function constructorInitializer(root, site, spelling, row) {
+    if (!site || (site.line != null && site.line !== row + 1)) return null;
+    let node, type, args;
+    if (Number.isInteger(site.start) && Number.isInteger(site.end)) {
+        if (site.start < root.startIndex || site.end <= site.start || site.end > root.endIndex) return null;
+        node = root.descendantForIndex(site.start, site.end);
+        if (!node || node.startIndex !== site.start || node.endIndex !== site.end || node.startPosition.row !== row) return null;
+        if (node.type === 'compound_literal_expression') {
+            type = node.childForFieldName('type');
+            args = node.childForFieldName('value');
+        } else if (node.parent?.type === 'declaration') {
+            type = node.parent.childForFieldName('type');
+            if (node.type === 'init_declarator') {
+                args = node.childForFieldName('value');
+                if (!args) return null;
+            } else if (node.type !== 'identifier' && node.type !== 'array_declarator') return null;
+        } else return null;
+    } else if (Number.isInteger(site.column) && site.column >= 0) {
+        node = root.descendantForPosition({ row, column: site.column });
+        while (node && node.type !== 'new_expression') node = node.parent;
+        if (!node) return null;
+        type = node.childForFieldName('type');
+        if (type?.startPosition.row !== row || type.startPosition.column !== site.column) return null;
+        args = node.childForFieldName('arguments');
+    } else return null;
+    if (typeName(type) !== spelling) return null;
+    if (args?.type === 'initializer_list') {
+        return { uncertainReason: 'Braced initialization may bind an initializer-list constructor or initialize an aggregate' };
+    }
+    if (args && args.type !== 'argument_list') return null;
+    return { node, args };
+}
+
 function variableBindingScope(node) {
     const parameter = node.type === 'parameter_declaration';
     for (let parent = node.parent; parent; parent = parent.parent) {
@@ -7933,6 +7969,7 @@ module.exports = {
     withoutDecorationMacros,
     implicitOwnerScope,
     implicitConstructorInfo,
+    constructorInitializer,
     isInvokedName,
     createCFamilyLanguage,
     objectMacroReading,
