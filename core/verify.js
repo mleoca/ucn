@@ -4001,6 +4001,40 @@ function rustMacroValueRisk(index, ground, name, changes) {
     return null;
 }
 
+// A virtual-slot rename can change both Base::m and Child::m. A value
+// like &Base::m or a using-declaration can then break even when the pin
+// is Child::m. Apply the same qualified-owner check as a call to every
+// such token, including neighbors of an edited token (fix #1006).
+function cppMemberReferenceRisk(index, def, hierarchy, usages, changes) {
+    const { cppPathQualifierVerdict } = require('./callers');
+    const members = [def, ...(hierarchy?.ancestors || []).flatMap(a => a.members),
+        ...(hierarchy?.descendants || []).flatMap(d => d.members)];
+    const edits = changes.filter(c => c.newExpression);
+    for (const usage of usages) {
+        const language = index.files.get(usage.file)?.language;
+        if (langTraits(language)?.callExpressionSyntax !== 'cpp') continue;
+        for (const ref of [usage, ...(usage.sameLine || [])]) {
+            if (ref.usageType !== 'reference' || !ref.receiver || !Number.isInteger(ref.column)) continue;
+            const source = index._readFile(ref.file);
+            const tree = index._getParsedTree?.(ref.file, source, language) || safeParse(getParser(language), source);
+            let node = tree?.rootNode.descendantForPosition({ row: ref.line - 1, column: ref.column });
+            if (node?.text !== def.name) continue;
+            while (node.parent?.type === 'template_function' || node.parent?.type === 'qualified_identifier') {
+                node = node.parent;
+            }
+            if (node.type !== 'qualified_identifier') continue;
+            const parent = node.parent;
+            if (parent?.type !== 'using_declaration' && !(parent?.type === 'pointer_expression' &&
+                parent.childForFieldName('operator')?.text === '&')) continue;
+            const site = { file: ref.relativePath || ref.file, line: ref.line, _token: ref };
+            const edited = siteCoveredByChanges(index, edits, site, def.name);
+            const verdict = cppPathQualifierVerdict(index, ref.file, ref, members);
+            if (edited ? verdict.kind !== 'type' : !verdict.exclude) return site;
+        }
+    }
+    return null;
+}
+
 // A qualified object call can name an overload, alias, or an injected
 // base class. Do not edit the method declaration without it (fix #991).
 function unresolvedQualifiedMember(index, name, unverified) {
@@ -7331,7 +7365,9 @@ function plan(index, name, options = {}) {
     }
 
     const memberRisk = options.renameTo && planTraits?.isInvokedName && def.className &&
-        unresolvedQualifiedMember(index, name, planUnverified);
+        (unresolvedQualifiedMember(index, name, planUnverified) ||
+        (planTraits.callExpressionSyntax === 'cpp' && changes.some(change => change.newExpression) &&
+            cppMemberReferenceRisk(index, def, hierarchySlot, readPlanUsages(), changes)));
     const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
     const methodRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.className &&

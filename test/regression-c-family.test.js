@@ -14,6 +14,56 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1006: C++ qualified method values must follow a virtual-slot rename', () => {
+    const declarations = [
+        'struct Base {virtual int choose(int x){return x+1;}};',
+        'struct Child:Base {int choose(int x)override{return x+4;}};',
+    ];
+    const plan = (index, file, line) => execute(index, 'plan',
+        { file, line, name: 'choose', renameTo: 'deliver' }).result;
+    it('holds a missing member address or using-declaration for either pin', () => {
+        for (const use of [
+            'int run(){Child c;return (c.*(&Base::choose))(3);}',
+            'using Alias=Base;auto f=&Alias::choose;',
+            'struct D:Base {using Base::choose;};',
+            'int run(){Child c;auto f=&Base::choose;return c.choose(3);}',
+        ]) {
+            const dir = tmp({ 'app.cpp': [...declarations, use].join('\n') });
+            try {
+                const index = idx(dir);
+                for (const line of [1, 2]) {
+                    const result = plan(index, 'app.cpp', line);
+                    assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), use);
+                    assert.ok(!result.changes.some(c => c.newExpression), use);
+                }
+            } finally { rm(dir); }
+        }
+    });
+    it('preserves a covered pointer and leaves a distinct owner on the same line alone', () => {
+        const dir = tmp({
+            'api.hpp': declarations.join('\n'),
+            'app.cpp': ['#include "api.hpp"', 'struct Other {int choose(int x){return x;}};',
+                'auto unrelated=&Other::choose;auto live=&Base::choose;'].join('\n'),
+        });
+        try {
+            const result = plan(idx(dir), 'api.hpp', 1);
+            assert.strictEqual(result.changes.find(c => c.file === 'app.cpp')?.newExpression,
+                'auto unrelated=&Other::choose;auto live=&Base::deliver;');
+        } finally { rm(dir); }
+    });
+    it('holds conflicting namespaced owners rather than changing the wrong pointer', () => {
+        const dir = tmp({
+            'api.hpp': declarations.join('\n'),
+            'app.cpp': ['#include "api.hpp"', 'namespace n {struct Base {int choose(int x){return x;}};}',
+                'auto unrelated=&n::Base::choose;'].join('\n'),
+        });
+        try {
+            const result = plan(idx(dir), 'api.hpp', 1);
+            assert.ok(!result.changes.some(c => c.file === 'app.cpp' && c.newExpression));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1005: homonymous C++ receiver types are resolved at their declarations', () => {
     const file = 'app.cpp';
     const types = [
