@@ -707,6 +707,7 @@ function _renameSurfaceIndex(index) {
     const cached = scope && _renameSurfaceMemos.get(scope);
     if (cached && cached.files === index.files) return cached;
     const renamingFiles = new Map(); // name -> [filePath] (file order)
+    const defaultForwards = new Map(); // module file -> re-exports of its default binding
     const defaultLikeByModule = new Map(); // module file -> [{ fp, b, moduleFile, seq }]
     let seq = 0;
     for (const [fp, fe] of index.files) {
@@ -716,6 +717,12 @@ function _renameSurfaceIndex(index) {
         }
         for (const e of fe.exportDetails || []) {
             if (e && e.alias && e.name && e.alias !== e.name) names.add(e.name);
+            if (e?.type !== 're-export' || e.name !== 'default' || e.isTypeExport) continue;
+            const relative = fe.moduleResolved?.[e.source];
+            if (typeof relative !== 'string' || !relative) continue;
+            const source = path.join(index.root, relative);
+            if (!defaultForwards.has(source)) defaultForwards.set(source, []);
+            defaultForwards.get(source).push({ fp, alias: e.alias });
         }
         for (const n of names) {
             let list = renamingFiles.get(n);
@@ -732,7 +739,7 @@ function _renameSurfaceIndex(index) {
             list.push({ fp, b, moduleFile, seq: seq++ });
         }
     }
-    const view = { files: index.files, renamingFiles, defaultLikeByModule };
+    const view = { files: index.files, renamingFiles, defaultForwards, defaultLikeByModule };
     if (scope) _renameSurfaceMemos.set(scope, view);
     return view;
 }
@@ -1214,6 +1221,28 @@ function findCallers(index, name, options = {}) {
             if (!aliasTargetFiles.has(fp) && definitions.some(d => d.file === fp)) continue;
             if (!exportAliasRenamers.has(e.alias)) exportAliasRenamers.set(e.alias, new Set());
             exportAliasRenamers.get(e.alias).add(fp);
+        }
+    }
+    // A named default function is re-exported under 'default', not its
+    // declaration name. Follow explicit default hops only. Before exposing a
+    // new surface, require the same exact owner as forward callee lookup.
+    if (renameSurfaces.defaultForwards.size) {
+        const targets = options.targetDefinitions || definitions;
+        const sources = new Set(aliasTargetFiles);
+        for (const source of sources) {
+            for (const { fp, alias } of renameSurfaces.defaultForwards.get(source) || []) {
+                if (!alias || alias === 'default') {
+                    sources.add(fp);
+                    continue;
+                }
+                if (alias === name) continue;
+                const owned = _explicitEsmCallables(index, fp, alias);
+                if (!owned?.some(def => def.name === name && def.sourceSpan && targets.some(target =>
+                    target.file === def.file && target.sourceSpan?.start === def.sourceSpan.start &&
+                    target.sourceSpan.end === def.sourceSpan.end))) continue;
+                if (!exportAliasRenamers.has(alias)) exportAliasRenamers.set(alias, new Set());
+                exportAliasRenamers.get(alias).add(fp);
+            }
         }
     }
     // CommonJS callable default export: `const express = require('./lib')`
@@ -15750,10 +15779,13 @@ const _ANONYMOUS_DEFAULT_VALUES = new Set(['arrow_function', 'function_expressio
     'generator_function', 'class']);
 
 // Explicit ESM exports take precedence over wildcard re-exports regardless
-// of source order. Only suppress a wildcard for one proven runtime binding.
+// of source order. A forwarded default also needs its local declaration
+// name to match caller and callee results. Require one runtime binding.
 function _explicitEsmCallables(index, file, name) {
     const entry = index.files.get(file);
-    if (!(entry?.exportDetails?.length > 1) || langTraits(entry.language)?.nameReferenceFamily !== 'js') return null;
+    const details = entry?.exportDetails;
+    if (!details?.length || (details.length === 1 && details[0].name !== 'default') ||
+        langTraits(entry.language)?.nameReferenceFamily !== 'js') return null;
     const memo = index._opMemo?.('explicitEsmCallable') || new Map();
     return require('./async-producers').jsExplicitModuleCallables(index, file, name, memo);
 }

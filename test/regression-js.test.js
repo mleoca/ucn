@@ -18,6 +18,83 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #937: named aliases of an ESM default callable', () => {
+    it('never follows inherited object properties as default providers', () => {
+        const dir = tmp({
+            'api.js': 'export { default as call } from "constructor";',
+            'work.js': 'export function work() {}',
+        });
+        try {
+            const result = execute(idx(dir), 'show', { name: 'work' });
+            assert.ok(result.ok, result.error);
+        } finally { rm(dir); }
+    });
+
+    const fixtures = (source, forward = "export {default as probe} from './relay';") => ({
+        'source.ts': source,
+        'relay.ts': "export {default} from './source';",
+        'api.ts': forward,
+        'deep.ts': "export * from './api';",
+        'star.ts': 'export function probe(){}',
+        'other.ts': 'export function probe(){}',
+        'alt.ts': "import {probe} from './other'; import './api';\nexport function elsewhere(){probe()}",
+        'reader.ts': [
+            "import {probe} from './api';",
+            "import {probe as read} from './api';",
+            "import * as p from './deep';",
+            'export function direct(){probe()}',
+            'export function renamed(){read()}',
+            'export function nested(){p.probe()}',
+            'export function shadow(probe:()=>void){probe()}',
+            'export function shadowed(p:any){p.probe()}',
+        ].join('\n'),
+    });
+    const confirmed = (index, caller) => index.findCallees(index.symbols.get(caller)[0],
+        { collectAccount: true, includeMethods: true }).filter(r => r.tier === 'confirmed')
+        .map(r => [r.relativePath, r.name]);
+
+    for (const [source, star] of [
+        ['export default function alone(){\nfunction helper(){\nfunction alone(){}\n}\n}', false],
+        ['const alone=()=>{}; export default alone;', true],
+        ['function alone(){} export {alone as default};', true],
+    ]) it('recovers the exact owner of ' + source.split('\n')[0], () => {
+        const files = fixtures(source);
+        if (star) files['api.ts'] += "\nexport * from './star';";
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const def of index.symbols.get('alone')) {
+                const c = index.context('alone', { file: 'source.ts', line: def.startLine });
+                assert.ok(c.meta.account.conserved);
+                assert.deepStrictEqual(c.callers.map(r => [r.relativePath, r.line, r.calledAs]), def.startLine !== 1 ? [] :
+                    [['reader.ts', 4, 'probe'], ['reader.ts', 5, 'read'], ['reader.ts', 6, 'probe']]);
+            }
+            for (const caller of ['direct', 'renamed', 'nested']) {
+                assert.deepStrictEqual(confirmed(index, caller), [['source.ts', 'alone']]);
+            }
+            assert.deepStrictEqual(confirmed(index, 'shadow'), []);
+            assert.deepStrictEqual(confirmed(index, 'shadowed'), []);
+            assert.deepStrictEqual(confirmed(index, 'elsewhere'), [['other.ts', 'probe']]);
+        } finally { rm(dir); }
+    });
+
+    for (const [label, source, forward] of [
+        ['type-only', 'export default function alone(){}', "export type {default as probe} from './relay';"],
+        ['ambiguous', 'function alone(){} function replacement(){} export default x?alone:replacement;'],
+        ['overwritten', 'function alone(){} function replacement(){} alone=replacement; export default alone;'],
+        ['damaged', 'export default function alone(){return ?.x}'],
+    ]) it('withholds ' + label + ' aliases', () => {
+        const dir = tmp(fixtures(source, forward));
+        try {
+            const index = idx(dir);
+            const c = index.context('alone', { file: 'source.ts' });
+            assert.ok(c.meta.account.conserved);
+            assert.deepStrictEqual(c.callers, []);
+            for (const caller of ['direct', 'renamed', 'nested']) assert.deepStrictEqual(confirmed(index, caller), []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #921: explicit ESM function exports take precedence over stars', () => {
     const fixtures = (body, ext = 'js') => ({
         ['star.' + ext]: 'export function probe(){}',

@@ -470,7 +470,7 @@ const ABSENT = Object.freeze([]);
 // exports once per operation, including the source names of re-exports.
 function jsExportSurface(entry, memo) {
     if (memo.has(entry)) return memo.get(entry);
-    const locals = new Map(), forwards = new Map(), stars = [];
+    const locals = new Map(), forwards = new Map(), stars = [], namedDefaults = [];
     let mixed = false;
     for (const detail of entry.exportDetails || []) {
         if (detail.isTypeExport) continue;
@@ -479,13 +479,16 @@ function jsExportSurface(entry, memo) {
         const key = detail.type === 'default' ? 'default' : detail.alias || detail.name;
         if (detail.source) {
             if (detail.type !== 're-export') continue;
-        } else if (detail.type !== 'default' && (detail.type !== 'named' || key === 'default')) continue;
+        } else if (detail.type === 'named' && key === 'default') {
+            namedDefaults.push(detail);
+            continue;
+        } else if (detail.type !== 'default' && detail.type !== 'named') continue;
         const table = detail.source ? forwards : locals;
         let definitions = table.get(key);
         if (!definitions) table.set(key, definitions = []);
         definitions.push(detail);
     }
-    const surface = { locals, forwards, stars, mixed };
+    const surface = { locals, forwards, stars, namedDefaults, mixed };
     memo.set(entry, surface);
     return surface;
 }
@@ -495,13 +498,15 @@ function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen,
     if (!entry || LEXICAL_FAMILY[entry.language] !== 'js' || entry.language === 'html') return null;
     const surface = jsExportSurface(entry, memo);
     if (explicit && (entry.parseRecovery || surface.mixed)) return null;
-    const local = surface.locals.get(name) || [];
+    const local = explicit && name === 'default' && surface.namedDefaults.length
+        ? [...(surface.locals.get(name) || []), ...surface.namedDefaults]
+        : surface.locals.get(name) || [];
     const forwarded = surface.forwards.get(name) || [];
     const stars = name === 'default' ? [] : surface.stars;
     if (forwarded.length > 1 || (forwarded.length === 1 && local.length > 0)) return null;
     const resolveSource = specifier => {
         const relative = entry.moduleResolved?.[specifier];
-        return relative ? path.resolve(index.root, relative) : null;
+        return typeof relative === 'string' && relative ? path.resolve(index.root, relative) : null;
     };
     const forward = (specifier, imported) => {
         if (explicit && specifier.includes('\\')) return null;
@@ -1923,7 +1928,9 @@ module.exports = {
     jsModuleExportDefinitions,
     jsExplicitModuleCallables(index, file, name, memo) {
         const surface = jsExportSurface(index.files.get(file), memo);
-        if (!surface.stars.length || (!surface.locals.has(name) && !surface.forwards.has(name))) return null;
+        const renamedDefault = surface.forwards.get(name)?.some(e => e.name === 'default' && e.alias);
+        if (!renamedDefault && (!surface.stars.length ||
+            (!surface.locals.has(name) && !surface.forwards.has(name)))) return null;
         const defs = jsModuleExportDefinitions(index, file, name, memo, 0, new Set(), null, true);
         return defs?.filter(def => !def.isSignature).length === 1 ? defs : null;
     },
