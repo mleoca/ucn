@@ -88,22 +88,25 @@ function receiverLoadMode(index, entry, name) {
     const memo = index._opMemo?.('receiverLoadMode');
     let modes = memo?.get(entry);
     if (!modes) {
+        // Group once per file. A file with N distinct module receivers
+        // otherwise filters the same import list N times.
         modes = new Map();
+        for (const binding of entry?.importBindings || []) {
+            const local = binding.alias || binding.name;
+            let info = modes.get(local);
+            if (!info) {
+                info = { first: binding.module, unplaced: true, competing: false, require: false };
+                modes.set(local, info);
+            }
+            if (!binding.dynamic || entry.moduleResolved?.[binding.module]) info.unplaced = false;
+            if (binding.module !== info.first) info.competing = true;
+            if (binding.kind === 'require' && binding.defaultLike) info.require = true;
+        }
         memo?.set(entry, modes);
     }
-    if (!modes.has(name)) {
-        const bindings = (entry?.importBindings || []).filter(b => (b.alias || b.name) === name);
-        const first = bindings[0];
-        let mode = null;
-        if (first && bindings.every(b => b.dynamic && !entry.moduleResolved?.[b.module])) {
-            mode = 'dynamic';
-        } else if (bindings.length > 1 && bindings.some(b => b.kind === 'require' && b.defaultLike) &&
-            bindings.some(b => b.module !== first.module)) {
-            mode = 'mixed';
-        }
-        modes.set(name, mode);
-    }
-    return modes.get(name);
+    const info = modes.get(name);
+    if (info?.unplaced) return 'dynamic';
+    return info?.competing && info.require ? 'mixed' : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1326,15 +1329,27 @@ function jsPlace(loaded, ctx) {
     const posixRoot = toPosix(index.root);
     const shown = text => (text.startsWith(`${posixRoot}/`) ? text.slice(posixRoot.length + 1) : text);
     const { resolveImport } = require('./imports');
+    // Resolution depends on the importing file (language, aliases and
+    // package context). Share its hits and misses only within this query.
     const resolve = specifier => {
+        const memo = index._opMemo?.('jsLoadedSpecifiers');
+        let paths = memo?.get(entry);
+        if (paths?.has(specifier)) return paths.get(specifier);
+        let target = null;
         try {
             const resolved = resolveImport(specifier, filePath, {
                 aliases: index.config?.aliases, language: entry.language, root: index.root,
             });
-            return resolved && index.files.has(resolved) ? resolved : null;
-        } catch {
-            return null;
+            if (resolved && index.files.has(resolved)) target = resolved;
+        } catch { return null; }
+        if (memo) {
+            if (!paths) {
+                paths = new Map();
+                memo.set(entry, paths);
+            }
+            paths.set(specifier, target);
         }
+        return target;
     };
     if (loaded.kind === 'unread') return { kind: 'unread', via: loaded.via };
     if (loaded.kind === 'module') {
@@ -1352,9 +1367,10 @@ function jsPlace(loaded, ctx) {
     if (isExact(value)) {
         const candidates = bases.map(base => path.posix.normalize(`${at(base)}${value.parts[0]}`));
         const via = `${loaded.via}: ${shown(candidates[0])}`;
-        const files = [...new Set(candidates.map(candidate => resolve(fromPosix(candidate))).filter(Boolean))];
+        const resolved = candidates.map(candidate => resolve(fromPosix(candidate)));
+        const files = [...new Set(resolved.filter(Boolean))];
         if (files.length > 1) return { kind: 'ambiguous', files: files.sort(), via };
-        if (files.length === 1 && resolve(fromPosix(candidates[0]))) return { kind: 'file', file: files[0], via };
+        if (files.length === 1 && resolved[0]) return { kind: 'file', file: files[0], via };
         if (files.length === 1) return { kind: 'ambiguous', files, via };
         return { kind: 'unresolved', via };
     }

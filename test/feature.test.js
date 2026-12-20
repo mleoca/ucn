@@ -16,6 +16,43 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #824: loaded module resolution within a query', () => {
+    it('shares hits and misses per importer and refreshes after a file appears or disappears', t => {
+        const service = "function active(){ const plug=require('./service');\nplug.probe();\nplug.probe();\n}\n";
+        const late = "function missing(){ const plug=require('./other');\nplug.probe();\nplug.probe();\n}\n";
+        const body = 'export function probe(){}';
+        const dir = tmp({ 'service.js': body, 'a.js': service + late, 'b.js': service + late });
+        try {
+            const index = idx(dir);
+            const imports = require('../core/imports');
+            const resolve = imports.resolveImport;
+            const rows = [];
+            t.mock.method(imports, 'resolveImport', (spec, source, ...rest) => {
+                if (path.isAbsolute(spec)) rows.push([path.basename(source), path.basename(spec)]);
+                return resolve(spec, source, ...rest);
+            });
+            function check(file, confirmed, uncertain = []) {
+                rows.length = 0;
+                const result = index.context('probe', { file });
+                assert.ok(result.meta.account.conserved);
+                assert.deepStrictEqual(result.callers.map(c => c.line), confirmed);
+                assert.deepStrictEqual(result.unverifiedCallers.map(c => c.line), uncertain);
+                assert.deepStrictEqual(rows.sort(), [['a.js', 'other'], ['a.js', 'service'], ['b.js', 'other'], ['b.js', 'service']]);
+            }
+            const first = [2, 3, 2, 3], second = [6, 7, 6, 7];
+            check('service.js', first, second);
+            check('service.js', first, second);
+            fs.writeFileSync(path.join(dir, 'other.js'), body);
+            index.build(null, { workers: 0, quiet: true });
+            check('service.js', first);
+            check('other.js', second);
+            fs.unlinkSync(path.join(dir, 'service.js'));
+            index.build(null, { workers: 0, quiet: true });
+            check('other.js', second, first);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #809: local module receivers belong to their own scopes', () => {
     const defs = { 'api.js': 'export function probe(){}', 'real.js': 'export function probe(){}' };
     const one = "function run(){\n const name='./real';\n const plug=require(name);\n plug.probe();\n}\n";
