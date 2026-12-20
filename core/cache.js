@@ -1030,7 +1030,8 @@ function clearAllCaches() {
 // v366 (fix #817): JavaScript aliases carry use-site ownership and write uncertainty.
 // v367 (fix #848): Rust expansions retain physical neighbors and distinct synthetic spans.
 // v368 (fix #827): cache Rust standalone entry and uncertain module placement evidence.
-const CACHE_FORMAT_VERSION = 368;
+// v369 (fix #867): guard computed dispatch against hoists, dynamic keys and shadowing.
+const CACHE_FORMAT_VERSION = 369;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

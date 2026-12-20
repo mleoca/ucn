@@ -7,7 +7,7 @@
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
-const { jsStaticKey } = require('./static-js');
+const { jsStaticKey, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
 
 
 const {
@@ -131,20 +131,6 @@ const FUNCTION_NODE_TYPES = new Set([
     'function_declaration', 'function_expression', 'function', 'arrow_function',
     'method_definition', 'generator_function', 'generator_function_declaration',
 ]);
-
-const JS_VALUE_WRAPPERS = new Set(['parenthesized_expression', 'as_expression', 'non_null_expression',
-    'satisfies_expression', 'type_assertion']);
-
-function unwrapValueExpression(node, skipComments = false) {
-    while (node && JS_VALUE_WRAPPERS.has(node.type)) {
-        const fromEnd = node.type === 'type_assertion';
-        node = node.namedChild(fromEnd ? node.namedChildCount - 1 : 0);
-        while (skipComments && node?.type === 'comment') {
-            node = fromEnd ? node.previousNamedSibling : node.nextNamedSibling;
-        }
-    }
-    return node;
-}
 
 // A leading comment inside parentheses is a named child. Look past it
 // for callables in both declaration passes. Other values keep their
@@ -469,59 +455,6 @@ function objectPropertyName(nameNode) {
 function classMethodName(node) {
     const raw = objectPropertyName(node);
     return decodeJsSpelling(raw, node?.type === 'string');
-}
-
-// Decode an identifier or the contents of a string token. A caller that
-// also needs possible values in non-strict scripts can supply a record to
-// receive the legacy flag. Those escapes are invalid in strict mode.
-function decodeJsSpelling(raw, string, status = null) {
-    if (raw == null || !raw.includes('\\')) return raw;
-    const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
-    let value = '';
-    for (let at = 0; at < raw.length; at++) {
-        if (raw[at] !== '\\') { value += raw[at]; continue; }
-        const escape = raw[++at];
-        if (escape === undefined) return null;
-        if (escape === 'u' || string && escape === 'x') {
-            const brace = escape === 'u' && raw[at + 1] === '{';
-            const start = at + (brace ? 2 : 1);
-            const end = brace ? raw.indexOf('}', start) : start + (escape === 'u' ? 4 : 2);
-            if (end <= start || end > raw.length) return null;
-            let code = 0;
-            for (let digit = start; digit < end; digit++) {
-                const point = raw.charCodeAt(digit);
-                const hex = point >= 48 && point <= 57 ? point - 48
-                    : point >= 65 && point <= 70 ? point - 55
-                        : point >= 97 && point <= 102 ? point - 87 : -1;
-                if (hex < 0) return null;
-                code = code * 16 + hex;
-                if (code > 0x10ffff) return null;
-            }
-            value += String.fromCodePoint(code);
-            at = brace ? end : end - 1;
-        } else if (!string) return null;
-        else if (escape === '\r' || escape === '\n' || escape === '\u2028' || escape === '\u2029') {
-            if (escape === '\r' && raw[at + 1] === '\n') at++;
-        } else {
-            if (escape >= '0' && escape <= '9' &&
-                (escape !== '0' || raw[at + 1] >= '0' && raw[at + 1] <= '9')) {
-                if (!status) return null;
-                status.legacy = true;
-                // Annex B: 8 and 9 quote themselves. An octal escape
-                // consumes at most three digits and never exceeds 255.
-                if (escape < '8') {
-                    let code = Number(escape);
-                    for (let left = escape < '4' ? 2 : 1; left && raw[at + 1] >= '0' && raw[at + 1] < '8'; left--) {
-                        code = code * 8 + Number(raw[++at]);
-                    }
-                    value += String.fromCodePoint(code);
-                    continue;
-                }
-            }
-            value += Object.hasOwn(escapes, escape) ? escapes[escape] : escape;
-        }
-    }
-    return value;
 }
 
 /** The cooked value of a literal string or template, or null for a computed or broken token. */

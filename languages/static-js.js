@@ -1,15 +1,64 @@
 'use strict';
 
-const { sameNode } = require('./utils');
+const { sameNode, traverseTree } = require('./utils');
 const SCOPES = new Set(['program', 'statement_block', 'switch_body', 'for_statement', 'for_in_statement',
     'function_declaration', 'generator_function_declaration', 'function_expression', 'generator_function',
-    'arrow_function', 'method_definition', 'catch_clause', 'class', 'class_declaration']);
+    'arrow_function', 'method_definition', 'catch_clause', 'class', 'class_declaration', 'abstract_class_declaration',
+    'class_static_block', 'internal_module', 'module']);
 const FUNCTIONS = new Set(['function_declaration', 'generator_function_declaration', 'function_expression',
-    'generator_function', 'arrow_function', 'method_definition']);
+    'generator_function', 'arrow_function', 'method_definition', 'class_static_block']);
 
-function hasName(pattern, name) {
-    return !!pattern && (pattern.text === name ||
-        pattern.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']).some(id => id.text === name));
+// Decode an identifier or the contents of a string token. A caller that
+// also needs possible values in non-strict scripts can supply a record to
+// receive the legacy flag. Those escapes are invalid in strict mode.
+function decodeJsSpelling(raw, string, status = null) {
+    if (raw == null || !raw.includes('\\')) return raw;
+    const escapes = { b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '0': '\0' };
+    let value = '';
+    for (let at = 0; at < raw.length; at++) {
+        if (raw[at] !== '\\') { value += raw[at]; continue; }
+        const escape = raw[++at];
+        if (escape === undefined) return null;
+        if (escape === 'u' || string && escape === 'x') {
+            const brace = escape === 'u' && raw[at + 1] === '{';
+            const start = at + (brace ? 2 : 1);
+            const end = brace ? raw.indexOf('}', start) : start + (escape === 'u' ? 4 : 2);
+            if (end <= start || end > raw.length) return null;
+            let code = 0;
+            for (let digit = start; digit < end; digit++) {
+                const point = raw.charCodeAt(digit);
+                const hex = point >= 48 && point <= 57 ? point - 48
+                    : point >= 65 && point <= 70 ? point - 55
+                        : point >= 97 && point <= 102 ? point - 87 : -1;
+                if (hex < 0) return null;
+                code = code * 16 + hex;
+                if (code > 0x10ffff) return null;
+            }
+            value += String.fromCodePoint(code);
+            at = brace ? end : end - 1;
+        } else if (!string) return null;
+        else if (escape === '\r' || escape === '\n' || escape === '\u2028' || escape === '\u2029') {
+            if (escape === '\r' && raw[at + 1] === '\n') at++;
+        } else {
+            if (escape >= '0' && escape <= '9' &&
+                (escape !== '0' || raw[at + 1] >= '0' && raw[at + 1] <= '9')) {
+                if (!status) return null;
+                status.legacy = true;
+                // Annex B: 8 and 9 quote themselves. An octal escape
+                // consumes at most three digits and never exceeds 255.
+                if (escape < '8') {
+                    let code = Number(escape);
+                    for (let left = escape < '4' ? 2 : 1; left && raw[at + 1] >= '0' && raw[at + 1] < '8'; left--) {
+                        code = code * 8 + Number(raw[++at]);
+                    }
+                    value += String.fromCodePoint(code);
+                    continue;
+                }
+            }
+            value += Object.hasOwn(escapes, escape) ? escapes[escape] : escape;
+        }
+    }
+    return value;
 }
 
 /** Decode a JavaScript literal without evaluating project code. */
@@ -28,55 +77,138 @@ function jsString(node) {
     });
 }
 
+const JS_VALUE_WRAPPERS = new Set(['parenthesized_expression', 'as_expression', 'non_null_expression',
+    'satisfies_expression', 'type_assertion']);
+
+function unwrapValueExpression(node, skipComments = false) {
+    while (node && JS_VALUE_WRAPPERS.has(node.type)) {
+        const fromEnd = node.type === 'type_assertion';
+        node = node.namedChild(fromEnd ? node.namedChildCount - 1 : 0);
+        while (skipComments && node?.type === 'comment') {
+            node = fromEnd ? node.previousNamedSibling : node.nextNamedSibling;
+        }
+    }
+    return node;
+}
+
+// Keep declarations local to one syntax tree. Scope inventories are
+// independent of the order in which the caller asks about bracket keys.
+// The declaration must still precede this particular use.
+const scopeIndexes = new WeakMap();
+
+function notePattern(table, pattern, binding = null) {
+    if (!pattern) return;
+    const tokens = pattern.type === 'identifier' || pattern.type === 'type_identifier'
+        ? [pattern] : pattern.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern']);
+    for (const token of tokens) {
+        const name = decodeJsSpelling(token.text, false);
+        table.set(name, table.has(name) ? null : binding);
+    }
+}
+
+function bindingsOf(scope, state) {
+    let table = state.scopes.get(scope.id);
+    if (table) return table;
+    table = new Map();
+    state.scopes.set(scope.id, table);
+    // A named function/class expression binds its own name. A method
+    // declaration contributes a property, not a local variable.
+    if (scope.type !== 'method_definition') notePattern(table, scope.childForFieldName('name'));
+    notePattern(table, scope.childForFieldName('parameters') || scope.childForFieldName('parameter'));
+    if (scope.type === 'for_in_statement') notePattern(table, scope.childForFieldName('left'));
+    const fn = FUNCTIONS.has(scope.type);
+    traverseTree(scope, node => {
+        if (sameNode(node, scope)) return true;
+        if (['function_declaration', 'generator_function_declaration'].includes(node.type)) {
+            // In a non-strict script even a block declaration can be
+            // hoisted to the enclosing function.
+            notePattern(table, node.childForFieldName('name'));
+            return false;
+        }
+        if (fn) {
+            // var, including a for-in/of head, hides the outer key
+            // throughout the function. Direct eval can also introduce one.
+            if (FUNCTIONS.has(node.type)) return false;
+            if (node.type === 'variable_declarator' && node.parent?.type === 'variable_declaration') {
+                notePattern(table, node.childForFieldName('name'));
+            } else if (node.type === 'for_in_statement' && node.childForFieldName('kind')?.text === 'var') {
+                notePattern(table, node.childForFieldName('left'));
+            } else if (node.type === 'call_expression') {
+                const callee = unwrapValueExpression(node.childForFieldName('function'), true);
+                if (callee?.type === 'identifier' && decodeJsSpelling(callee.text, false) === 'eval') {
+                    state.dynamic.add(scope.id);
+                }
+            }
+            return true;
+        }
+        if (node.type === 'class_declaration' || node.type === 'abstract_class_declaration' ||
+            node.type === 'enum_declaration' || node.type === 'internal_module' || node.type === 'module') {
+            notePattern(table, node.childForFieldName('name'));
+        }
+        if (node.type === 'import_alias') notePattern(table, node.namedChild(0));
+        if (SCOPES.has(node.type)) return false;
+        if (node.type === 'variable_declarator') notePattern(table, node.childForFieldName('name'), node);
+        else if (node.type === 'import_statement') notePattern(table, node);
+        return true;
+    });
+    return table;
+}
+
+// Only var declarators in the same function share a binding. In
+// particular, for (var receiver of items) rewrites a same-function
+// receiver while a nested function's loop shadows it.
+function varScope(node) {
+    for (let p = node.parent; p; p = p.parent) {
+        if (FUNCTIONS.has(p.type) || ['program', 'module', 'internal_module'].includes(p.type)) return p.id;
+    }
+    return null;
+}
+
 /** One stable const binding, with block and parameter shadowing. */
 function jsConstValue(node, constructedMutable = false) {
     if (node?.type !== 'identifier') return null;
-    const name = node.text;
+    const tree = node.tree;
+    let state = scopeIndexes.get(tree);
+    if (!state) {
+        state = { scopes: new Map(), dynamic: new Set() };
+        scopeIndexes.set(tree, state);
+    }
+    const name = decodeJsSpelling(node.text, false);
     for (let scope = node.parent; scope; scope = scope.parent) {
         if (scope.type === 'with_statement') return null;
         if (!SCOPES.has(scope.type)) continue;
-        // Named function/generator/class expressions bind their own name in
-        // their body; it never denotes an outer const of the same spelling.
-        if (['function_expression', 'generator_function', 'function_declaration',
-            'generator_function_declaration', 'class', 'class_declaration'].includes(scope.type) &&
-            scope.childForFieldName('name')?.text === name) return null;
-        const params = scope.childForFieldName('parameters') || scope.childForFieldName('parameter');
-        if (hasName(params, name) || (scope.type === 'for_in_statement' && hasName(scope.childForFieldName('left'), name))) return null;
-        if (FUNCTIONS.has(scope.type)) {
-            let shadow = false;
-            const scanVars = current => {
-                for (const child of current.namedChildren) {
-                    if (FUNCTIONS.has(child.type)) continue;
-                    if (child.type === 'variable_declarator' && child.parent?.type === 'variable_declaration' &&
-                        hasName(child.childForFieldName('name'), name)) shadow = true;
-                    scanVars(child);
-                }
-            };
-            scanVars(scope);
-            if (shadow) return null;
-        }
-        const bindings = [];
-        const walk = current => {
-            for (const child of current.namedChildren) {
-                if (['function_declaration', 'generator_function_declaration', 'class_declaration'].includes(child.type) && child.childForFieldName('name')?.text === name) bindings.push(child);
-                if (SCOPES.has(child.type) && !sameNode(child, scope)) continue;
-                if (child.type === 'variable_declarator' && hasName(child.childForFieldName('name'), name)) bindings.push(child);
-                else if (child.type === 'import_statement' && hasName(child, name)) bindings.push(child);
-                walk(child);
-            }
-        };
-        walk(scope);
-        if (bindings.length === 0) continue;
-        if (bindings.length !== 1) return null;
-        const binding = bindings[0];
-        if (binding.type !== 'variable_declarator' || binding.childForFieldName('name')?.type !== 'identifier' ||
-            binding.endIndex > node.startIndex) return null;
+        const table = bindingsOf(scope, state);
+        if (state.dynamic.has(scope.id)) return null;
+        if (!table.has(name)) continue;
+        const binding = table.get(name);
+        if (binding?.childForFieldName('name')?.type !== 'identifier' ||
+            binding.childForFieldName('name').text !== node.text || binding.endIndex > node.startIndex) return null;
         const value = binding.childForFieldName('value');
         if (binding.parent?.type === 'lexical_declaration' && binding.parent.child(0)?.type === 'const') return value;
         if (!constructedMutable || value?.type !== 'new_expression') return null;
-        const writes = node.tree.rootNode.descendantsOfType(['assignment_expression', 'augmented_assignment_expression', 'update_expression']);
-        if (writes.some(write => hasName(write.childForFieldName('left') || write.childForFieldName('argument'), name))) return null;
-        return value;
+        if (!state.writes) {
+            state.writes = new Map();
+            state.vars = new Map();
+            for (const write of tree.rootNode.descendantsOfType([
+                'assignment_expression', 'augmented_assignment_expression', 'update_expression',
+                'for_in_statement', 'variable_declarator',
+            ])) {
+                const kind = write.type === 'for_in_statement' && write.childForFieldName('kind');
+                if (write.type === 'variable_declarator' || kind) {
+                    if (kind?.text === 'var' || write.parent?.type === 'variable_declaration') {
+                        const scope = varScope(write);
+                        if (!state.vars.has(scope)) state.vars.set(scope, new Map());
+                        notePattern(state.vars.get(scope), write.childForFieldName('left') ||
+                            write.childForFieldName('name'), write);
+                    }
+                    continue;
+                }
+                notePattern(state.writes, write.childForFieldName('left') || write.childForFieldName('argument'));
+            }
+        }
+        if (binding.parent?.type === 'variable_declaration' &&
+            !sameNode(state.vars.get(varScope(binding))?.get(name), binding)) return null;
+        return state.writes.has(name) ? null : value;
     }
     return null;
 }
@@ -85,4 +217,4 @@ function jsStaticKey(node) {
     return jsString(node) ?? jsString(jsConstValue(node));
 }
 
-module.exports = { jsString, jsConstValue, jsStaticKey };
+module.exports = { decodeJsSpelling, jsString, jsConstValue, jsStaticKey, JS_VALUE_WRAPPERS, unwrapValueExpression };

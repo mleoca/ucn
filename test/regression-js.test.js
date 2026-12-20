@@ -347,6 +347,77 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #867: computed keys respect lexical scope at each use', () => {
+    const { getParser } = require('../languages');
+    const { jsStaticKey, jsConstValue } = require('../languages/static-js');
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it('keeps hoisted, escaped and dynamic keys out of a stable declaration in .' + ext, () => {
+            const script = [
+                'const key = "send";',
+                'function stable(h) { return h[key](1); }',
+                'function escaped(h, k\\u0065y) { return h[key](2); }',
+                'function loop(h, xs) { for (var key of xs) {} return h[key](3); }',
+                'function pattern(h, xs) { for (var {key} of xs) {} return h[key](4); }',
+                'function local(h, xs) { for (const key of xs) h[key](5); return h[key](6); }',
+                'function dynamic(h, text) { eval(text); return h[key](7); }',
+                'function separate(h) { function inner(xs) { for (var key in xs) {} } return h[key](8); }',
+                'function caught(h) { try {} catch (k\\u0065y) { return h[key](9); } }',
+                'function other(h) { const key = "tax"; return h[key](10); }',
+                'class Handler { static { if (true) { var key = "tax"; } h[key](11); } }',
+                'function grouped(h, text) { (/* note */ (eval))(text); return h[key](12); }',
+            ].join('\n');
+            const file = 'rates.' + ext;
+            const source = ext === 'html' ? '<script>\n' + script + '\n</script>' : script;
+            const dir = tmp({ [file]: source });
+            try {
+                const index = idx(dir);
+                const calls = index.getCachedCalls(path.join(dir, file)).filter(c => c.receiver === 'h');
+                assert.deepStrictEqual(calls.map(c => [c.name, c.line - (ext === 'html' ? 1 : 0)]),
+                    [['send', 2], ['send', 6], ['send', 8], ['tax', 10]]);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('treats a nested TypeScript value declaration as a shadow, preserving type-only names', () => {
+        const tree = getParser('typescript').parse([
+            'const key = "send";',
+            'function enumValue() { enum key { tax } return h[key](1); }',
+            'function classValue() { abstract class key {} return h[key](2); }',
+            'namespace A { export namespace key { export const id = 1; } export function use() { return h[key](3); } }',
+            'function typeOnly() { type key = string; return h[key](4); }',
+        ].join('\n'));
+        const nodes = tree.rootNode.descendantsOfType('subscript_expression');
+        assert.deepStrictEqual(nodes.map(n => jsStaticKey(n.childForFieldName('index'))), [null, null, null, 'send']);
+    });
+
+    it('reuses declarations without sharing order checks or mutable receiver evidence', () => {
+        const tree = getParser('javascript').parse([
+            'const key = "outer";',
+            'function run(h) { h[key](1); const key = "inner"; h[key](2); }',
+            'const fixed = new Handler(); let stable = new Handler(), changed = new Handler();',
+            'for (changed of items) {}',
+            'fixed[key](3); stable[key](4); changed[key](5);',
+        ].join('\n'));
+        const nodes = tree.rootNode.descendantsOfType('subscript_expression');
+        for (const i of [1, 0, 3, 2, 4, 0, 1]) {
+            assert.strictEqual(jsStaticKey(nodes[i].childForFieldName('index')), [null, 'inner', 'outer', 'outer', 'outer'][i]);
+        }
+        const receivers = nodes.slice(2).map(n => n.childForFieldName('object'));
+        for (const mutable of [true, false, true]) {
+            assert.deepStrictEqual(receivers.map(node => !!jsConstValue(node, mutable)), [true, mutable, false]);
+        }
+        const loops = getParser('javascript').parse([
+            'var outer = new Handler();',
+            'function inner(xs) { for (var outer in xs) {} outer[k](); }',
+            'outer[k]();',
+            'function changed(xs) { var h = new Handler(); for (var h of xs) {} h[k](); }',
+        ].join('\n'));
+        assert.deepStrictEqual(loops.rootNode.descendantsOfType('subscript_expression')
+            .map(n => !!jsConstValue(n.childForFieldName('object'), true)), [false, true, false]);
+    });
+});
+
 describe('fix #817: stable aliases resolve at their actual lexical binding', () => {
     const { applyRenamePlan } = require('./helpers');
     const sources = [
