@@ -432,15 +432,15 @@ function jsDeclarationNames(statement, name, note, includeClasses) {
     if (decl.type === 'export_statement') decl = decl.childForFieldName('declaration') || decl;
     switch (decl.type) {
         case 'function_declaration': case 'generator_function_declaration':
-            if (decl.childForFieldName('name')?.text === name) note(decl.childForFieldName('name'), 'def');
+            if (name == null || decl.childForFieldName('name')?.text === name) note(decl.childForFieldName('name'), 'def');
             return;
         case 'class_declaration': case 'abstract_class_declaration':
-            if (decl.childForFieldName('name')?.text === name) {
+            if (name == null || decl.childForFieldName('name')?.text === name) {
                 note(decl.childForFieldName('name'), includeClasses ? 'def' : 'binding');
             }
             return;
         case 'enum_declaration': case 'internal_module': case 'module':
-            if (decl.childForFieldName('name')?.text === name) note(decl.childForFieldName('name'), 'binding');
+            if (name == null || decl.childForFieldName('name')?.text === name) note(decl.childForFieldName('name'), 'binding');
             return;
         case 'lexical_declaration': case 'variable_declaration': {
             // `var` also binds the enclosing function; counting it for the
@@ -452,7 +452,7 @@ function jsDeclarationNames(statement, name, note, includeClasses) {
                 const names = [];
                 jsPatternNames(nameNode, names);
                 for (const n of names) {
-                    if (n.text !== name) continue;
+                    if (name != null && n.text !== name) continue;
                     const fnValue = nameNode?.type === 'identifier' && value &&
                         (value.type === 'arrow_function' || value.type === 'function_expression' ||
                             value.type === 'function');
@@ -464,7 +464,7 @@ function jsDeclarationNames(statement, name, note, includeClasses) {
         }
         case 'import_statement':
             traverseTree(decl, inner => {
-                if ((inner.type === 'identifier') && inner.text === name &&
+                if ((inner.type === 'identifier') && (name == null || inner.text === name) &&
                     inner.parent?.type !== 'string') note(inner, 'import');
                 return true;
             });
@@ -474,9 +474,10 @@ function jsDeclarationNames(statement, name, note, includeClasses) {
     }
 }
 
-function jsBlockBindings(block, name, includeClasses) {
+function jsBlockBindings(block, name, includeClasses, allNames) {
     const info = { bound: false, defRows: [], other: false, import: false };
     const note = (node, kind) => {
+        if (allNames && node) { allNames.add(node.text); return; }
         if (!node || node.text !== name) return;
         info.bound = true;
         if (kind === 'def') info.defRows.push(node.startPosition.row);
@@ -509,9 +510,10 @@ function jsBlockBindings(block, name, includeClasses) {
 }
 
 /** Parameters, every `var` of the body and block-nested function declarations. */
-function jsFunctionBindings(fn, name) {
+function jsFunctionBindings(fn, name, allNames) {
     const info = { bound: false, defRows: [], other: false, import: false, unknown: false };
     const note = (node, kind) => {
+        if (allNames && node) { allNames.add(node.text); return; }
         if (!node || node.text !== name) return;
         info.bound = true;
         if (kind === 'def') info.defRows.push(node.startPosition.row);
@@ -524,7 +526,7 @@ function jsFunctionBindings(fn, name) {
     for (const n of names) note(n, 'binding');
     if (fn.type === 'function_expression' || fn.type === 'function' || fn.type === 'generator_function') {
         const own = fn.childForFieldName('name');
-        if (own?.text === name) note(own, 'binding');
+        if (own) note(own, 'binding');
     }
     const body = fn.childForFieldName('body');
     if (!body || body.type !== 'statement_block') return info;
@@ -534,8 +536,10 @@ function jsFunctionBindings(fn, name) {
             // A function declaration nested in a block is also hoisted to the
             // function in sloppy mode (Annex B): the answer is unknown.
             if ((node.type === 'function_declaration' || node.type === 'generator_function_declaration') &&
-                !sameNode(node.parent, body) && node.childForFieldName('name')?.text === name) {
-                info.unknown = true;
+                !sameNode(node.parent, body)) {
+                const declaration = node.childForFieldName('name');
+                if (allNames && declaration) allNames.add(declaration.text);
+                else if (declaration?.text === name) info.unknown = true;
             }
             return false;
         }
@@ -600,7 +604,27 @@ function fieldIs(node, field) {
     return !!child && sameNode(child, node);
 }
 
-function jsReferenceScope(node, name, memo, includeClasses) {
+// Receiver reads need only know whether a name is hidden. Collect every
+// name once per scope, so a function using N different imports costs one
+// body walk instead of N. A direct eval makes the entire scope unknown.
+function jsScopeHidesName(scope, name, memo) {
+    const hidden = memoGet(memo, scope, '#module-bindings', () => {
+        const names = new Set();
+        if (JS_FUNCTIONS.has(scope.type)) {
+            if (jsFunctionBindings(scope, null, names).unknown) return null;
+        } else jsBlockBindings(scope, null, false, names);
+        return names;
+    });
+    return !hidden || hidden.has(name);
+}
+
+// A known declaration can be nested inside a function. Reaching the
+// module, or any other scope, is not proof that its binding is visible.
+function jsReachesScope(node, scope, memo, name = node.text) {
+    return !!scope && jsReferenceScope(node, name, memo, false, scope) === 'scope-reached';
+}
+
+function jsReferenceScope(node, name, memo, includeClasses, boundary) {
     if (node.type !== 'identifier' && node.type !== 'shorthand_property_identifier' &&
         !(node.type === 'shorthand_property_identifier_pattern' && jsPatternTarget(node) === 'assignment')) {
         // Keys, member properties and type names are not variable
@@ -619,10 +643,15 @@ function jsReferenceScope(node, name, memo, includeClasses) {
         parent.type === 'class_declaration') && sameNode(parent.childForFieldName('name'), node)) return 'none';
     let child = node;
     for (let scope = parent; scope; child = scope, scope = scope.parent) {
+        if (boundary && sameNode(scope, boundary)) return 'scope-reached';
         if (scope.type === 'with_statement' && sameNode(scope.childForFieldName('body'), child)) return 'unknown';
         if (JS_FUNCTIONS.has(scope.type)) {
             const body = scope.childForFieldName('body');
             if (sameNode(body, child)) {
+                if (boundary) {
+                    if (jsScopeHidesName(scope, name, memo)) return 'unknown';
+                    continue;
+                }
                 const info = memoGet(memo, scope, name, () => jsFunctionBindings(scope, name));
                 if (info.bound || info.unknown) return jsVerdict(info);
             } else {
@@ -664,6 +693,10 @@ function jsReferenceScope(node, name, memo, includeClasses) {
         }
         if (scope.type === 'program') return 'module';
         if (JS_BLOCKS.has(scope.type)) {
+            if (boundary) {
+                if (jsScopeHidesName(scope, name, memo)) return 'unknown';
+                continue;
+            }
             const info = memoGet(memo, scope, name, () => jsBlockBindings(scope, name, includeClasses));
             if (info.bound) return jsVerdict(info);
             continue;
@@ -1579,5 +1612,5 @@ function localImportStatement(node, language, name = node?.text) {
 
 module.exports = { referenceScope, referenceScopeNode, scopeFields, familyOf, rustLetBindingOf, rustSelfFieldBinding,
     localImportStatement,
-    pythonBindingSites, pythonClassBodyOrder, pythonScopeBindingKinds, pythonScopeBindingTable, goExpressionTypeArgument, jsPatternTarget,
+    pythonBindingSites, pythonClassBodyOrder, pythonScopeBindingKinds, pythonScopeBindingTable, goExpressionTypeArgument, jsPatternTarget, jsReachesScope,
     pyScopeBindings, pyScopeNameBindings };

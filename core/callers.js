@@ -16167,6 +16167,7 @@ function _namespaceExportMemberReaches(
  * a negative becomes exclusion-grade.
  */
 function _importedNamespaceMemberOwnership(index, fileEntry, call, targetFiles) {
+    if (call.receiverLocalBinding) return null;
     const receiver = call.receiver || call.receiverRoot;
     const memberPath = call.receiver
         ? [] : (call.receiverFields || (call.receiverField ? [call.receiverField] : []));

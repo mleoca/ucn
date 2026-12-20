@@ -1025,7 +1025,8 @@ function clearAllCaches() {
 // v361 (fix #811): proven call, apply and bind member invocations are direct calls.
 // v362 (fix #829): indirect call locations follow the callable token.
 // v363 (fix #839): disjoint declarations retain distinct symbol records on one line.
-const CACHE_FORMAT_VERSION = 363;
+// v364 (fix #819): module receivers require evidence reaching their own binding.
+const CACHE_FORMAT_VERSION = 364;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -6,7 +6,7 @@
  */
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
-const { referenceScope, scopeFields } = require('./lexical-scope');
+const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
 const { jsStaticKey } = require('./static-js');
 
 
@@ -2795,6 +2795,13 @@ function sameFileRequire(binding) {
         arg.childForFieldName('property')?.text === 'url';
 }
 
+function varOwnerOf(node) {
+    for (let p = node.parent; p; p = p.parent) {
+        if (JS_SHADOW_FUNCTIONS.has(p.type) || p.type === 'class_static_block' || p.type === 'program') return p;
+    }
+    return null;
+}
+
 // A write to the module binding can change any load. A write to a
 // parameter or local binding can only shadow calls in its own scope.
 const loaderScopes = new WeakMap();
@@ -2825,9 +2832,7 @@ function isNodeRequire(callee) {
                     return !referenceScope(id, 'javascript', memo)?.local;
                 }
                 // var and sloppy block functions may bind beyond their block.
-                let scope = node.parent;
-                while (scope && !JS_SHADOW_FUNCTIONS.has(scope.type) && scope.type !== 'class_static_block' &&
-                    scope.type !== 'program') scope = scope.parent;
+                const scope = varOwnerOf(node);
                 if (!scope || scope.type === 'program') return true;
                 hoisted.add(scope.id);
                 return false;
@@ -2919,7 +2924,13 @@ function findCallsInCode(code, parser) {
     const mutatedObjectRoots = new Set();
     const moduleCompositions = new Map();
     const unsafeModuleCompositions = new Set();
-    const namespaceAliases = new Set();
+    const varBindings = new Map();
+    const requireAliases = new Set();
+    const importAliases = new Map();
+    const moduleScopes = new Map();
+    const escaped = code.includes('\\u') ? new Map() : null;
+    const writes = [];
+    const reassigned = new Set();
     const arrayAnnotationNames = new Set();
     const accessRoot = (node) => {
         let current = node;
@@ -3011,14 +3022,30 @@ function findCallsInCode(code, parser) {
                 arrayAnnotationNames.add(name.text);
             }
         }
-        if (node.type === 'namespace_import') {
-            const identifier = node.namedChild(0);
-            if (identifier?.type === 'identifier') namespaceAliases.add(identifier.text);
+        if (node.type === 'import_statement') collectStatementBindings(node, importAliases);
+        // var in a loop also binds outside its body. Multiple declarations
+        // of the name in one function cannot prove a particular value.
+        if (node.type === 'variable_declarator' && node.parent?.type === 'variable_declaration' ||
+            node.type === 'for_in_statement' && node.childForFieldName('kind')?.text === 'var') {
+            const owner = varOwnerOf(node);
+            const scope = owner?.childForFieldName('body') || owner;
+            const names = [];
+            collectBoundPatternNames(node.childForFieldName('name') || node.childForFieldName('left'), names);
+            for (const raw of names) {
+                const name = decodeJsSpelling(raw, false);
+                if (!varBindings.has(name)) varBindings.set(name, new Map());
+                const table = varBindings.get(name);
+                table.set(scope?.id, table.has(scope?.id) ? null : node.id);
+            }
         }
         if (node.type === 'variable_declarator') {
             const declaration = node.parent;
             const nameNode = node.childForFieldName('name');
             const valueNode = node.childForFieldName('value');
+            const loader = valueNode?.type === 'call_expression' && valueNode.childForFieldName('function');
+            if (nameNode?.type === 'identifier' && loader?.type === 'identifier' && loader.text === 'require') {
+                requireAliases.add(nameNode.text);
+            }
             if (nameNode?.type === 'identifier' && valueNode?.type === 'object' &&
                 declaration?.type === 'lexical_declaration' &&
                 declaration.child(0)?.text === 'const' && isModuleScope(declaration)) {
@@ -3070,6 +3097,17 @@ function findCallsInCode(code, parser) {
             const root = accessRoot(left);
             if (root) mutatedObjectRoots.add(root);
         }
+        if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' ||
+            node.type === 'update_expression' || node.type === 'for_in_statement' && !node.childForFieldName('kind')) {
+            const target = node.childForFieldName('left') || node.childForFieldName('argument');
+            if (target?.type !== 'member_expression' && target?.type !== 'subscript_expression') writes.push(node);
+        }
+        if (escaped && (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') &&
+            node.text.includes('\\')) {
+            const name = decodeJsSpelling(node.text, false);
+            if (!escaped.has(name)) escaped.set(name, new Set());
+            escaped.get(name).add(node.text);
+        }
         // A namespace-spread composite is exact only while the ordinary
         // object remains private and unmodified. Any use of the object value
         // itself (export, alias, return, argument, spread, etc.) can expose a
@@ -3101,7 +3139,7 @@ function findCallsInCode(code, parser) {
     });
     for (const [name, layers] of moduleCompositions) {
         const normalized = layers.map(layer => layer.kind === 'spread-candidate'
-            ? (namespaceAliases.has(layer.receiver)
+            ? (importAliases.get(layer.receiver)?.spec?.type === 'namespace_import'
                 ? { kind: 'spread', receiver: layer.receiver }
                 : { kind: 'unknown' })
             : layer);
@@ -3112,6 +3150,54 @@ function findCallsInCode(code, parser) {
         }
     }
     for (const name of mutatedObjectRoots) unsafeModuleCompositions.add(name);
+    // Require a path from this use back to the declaration's own scope.
+    // The statement lookup identifies an import, and the lexical walk
+    // rules out intervening var hoists, switch bindings and dynamic scopes.
+    const receiverBindingAt = (ref, name, from = ref) => {
+        const binding = declarationVisibleAt(from, name);
+        const statement = binding?.statement || binding?.declarator?.parent;
+        const scope = statement?.parent?.type === 'export_statement' ? statement.parent.parent : statement?.parent;
+        if (!scope || !jsReachesScope(ref, scope, moduleScopes, name)) return null;
+        for (const raw of escaped?.get(name) || []) {
+            if (!jsReachesScope(ref, scope, moduleScopes, raw)) return null;
+        }
+        const vars = varBindings.get(name);
+        if (vars) {
+            for (let p = ref.parent; p; p = p.parent) {
+                if (vars.has(p.id) && vars.get(p.id) !== binding.declarator?.id) return null;
+                if (sameNode(p, scope)) break;
+            }
+        }
+        return binding;
+    };
+
+    // Track writes by the declaration they reach, not by the spelling
+    // of an unrelated parameter in another function.
+    if (requireAliases.size) for (const write of writes) {
+        const names = [];
+        collectBoundPatternNames(write.childForFieldName('left') || write.childForFieldName('argument'), names, true);
+        for (const ref of names) {
+            const name = decodeJsSpelling(ref.text, false);
+            if (!requireAliases.has(name)) continue;
+            const declaration = receiverBindingAt(ref, name, write)?.declarator;
+            if (declaration) reassigned.add(declaration.id);
+        }
+    }
+
+    const receiverAliasAt = ref => {
+        if (!ref || (!requireAliases.has(ref.text) && !importAliases.has(ref.text))) return null;
+        const binding = receiverBindingAt(ref, ref.text);
+        if (!binding) return 'local';
+        if (binding.spec) {
+            if (hasTypeKeyword(binding.statement) || hasTypeKeyword(binding.spec)) return 'local';
+            return binding.spec.type === 'namespace_import' ? 'module' : 'import';
+        }
+        const { declarator, value } = binding;
+        if (!declarator || reassigned.has(declarator.id) || value?.type !== 'call_expression') return 'local';
+        const loader = value.childForFieldName('function');
+        return loader?.type === 'identifier' && loader.text === 'require' && isNodeRequire(loader) ? 'module' : 'local';
+    };
+
     const functionStack = [];  // Stack of { name, startLine, endLine }
     // Local aliases with lexical ownership. A flat aliasName→target map leaks
     // block locals into the rest of a module (`let effect = batchedEffect`
@@ -3131,7 +3217,6 @@ function findCallsInCode(code, parser) {
     // deleted on untyped reassignment (fix #262, #218d semantics).
     const declaredTypeVars = new Set();
     const declaredTypeVarsStack = [];
-    const moduleAliases = new Set();  // Names bound to MODULES (import * as ns / const pkg = require(...))
     const localVarTypesStack = [];  // Stack for function-scoped save/restore of localVarTypes
     const localVarTypeQualifiersStack = [];
 
@@ -3898,12 +3983,10 @@ function findCallsInCode(code, parser) {
             ? localVarTypes.get(receiver)
             : (constructedReceiverType ||
                 (objNode ? JS_LITERAL_RECEIVER_TYPES[objNode.type] : undefined)));
-        // Module receiver (ns.helper()) — unless locally shadowed
-        // by a typed instance binding
         const receiverModuleSpecifier = jsLiteralRequireModule(objNode);
+        const alias = receiverAliasAt(receiverBindingNode);
         const receiverIsModule = !!receiverModuleSpecifier ||
-            (!!receiver && moduleAliases.has(receiver) &&
-                !localVarTypes.has(receiver));
+            (receiver && alias === 'module' && !localVarTypes.has(receiver));
         const receiverModuleComposition = receiver &&
             !unsafeModuleCompositions.has(receiver)
             ? moduleCompositions.get(receiver) : undefined;
@@ -3930,8 +4013,8 @@ function findCallsInCode(code, parser) {
             ...(receiver && assignedMembers.has(`${receiver}.${propName}`) && {
                 receiverMemberAssigned: true,
             }),
-            ...(receiverBindingNode &&
-                isShadowedByLocal(receiverBindingNode, receiverBindingNode.text) &&
+            ...(receiverBindingNode && (alias === 'local' ||
+                (!alias && isShadowedByLocal(receiverBindingNode, receiverBindingNode.text))) &&
                 { receiverLocalBinding: true }),
             ...(receiverFieldName && { receiverRoot, receiverField: receiverFieldName }),
             ...(receiverFieldName && receiverRootType && { receiverRootType }),
@@ -4350,14 +4433,6 @@ function findCallsInCode(code, parser) {
     };
 
     traverseTree(tree.rootNode, (node) => {
-        // Track module-alias bindings: `import * as ns from "./m"` binds ns to a
-        // MODULE — method calls through it dispatch to module exports, never to
-        // class methods.
-        if (node.type === 'namespace_import') {
-            const id = node.namedChild(0);
-            if (id?.type === 'identifier') moduleAliases.add(id.text);
-        }
-
         // Track function entry
         if (isFunctionNode(node)) {
             functionStack.push({
@@ -4376,13 +4451,6 @@ function findCallsInCode(code, parser) {
             const nameNode = node.childForFieldName('name');
             const initNode = node.childForFieldName('value');
             memberValueReference(initNode);
-            // const pkg = require("./lib") — pkg is a module namespace
-            if (nameNode?.type === 'identifier' && initNode?.type === 'call_expression') {
-                const fn = initNode.childForFieldName('function');
-                if (fn?.type === 'identifier' && fn.text === 'require') {
-                    moduleAliases.add(nameNode.text);
-                }
-            }
             if (nameNode?.type === 'identifier' && initNode?.type === 'identifier') {
                 // Simple alias: const p = parse
                 recordAlias(nameNode.text, initNode.text, node);

@@ -18,6 +18,87 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #819: a module receiver needs the binding visible at that use', () => {
+    const defs = {
+        'api.ts': 'export function probe(){}',
+        'other.ts': 'export function probe(){}',
+        'types.ts': 'export class Thing { probe(){} }',
+        'barrel.ts': "import * as api from './api';\nexport {api};\nexport default api;",
+    };
+    for (const binding of [
+        "const plug=require('./api');",
+        "import * as plug from './api';",
+        "import {api as plug} from './barrel';",
+        "import plug from './barrel';",
+    ]) it('keeps shadows separate from ' + binding, () => {
+        const dir = tmp({ ...defs, 'app.ts': [
+            "import {Thing} from './types';",
+            'function owned(){return plug.probe();}',
+            binding,
+            "function another(){const plug=require('./other');return plug.probe();}",
+            'function parameter(plug){ return plug.probe(); }',
+            'function local(){ const plug=new Thing(); return plug.probe(); }',
+            'function escaped(pl\\u0075g){ return plug.probe(); }',
+            'function nested(plug){ return function inner(){return plug.probe();}; }',
+            'function loop(v){for (var plug of [v]){} return plug.probe();}',
+            'function duplicate(v){var plug=require("./api");var plug=v;return plug.probe();}',
+            'function conditional(v){if(v){var plug=v;}return plug.probe();}',
+            'function block(v){switch(v){case 1: const plug=v;return plug.probe();}}',
+            'function direct(plug){ return plug["probe"](); }',
+            'function typed(plug: Thing){return plug.probe();}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const [file, lines] of [['api.ts', [2]], ['other.ts', [4]], ['types.ts', [6, 14]]]) {
+                const c = index.context('probe', { file });
+                assert.ok(c.meta.account.conserved);
+                assert.deepStrictEqual(c.callers.map(r => r.line), lines, file);
+                assert.deepStrictEqual(c.unverifiedCallers.map(r => r.line), [5, 7, 8, 9, 10, 11, 12, 13], file);
+            }
+            const callees = name => index.findCallees(index.symbols.get(name)[0], { collectAccount: true, includeMethods: true })
+                .filter(r => r.name === 'probe' && r.tier === 'confirmed').map(r => r.relativePath);
+            assert.deepStrictEqual(callees('typed'), ['types.ts']);
+            assert.deepStrictEqual(callees('another'), ['other.ts']);
+            assert.deepStrictEqual(callees('parameter'), []);
+        } finally { rm(dir); }
+    });
+
+    it('does not let other functions borrow a local require or a later write reuse its old owner', () => {
+        const dir = tmp({ ...defs, 'app.js': [
+            "function first(){ const plug=require('./api'); return plug.probe(); }",
+            'function second(plug){return plug.probe();}',
+            "function write(v){let plug=require('./api'); plug=v;return plug.probe();}",
+            "function assign(v){let plug=require('./api');({plug}={plug:v});return plug.probe();}",
+            "function loop(v){let plug=require('./api'); for(plug of [v]){}return plug.probe();}",
+            "function nested(){ const plug=require('./api'); return function inner(t){",
+            '  if(t){var plug=t;} return plug.probe(); }; }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const [file, lines] of [['api.ts', [1]], ['types.ts', []]]) {
+                const c = index.context('probe', { file });
+                assert.ok(c.meta.account.conserved);
+                assert.deepStrictEqual(c.callers.map(r => r.line), lines);
+                assert.deepStrictEqual(c.unverifiedCallers.map(r => r.line), [2, 3, 4, 5, 7]);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('must reach the declaring scope and leaves ordinary scope verdicts unchanged', () => {
+        const { jsReachesScope, referenceScope } = require('../languages/lexical-scope');
+        const { parseRevision } = require('../core/change-kinds');
+        const root = parseRevision('function a(){plug.probe();} function b(plug){plug.probe();}', 'javascript');
+        const [first, second] = root.namedChildren;
+        const [a, b] = root.descendantsOfType('member_expression').map(n => n.childForFieldName('object'));
+        const memo = new Map();
+        assert.ok(jsReachesScope(a, first, memo));
+        assert.ok(!jsReachesScope(a, second, memo));
+        assert.ok(!jsReachesScope(b, root, memo));
+        assert.strictEqual(referenceScope(a, 'javascript', memo), 'module');
+        assert.ok(referenceScope(b, 'javascript', memo).local);
+    });
+});
+
 describe('fix #814: quoted loads require a proven Node loader', () => {
     const { extractImports } = require('../core/imports');
     const { parseRevision } = require('../core/change-kinds');
@@ -14499,8 +14580,16 @@ describe('fix #513: a JavaScript or TypeScript module loaded by path is the modu
         try {
             const index = idx(dir);
             const rows = rowsOf(index, 'scripts/alpha.js');
-            for (const line of [8, 14, 20, 27]) {
+            for (const line of [14, 20]) {
                 assert.ok(rows.includes(`loads.js:${line} no-import-link`), `${line}: ${rows}`);
+            }
+            // A reassignment or a local loader leaves an unknown value
+            // that may dispatch to a method, not a proven module (#819).
+            for (const [line, name] of [[8, 'reassigned'], [27, 'shadowed']]) {
+                assert.ok(rows.includes('loads.js:' + line + ' possible-dispatch'), String(rows));
+                const callees = index.findCallees(index.symbols.get(name)[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(callees.unverifiedCallees.filter(r => r.name === 'main').map(r => r.reason),
+                    ['possible-dispatch']);
             }
             assert.ok(rows.includes('loads.js:32 module-path-unread'), String(rows));
             assert.ok(rows.includes('loads.js:37 excluded:external-package'), String(rows));
