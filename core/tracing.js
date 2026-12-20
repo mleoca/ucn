@@ -443,7 +443,8 @@ function blast(index, name, options = {}) {
             line: options.line, _ownerless: options._ownerless });
         if (!def) return null;
 
-        const visited = new Set();
+        const visits = traceVisits();
+        const expansions = [];
         // A caller's answer about one definition is the same whichever
         // root the walk started from: a selection over many roots shares it.
         const callerCache = options._callerCache || new Map();
@@ -476,25 +477,18 @@ function blast(index, name, options = {}) {
             truncatedChildren: 0,
         };
 
-        // The public tree keeps its depth-first display. Test selection
-        // needs each declaration expanded at its minimum distance, or a
-        // longer path to a shared node can exhaust the depth budget first.
-        const expansions = collect ? [] : null;
         const buildCallerTree = (funcDef, currentDepth, chainUnverified) => {
             const key = declarationKey(funcDef);
             if (currentDepth > maxDepth) return null;
-            if (visited.has(key)) {
-                return {
-                    name: funcDef.name,
-                    file: funcDef.relativePath,
-                    line: funcDef.startLine,
-                    type: funcDef.type || 'function',
-                    ...(chainUnverified && { chainUnverified: true }),
-                    children: [],
-                    alreadyShown: true
-                };
-            }
-            visited.add(key);
+            const node = {
+                name: funcDef.name,
+                file: funcDef.relativePath,
+                line: funcDef.startLine,
+                type: funcDef.type || 'function',
+                ...(chainUnverified && { chainUnverified: true }),
+                children: []
+            };
+            if (!visits.first(key, node)) return node;
 
             if (currentDepth > maxDepthReached) maxDepthReached = currentDepth;
             if (currentDepth > 0) {
@@ -506,25 +500,14 @@ function blast(index, name, options = {}) {
                 }
             }
 
-            const node = {
-                name: funcDef.name,
-                file: funcDef.relativePath,
-                line: funcDef.startLine,
-                type: funcDef.type || 'function',
-                ...(chainUnverified && { chainUnverified: true }),
-                children: []
-            };
             if (collect && !chainUnverified) collect.onNode?.(funcDef);
 
-            if (expansions && currentDepth < maxDepth) {
-                expansions.push(() => expandNode(node, key, funcDef, currentDepth, chainUnverified));
-            } else {
-                expandNode(node, key, funcDef, currentDepth, chainUnverified);
-            }
+            expansions.push({ node, key, funcDef, currentDepth, chainUnverified });
             return node;
         };
 
-        const expandNode = (node, key, funcDef, currentDepth, chainUnverified) => {
+        const tree = buildCallerTree(def, 0, false);
+        for (const { node, key, funcDef, currentDepth, chainUnverified } of expansions) {
             if (currentDepth < maxDepth) {
                 const { confirmed, unverified, raw } = _contractCallers(index, funcDef, {
                     includeMethods, callerCache, pin: options._pinDefinitions,
@@ -607,7 +590,7 @@ function blast(index, name, options = {}) {
                     // Count truncated callers in summary
                     for (const { def: cDef } of callerEntries.slice(maxChildren)) {
                         const tKey = declarationKey(cDef);
-                        if (!visited.has(tKey)) {
+                        if (!visits.owners.has(tKey)) {
                             if (chainUnverified) {
                                 possiblyAffectedSet.add(tKey);
                             } else {
@@ -634,19 +617,15 @@ function blast(index, name, options = {}) {
                     }
                     for (const { def: cDef } of unvEntries.slice(maxChildren)) {
                         const tKey = declarationKey(cDef);
-                        if (!visited.has(tKey)) possiblyAffectedSet.add(tKey);
+                        if (!visits.owners.has(tKey)) possiblyAffectedSet.add(tKey);
                     }
                 }
             } else {
                 // Depth limit: this node's callers were not searched.
                 treeAccount.depthLimitNodes++;
             }
-        };
-
-        const tree = buildCallerTree(def, 0, false);
-        if (expansions) {
-            for (const expand of expansions) expand();
         }
+        if (!collect) visits.labelRepeats(tree);
 
         if (options._testSitesOnly) {
             // Internal check selection needs only the declarations observed
@@ -741,9 +720,14 @@ function reverseTrace(index, name, options = {}) {
         const { def, definitions, warnings } = index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line });
         if (!def) return null;
 
-        const visited = new Set();
+        const visits = traceVisits();
+        const expansions = [];
         const callerCache = new Map();
-        const entryPoints = [];
+        const entries = new Map();
+        const truncated = new Set();
+        const noteEntry = fn => entries.set(declarationKey(fn), {
+            name: fn.name, file: fn.relativePath || path.relative(index.root, fn.file), line: fn.startLine,
+        });
         const frontier = [];
         let maxDepthReached = 0;
         let rootRaw = null;
@@ -758,6 +742,7 @@ function reverseTrace(index, name, options = {}) {
             excludedByReason: {},
             filteredEdges: 0,
             depthLimitNodes: 0,
+            truncatedChildren: 0,
         };
 
         // Tier-partitioned, exclude-filtered callers of a node (memoized).
@@ -788,19 +773,6 @@ function reverseTrace(index, name, options = {}) {
         const buildCallerTree = (funcDef, currentDepth, chainUnverified) => {
             const key = declarationKey(funcDef);
             if (currentDepth > maxDepth) return null;
-            if (visited.has(key)) {
-                return {
-                    name: funcDef.name,
-                    file: funcDef.relativePath,
-                    line: funcDef.startLine,
-                    type: funcDef.type || 'function',
-                    children: [],
-                    alreadyShown: true
-                };
-            }
-            visited.add(key);
-            if (currentDepth > maxDepthReached) maxDepthReached = currentDepth;
-
             const node = {
                 name: funcDef.name,
                 file: funcDef.relativePath,
@@ -809,7 +781,15 @@ function reverseTrace(index, name, options = {}) {
                 ...(chainUnverified && { chainUnverified: true }),
                 children: []
             };
+            if (!visits.first(key, node)) return node;
+            if (currentDepth > maxDepthReached) maxDepthReached = currentDepth;
 
+            expansions.push({ node, funcDef, currentDepth, chainUnverified });
+            return node;
+        };
+
+        const tree = buildCallerTree(def, 0, false);
+        for (const { node, funcDef, currentDepth, chainUnverified } of expansions) {
             if (currentDepth < maxDepth) {
                 const { confirmed, unverified, recursive, raw, filtered, hasCallers } = nodeCallers(funcDef, true);
                 if (recursive.length > 0) node.selfRecursive = true;
@@ -848,13 +828,15 @@ function reverseTrace(index, name, options = {}) {
 
                 if (callerEntries.length > maxChildren) {
                     node.truncatedChildren = callerEntries.length - maxChildren;
+                    treeAccount.truncatedChildren += node.truncatedChildren;
                     // Count entry points in truncated branches so summary is accurate
                     for (const { def: cDef } of callerEntries.slice(maxChildren)) {
                         const cKey = declarationKey(cDef);
-                        if (!visited.has(cKey)) {
+                        if (!visits.owners.has(cKey) && !truncated.has(cKey)) {
+                            truncated.add(cKey);
                             const tiers = nodeCallers(cDef, false);
                             if (!tiers.hasCallers) {
-                                entryPoints.push({ name: cDef.name, file: cDef.relativePath || path.relative(index.root, cDef.file), line: cDef.startLine });
+                                noteEntry(cDef);
                             }
                         }
                     }
@@ -877,7 +859,7 @@ function reverseTrace(index, name, options = {}) {
                 if (callerEntries.length === 0 && currentDepth > 0) {
                     if (!hasCallers) {
                         node.entryPoint = true;
-                        entryPoints.push({ name: funcDef.name, file: funcDef.relativePath, line: funcDef.startLine });
+                        noteEntry(funcDef);
                     } else if (recursive.length > 0) {
                         node.selfRecursive = true;
                     } else if (unverified.length) {
@@ -892,7 +874,7 @@ function reverseTrace(index, name, options = {}) {
                 if (tiers.confirmed.length === 0) {
                     if (!tiers.hasCallers) {
                         node.entryPoint = true;
-                        entryPoints.push({ name: funcDef.name, file: funcDef.relativePath, line: funcDef.startLine });
+                        noteEntry(funcDef);
                     } else if (tiers.recursive.length > 0) {
                         node.selfRecursive = true;
                     } else if (tiers.unverified.length) {
@@ -900,11 +882,8 @@ function reverseTrace(index, name, options = {}) {
                     }
                 }
             }
-
-            return node;
-        };
-
-        const tree = buildCallerTree(def, 0, false);
+        }
+        visits.labelRepeats(tree);
 
         const account = rootCallerAccount(index, name, def, rootRaw, rootFiltered, options, treeAccount, frontier);
         // A depth-zero query did not examine the root's callers at all.
@@ -912,12 +891,17 @@ function reverseTrace(index, name, options = {}) {
             if (account.filtered) tree.filteredCallerCount = account.filtered.total;
             if (!tree.filteredCallerCount && !tree.selfRecursive && !frontier.length && !rootRaw.length) {
                 tree.entryPoint = true;
-                entryPoints.push({ name: def.name, file: def.relativePath, line: def.startLine });
+                noteEntry(def);
             } else if (frontier.length) {
                 tree.unverifiedCallerCount = frontier.length;
             }
         }
         _sortFrontier(frontier);
+        for (const key of truncated) {
+            if (visits.owners.has(key)) truncated.delete(key);
+        }
+        const entryPoints = [...entries.values()].sort((a, b) => codeUnitCompare(a.file, b.file) ||
+            a.line - b.line || codeUnitCompare(a.name, b.name));
 
         if (treeAccount.filteredEdges) treeAccount.filteredByReason = { exclude: treeAccount.filteredEdges };
         // Smart hints
@@ -945,7 +929,7 @@ function reverseTrace(index, name, options = {}) {
             ...(account && { account }),
             summary: {
                 totalEntryPoints: entryPoints.length,
-                totalFunctions: visited.size - 1, // exclude root
+                totalFunctions: visits.owners.size - 1 + truncated.size, // exclude root
                 maxDepthReached,
                 unverifiedEdges: treeAccount.unverifiedEdges,
                 ...(tree?.selfRecursive && { selfRecursive: true }),

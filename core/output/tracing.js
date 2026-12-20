@@ -322,9 +322,8 @@ function formatBlast(blast, options = {}) {
         } else if (node.chainUnverified) {
             label += ' [⚠ unverified chain]';
         }
-        if (node.alreadyShown) {
-            label += ' (see above)';
-        }
+        if (node.alreadyShown) label += ' (see above)';
+        if (node.shownLater) label += ' (see below)';
 
         lines.push(prefix + connector + label + siteLabels(node));
 
@@ -478,9 +477,8 @@ function formatReverseTrace(result, options = {}) {
         } else if (node.unverifiedCallerCount > 0 && (!node.children || node.children.length === 0)) {
             label += ` ⚠ no confirmed callers — ${node.unverifiedCallerCount} unverified`;
         }
-        if (node.alreadyShown) {
-            label += ' (see above)';
-        }
+        if (node.alreadyShown) label += ' (see above)';
+        if (node.shownLater) label += ' (see below)';
 
         lines.push(prefix + connector + label);
 

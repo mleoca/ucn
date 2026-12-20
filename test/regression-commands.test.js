@@ -9004,3 +9004,58 @@ describe('fix #836: shared callees expand on their shortest trace path', () => {
         }
     });
 });
+
+describe('fix #861: caller traces preserve short paths to shared callers', () => {
+    it('keeps the first caller beyond a join and lists the reachable entry point', () => {
+        const dir = tmp({ 'walk.js': [
+            'function target(){}',
+            'function bridge(){ target(); }',
+            'function shared(){ bridge(); target(); }',
+            'function start(){ shared(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const to of [undefined, 'entrypoints']) {
+                const p = { name: 'target', direction: 'callers', depth: 2, to };
+                const response = execute(index, 'trace', p);
+                assert.ok(response.ok, response.error);
+                const r = response.result;
+                const [bridge, shared] = r.tree.children;
+                assert.strictEqual(bridge.children[0].shownLater, true);
+                assert.strictEqual(shared.children[0].name, 'start');
+                assert.strictEqual(r.treeAccount.nodesExpanded, 3);
+                assert.strictEqual(r.treeAccount.confirmedEdges, 4);
+                assert.strictEqual(r.treeAccount.depthLimitNodes, 1);
+                const text = output.formatPublicText('trace', r, p, response);
+                assert.match(text, /shared .*\(see below\)/);
+                assert.match(text, /start \(walk\.js:4\)/);
+                if (to) {
+                    assert.deepStrictEqual(r.entryPoints, [{ name: 'start', file: 'walk.js', line: 4 }]);
+                    assert.strictEqual(r.summary.totalFunctions, 3);
+                } else {
+                    assert.strictEqual(r.summary.totalAffected, 3);
+                    assert.deepStrictEqual(shared.callLines, [3]);
+                    assert.deepStrictEqual(shared.children[0].callLines, [4]);
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('counts shared entry points only once even when both branches are truncated', () => {
+        const entries = Array.from({ length: 12 }, (_, i) => 'function start' + i + '(){ left(); right(); }');
+        const dir = tmp({ 'walk.js': [
+            'function target(){}', 'function left(){ target(); }', 'function right(){ target(); }', ...entries,
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const short = index.reverseTrace('target', { depth: 3 });
+            const full = index.reverseTrace('target', { depth: 3, all: true });
+            assert.deepStrictEqual(short.entryPoints, full.entryPoints);
+            assert.strictEqual(short.treeAccount.truncatedChildren, 4);
+            assert.strictEqual(full.treeAccount.truncatedChildren, 0);
+            assert.strictEqual(short.summary.totalEntryPoints, 12);
+            assert.strictEqual(short.summary.totalFunctions, 14);
+            assert.deepStrictEqual(short.entryPoints.map(e => e.line), entries.map((_, i) => i + 4));
+        } finally { rm(dir); }
+    });
+});
