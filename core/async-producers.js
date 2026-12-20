@@ -159,6 +159,9 @@ function collectPatternNames(node, out, skipFields) {
 }
 
 function pythonScopeBindings(scope) {
+    if (scope.type === 'module' || scope.type === 'function_definition') {
+        return require('./python-modules').pythonRuntimeBindings(scope);
+    }
     const map = new Map();
     const bindTarget = (target, entry) => {
         const names = [];
@@ -166,7 +169,7 @@ function pythonScopeBindings(scope) {
         if (target && (target.type === 'attribute' || target.type === 'subscript')) return;
         for (const name of names) addBinding(map, name, entry);
     };
-    if (scope.type === 'function_definition' || scope.type === 'lambda') {
+    if (scope.type === 'lambda') {
         const params = scope.childForFieldName('parameters');
         for (const param of params?.namedChildren || []) {
             const names = [];
@@ -176,14 +179,13 @@ function pythonScopeBindings(scope) {
             for (const name of names) addBinding(map, name, { kind: 'binding' });
         }
     }
-    if (PY_NESTED.has(scope.type) && scope.type !== 'function_definition' &&
-        scope.type !== 'lambda' && scope.type !== 'class_definition') {
+    if (PY_NESTED.has(scope.type) && scope.type !== 'lambda' && scope.type !== 'class_definition') {
         for (const clause of scope.namedChildren) {
             if (clause.type === 'for_in_clause') bindTarget(clause.childForFieldName('left'), { kind: 'binding' });
         }
         return map;
     }
-    const body = scope.type === 'module' ? scope : scope.childForFieldName('body');
+    const body = scope.childForFieldName('body');
     const stack = body ? [body] : [];
     while (stack.length > 0) {
         const node = stack.pop();
@@ -379,7 +381,7 @@ function symbolAtLine(symbolsByName, name, line) {
  *   { star: [binding...] } only a Python module's `from m import *` can bind it
  *   null                   no enclosing scope binds it
  */
-function createLexicalResolver(fileEntry, language) {
+function createLexicalResolver(fileEntry, language, moduleImports) {
     const family = LEXICAL_FAMILY[language];
     if (!family) return null;
     const scopes = new Map();
@@ -409,9 +411,20 @@ function createLexicalResolver(fileEntry, language) {
                 passedFunction = true;
             }
             const bindings = bindingsOf(scope);
-            if (family === 'python' && scope.type === 'module') star = bindings.get('*') || null;
             const entries = bindings.get(name);
+            if (family === 'python' && bindings.has('<dynamic>')) return { shadowed: true };
+            if (family === 'python' && scope.type === 'module') {
+                star = bindings.get('*') || null;
+                if (entries && star && moduleImports.starConflict(fileEntry, name, entries, star)) return { shadowed: true };
+            }
             if (!entries) continue;
+            if (family === 'python') {
+                if (entries.length === 1 && entries[0].namespace && entries[0].topLevel) {
+                    return { external: true, namespace: entries[0].namespace };
+                }
+                if (entries.some(e => e.kind === 'external') &&
+                    !entries.every(e => e.kind === 'external')) return { shadowed: true };
+            }
             if (entries.some(entry => entry.kind === 'external')) {
                 return entries.every(entry => entry.kind === 'external' && entry.imported)
                     ? { external: true, imports: entries } : { external: true };
@@ -586,7 +599,8 @@ function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen,
  * module itself (null when that does not prove them):
  *   fromImports(entries)  the import bindings of one name. Python
  *                         `from m import f [as g]`: m's module scope must bind f
- *                         only by function definitions; JS/TS
+ *                         only by function definitions or by one unconditional
+ *                         named import that reaches them; JS/TS
  *                         `import { f as g }` / `import g`: m must export f (or
  *                         its default) by declaring the function. A re-export,
  *                         alias, value or class is left to the engine.
@@ -602,9 +616,8 @@ function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen,
  */
 function createModuleImportResolver(index, fileEntry, memo = new Map()) {
     const path = require('path');
-    const { moduleEvidence } = require('./python-fixture-flow');
-    const moduleOf = module => {
-        const relative = module ? fileEntry.moduleResolved?.[module] : null;
+    const moduleOf = (module, from = fileEntry) => {
+        const relative = module ? from.moduleResolved?.[module] : null;
         const file = relative ? path.resolve(index.root, relative) : null;
         const entry = file ? index.files.get(file) : null;
         if (entry?.language !== 'python') return null;
@@ -616,21 +629,38 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
                     const names = new Map();
                     for (const [name, entries] of pythonScopeBindings(tree.rootNode)) {
                         names.set(name, {
-                            other: entries.some(binding => binding.kind !== 'def'),
+                            entries: entries.map(({ node, ...binding }) => binding),
                             defLines: entries.filter(binding => binding.kind === 'def').map(binding =>
                                 (binding.node.childForFieldName('name') || binding.node).startPosition.row + 1),
                         });
                     }
-                    scope = { file, entry, names, exports: moduleEvidence(index, file)?.exports || null };
+                    scope = { file, entry, names };
                 }
             } catch (_) { scope = null; }
             memo.set(file, scope);
         }
         return memo.get(file);
     };
-    const definitions = (scope, name) => {
+    // A competing import is evidence against falling back to a callee
+    // selected solely by spelling. Return [] for a blocked binding, null
+    // when the lexical resolver has no facts to contribute.
+    const definitions = (scope, name, seen = new Set()) => {
         const bound = scope.names.get(name);
-        if (!bound || bound.other || bound.defLines.length === 0) return null;
+        const stars = scope.names.get('*')?.entries;
+        if (scope.names.has('<dynamic>') || scope.entry.parseRecovery || seen.has(scope.file) ||
+            seen.size >= 8 || (scope.entry.moduleAssignedNames || []).includes(name) ||
+            (stars && starConflict(scope.entry, name, bound?.entries || [], stars))) return [];
+        if (!bound) return null;
+        const { pythonModuleMemberWritten } = require('./loaded-modules');
+        if (pythonModuleMemberWritten(index, scope.entry.relativePath, name, fileEntry.path)) return [];
+        if (bound.entries.length !== bound.defLines.length) {
+            const [binding] = bound.entries;
+            if (bound.entries.length !== 1 || !binding.topLevel || !binding.imported) return [];
+            const source = moduleOf(binding.module, scope.entry);
+            if (!source) return [];
+            seen.add(scope.file);
+            return definitions(source, binding.imported, seen) || [];
+        }
         const symbols = callableSymbolsByName(scope.entry);
         const defs = [];
         for (const line of bound.defLines) {
@@ -643,13 +673,21 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
     // 'yes' | 'no' | 'unknown'
     const exports = (scope, name) => {
         if (scope.names.has('__all__')) {
-            if (!scope.exports) return 'unknown';
-            return scope.exports.literals.some(literal => literal.value === name) ? 'yes' : 'no';
+            const names = scope.entry.apiVisibility?.names;
+            if (!names || scope.names.has('<dynamic>')) return 'unknown';
+            return names.includes(name) ? 'yes' : 'no';
         }
         if (name.startsWith('_')) return 'no';
         if (scope.names.has(name)) return 'yes';
         return scope.names.has('*') ? 'unknown' : 'no';
     };
+    // Earlier stars cannot overwrite a later unconditional declaration.
+    // Later or conditional stars must provably leave the name untouched.
+    const starConflict = (from, name, entries, stars) => stars.some(star => {
+        if (entries.some(e => e.topLevel && e.start > star.start)) return false;
+        const source = star.topLevel && moduleOf(star.module, from);
+        return !source || exports(source, name) !== 'no';
+    });
     // JS/TS: the module's export of that name must be its own function: an
     // exported declaration on the export's line, or a name (`export { f }`,
     // `export default f`) its module scope binds only by function
@@ -660,7 +698,40 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
         const file = relative ? path.resolve(index.root, relative) : null;
         return file ? jsModuleExportDefinitions(index, file, binding.imported, memo) : null;
     };
+    const namespaces = new Map();
+    const referenceScopes = new Map();
     return {
+        starConflict,
+        namespace(receiver) {
+            if (!namespaces.has(receiver)) {
+                const bindings = (fileEntry.importBindings || []).filter(b =>
+                    b.kind === 'import' && (b.alias || b.name) === receiver);
+                namespaces.set(receiver, bindings.length === 1 ? bindings[0].module : null);
+            }
+            return namespaces.get(receiver);
+        },
+        member(call, name, resolveLexical) {
+            const receiver = call.childForFieldName('function')?.childForFieldName('object');
+            if (receiver?.type !== 'identifier') return null;
+            const module = this.namespace(receiver.text);
+            if (!module) return null;
+            // A parameter or a pattern capture can hide an imported module.
+            // Do not fall back to a callee selected from a hidden import.
+            const source = moduleOf(module);
+            if (!source) return null;
+            const { referenceScopeNode } = require('../languages/lexical-scope');
+            const local = resolveLexical(call, receiver.text);
+            if (local?.namespace !== module ||
+                referenceScopeNode(receiver, receiver.text, referenceScopes)?.type !== 'module') return [];
+            return definitions(source, name);
+        },
+        forwardedAsync(binding) {
+            const relative = fileEntry.moduleResolved?.[binding.module];
+            const entry = relative && index.files.get(path.resolve(index.root, relative));
+            if (!entry?.importBindings?.some(b => (b.alias || b.name) === binding.name)) return false;
+            const scope = moduleOf(binding.module);
+            return !!scope && !!definitions(scope, binding.name)?.some(isDefAsync);
+        },
         fromImports(entries) {
             const defs = [];
             for (const binding of entries) {
@@ -672,6 +743,7 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
                     found = exportedDefinitions(binding);
                 }
                 if (!found) return null;
+                if (found.length === 0) return [];
                 defs.push(...found);
             }
             return defs;

@@ -8,6 +8,85 @@
 
 const path = require('path');
 
+/**
+ * Runtime bindings of one Python module or function. Keep nodes local to the borrowed
+ * tree. A normalized spelling, pattern capture, or explicit namespace write
+ * may replace an otherwise unique public import (fixes #1009, #1010).
+ */
+function pythonRuntimeBindings(root) {
+    const { pythonScopeBindings, pythonSourceName } = require('./python-binding-identity');
+    const names = new Map();
+    const add = (name, entry) => {
+        if (!names.has(name)) names.set(name, []);
+        names.get(name).push(entry);
+    };
+    for (const [spelling, sites] of pythonScopeBindings(root)) {
+        const name = pythonSourceName(spelling);
+        for (const { node, kind } of sites) {
+            const item = node.parent;
+            if (spelling !== name || kind === 'binding') {
+                add(name, { kind: 'binding' });
+            } else if (kind === 'def') {
+                if (item.type !== 'function_definition') add(name, { kind: 'binding' });
+                else add(name, { kind: 'def', node: item, start: item.startIndex, topLevel: item.parent?.type === 'module' });
+            } else {
+                const statement = item.parent;
+                const from = statement?.childForFieldName('module_name');
+                const original = item.childForFieldName('name') || item;
+                const module = from ? from.text : original.text;
+                add(name, {
+                    kind: 'external', start: statement?.startIndex, topLevel: statement?.parent?.type === 'module',
+                    ...(from && { module, imported: original.text }),
+                    ...(!from && (item.type === 'aliased_import' || !module.includes('.')) && { namespace: module }),
+                });
+            }
+        }
+    }
+    // At EOF the Python grammar can read a match on a list as a
+    // subscript annotation, even without an ERROR node. Its captures
+    // are unknown, so no module import can safely cross that scope.
+    for (const constraint of root.descendantsOfType('constrained_type')) {
+        const statement = constraint.parent?.parent;
+        if (statement?.type === 'assignment' && statement.childForFieldName('left')
+            ?.childForFieldName('value')?.text === 'match') add('<dynamic>', { kind: 'binding' });
+    }
+    if (root.type !== 'module') {
+        for (const declaration of root.descendantsOfType(['global_statement', 'nonlocal_statement'])) {
+            let scope = declaration.parent;
+            while (scope && !['function_definition', 'class_definition'].includes(scope.type)) scope = scope.parent;
+            if (scope?.startIndex !== root.startIndex) continue;
+            for (const part of declaration.namedChildren) {
+                if (part.type === 'identifier') add(pythonSourceName(part.text), { kind: 'binding' });
+            }
+        }
+        return names;
+    }
+    for (const token of root.descendantsOfType(['wildcard_import', 'call'])) {
+        if (token.type === 'wildcard_import') {
+            const statement = token.parent;
+            add('*', { kind: 'external', module: statement.childForFieldName('module_name')?.text,
+                topLevel: statement.parent?.type === 'module', start: statement.startIndex });
+            continue;
+        }
+        const callee = token.childForFieldName('function');
+        if (callee?.type !== 'identifier') continue;
+        const name = pythonSourceName(callee.text);
+        // A live namespace can escape through a variable, even to nested
+        // code. Without a closed key set the affected spelling is unknown.
+        if (!['exec', 'globals', 'vars', 'locals'].includes(name)) continue;
+        if (name === 'vars' && token.childForFieldName('arguments')?.namedChildCount) continue;
+        if (name === 'locals' || name === 'vars') {
+            let scope = token.parent;
+            while (scope && !['module', 'function_definition', 'class_definition', 'lambda'].includes(scope.type)) {
+                scope = scope.parent;
+            }
+            if (scope?.type !== 'module') continue;
+        }
+        add('<dynamic>', { kind: 'binding' });
+    }
+    return names;
+}
+
 function moduleFile(index, entry, name) {
     const rel = entry.moduleResolved?.[name];
     return rel ? path.isAbsolute(rel) ? rel : path.join(index.root, rel) : null;
@@ -176,4 +255,4 @@ function pythonModuleTypes(index, file, name, definitions) {
         _importReaches(index, file, new Set([row.def.file]))).map(row => row.def);
 }
 
-module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes };
+module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes, pythonRuntimeBindings };

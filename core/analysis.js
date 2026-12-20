@@ -3788,6 +3788,8 @@ function auditAsync(index, options = {}) {
             // default), a Python star import, or a runtime global.
             // Structural method calls are never audited (no receiver
             // evidence).
+            let moduleImports = language === 'python'
+                ? producers.createModuleImportResolver(index, fileEntry, moduleScopes) : null;
             let candidateName;
             if (language === 'csharp') {
                 candidateName = name => asyncCandidateNames.has(name) || knownAsyncGlobalNames.has(name);
@@ -3804,6 +3806,7 @@ function auditAsync(index, options = {}) {
                 // function it declares (fix #402): `export { default } from`,
                 // `export { f as g } from`, `export * from`.
                 const exportedAsync = binding => {
+                    if (language === 'python') return moduleImports.forwardedAsync(binding);
                     if (!JS_AUDIT_FAMILY.has(language)) return false;
                     const relative = fileEntry.moduleResolved?.[binding.module];
                     if (!relative) return false;
@@ -3868,7 +3871,12 @@ function auditAsync(index, options = {}) {
             };
             const typedMethodCall = call => {
                 if (language === 'csharp' || !call.isMethod || call.isPotentialCallback || call.awaited ||
-                    call.passedAsArgument || !asyncCandidateNames.has(call.name)) return false;
+                    call.passedAsArgument) return false;
+                if (language === 'python' && call.receiverIsModule) {
+                    const module = moduleImports.namespace(call.receiver);
+                    if (module && moduleImports.forwardedAsync({ module, name: call.name })) return true;
+                }
+                if (!asyncCandidateNames.has(call.name)) return false;
                 const owners = asyncOwnersOf(call.name, auditFamily(language));
                 if (owners.size === 0) return false;
                 if (call.receiverIsModule) return owners.has(null);
@@ -3921,7 +3929,7 @@ function auditAsync(index, options = {}) {
             } catch (_) { return; }
             if (!tree) return;
             const stored = new Map(); // per-tree facts about stored awaitables
-            const resolveLexical = producers.createLexicalResolver(fileEntry, language);
+            const resolveLexical = producers.createLexicalResolver(fileEntry, language, moduleImports);
             // Runtime globals that return promises (`fetch`), bare calls only.
             const knownAsyncGlobals = new Set(langTraits(language)?.knownAsyncGlobals || []);
             // The C# parser anchors each invocation at its method name,
@@ -3943,7 +3951,6 @@ function auditAsync(index, options = {}) {
             // never producer identity.
             const producerCallees = csharpCalls ? null :
                 producers.createImportedProducerResolver(index, filePath, fileEntry, candidates);
-            let moduleImports = null;
 
             // Walk every call_expression within an async function range.
             const callTypes = new Set([
@@ -4077,6 +4084,10 @@ function auditAsync(index, options = {}) {
                     }
                     if (receiverDefs.length > 0) return producers.collapseKinds(index, receiverDefs, kindMemo, true);
                     return typeName && isMethodCall && indexed?.receiver !== 'this' ? null : globalKind(calleeName);
+                }
+                if (isMethodCall && language === 'python') {
+                    const defs = moduleImports.member(callNode, calleeName, resolveLexical);
+                    if (defs) return producers.collapseKinds(index, defs, kindMemo, true);
                 }
                 let lexical;
                 if (!isMethodCall && resolveLexical) {

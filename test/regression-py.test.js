@@ -13052,3 +13052,61 @@ describe('fix #883: a package explicitly imports a submodule used as a receiver'
         } finally { rm(dir); }
     });
 });
+
+describe('fix #1009: Python async producers follow only stable module bindings', () => {
+    const source = 'from .lib import slow as read';
+    const files = {
+        'pkg/lib.py': 'async def slow(n): return n\ndef fast(n): return n',
+        'pkg/sync.py': 'from .lib import fast as read\n__all__ = ["r\\x65ad"]',
+        'pkg/empty.py': 'from .lib import fast as read\n__all__ = []',
+        'pkg/hop.py': source,
+        'client.py': [
+            'import pkg as api',
+            'from pkg import read as task',
+            'async def run():',
+            '    api.read(1); task(2)',
+            'async def shadow(api, fn):',
+            '    api.read(1)',
+            '    match fn:',
+            '        case task: task(2)',
+            'async def nested():',
+            '    from pkg.lib import fast as task',
+            '    task(3)',
+        ].join('\n'),
+    };
+    for (const [label, body, audit] of [
+        ['direct alias', source, true],
+        ['second hop', 'from .hop import read', true],
+        ['wildcard overwritten by a proven import', 'from .sync import *\n' + source, true],
+        ['wildcard with a closed empty surface', source + '\nfrom .empty import *', true],
+        ['explicitly overwritten alias', source + '\nfrom .lib import fast as read'],
+        ['typed reassignment', source + ', fast\nread: object = fast'],
+        ['conditional import', source + '\nif True:\n    from .lib import fast as read'],
+        ['capture pattern', source + ', fast\nmatch [fast]:\n    case [read]: pass'],
+        ['compatibility spelling', source + ', fast\nｒead = fast'],
+        ['star overwriting a definition', 'async def read(n): return n\nfrom .sync import *'],
+        ['star overwriting an alias', source + '\nfrom .sync import *'],
+        ['namespace assignment', source + ', fast\nglobals()["read"] = fast'],
+        ['member assignment', source + ', fast\nimport pkg\npkg.read = fast'],
+        ['cyclic re-export', 'from . import read'],
+    ]) {
+        it(label, () => {
+            const dir = tmp({ ...files, 'pkg/__init__.py': body });
+            try {
+                const result = execute(idx(dir), 'auditAsync', {});
+                assert.ok(result.ok, result.error);
+                assert.deepStrictEqual(result.result.issues.map(i => [i.file, i.line, i.calleeName]),
+                    audit ? [['client.py', 4, 'read'], ['client.py', 4, 'task']] : []);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('checks a wildcard in the same scope before reporting the earlier async definition', () => {
+        const dir = tmp({ ...files, 'client.py': [
+            'async def read(n): return n', 'from pkg.sync import *', 'def use(): read(1)',
+        ].join('\n') });
+        try {
+            assert.deepStrictEqual(idx(dir).auditAsync({}).issues, []);
+        } finally { rm(dir); }
+    });
+});
