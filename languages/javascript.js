@@ -524,6 +524,21 @@ function decodeJsSpelling(raw, string, status = null) {
     return value;
 }
 
+/** The cooked value of a literal string or template, or null for a computed or broken token. */
+function cookedStringLiteral(node) {
+    node = unwrapValueExpression(node, true);
+    const template = node?.type === 'template_string';
+    if (!template && node?.type !== 'string') return null;
+    if (template && node.namedChildren.some(child => child.type === 'template_substitution')) return null;
+    const raw = node.text;
+    if (raw.length < 2 || raw[0] !== raw.at(-1)) return null;
+    // Template values normalize source newlines before escape processing.
+    const body = raw.slice(1, -1);
+    const result = {};
+    result.name = decodeJsSpelling(template ? body.replace(/\r\n?/g, '\n') : body, true, template ? null : result);
+    return result;
+}
+
 /**
  * Index function-valued object properties. Module-scope objects are dynamic
  * dispatch surfaces (`HANDLERS[command](...)`); without symbols for their
@@ -2724,6 +2739,67 @@ function jsConstructorTypeQualifier(ctorNode) {
     return root?.type === 'identifier' ? root.text : undefined;
 }
 
+// Argument comments (including bundler annotations) are named children.
+// A tagged template has no argument list and does not pass its string.
+function loadArgument(args, callee, single = false) {
+    if (args?.type !== 'arguments') return null;
+    let first = args.namedChild(0);
+    const commented = first?.type === 'comment';
+    while (first?.type === 'comment') first = first.nextNamedSibling;
+    if (!first) return null;
+    if (single) {
+        let next = first.nextNamedSibling;
+        while (next?.type === 'comment') next = next.nextNamedSibling;
+        if (next) return null;
+    }
+    return { arg: first, spec: literalLoadSpecifier(first, callee, commented) };
+}
+
+// A template can only be promoted to a require path if require itself
+// is free. Module writes and escaped aliases are ambiguous, while a
+// parameter in a different function does not shadow a real load.
+const loaderScopes = new WeakMap();
+function freeRequire(callee) {
+    if (declarationVisibleAt(callee, 'require')) return false;
+    const tree = callee.tree;
+    let memo = loaderScopes.get(tree);
+    if (memo === undefined) {
+        const root = tree.rootNode;
+        const writes = root.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
+            'update_expression', 'for_in_statement', 'variable_declaration']);
+        const written = writes.some(node => {
+            const names = [];
+            if (node.type === 'variable_declaration') {
+                for (const part of node.namedChildren) collectPatternNames(part.childForFieldName('name'), names);
+            } else {
+                const target = node.childForFieldName('left') || node.childForFieldName('argument');
+                if (target?.type === 'member_expression' || target?.type === 'subscript_expression') return false;
+                collectPatternNames(target, names);
+            }
+            return names.includes('require');
+        });
+        const escaped = root.text.includes('\\u') &&
+            root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
+                .some(id => id.text.includes('\\') && decodeJsSpelling(id.text, false) === 'require');
+        memo = written || escaped ? null : new Map();
+        loaderScopes.set(tree, memo);
+    }
+    return !!memo && referenceScope(callee, 'javascript', memo) === 'module';
+}
+
+function literalLoadSpecifier(arg, callee, commented) {
+    if (arg.type === 'string') {
+        if (commented && callee.type === 'identifier' && !freeRequire(callee)) return null;
+        return arg.text.slice(1, -1);
+    }
+    const token = unwrapValueExpression(arg, true);
+    if (token?.type !== 'template_string' || arg.hasError || arg.parent?.hasError) return null;
+    const value = cookedStringLiteral(token)?.name;
+    if (!value || callee.type === 'identifier' && !freeRequire(callee)) return null;
+    // Keep malformed escapes and unsafe path text out of resolved records.
+    return /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(value) ? null : value;
+}
+
 // CommonJS permits direct namespace calls without a local alias:
 // `require('./output').formatContextJson(...)`. Preserve the literal module
 // specifier on the outer call so the index can apply the same export-ownership
@@ -2733,9 +2809,7 @@ function jsLiteralRequireModule(node) {
     const fn = node.childForFieldName('function');
     if (fn?.type !== 'identifier' || fn.text !== 'require') return undefined;
     const args = node.childForFieldName('arguments');
-    if (!args || args.namedChildCount !== 1) return undefined;
-    const first = args.namedChild(0);
-    return first?.type === 'string' ? first.text.slice(1, -1) : undefined;
+    return loadArgument(args, fn, true)?.spec ?? undefined;
 }
 
 // Functions with their own `this`; an arrow function reads its enclosing one.
@@ -5308,17 +5382,18 @@ function findImportsInCode(code, parser) {
             const funcNode = node.childForFieldName('function');
             if (funcNode && funcNode.type === 'identifier' && funcNode.text === 'require') {
                 const argsNode = node.childForFieldName('arguments');
-                if (argsNode && argsNode.namedChildCount > 0) {
-                    const firstArg = argsNode.namedChild(0);
+                const load = loadArgument(argsNode, funcNode);
+                if (load) {
+                    const { arg: firstArg, spec: literal } = load;
                     const line = node.startPosition.row + 1;
                     const names = [];
                     const renames = [];
                     let modulePath;
                     let dynamic = false;
 
-                    const composedPath = firstArg && firstArg.type !== 'string' ? staticDirnamePath(firstArg) : null;
-                    if (firstArg && firstArg.type === 'string') {
-                        modulePath = firstArg.text.slice(1, -1);
+                    const composedPath = literal == null ? staticDirnamePath(firstArg) : null;
+                    if (literal != null) {
+                        modulePath = literal;
                     } else if (composedPath) {
                         // fix #337b: `require(path.join(__dirname, '..', 'x'))`,
                         // `require(__dirname + '/x')`, `require(\`${__dirname}/x\`)`
@@ -5329,7 +5404,7 @@ function findImportsInCode(code, parser) {
                         modulePath = composedPath;
                     } else {
                         dynamic = true;
-                        modulePath = firstArg ? firstArg.text : null;
+                        modulePath = firstArg.text;
                     }
 
                     // Check parent for variable name
@@ -5407,13 +5482,13 @@ function findImportsInCode(code, parser) {
             // Dynamic import: import('x')
             if (funcNode && funcNode.type === 'import') {
                 const argsNode = node.childForFieldName('arguments');
-                if (argsNode && argsNode.namedChildCount > 0) {
-                    const firstArg = argsNode.namedChild(0);
+                const load = loadArgument(argsNode, funcNode);
+                if (load) {
+                    const { arg: firstArg, spec: modulePath } = load;
                     const line = node.startPosition.row + 1;
                     const deferral = importDeferral(node);
                     const deferredFields = deferral ? { deferred: true, deferredReason: deferral } : {};
-                    if (firstArg && firstArg.type === 'string') {
-                        const modulePath = firstArg.text.slice(1, -1);
+                    if (modulePath != null) {
                         // `const { a, b: c } = await import('m')` binds the
                         // module's named exports like a static import does
                         // (fix #423, swr `const { preload } = await
@@ -5447,7 +5522,7 @@ function findImportsInCode(code, parser) {
                             imports.push({ module: modulePath, names: [defaultLocal], type: 'dynamic', line,
                                 dynamic: false, defaultLike: true, ...deferredFields });
                         }
-                    } else if (firstArg) {
+                    } else {
                         imports.push({ module: firstArg.text, names: [], type: 'dynamic', line, dynamic: true,
                             ...deferredFields });
                     }
@@ -5697,20 +5772,9 @@ function findExportsInCode(code, parser) {
                                     // calls through the barrel can establish
                                     // name ownership. A dynamic spread stays
                                     // an explicitly unmodelable CJS surface.
-                                    const value = prop.namedChild(0);
-                                    const fn = value?.type === 'call_expression'
-                                        ? value.childForFieldName('function') : null;
-                                    const args = value?.type === 'call_expression'
-                                        ? value.childForFieldName('arguments') : null;
-                                    const first = args?.namedChild(0);
-                                    if (fn?.type === 'identifier' && fn.text === 'require' &&
-                                        first?.type === 'string') {
-                                        exports.push({
-                                            name: '*',
-                                            type: 're-export-all',
-                                            line,
-                                            source: first.text.slice(1, -1),
-                                        });
+                                    const source = jsLiteralRequireModule(prop.namedChild(0));
+                                    if (source) {
+                                        exports.push({ name: '*', type: 're-export-all', line, source });
                                     } else {
                                         exports.push({
                                             name: '*',
@@ -6659,21 +6723,6 @@ function testApiCall(node, resolve) {
     };
 }
 
-/** The cooked title used by the runner, or null for a computed or broken token. */
-function literalTitle(node) {
-    node = unwrapValueExpression(node, true);
-    const template = node?.type === 'template_string';
-    if (!template && node?.type !== 'string') return null;
-    if (template && node.namedChildren.some(child => child.type === 'template_substitution')) return null;
-    const raw = node.text;
-    if (raw.length < 2 || raw[0] !== raw.at(-1)) return null;
-    // Template values normalize source newlines before escape processing.
-    const body = raw.slice(1, -1);
-    const result = {};
-    result.name = decodeJsSpelling(template ? body.replace(/\r\n?/g, '\n') : body, true, template ? null : result);
-    return result;
-}
-
 // Node names an unnamed test after its body. Jest and Vitest can use
 // a function as a title. These names are possible clashes with literals,
 // never selectors of their own.
@@ -7004,7 +7053,7 @@ function testUnits(fileEntry, helpers) {
         const values = args ? args.namedChildren.filter(value => value.type !== 'comment') : [];
         // Recovery can leave a valid string node before an ERROR sibling
         // in what was meant to be a single argument.
-        const literal = args?.hasError ? null : literalTitle(values[0]);
+        const literal = args?.hasError ? null : cookedStringLiteral(values[0]);
         const title = literal?.name ?? null;
         const nodeTest = helpers.runnerId === 'node-test';
         const first = unwrapValueExpression(values[0], true);
@@ -7441,12 +7490,16 @@ function checkedImportAt(root, line, typed, module) {
     for (const call of root.descendantsOfType('call_expression', ...range)) {
         if (!on(call)) continue;
         const callee = call.childForFieldName('function');
-        if (!callee || !names(call.childForFieldName('arguments')?.namedChildren[0])) continue;
-        if (callee.type === 'import') {
-            if (typed || !inTryBlock(call)) return true;
-        } else if (!typed && callee.type === 'identifier' && callee.text === 'require' && !inTryBlock(call)) {
-            return true;
-        }
+        if (!callee || (callee.type !== 'import' &&
+            (typed || callee.type !== 'identifier' || callee.text !== 'require'))) continue;
+        const load = loadArgument(call.childForFieldName('arguments'), callee);
+        if (!load) continue;
+        const { arg, spec } = load;
+        // TypeScript resolves only a direct literal here. Parentheses and
+        // assertions still load the path at runtime, but bypass TS2307.
+        if (typed && arg.type !== 'string' && arg.type !== 'template_string') continue;
+        if ((typed && spec == null) || (module !== undefined && spec !== module)) continue;
+        if (typed || !inTryBlock(call)) return true;
     }
     return false;
 }

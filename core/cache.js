@@ -1017,7 +1017,9 @@ function clearAllCaches() {
 // v355 (fix #802): object shorthand with a default introduces a local,
 // including in embedded scripts. Refresh persisted usage evidence.
 // v356 (fix #810): rebuild indexes that omitted typed module sources.
-const CACHE_FORMAT_VERSION = 356;
+// v357 (fix #804): static template loads now carry a module specifier
+// on import and call records.
+const CACHE_FORMAT_VERSION = 357;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

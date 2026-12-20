@@ -18,6 +18,106 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #804: literal templates in require and import calls', () => {
+    const { extractImports } = require('../core/imports');
+    const { parseRevision } = require('../core/change-kinds');
+    const { langTraits } = require('../languages');
+
+    it('uses the cooked module value across JS, TS and TSX, including comments and line folding', () => {
+        const values = [
+            ['`./real.js`', './real.js'],
+            ['/* webpackChunkName: "chunk" */ `./real.js`', './real.js'],
+            ['( /* wrap */ `./real.js`)', './real.js'],
+            ['`.\\x2Fre\\u0061l.js`', './real.js'],
+            ['`./re\\\r\nal.js`', './real.js'],
+            ['`./\\u{1F98A}.js`', './🦊.js'],
+            ['`./\\uD83E\\uDD8A.js`', './🦊.js'],
+            ['`./\\${leaf}.js`', './${leaf}.js'],
+        ];
+        for (const language of ['javascript', 'typescript', 'tsx']) {
+            for (const loader of ['require', 'import']) {
+                const source = 'const prefix = "🦊";\n' + values.map(([arg]) => loader + '(' + arg + ');').join('\n');
+                const { imports } = extractImports(source, language);
+                assert.deepStrictEqual(imports.map(i => [i.module, !!i.dynamic]), values.map(([, value]) => [value, false]),
+                    language + ' ' + loader);
+            }
+        }
+    });
+
+    it('refuses interpolation, tagged templates, malformed escapes and unsafe text', () => {
+        for (const loader of ['require', 'import']) {
+            for (const arg of ['`./${leaf}.js`', '`./${"real"}.js`', 'String.raw`./real.js`', '`./real.js` + suffix',
+                '`./\\u{110000}.js`', '`./\\01.js`', '`./\\x6.js`', '`./bad\\0.js`', '`./bad\\n.js`',
+                '`./bad\\uD800.js`', '`./real.js']) {
+                const { imports } = extractImports(loader + '(' + arg + ');', 'javascript');
+                assert.ok(imports.every(i => i.dynamic), loader + ' ' + arg);
+            }
+        }
+        assert.deepStrictEqual(extractImports('require`./real.js`;', 'javascript').imports, []);
+    });
+
+    it('keeps shadowed and reassigned loaders dynamic without losing a sibling function’s real load', () => {
+        for (const source of [
+            'function test({require}){ require(`./real`); }',
+            'function test(requ\\u0069re){ require(`./real`); }',
+            'function test(){ if(flag){ var require=local; } require(`./real`); }',
+            'const require = loader; require(`./real`);',
+            'require = load; require(`./real`);',
+            'switch(i){case 1: const require = loader; require(`./real`);}',
+            'with (obj) { require(`./real`); }',
+        ]) {
+            assert.strictEqual(extractImports(source, 'javascript').imports[0]?.dynamic, true, source);
+        }
+        const source = 'function x(require){require(`./real`)}\nfunction y(){require.cache[key]=null;require(`./real`)}';
+        assert.deepStrictEqual(extractImports(source, 'javascript').imports.map(i => !!i.dynamic), [true, false]);
+    });
+
+    it('links direct receivers, named imports, lazy imports and CommonJS spreads to the right file', () => {
+        const dir = tmp({
+            'real.js': 'function probe(){return 2;}\nmodule.exports={probe};',
+            'other.js': 'function probe(){return 1;}\nmodule.exports={probe};',
+            'direct.js': 'const prefix = "🦊"; require(/* bundled */ `./re\\x61l`).probe();',
+            'barrel.js': 'module.exports={...require(`./real`)};',
+            'consumer.js': "const lib=require('./barrel');\nlib.probe();",
+            'lazy.js': 'export async function lazy(){const {probe:run}=await import(`./real.js`);\nreturn run();}',
+            'typed.ts': 'const {probe:run}=require(`./real` as const);\nrun();',
+            'view.tsx': 'const {probe:run}=require((`./real`));\nexport const view = <b>{run()}</b>;',
+            'shadow.js': 'function local(require){const plug=require(`./real`);\nplug.probe();}',
+            'unknown.js': 'function use(name){const plug=require(`./${name}`);\nplug.probe();}',
+        });
+        try {
+            const index = idx(dir);
+            const target = index.context('probe', { file: 'real.js' });
+            assert.deepStrictEqual(target.callers.map(c => [c.relativePath, c.line]),
+                [['consumer.js', 2], ['direct.js', 1], ['lazy.js', 2], ['typed.ts', 2], ['view.tsx', 2]]);
+            assert.deepStrictEqual(target.unverifiedCallers.map(c => c.relativePath), ['shadow.js', 'unknown.js']);
+            assert.deepStrictEqual(index.context('probe', { file: 'other.js' }).callers, []);
+            assert.deepStrictEqual(index.imports('lazy.js').map(i => [i.resolved, i.deferred, i.isDynamic]),
+                [['real.js', true, true]]);
+            assert.deepStrictEqual(index.exporters('real.js').map(row => row.file),
+                ['barrel.js', 'direct.js', 'lazy.js', 'typed.ts', 'view.tsx']);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes runtime loads from the direct literals checked by TypeScript', () => {
+        const source = [
+            'import(`./missing`);',
+            'import(/* webpack */ `./miss\\u0069ng`);',
+            'import((`./missing`));',
+            'import(`./missing` as const);',
+            'import(`./missing` satisfies string);',
+            'import(`./missing`!);',
+            'import(`./${"missing"}`);',
+            'require(`./missing`);',
+        ].join('\n');
+        const root = parseRevision(source, 'typescript');
+        const typed = langTraits('typescript').checkedImportAt;
+        assert.deepStrictEqual([1, 2, 3, 4, 5, 6, 7, 8].filter(line => typed(root, line, './missing')), [1, 2]);
+        const js = parseRevision('require(`./miss\\x69ng`);\ntry { require(`./missing`); } catch {}', 'javascript');
+        assert.deepStrictEqual([1, 2].filter(line => langTraits('javascript').checkedImportAt(js, line, './missing')), [1]);
+    });
+});
+
 describe('fix #800: Function.prototype calls keep their own spans and argument mapping', () => {
     const source = [
         'function price(x) { return x; }',
