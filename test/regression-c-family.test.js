@@ -14,6 +14,40 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #858: ASP.NET minimal API handlers belong to their exact registration', () => {
+    it('keeps multiline method groups and adjacent callbacks separate from lambda bodies', () => {
+        const dir = tmp({ 'Program.cs': [
+            'var app = WebApplication.Create();',
+            'static string Status() => "ok";',
+            'static string Create() => "done";',
+            'static string Audit() => "audit";',
+            'static void Capture(Func<string> callback) {}',
+            'app.MapGet("/health", Status); Capture(Audit); app.MapPost("/orders", Create);',
+            'app.MapDelete(',
+            '    "/orders", /* before */ Reports.Remove',
+            ');',
+            'app.MapPatch("/status", () => { Capture(Audit); return "ok"; });',
+            'app.MapGet("/reports", Reports.Show); app.MapPost("/reports", (Reports.Save));',
+            'static class Reports {',
+            '    public static string Show() => "ok";',
+            '    public static string Save() => "done";',
+            '    public static string Remove() => "deleted";',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const result = execute(index, 'endpoints', { serverOnly: true }).result;
+            assert.deepEqual(result.routes.map(r => [r.method, r.path, r.handler]), [
+                ['GET', '/health', 'Status'], ['POST', '/orders', 'Create'],
+                ['DELETE', '/orders', 'Remove'], ['PATCH', '/status', '<anonymous>'],
+                ['GET', '/reports', 'Show'], ['POST', '/reports', 'Save'],
+            ]);
+            const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+            assert.deepEqual(entries.map(e => e.name).sort(), result.routes.map(r => r.handler).sort());
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #801: constructor arguments stay on the selected initializer', () => {
     const { computePlanCallSites } = require('../core/verify');
     for (const [file, lines, expected] of [

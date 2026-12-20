@@ -813,6 +813,7 @@ function extractServerRoutes(index) {
         // register on the router the chain started from. Records carry the
         // inner call's span; inner calls end first.
         let byLine = null; // line -> records (handler lookup), built on first route
+        let readArgs;
         const routeSpans = new Map(); // chained-call span -> router prefixes
         const walked = graph.walked.has(filePath);
         const callRegistered = lang === 'javascript' || lang === 'typescript' || lang === 'tsx' || lang === 'go';
@@ -907,7 +908,13 @@ function extractServerRoutes(index) {
             // same line in the same scope (a reference inside an inline
             // handler's body is not the handler).
             let handlerName = null;
-            if (Array.isArray(call.handlerArgs) && call.handlerArgs.length > 0) {
+            if (r.framework === 'aspnet-minimal') {
+                // ASP.NET passes the delegate last. A callback in an
+                // adjacent invocation, or called inside a lambda, is not
+                // that delegate. Use the same argument as entrypoints.
+                readArgs ||= routeGraph.registrationReader(index, filePath);
+                handlerName = routeGraph.registrationHandler(readArgs(call)?.at(-1)) || '<anonymous>';
+            } else if (Array.isArray(call.handlerArgs) && call.handlerArgs.length > 0) {
                 // Echo takes the handler first and middleware after it;
                 // the other routers take middleware first, handler last.
                 const pick = fileFramework() === 'echo' ? call.handlerArgs[0]
