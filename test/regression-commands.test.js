@@ -8750,6 +8750,68 @@ describe('fix #433: source <file> --range=N-M', () => {
     });
 });
 
+describe('fix #1003: V8 computed method names and nested eval origins', () => {
+    it('does not turn parts of a computed name into a source path', () => {
+        const dir = tmp({
+            'app.js': 'function run() { return "source"; }',
+            'another/app.js': 'function run() { return "copy"; }',
+            'src (copy)/app.js': 'function run() { return "source"; }',
+        });
+        try {
+            const index = idx(dir);
+            for (const name of ['with (bracket)', '(price)', 'x(y)z', '(unclosed', 'x) (y', 'Object.x [as x()]']) {
+                const file = path.join(dir, 'src (copy)/app.js');
+                const [frame] = index.parseStackTrace('at ' + name + ' (' + file + ':1:19)').frames;
+                assert.strictEqual(frame.function, name, name);
+                assert.strictEqual(frame.file, file, name);
+                assert.strictEqual(frame.resolvedFile, 'src (copy)/app.js', name);
+                assert.strictEqual(frame.column, 19, name);
+            }
+            const [frame] = index.parseStackTrace('at async with (bracket) (./app.js:1:22)').frames;
+            assert.strictEqual(frame.function, 'with (bracket)');
+            assert.strictEqual(frame.resolvedFile, 'app.js');
+        } finally { rm(dir); }
+    });
+
+    it('keeps unmatched path delimiters and eval-like directory names literal', () => {
+        const dir = tmp({
+            'src (broken/app.js': 'function run() { return "source"; }',
+            'src (eval at path), nested/app.js': 'function run() { return "other"; }',
+        });
+        try {
+            const index = idx(dir);
+            for (const relative of ['src (broken/app.js', 'src (eval at path), nested/app.js']) {
+                const file = path.join(dir, relative);
+                const [frame] = index.parseStackTrace('at report (USD) (' + file + ':1:25)').frames;
+                assert.strictEqual(frame.function, 'report (USD)');
+                assert.strictEqual(frame.file, file);
+                assert.strictEqual(frame.resolvedFile, relative);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('locates the physical source once even inside multiple eval wrappers', () => {
+        const dir = tmp({
+            'src ), (copy)/app.js': 'function run() { return "source"; }',
+            'another/app.js': 'function run() { return "copy"; }',
+        });
+        try {
+            const index = idx(dir);
+            const file = path.join(dir, 'src ), (copy)/app.js');
+            let origin = 'run (' + file + ':1:25)';
+            for (let depth = 1; depth <= 4; depth++) {
+                const [frame] = index.parseStackTrace('at eval (eval at ' + origin + ', <anonymous>:9:4)').frames;
+                assert.strictEqual(frame.function, 'run');
+                assert.strictEqual(frame.file, file);
+                assert.strictEqual(frame.column, 25);
+                assert.strictEqual(frame.verifiedFunction, true);
+                origin = '<anonymous> (eval at ' + origin + ')';
+            }
+        } finally { rm(dir); }
+    });
+});
+
+
 describe('fix #1002: native stacks and the indexed project can use different names for one root', () => {
     it('uses the owner and relative path from the same project even with a competing basename', (t) => {
         const dir = tmp({

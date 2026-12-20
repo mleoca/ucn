@@ -338,16 +338,47 @@ function runtimePosition(value, funcName = null) {
     return { file, funcName, line: Number(pos[1]), col: pos[2] ? Number(pos[2]) : null };
 }
 
+// V8 computed method names may contain parentheses of their own. Pair
+// the final delimiter with the opening one around the position. If the
+// path itself has unmatched parentheses, prefer a rooted source location.
+// Java uses the first delimiter without a separating space.
+function locationStart(call) {
+    const first = call.indexOf('(');
+    if (first < 0 || call.indexOf('(', first + 1) < 0) return first;
+    const source = /\s\((?=[a-z][\w+.-]*:\/\/|[a-z]:[\\/]|\.{0,2}[\\/])/i;
+    const rooted = source.exec(call);
+    const fallback = rooted ? rooted.index + 1 : first;
+    let depth = 1;
+    for (let i = call.length - 2; i >= first; i--) {
+        if (call[i] === ')') depth++;
+        if (call[i] === '(' && --depth === 0) {
+            if (i <= fallback || !/\s/.test(call[i - 1])) return fallback;
+            if (rooted && source.exec(call.slice(i - 1))?.index !== 0) return fallback;
+            if (!rooted && /\s/.test(call[first - 1]) && !call.slice(first, i).includes(')')) return first;
+            return i;
+        }
+    }
+    return fallback;
+}
+
 function atPosition(text) {
     const body = text.replace(/^at\s+(?:async\s+)?/, '');
     if (!body.endsWith(')')) return runtimePosition(body);
-    // Nested eval carries a real outer source and an anonymous position.
-    // Keep the outer source, including any parentheses in its path (#251).
-    const evalAt = body.lastIndexOf('eval at ');
-    const end = body.indexOf('), ', evalAt);
-    const call = evalAt >= 0 && end > evalAt
-        ? body.slice(evalAt + 'eval at '.length, end + 1) : body;
-    const open = call.indexOf('(');
+    // Each nested eval adds one closing parenthesis before the anonymous
+    // position. Unwrap exactly that many origins. A path can itself
+    // contain "), " or "(eval at " (fix #1003).
+    let call = body;
+    let end = body.lastIndexOf('), <anonymous>:');
+    if (end > 0) {
+        const marker = '(eval at ';
+        let start = body.indexOf(marker);
+        while (start >= 0 && body[end - 1] === ')') {
+            start = body.indexOf(marker, start + marker.length);
+            end--;
+        }
+        if (start >= 0 && start < end) call = body.slice(start + marker.length, end + 1);
+    }
+    const open = locationStart(call);
     if (open < 0) return null;
     let name = call.slice(0, open).trim(), javaOwner;
     // Java stacks join the qualified method directly to "(File.java:N)".
