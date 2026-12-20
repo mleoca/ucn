@@ -45,15 +45,6 @@ const qualifiedBase = params => L('struct Rate {', `    int fee(${params}) { ret
 
 const CASES = [
     // ---------------- TypeScript
-    { id: 'ts-string-array-joined-as-string', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
-        detail: 'parts:modified=ready',
-        base: { 'lib.ts': L('const parts: string = ["a", "b"].join("|");', 'export const source = parts; // initial pattern'),
-            'use.ts': L('import { source } from "./lib";', 'export const pattern = new RegExp(source);') },
-        after: { 'lib.ts': L('const parts: string = ["a", "b", "c"].join("|");', 'export const source = parts; // extended pattern') } },
-    { id: 'ts-string-array-invalid-separator', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
-        detail: 'parts:modified=review(value-change)',
-        base: { 'lib.ts': L('const parts: string = ["a", "b"].join("|");', 'export const source = parts;') },
-        after: { 'lib.ts': L('const parts: string = ["a", "b", "c"].join(1);', 'export const source = parts;') } },
     { id: 'ts-inert-body', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
         detail: 'f:modified=ready',
         base: { 'lib.ts': L('export function f(x: number): number {', '  const y = x + 1;', '  return y;', '}'),
@@ -2436,6 +2427,18 @@ CASES.push(
             'export function run() { let q: (...args: number[]) => number = price; q = tax; return q(1); }') },
         after: { 'cost.ts': L('export function tax(x: number, y: number) { return x * 2; }', 'function price(x: number) { return x; }',
             'export function run() { let q: (...args: number[]) => number = price; q = tax; return q(1); }') } },
+);
+
+CASES.push(
+    { id: 'ts-string-array-joined-as-string', lang: 'ts', expect: 'clean', answer: 'READY_FOR_TOOLCHAIN',
+        detail: 'parts:modified=ready',
+        base: { 'lib.ts': L('const parts: string = ["a", "b"].join("|");', 'export const source = parts; // initial pattern'),
+            'use.ts': L('import { source } from "./lib";', 'export const pattern = new RegExp(source);') },
+        after: { 'lib.ts': L('const parts: string = ["a", "b", "c"].join("|");', 'export const source = parts; // extended pattern') } },
+    { id: 'ts-string-array-invalid-separator', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'parts:modified=review(value-change)',
+        base: { 'lib.ts': L('const parts: string = ["a", "b"].join("|");', 'export const source = parts;') },
+        after: { 'lib.ts': L('const parts: string = ["a", "b", "c"].join(1);', 'export const source = parts;') } },
 );
 
 module.exports = { CASES };
