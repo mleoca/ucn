@@ -505,6 +505,53 @@ describe('fix #945: public names across ESM forwarders and competing stars', () 
     });
 });
 
+describe('fix #1032: a reassigned ESM value cannot identify a caller through file reachability', () => {
+    for (const [file, access, binding] of [
+        ['client.js', 'api.read', 'let read=first;read=second;export {read}'],
+        ['client.jsx', 'api["read"]', 'export let read=first;read=second;'],
+        ['client.ts', 'api[key]', 'let local=first;local=second;export {local as read}'],
+        ['client.tsx', 'read', 'let read=first;if (enabled) read=second;export {read}'],
+    ]) it(file + ' ' + access, () => {
+        const dir = tmp({
+            'first.js': 'export function read(x,y){return x+y}',
+            'second.js': 'export function read(x,y){return x-y}',
+            'index.js': 'import {read as first} from "./first.js"; import {read as second} from "./second.js"; ' + binding,
+            [file]: [
+                access === 'read' ? 'import {read} from "./index.js";' : 'import * as api from "./index.js";',
+                'const key="read";',
+                'export function run(){return ' + access + '(1)}',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (const target of ['first.js', 'second.js']) {
+                const name = target + ':1:read';
+                const context = execute(index, 'context', { name }).result;
+                assert.ok(context.meta.account.conserved);
+                assert.deepStrictEqual(context.callers, []);
+                assert.deepStrictEqual(context.unverifiedCallers.map(r => [r.relativePath, r.line]), [[file, 3]]);
+                const verify = execute(index, 'verify', { name }).result;
+                assert.ok(verify.account.conserved);
+                assert.strictEqual(verify.mismatches, 0);
+                assert.strictEqual(verify.unverifiedCount, 1);
+            }
+        } finally { rm(dir); }
+    });
+    it('keeps the declaring binding and an unrelated erased TypeScript alias distinct', () => {
+        for (const [source, barrel] of [
+            ['export let read=()=>{read=()=>3;return 2}', 'export {read} from "./source.js"'],
+            ['export function read(){return 2}', 'type read=string;let read=1;read=2;export type {read};export * from "./source.js"'],
+        ]) {
+            const dir = tmp({ 'source.js': source, 'index.ts': barrel,
+                'client.ts': 'import * as api from "./index";\nexport function run(){return api.read()}' });
+            try {
+                const result = execute(idx(dir), 'context', { name: 'source.js:1:read' }).result;
+                assert.deepStrictEqual(result.callers.map(c => [c.relativePath, c.line]), [['client.ts', 2]]);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #937: named aliases of an ESM default callable', () => {
     it('never follows inherited object properties as default providers', () => {
         const dir = tmp({

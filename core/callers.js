@@ -15989,6 +15989,16 @@ function _nameBindingReaches(index, startAbs, name, targetFiles, maxDepth = 4, o
     for (let d = 0; d <= maxDepth && frontier.length > 0; d++) {
         const next = [];
         for (const [abs, attr, viaAlternative] of frontier) {
+            // The import graph still reaches every source of a reassigned
+            // ESM binding. None of those edges establishes its current value.
+            const provider = options.valueVerdict && index.files.get(abs);
+            if (provider?.moduleAssignedNames?.length && !targetFiles.has(abs) &&
+                langTraits(provider.language)?.nameReferenceFamily === 'js' &&
+                moduleExportDetails(provider).some(e => !e.isTypeExport && e.type === 'named' && !e.source &&
+                    (e.alias || e.name) === attr && provider.moduleAssignedNames.includes(e.name))) {
+                valueOwned = true;
+                continue;
+            }
             const owned = !exactName && targetName && _explicitEsmCallables(index, abs, attr);
             if (owned) {
                 if (owned[0].name === targetName && targetFiles.has(owned[0].file)) return finish('yes');
