@@ -3920,12 +3920,24 @@ function auditAsync(index, options = {}) {
             const resolveLexical = producers.createLexicalResolver(fileEntry, language);
             // Runtime globals that return promises (`fetch`), bare calls only.
             const knownAsyncGlobals = new Set(langTraits(language)?.knownAsyncGlobals || []);
+            // The C# parser anchors each invocation at its method name,
+            // including generic and conditional calls. Two receivers of the
+            // same method can share a line, and the receiver of a multi-line
+            // call starts on a different line from the name.
+            const candidates = indexedCalls.filter(candidateCall);
+            const csharpCalls = language === 'csharp' ? new Map() : null;
+            if (csharpCalls) for (const call of candidates) {
+                if (!call.isPotentialCallback && Number.isInteger(call.callSite?.start)) {
+                    csharpCalls.set(call.callSite.start, call);
+                }
+            }
+
             // Imports the imported module's own scope cannot settle resolve
             // through the engine, once per enclosing callable and only for
             // candidate sites. A globally unique name is a search candidate,
             // never producer identity.
-            const producerCallees = producers.createImportedProducerResolver(index, filePath,
-                fileEntry, indexedCalls.filter(candidateCall));
+            const producerCallees = csharpCalls ? null :
+                producers.createImportedProducerResolver(index, filePath, fileEntry, candidates);
             let moduleImports = null;
 
             // Walk every call_expression within an async function range.
@@ -4011,14 +4023,17 @@ function auditAsync(index, options = {}) {
             // Which definition a call reaches, and what calling it returns.
             // Lexical scope first, then import identity. Unrelated project
             // definitions cannot turn a builtin or an unbound call async.
-            function calleeProducerKind(callNode, calleeName, isMethodCall, line, role) {
+            function calleeProducerKind(callNode, calleeName, isMethodCall, nameNode, role) {
                 if (language === 'csharp') {
                     // C# method identity is nominal. Prefer the indexed
                     // receiver type at this call site; fall back only when
                     // every project definition with the name is async.
-                    const indexed = indexedCalls.find(call =>
-                        call.name === calleeName && call.line === line &&
-                        call.isMethod === isMethodCall);
+                    const site = csharpCalls.get(nameNode.startIndex);
+                    const indexed = site?.name === calleeName && site.isMethod === isMethodCall &&
+                        site.callSite.end === nameNode.endIndex ? site : null;
+                    // A local delegate shadows the method. Its return value
+                    // cannot be inferred from the same-named method.
+                    if (indexed?.localShadow) return null;
                     let receiverType = indexed?.receiverType || null;
                     if (!receiverType && indexed?.receiverField && indexed?.receiverRootType) {
                         const field = (fileEntry.symbols || []).find(symbol =>
@@ -4132,6 +4147,7 @@ function auditAsync(index, options = {}) {
                                 calleeName = prop ? (prop.type === 'generic_name'
                                     ? (prop.namedChild(0)?.text || null) : prop.text) : null;
                                 isMethodCall = true;
+                                funcNode = prop;
                             } else if (funcNode.type === 'generic_name') {
                                 calleeName = funcNode.namedChild(0)?.text || null;
                             } else {
@@ -4149,7 +4165,7 @@ function auditAsync(index, options = {}) {
                                 (candidateName(calleeName) || typedMember) &&
                                 !isAwaited(node) && (enclosing = nearestAsyncEnclosing(node))) {
                                 const role = producers.asyncConsumerRole(node);
-                                const kind = calleeProducerKind(node, calleeName, isMethodCall, line, role);
+                                const kind = calleeProducerKind(node, calleeName, isMethodCall, funcNode, role);
                                 if (kind && kind !== 'void' && (!role || kind === 'coroutine')) {
                                     if (kind === 'unknown') {
                                         skippedUnknown++;

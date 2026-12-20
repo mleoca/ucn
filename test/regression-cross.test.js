@@ -16676,6 +16676,56 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #853: C# async producers use the invocation name token', () => {
+    const audit = lines => {
+        const dir = tmp({ 'Calls.cs': lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.callerName, r.calleeName]);
+        } finally { rm(dir); }
+    };
+
+    it('matches distinct receivers on shared and split source lines', () => {
+        assert.deepStrictEqual(audit([
+            'using System.Threading.Tasks;',
+            'class Slow {public async Task Read(){await Task.Yield();}}',
+            'class Fast {public int Read()=>1;}',
+            'class Client {',
+            '  public async Task Run(Slow slow, Fast fast){',
+            '    await slow.Read(); fast.Read();',
+            '    fast.Read(); slow.Read();',
+            '    _ = "🚀"; slow.Read(); fast.Read();',
+            '    fast?.Read(); slow?.Read();',
+            '    slow',
+            '       .Read();',
+            '    slow.Read(); slow.Read();',
+            '    fast.Read(); await slow.Read();',
+            '  }',
+            '}',
+        ]), [7, 8, 9, 10, 12, 12].map(line => [line, 'Run', 'Read']));
+    });
+
+    it('retains generic method tokens and ignores a shadowing delegate', () => {
+        assert.deepStrictEqual(audit([
+            'using System;',
+            'using System.Threading.Tasks;',
+            'class Slow { public async Task Read<T>(){await Task.Yield();} }',
+            'class Fast { public int Read<T>()=>1; }',
+            'class Client {',
+            '  async Task Send(){await Task.Yield();}',
+            '  public async Task Run(Slow slow, Fast fast){',
+            '    fast.Read<int>(); slow.Read<int>();',
+            '    await slow.Read<int>(); fast.Read<int>();',
+            '    Action Send=()=>{}; Send();',
+            '    async Task Work(){await Task.Yield();} Work();',
+            '  }',
+            '}',
+        ]), [[8, 'Run', 'Read'], [11, 'Run', 'Work']]);
+    });
+});
+
 describe('fix #889: audit-async assigns receiver calls to their enclosing source spans', () => {
     const audit = (file, lines) => {
         const dir = tmp({ [file]: lines.join('\n') });
