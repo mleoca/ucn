@@ -514,14 +514,7 @@ const JS_ROUTER_MODULES = [
     [/^fastify(?:\/|$)/, 'fastify'],
     [/^hono(?:\/|$)/, 'hono'],
 ];
-const GO_ROUTER_MODULES = [
-    [/^github\.com\/gin-gonic\/gin$/, 'gin'],
-    [/^github\.com\/labstack\/echo(?:\/v\d+)?$/, 'echo'],
-    [/^github\.com\/go-chi\/chi(?:\/v\d+)?$/, 'chi'],
-    [/^github\.com\/gorilla\/mux$/, 'gorilla'],
-    [/^github\.com\/gofiber\/fiber(?:\/v\d+)?$/, 'fiber'],
-    [/^github\.com\/julienschmidt\/httprouter$/, 'httprouter'],
-];
+const { GO_ROUTER_MODULES } = routeGraph;
 
 // The framework labels a route or a request can carry. A label is known to
 // the `framework` filter when it is listed here or appears in the answer it
@@ -875,20 +868,12 @@ function extractServerRoutes(index) {
             const registration = chain || call;
             const site = walked && registration.callStart != null
                 ? graph.sites.get(`${filePath}:${registration.callStart}:${registration.callEnd}`) : null;
-            // fix #383: `Handle(method, path, h)` / `Add` / `Match` take the
-            // method first; the parser records the path it names.
-            const routeCall = call.methodFirstRoute
-                ? { ...call, firstStringArg: call.methodFirstRoute.path, firstStringArgInterp: !!call.methodFirstRoute.interp }
-                : (!call.firstStringArg && site?.path != null ? { ...call, firstStringArg: site.path } : call);
+            if (lang === 'go' && unresolvedGoMethod(call)) continue;
+            const routeCall = !call.firstStringArg && site?.path != null ? { ...call, firstStringArg: site.path } : call;
             let r = chain ? { method: call.name.toUpperCase(), path: chain.firstStringArg, framework: 'express' }
+                : call.methodFirstRoute ? goMethodRegistration(index, filePath, calls, call, site && graph.evidence.has(site.key))
                 : serveMux?.get(call) || matchCallPatternRoute(routeCall, lang, routerReceivers);
-            // A method-first registration (`e.Add(http.MethodGet, "/x", h)`)
-            // on a router receiver: the method and path settle the route.
-            if (!r && call.methodFirstRoute && call.receiver && (routerReceivers.has(call.receiver) ||
-                (SERVER_RECEIVER_PATTERNS[lang] || []).some(p => p.receiverPattern.test(call.receiver)) ||
-                (site && graph.evidence.has(site.key)) || routerTypedReceiver(call, lang))) {
-                r = { method: 'ALL', path: routeCall.firstStringArg, framework: 'go-http' };
-            }
+            if (call.methodFirstRoute && !r) continue;
             if (!r && routeCall.firstStringArg && PROVEN_ROUTE_NAME.test(call.name) &&
                 ((site && graph.evidence.has(site.key)) || routerTypedReceiver(call, lang) ||
                     chainedOnRoute(call, routeSpans) || (plugins && pluginFor(plugins, call.receiver, call.callStart, call.line)))) {
@@ -910,7 +895,7 @@ function extractServerRoutes(index) {
             // same line in the same scope (a reference inside an inline
             // handler's body is not the handler).
             let handlerName = null;
-            let methods = call.methodFirstRoute?.methods;
+            let methods = r.methods;
             if (chain || r.framework === 'aspnet-minimal') {
                 // Both forms pass the delegate last. A callback in an
                 // adjacent invocation, or called inside a lambda, is not
@@ -922,9 +907,14 @@ function extractServerRoutes(index) {
             } else if (Array.isArray(call.handlerArgs) && call.handlerArgs.length > 0) {
                 // Echo takes the handler first and middleware after it;
                 // the other routers take middleware first, handler last.
-                const pick = fileFramework() === 'echo' ? call.handlerArgs[0]
-                    : call.handlerArgs[call.handlerArgs.length - 1];
-                handlerName = pick || '<anonymous>';
+                const first = fileFramework() === 'echo';
+                const pick = first ? call.handlerArgs[0] : call.handlerArgs.at(-1);
+                if (lang === 'go' && pick === 'HandlerFunc') {
+                    readArgs ||= routeGraph.registrationReader(index, filePath);
+                    const args = readArgs(call);
+                    const handler = first ? args?.[call.methodFirstRoute ? 2 : 1] : args?.at(-1);
+                    handlerName = routeGraph.registrationHandler(handler) || '<anonymous>';
+                } else handlerName = pick || '<anonymous>';
             }
             if (!handlerName && call.methodFirstRoute) handlerName = '<anonymous>';
             if (!handlerName) {
@@ -948,7 +938,8 @@ function extractServerRoutes(index) {
             const prefixes = routerPrefixesOf(registration);
             if (call.callStart != null && call.isMethod) routeSpans.set(`${call.callStart}:${call.callEnd}`, prefixes);
             for (const prefix of prefixes) {
-                const fullPath = prefix ? joinRoutePath(prefix, r.path, fileRule()) : r.path;
+                const fullPath = prefix ? joinRoutePath(prefix, r.path, fileRule())
+                    : call.methodFirstRoute && !r.path.startsWith('/') ? '/' + r.path : r.path;
                 for (const variant of variants) {
                     const route = {
                         method: variant.method,
@@ -1408,6 +1399,28 @@ function expressRouteChains(index, file, calls) {
         chains.set(`${c.callStart}:${c.callEnd}`, root);
     }
     return registrations;
+}
+
+// Handle(method, path, handler), Add, Match, Method and MethodFunc.
+// The method argument is never a route path, even if a named or computed
+// path prevents the parser from establishing a route.
+function unresolvedGoMethod(call) {
+    if (call.name !== 'Handle' || call.methodFirstRoute) return false;
+    return call.argCount >= 3 ? !call.firstStringArg?.startsWith('/') : /^[A-Z][A-Z-]*$/.test(call.firstStringArg || '');
+}
+
+function goMethodRegistration(index, file, calls, call, proven = false) {
+    if (!call.methodFirstRoute || !call.receiver ||
+        !(proven || collectRouterReceivers(calls, 'go').has(call.receiver))) return null;
+    const { path } = call.methodFirstRoute;
+    const framework = routeFrameworkOfFile(index, file) || 'go-http';
+    // Echo concatenates group prefixes, while gin joins relative paths
+    // with '/'. Chi also folds the method string to upper case.
+    if (!path.startsWith('/') && framework !== 'gin' && framework !== 'echo') return null;
+    let methods = call.methodFirstRoute.methods;
+    if (framework === 'chi') methods = methods.map(m => m.toUpperCase());
+    else if (methods.some(m => m !== m.toUpperCase())) return null;
+    return { method: methods.join(', '), methods, path, framework };
 }
 
 // Go 1.22 ServeMux patterns include an optional method. Only split the
@@ -3312,6 +3325,8 @@ function endpoints(index, options = {}) {
 module.exports = {
     ENDPOINT_FRAMEWORKS,
     serveMuxRegistrations,
+    goMethodRegistration,
+    unresolvedGoMethod,
     expressRouteChains,
     endpoints,
     extractServerRoutes,

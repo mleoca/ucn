@@ -1051,7 +1051,8 @@ function clearAllCaches() {
 // v387 (fix #920): Keep lexical scope on local Go members and state and enumerate package exports.
 // v388 (fix #850): Persist writes to members of shared CommonJS objects across modules.
 // v389 (fix #923): Recover final grouped Go declarations without dropping the syntax warning.
-const CACHE_FORMAT_VERSION = 389;
+// v390 (fix #896): Rebuild Go HTTP records with method-first literal and qualified verb support.
+const CACHE_FORMAT_VERSION = 390;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

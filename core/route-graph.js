@@ -1028,6 +1028,15 @@ const GO_ROUTE_VERBS = new Set([
     'GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD', 'OPTIONS', 'Any', 'Handle', 'HandleFunc',
     'Get', 'Post', 'Put', 'Delete', 'Patch', 'Head', 'Options', 'Connect', 'Trace', 'All',
 ]);
+const GO_METHOD_FIRST = new Set(['Handle', 'Add', 'Match', 'Method', 'MethodFunc', 'Handler', 'HandlerFunc']);
+const GO_ROUTER_MODULES = [
+    [/^github\.com\/gin-gonic\/gin$/, 'gin'],
+    [/^github\.com\/labstack\/echo(?:\/v\d+)?$/, 'echo'],
+    [/^github\.com\/go-chi\/chi(?:\/v\d+)?$/, 'chi'],
+    [/^github\.com\/gorilla\/mux$/, 'gorilla'],
+    [/^github\.com\/gofiber\/fiber(?:\/v\d+)?$/, 'fiber'],
+    [/^github\.com\/julienschmidt\/httprouter$/, 'httprouter'],
+];
 
 // Router factories: the call that creates a router value (framework API).
 const JS_FACTORY_CALLS = new Set(['express', 'Router', 'fastify', 'Fastify', 'Koa']);
@@ -1086,7 +1095,7 @@ class RouteGraph {
     /** Call records that can register, mount, or pass a router. */
     relevantCall(lang, call) {
         if (lang === 'go') {
-            return GO_ROUTE_VERBS.has(call.name) || GO_MOUNT_METHODS.has(call.name) ||
+            return !!call.methodFirstRoute || GO_ROUTE_VERBS.has(call.name) || GO_MOUNT_METHODS.has(call.name) ||
                 this.goRouterParamNames().has(call.name);
         }
         if (call.isMethod) {
@@ -1543,14 +1552,18 @@ class RouteGraph {
             const method = field(fn, 'field')?.text;
             const operand = field(fn, 'operand');
             if (!method || !operand) return;
-            const registers = GO_ROUTE_VERBS.has(method) || method === 'Route' || method === 'Group' ||
-                method === 'Mount';
+            const methodFirst = args.length >= 3 && GO_METHOD_FIRST.has(method);
+            const route = methodFirst || GO_ROUTE_VERBS.has(method);
+            const registers = route || method === 'Route' || method === 'Group' || method === 'Mount';
             if (registers && !this.goIsPackage(file, operand)) {
-                if (GO_ROUTE_VERBS.has(method) && args.length >= 2) {
+                if (route && args.length >= 2) {
                     const key = this.goRouterKey(file, operand, 0);
-                    if (key) this.addSite(file, node, key, method, args[0]);
+                    // The parser reads method-first paths from argument
+                    // two. Record the router for grouped mounts, never
+                    // let the method itself become a folded route path.
+                    if (key) this.addSite(file, node, key, method, methodFirst ? null : args[0]);
                     // net/http: mux.Handle("/api/", http.StripPrefix("/api", sub))
-                    if ((method === 'Handle' || method === 'HandleFunc') && key) {
+                    if (!methodFirst && (method === 'Handle' || method === 'HandleFunc') && key) {
                         const h = unwrap(args[1]);
                         if (h && h.type === 'call_expression') {
                             const hf = unwrap(field(h, 'function'));
@@ -1942,12 +1955,25 @@ function queryRoot(index, file) {
 }
 
 
+// http.HandlerFunc(handler) converts the handler. A same-named
+// constructor on another package or a local value need not do that.
+function goHandlerConversion(arg, entry) {
+    const fn = field(arg, 'function');
+    if (fn?.type !== 'selector_expression' || field(fn, 'field')?.text !== 'HandlerFunc') return arg;
+    const pkg = field(fn, 'operand');
+    if (pkg?.type !== 'identifier' || !entry.importBindings?.some(b => b.module === 'net/http' && b.name === pkg.text) ||
+        require('../languages/lexical-scope').referenceScope(pkg, 'go') !== 'module') return arg;
+    const args = namedChildren(field(arg, 'arguments')).filter(a => !isComment(a));
+    return args.length === 1 ? unwrap(args[0]) : arg;
+}
+
 // Resolve the exact registration argument list once per call, sharing the
 // operation's language-specific view of the file (including C# directives).
 // JS and Go record the whole call span. C# records the selected member token.
 // Never infer that a reference elsewhere on the line belongs to this call.
 function registrationReader(index, file) {
     let root;
+    const entry = index.files.get(file);
     return call => {
         if (root === undefined) root = queryRoot(index, file);
         if (!root) return null;
@@ -1973,7 +1999,8 @@ function registrationReader(index, file) {
         }
         return values.map(n => {
             if (n.type === 'argument') n = namedChildren(n).filter(c => !isComment(c)).at(-1);
-            return unwrap(n);
+            const arg = unwrap(n);
+            return entry?.language === 'go' && arg?.type === 'call_expression' ? goHandlerConversion(arg, entry) : arg;
         });
     };
 }
@@ -2190,5 +2217,6 @@ module.exports = {
     nodeKey,
     isStringLiteral,
     GO_ROUTER_TYPES,
+    GO_ROUTER_MODULES,
     isGoRouterTypeText,
 };

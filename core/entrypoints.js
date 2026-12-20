@@ -17,7 +17,8 @@ const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const path = require('path');
 const { getCachedCalls } = require('./callers');
 const {
-    AstSession, findDecl, pythonRouteBindings, registrationReader, registrationHandler, importedRegistrationHandler, aspNetMethods,
+    AstSession, findDecl, pythonRouteBindings, registrationReader, registrationHandler, importedRegistrationHandler,
+    aspNetMethods, GO_ROUTER_MODULES,
 } = require('./route-graph');
 const { getLanguageAdapter } = require('../languages');
 
@@ -598,11 +599,13 @@ const FRAMEWORK_PATTERNS = [
 
 ];
 
-// What the `type` and `framework` filters accept: the kinds and the labels a
-// pattern above carries, and nothing else.
+// Include labels established from imports for method-first Go registrations.
 const ENTRYPOINT_TYPES = Object.freeze([...new Set(FRAMEWORK_PATTERNS.map(p => p.type))].sort());
-const ENTRYPOINT_FRAMEWORKS = Object.freeze(
-    [...new Set(FRAMEWORK_PATTERNS.map(p => p.framework.toLowerCase()))].sort());
+const ENTRYPOINT_FRAMEWORKS = Object.freeze([...new Set([
+    ...FRAMEWORK_PATTERNS.map(p => p.framework.toLowerCase()),
+    ...GO_ROUTER_MODULES.map(([, framework]) => framework),
+    'go-http',
+])].sort());
 
 // ============================================================================
 // DETECTION
@@ -725,18 +728,22 @@ function buildCallbackEntrypointMap(index) {
             const readArgs = registrationReader(index, filePath);
             let hasInlineNames;
             const http = relevantCallPatterns.find(p => p.id === 'go-http');
-            const mux = http && require('./bridge').serveMuxRegistrations(fileEntry, calls);
+            const go = http && require('./bridge');
+            const mux = go && go.serveMuxRegistrations(fileEntry, calls);
             const express = relevantCallPatterns.find(p => p.id === 'express-route');
             const chains = express && require('./bridge').expressRouteChains(index, filePath, calls);
             for (const call of calls) {
                 const chain = chains?.get(call);
-                const registration = mux?.get(call);
+                if (go && go.unresolvedGoMethod(call)) continue;
+                const methodFirst = call.methodFirstRoute && go && go.goMethodRegistration(index, filePath, calls, call);
+                if (call.methodFirstRoute && !methodFirst) continue;
+                const registration = methodFirst || mux?.get(call);
                 const pattern = chain ? express : registration ? http : call.receiver && relevantCallPatterns.find(p =>
                     p.receiverPattern.test(call.receiver) && p.methodPattern.test(call.name));
                 if (!pattern) continue;
                 // Dynamic paths cannot establish a route. Express's
                 // one-argument app.get('env') reads a setting.
-                if (!chain && call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
+                if (!chain && !registration && call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
                 if (!chain && pattern.framework === 'express' && call.argCount < 2) continue;
                 const route = chain?.firstStringArg || registration?.path || call.firstStringArg;
                 // Most routes use anonymous functions. The parser already
@@ -754,13 +761,14 @@ function buildCallbackEntrypointMap(index) {
                     : registration?.method || (pattern.id === 'aspnet-minimal-route'
                         ? call.name.slice(3).toUpperCase() : call.name.toUpperCase());
                 const first = chain || (call.name === 'use' && !call.firstStringArg) ? 0
-                    : lastOnly && args?.length ? args.length - 1 : call.name === 'MapMethods' ? 2 : 1;
+                    : lastOnly && args?.length ? args.length - 1 : methodFirst || call.name === 'MapMethods' ? 2 : 1;
                 // Keep parser evidence when no source view is available.
                 // A function expression is named by its own name token,
                 // even with an empty body or a multiline registration.
                 const names = args ? args.slice(first).map(registrationHandler) : parsed || [];
                 const base = {
-                    framework: pattern.framework, type: pattern.type, patternId: pattern.id,
+                    framework: methodFirst?.framework || pattern.framework, type: pattern.type,
+                    patternId: methodFirst?.framework === 'gin' ? 'gin-route' : pattern.id,
                     method, registrationFile: filePath, registrationLine: call.line,
                 };
                 let attributed = false;

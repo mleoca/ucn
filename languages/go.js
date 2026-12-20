@@ -771,15 +771,7 @@ const BODY_SHAPES = new Set([...CONVERSION_FUNCTIONS,
     'short_var_declaration', 'assignment_statement', 'var_spec',
     'return_statement', 'composite_literal', 'call_expression']);
 
-function extractTypeConversions(tree) {
-    const out = [];
-    // Qualifiers of standard-library imports (no '.' in the first path
-    // element): their types are never project types, so their values are
-    // no evidence about project interfaces (fix #384).
-    const stdQualifiers = new Set();
-    // Package qualifiers the file imports (fix #384): a call through one may
-    // reach a function outside the project.
-    const importQualifiers = new Set();
+function goImportSpecs(tree) {
     // Import declarations are top-level: read them without a tree walk.
     const importSpecs = [];
     for (let i = 0; i < tree.rootNode.namedChildCount; i++) {
@@ -792,7 +784,19 @@ function extractTypeConversions(tree) {
             }
         }
     }
-    for (const spec of importSpecs) {
+    return importSpecs;
+}
+
+function extractTypeConversions(tree) {
+    const out = [];
+    // Qualifiers of standard-library imports (no '.' in the first path
+    // element): their types are never project types, so their values are
+    // no evidence about project interfaces (fix #384).
+    const stdQualifiers = new Set();
+    // Package qualifiers the file imports (fix #384): a call through one may
+    // reach a function outside the project.
+    const importQualifiers = new Set();
+    for (const spec of goImportSpecs(tree)) {
         const importPath = (spec.childForFieldName('path')?.text || '').replace(/^["`]|["`]$/g, '');
         if (!importPath) continue;
         const alias = spec.childForFieldName('name')?.text;
@@ -1667,7 +1671,8 @@ function findCallsInCode(code, parser, options = {}) {
     // literal, the callee's name for a call, null for any other expression.
     // The router decides which one is the handler (gin: the last; echo: the
     // first, middleware follow it).
-    const GO_ROUTE_VERBS = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All|Match|Add)$/;
+    const GO_ROUTE_VERBS = /^(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|CONNECT|TRACE|Any|Handle|HandleFunc|Get|Post|Put|Delete|Patch|Head|Options|Connect|Trace|All)$/;
+    const GO_METHOD_FIRST = /^(Handle|Handler|HandlerFunc|Add|Match|Method|MethodFunc)$/;
     const goArgName = (arg) => {
         if (arg.type === 'identifier') return arg.text;
         if (arg.type === 'selector_expression') return arg.childForFieldName('field')?.text || null;
@@ -1692,16 +1697,32 @@ function findCallsInCode(code, parser, options = {}) {
         }
         return out.length > 0 ? out : null;
     };
+    // A selector names a method constant only through an unshadowed
+    // net/http import. Look up aliases lazily for files using this form.
+    let httpAliases;
+    const httpMethodName = node => {
+        const pkg = node.childForFieldName('operand');
+        const field = node.childForFieldName('field')?.text || '';
+        if (pkg?.type !== 'identifier' || !/^Method(Get|Post|Put|Delete|Head|Patch|Options|Trace|Connect)$/.test(field)) return null;
+        if (!httpAliases) {
+            httpAliases = new Set();
+            for (const spec of goImportSpecs(tree)) {
+                if (spec.childForFieldName('path')?.text.slice(1, -1) === 'net/http') {
+                    httpAliases.add(spec.childForFieldName('name')?.text || 'http');
+                }
+            }
+        }
+        return httpAliases.has(pkg.text) && !isShadowedByLocal(pkg, pkg.text)
+            ? field.slice('Method'.length).toUpperCase() : null;
+    };
     // An HTTP method expression: "GET" or http.MethodGet.
     const goHttpMethodOf = (node) => {
         if (!node) return null;
         const lit = _extractStringArg(node);
-        if (lit && !lit.interp && /^[A-Z]+$/.test(lit.value || '')) return lit.value;
-        if (node.type === 'selector_expression') {
-            const field = node.childForFieldName('field')?.text || '';
-            if (/^Method[A-Z][a-z]+$/.test(field)) return field.slice('Method'.length).toUpperCase();
-        }
-        return null;
+        // ALL and USE are wildcard methods in the bridge model.
+        if (lit && !lit.interp && /^[A-Za-z][A-Za-z-]*$/.test(lit.value || '') &&
+            !/^(ALL|USE)$/i.test(lit.value)) return lit.value;
+        return node.type === 'selector_expression' ? httpMethodName(node) : null;
     };
     // fix #383: a registration that takes the method first
     // (`r.Handle(http.MethodGet, "/x", h)`, `e.Add("GET", "/x", h)`,
@@ -1714,7 +1735,7 @@ function findCallsInCode(code, parser, options = {}) {
             const arg = argsNode.namedChild(i);
             if (!arg.type.endsWith('comment')) args.push(arg);
         }
-        if (args.length < 2) return null;
+        if (args.length < 3) return null;
         let methods = null;
         const single = goHttpMethodOf(args[0]);
         if (single) methods = [single];
@@ -1723,6 +1744,7 @@ function findCallsInCode(code, parser, options = {}) {
             const items = [];
             for (let i = 0; body && i < body.namedChildCount; i++) {
                 const element = body.namedChild(i);
+                if (element.type.endsWith('comment')) continue;
                 const value = element.type === 'literal_element' || element.type === 'element'
                     ? element.namedChild(0) : element;
                 const method = goHttpMethodOf(value);
@@ -1733,8 +1755,8 @@ function findCallsInCode(code, parser, options = {}) {
         }
         if (!methods) return null;
         const pathLit = _extractStringArg(args[1]);
-        if (!pathLit || !pathLit.value) return null;
-        return { methods, path: pathLit.value, ...(pathLit.interp && { interp: true }) };
+        if (!pathLit?.value || pathLit.interp) return null;
+        return { methods: [...new Set(methods)], path: pathLit.value };
     };
     // fix #383: `http.NewRequest(method, url, body)` and
     // `NewRequestWithContext(ctx, method, url, body)`: the request's method
@@ -3084,10 +3106,10 @@ function findCallsInCode(code, parser, options = {}) {
                         }
                     }
                     const firstArg = getFirstStringArg(node);
-                    const methodFirstRoute = !firstArg && GO_ROUTE_VERBS.test(fieldNode.text) && argCount >= 2
+                    const methodFirstRoute = argCount >= 3 && GO_METHOD_FIRST.test(fieldNode.text)
                         ? getMethodFirstRoute(node) : null;
-                    const handlerArgs = (firstArg || methodFirstRoute) && GO_ROUTE_VERBS.test(fieldNode.text) && argCount >= 2
-                        ? getHandlerArgs(node, methodFirstRoute ? 2 : 1) : null;
+                    const handlerArgs = methodFirstRoute ? getHandlerArgs(node, 2)
+                        : firstArg && GO_ROUTE_VERBS.test(fieldNode.text) && argCount >= 2 ? getHandlerArgs(node) : null;
                     const requestTarget = fieldNode.text === 'NewRequest' || fieldNode.text === 'NewRequestWithContext'
                         ? getRequestTarget(node, fieldNode.text) : null;
                     const receiverBindingNode = receiver ? operandNode : receiverRootNode;

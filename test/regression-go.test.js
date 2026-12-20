@@ -4348,6 +4348,129 @@ describe('Feature A: Go call-site classification', () => {
 // endpoints command — Go (net/http + gorilla/gin patterns)
 // ============================================================================
 
+describe('fix #896: method-first Go HTTP registrations', () => {
+    it('keeps literal methods, mounted paths and callback positions through workers and cache', () => {
+        const dir = tmp({
+            'go.mod': 'module example.org/service\n',
+            'gin.go': [
+                'package service',
+                'import ("github.com/gin-gonic/gin"; web "net/http")',
+                'func list() {}; func audit() {}; func update() {}',
+                'func install() {',
+                '    app := gin.New()',
+                '    v := app.Group("/api")',
+                '    v.Handle("GET", "list", audit, list)',
+                '    app.Handle(web.MethodPatch, "/update", update)',
+                '    app.Handle("DELETE", "/remove", func(){})',
+                '}',
+            ].join('\n'),
+            'chi.go': [
+                'package service',
+                'import ("github.com/go-chi/chi/v5"; web "net/http")',
+                'func load() {}; func show() {}',
+                'func mount() {',
+                '    router := chi.NewRouter()',
+                '    router.Method("get", "/cache", web.HandlerFunc(load))',
+                '    router.Route("/group", func(inner chi.Router) {',
+                '        inner.MethodFunc(web.MethodDelete, "/item", show)',
+                '    })',
+                '}',
+            ].join('\n'),
+            'echo.go': [
+                'package service',
+                'import "github.com/labstack/echo/v4"',
+                'func add() {}; func both() {}; func log() {}',
+                'func echoSetup() {',
+                '    srv := echo.New()',
+                '    g := srv.Group("/orders")',
+                '    g.Add("POST", "book", add, log)',
+                '    srv.Match([]string{"GET", /* skip */ "PUT", "GET"}, "/batch", both, log)',
+                '}',
+            ].join('\n'),
+            'router.go': [
+                'package service',
+                'import "github.com/julienschmidt/httprouter"',
+                'func notify() {}',
+                'func setup() {',
+                '    router := httprouter.New()',
+                '    router.HandlerFunc("PUT", "/notify", notify)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/api/list"); fetch("/list"); fetch("/api/list", {method:"POST"});',
+                'fetch("/batch"); fetch("/batch",{method:"POST"}); fetch("/batch",{method:"PUT"});',
+                'fetch("/group/item", {method:"DELETE"}); fetch("/cache");',
+            ].join('\n'),
+        });
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const index of [idx(dir), parallel, cached]) {
+                const { routes, bridges } = execute(index, 'endpoints', { bridge: true }).result;
+                const route = r => [r.method, r.path, r.handler, r.framework].join(' ');
+                assert.deepStrictEqual(routes.map(route).sort(), [
+                    'DELETE /group/item show chi', 'DELETE /remove <anonymous> gin', 'GET /api/list list gin',
+                    'GET /batch both echo', 'GET /cache load chi', 'PATCH /update update gin',
+                    'POST /ordersbook add echo', 'PUT /batch both echo', 'PUT /notify notify httprouter',
+                ]);
+                assert.deepStrictEqual(bridges.map(b => route(b.route)).sort(), [
+                    'DELETE /group/item show chi', 'GET /api/list list gin', 'GET /batch both echo',
+                    'GET /cache load chi', 'PUT /batch both echo',
+                ]);
+                const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+                assert.deepStrictEqual(entries.map(e => e.name).sort(), [
+                    '<anonymous>', 'add', 'audit', 'both', 'list', 'load', 'log', 'notify', 'show', 'update',
+                ]);
+                assert.match(entries.find(e => e.name === 'both').evidence[0], /^GET, PUT route handler/);
+                assert.match(entries.find(e => e.name === '<anonymous>').evidence[0], /^DELETE \/remove/);
+                for (const framework of ['chi', 'gin', 'echo', 'httprouter']) {
+                    const selected = execute(index, 'entrypoints', { type: 'http', framework });
+                    assert.ok(selected.ok, selected.error);
+                    assert.deepStrictEqual(selected.result, entries.filter(e => e.framework === framework));
+                }
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not turn unresolved methods into paths or infer HandlerFunc through a shadow', () => {
+        const dir = tmp({
+            'bad.go': [
+                'package main',
+                'import ("net/http"; "regexp")',
+                'const verb = "POST"; const path = "/path"',
+                'func wrong() {}',
+                'func setup(r, cfg any) {',
+                '    r.Handle("GET", regexp.MustCompile("^/bad"), wrong)',
+                '    r.Handle("POST", path, wrong)',
+                '    r.Handle(verb, "/bad", wrong)',
+                '    r.Handle(cfg.MethodGet, "/bad", wrong)',
+                '    r.Handle("PUT", "/missing-handler")',
+                '    r.Handle("GET", "^/regexp", wrong)',
+                '    r.Handle("USE", "/any", wrong)',
+                '    r.Handle("ALL", "/any", wrong)',
+                '    r.Match([]string{"GET", verb}, "/mixed", wrong)',
+                '    r.Method("PUT", "/other", cfg.HandlerFunc(wrong))',
+                '}',
+                'func shadow(r, http any) {',
+                '    r.Handle(http.MethodGet, "/shadow", wrong)',
+                '    r.Method("POST", "/call", http.HandlerFunc(wrong))',
+                '}',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const { routes } = execute(index, 'endpoints', {}).result;
+            assert.deepStrictEqual(routes.map(r => [r.path, r.handler]), [['/other', '<anonymous>'], ['/call', '<anonymous>']]);
+            const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+            assert.strictEqual(entries.length, 2);
+            for (const e of entries) assert.match(e.evidence[0], /handler unresolved/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #856: Go ServeMux method-qualified registrations', () => {
     it('matches literal verbs, alias imports and mux types, including GET serving HEAD', () => {
         const dir = tmp({
