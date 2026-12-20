@@ -18,6 +18,132 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #945: public names across ESM forwarders and competing stars', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const api = (index, file) => execute(index, 'api', { file, all: true }).result;
+    const keys = result => result.map(s => s.isDefault ? 'default' : s.name).sort();
+    const base = [
+        'export class Holder { run(method) {} }',
+        'function outer() { function run(nested) {} }',
+        'export function run(input) {}',
+        'export default function main(options) {}',
+        'export const limit = 7',
+    ].join('\n');
+
+    for (const ext of ['js', 'ts', 'tsx']) {
+        it('retains individual public aliases, local lines and original signatures in .' + ext, () => {
+            const file = 'view.' + ext;
+            const dir = tmp({
+                ['api.' + ext]: base,
+                ['barrel.' + ext]: 'export { default as entry, run as start, run } from "./api"',
+                [file]: [
+                    'function run(never) {}',
+                    'export { run as work, run as "also-run", start, entry } from "./barrel"',
+                    'import { run as trigger } from "./api"',
+                    'export { trigger as execute }',
+                    'export * as tools from "./api"',
+                ].join('\n'),
+            });
+            try {
+                const index = idx(dir);
+                const result = api(index, file);
+                assert.deepStrictEqual(index.fileExports(file), result);
+                assert.deepStrictEqual(result.map(s => [s.name, s.startLine, s.type]), [
+                    ['also-run', 2, 'function'], ['entry', 2, 'function'], ['start', 2, 'function'],
+                    ['work', 2, 'function'], ['execute', 4, 'function'], ['tools', 5, 'namespace'],
+                ]);
+                for (const row of result) {
+                    assert.strictEqual(row.file, file);
+                    assert.strictEqual(row.startLine, row.endLine);
+                    assert.ok(row.signature.includes(row.name));
+                    if (row.type === 'function') assert.strictEqual(row.params, row.name === 'entry' ? 'options' : 'input');
+                }
+                assert.strictEqual(result[0].sourceName, 'run');
+                assert.strictEqual(result[0].reExportedFrom, 'barrel.' + ext);
+                assert.strictEqual(result[4].reExportedFrom, 'api.' + ext);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('prefers explicit names and distinguishes a collision from multiple paths to one origin', () => {
+        const dir = tmp({
+            'base.js': base,
+            'other.js': 'export function run(other) {}',
+            'collision.js': 'export * from "./base"; export * from "./other"',
+            'first.js': 'export {run} from "./other"; export * from "./base"',
+            'last.js': 'export * from "./base"; export {run} from "./other"',
+            'forward.js': 'export {run} from "./base"',
+            'diamond.js': 'export * from "./forward"; export * from "./base"',
+            'local.js': 'export * from "./base"; function local(value) {} export {local as run}',
+            'ns.js': 'export * as run from "./other"; export * from "./base"',
+            'def.js': 'export default function run(value) {} export {run as alias}',
+            'star.js': 'export * from "./def"',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(keys(api(index, 'collision.js')), ['Holder', 'limit']);
+            assert.deepStrictEqual(keys(api(index, 'def.js')), ['alias', 'default']);
+            assert.deepStrictEqual(keys(api(index, 'star.js')), ['alias']);
+            for (const [file, params] of [['first', 'other'], ['last', 'other'], ['diamond', 'input'], ['local', 'value']]) {
+                const rows = api(index, file + '.js');
+                assert.deepStrictEqual(keys(rows), ['Holder', 'limit', 'run']);
+                assert.strictEqual(rows.find(r => r.name === 'run').params, params);
+            }
+            assert.strictEqual(api(index, 'ns.js').find(r => r.name === 'run').type, 'namespace');
+            assert.strictEqual(api(index, 'diamond.js').find(r => r.name === 'run').reExportedFrom, 'forward.js');
+            const all = api(index);
+            for (const row of all) assert.deepStrictEqual(api(index, row.file), all.filter(r => r.file === row.file));
+        } finally { rm(dir); }
+    });
+
+    it('reports competing and unresolved wildcard providers even under a listing limit', () => {
+        const dir = tmp({
+            'api.js': base,
+            'one.js': 'export * as tools from "./api"; export * from "external"',
+            'two.js': 'export * as tools from "./api"',
+            'both.js': 'export * from "./one"; export * from "./two"; export * from "./api"',
+        });
+        try {
+            const index = idx(dir);
+            for (const command of ['api', 'fileExports']) {
+                const r = execute(index, command, { file: 'both.js', limit: 1 });
+                assert.ok(r.ok, r.error);
+                assert.strictEqual(r.result.apiInfo.incompleteStarFiles, 1);
+                assert.strictEqual(r.result.apiInfo.ambiguousExports, 1);
+                assert.deepStrictEqual(r.result.apiInfo.ambiguousSamples, [{ file: 'both.js', name: 'tools' }]);
+                assert.match(r.note, /competing providers.*tools/);
+                assert.match(r.note, /unresolved providers/);
+                assert.ok(!r.result.some(s => s.name === 'tools'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('terminates on cycles and recomputes origins after a cached provider changes', () => {
+        const dir = tmp({
+            'a.js': 'export * from "./b"; export function first() {}',
+            'b.js': 'export * from "./a"; export function second() {}',
+            'c.js': 'export * from "./b"; export * from "./a";',
+        });
+        try {
+            const index = new ProjectIndex(dir);
+            index.build(null, { quiet: true, workers: 2 });
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const i of [index, cached]) {
+                const project = api(i);
+                for (const file of ['a.js', 'b.js', 'c.js']) {
+                    assert.deepStrictEqual(keys(api(i, file)), ['first', 'second']);
+                    assert.deepStrictEqual(api(i, file), project.filter(s => s.file === file));
+                }
+            }
+            fs.writeFileSync(path.join(dir, 'b.js'), 'export function first(changed) {}');
+            cached.build(null, { quiet: true, workers: 0 });
+            assert.deepStrictEqual(api(cached, 'c.js'), []);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #937: named aliases of an ESM default callable', () => {
     it('never follows inherited object properties as default providers', () => {
         const dir = tmp({

@@ -1,0 +1,238 @@
+/**
+ * Public names are a module property. A name can be forwarded through
+ * multiple modules, and two wildcard paths may reach either the same
+ * binding or conflicting ones. Keep a per-query table of origins so a
+ * diamond, cycle or later explicit export doesn't depend on traversal order.
+ */
+'use strict';
+
+const path = require('path');
+const { langTraits } = require('../languages');
+const { decodeJsSpelling } = require('../languages/static-js');
+const { codeUnitCompare } = require('./shared');
+
+function spelling(name) {
+    if (!name) return name;
+    const quoted = name[0] === '"' || name[0] === "'";
+    return decodeJsSpelling(quoted ? name.slice(1, -1) : name, quoted) ?? name;
+}
+
+function isEsm(entry) {
+    if (!entry?.exportDetails?.length || langTraits(entry.language)?.nameReferenceFamily !== 'js') return false;
+    return entry.exportDetails.every(e => {
+        if (e.type === 're-export-all') {
+            // Object spreads in module.exports can also carry this record.
+            return !entry.importDetails?.some(i => i.type === 'require' && i.line === e.line && i.module === e.source);
+        }
+        return e.type === 'named' || e.type === 'default' || e.type === 're-export';
+    });
+}
+
+function collect(index, entry, eligible) {
+    const declarations = new Map(), imports = new Map();
+    for (const sym of entry.symbols) {
+        if (sym.className || sym.isMethod || sym.lexicalScopeStartLine != null) continue;
+        const name = spelling(sym.name);
+        if (!declarations.has(name)) declarations.set(name, []);
+        declarations.get(name).push(sym);
+    }
+    for (const imp of entry.importBindings || []) {
+        const name = spelling(imp.alias || imp.name);
+        imports.set(name, imports.has(name) ? null : imp);
+    }
+    const explicit = new Map(), stars = [], members = new Map();
+    let open = false;
+    for (const [order, exp] of entry.exportDetails.entries()) {
+        const local = spelling(exp.name);
+        const key = exp.type === 'default' ? 'default' : spelling(exp.alias || exp.name);
+        const symbols = !exp.source && declarations.get(local);
+        const binding = !exp.source && !symbols && imports.get(local);
+        const spec = exp.source || binding?.module;
+        const rel = spec && entry.moduleResolved?.[spec];
+        const source = typeof rel === 'string' && index.files.get(path.resolve(index.root, rel));
+        const edge = { exp, source, spec, order };
+        if (exp.type === 're-export-all' && !exp.alias) {
+            if (source && eligible(source)) stars.push(edge);
+            else open = true;
+            continue;
+        }
+        // Overload signatures belong to the same local declaration.
+        if (explicit.has(key)) continue;
+        const namespace = exp.type === 're-export-all' || binding?.kind === 'namespace';
+        const imported = namespace ? '*' : binding?.kind === 'default' ? 'default' : binding ? spelling(binding.name) : local;
+        const route = { ...edge, imported, local, key };
+        explicit.set(key, route);
+        if (source && !namespace && eligible(source)) {
+            // Severe parser recovery can erase an export clause while
+            // preserving declarations. Keep the barrel's explicit public
+            // name without guessing the missing provider's signature.
+            if (!source.parseRecovery || source.exportDetails.some(d =>
+                (d.type === 'default' ? 'default' : spelling(d.alias || d.name)) === imported)) continue;
+        }
+        // A reference to an external module can still name an explicit
+        // export, but gives no evidence for a local callable signature.
+        // A namespace declaration supplies its own binding. A second
+        // barrel declaring the same namespace still conflicts at a star.
+        const id = namespace ? entry.relativePath + '\0' + key :
+            source ? source.relativePath : spec ? entry.relativePath + '\0' + spec : entry.relativePath;
+        const origin = { id: id + '\0' + imported, namespace, symbols: symbols || [], exp, imported, spec };
+        members.set(key, { origin, route });
+    }
+    if (entry.parseRecovery) {
+        // The parser separately recovers complete declaration fragments
+        // in an error tree. Use only a recorded export modifier here.
+        for (const [local, symbols] of declarations) {
+            const exported = symbols.filter(s => s.modifiers?.includes('export'));
+            if (!exported.length) continue;
+            const def = exported[0];
+            const type = def.modifiers.includes('default') ? 'default' : 'named';
+            const key = type === 'default' ? 'default' : local;
+            if (explicit.has(key)) continue;
+            const exp = { name: local, type, line: def.startLine };
+            const route = { exp, imported: local, local, key };
+            explicit.set(key, route);
+            members.set(key, { origin: { id: entry.relativePath + '\0' + local, symbols: exported, exp }, route });
+        }
+    }
+    return { entry, explicit, stars, members, consumers: [], open };
+}
+
+function rows(index, table) {
+    const result = [];
+    const ambiguous = [];
+    for (const [key, link] of table.members) {
+        if (!link) {
+            ambiguous.push(key);
+            continue;
+        }
+        const { origin, route } = link;
+        const { source, spec, exp } = route;
+        const isDefault = key === 'default';
+        const name = exp.type === 'default' ? route.local : key;
+        const original = route.imported;
+        const common = {
+            name, file: table.entry.relativePath,
+            ...(original && name !== original && original !== '*' && { sourceName: original }),
+            ...(spec && { reExportedFrom: source?.relativePath || spec }),
+            ...(isDefault && { isDefault: true }),
+            ...((exp.isTypeExport || origin.exp.isTypeExport) && { isTypeExport: true }),
+        };
+        for (const sym of origin.symbols.length ? origin.symbols : [null]) {
+            const local = sym && !spec && !exp.alias;
+            const variable = origin.exp.isVariable && (!sym || sym.type === 'state');
+            let signature, type = sym?.type || 'variable';
+            if (origin.namespace) {
+                type = 'namespace';
+                signature = 'export * as ' + name;
+            } else if (variable) {
+                type = 'variable';
+                const annotation = origin.exp.typeAnnotation;
+                signature = origin.exp.declKind + ' ' + name + (annotation ? ': ' + annotation : '');
+            } else if (sym) {
+                signature = index.formatSignature({ ...sym, name, modifiers: isDefault ? sym.modifiers :
+                    sym.modifiers?.filter(m => m !== 'default') });
+            } else if (origin.spec) {
+                type = 're-export';
+                signature = `re-export ${name} from '${spec}'`;
+            } else {
+                signature = isDefault && name !== 'default' ? 'export default ' + name : 'export ' + name;
+            }
+            result.push({
+                ...common, type,
+                startLine: local ? sym.startLine : exp.line,
+                endLine: local ? sym.endLine : exp.line,
+                params: sym?.params,
+                returnType: variable ? origin.exp.typeAnnotation || null : sym?.returnType,
+                signature,
+            });
+        }
+    }
+    if (ambiguous.length || table.open) {
+        Object.defineProperty(result, 'apiInfo', { value: {
+            ...(table.open && { incompleteStarFiles: 1 }),
+            ...(ambiguous.length && {
+                ambiguousExports: ambiguous.length,
+                ambiguousSamples: ambiguous.sort(codeUnitCompare).slice(0, 3)
+                    .map(name => ({ file: table.entry.relativePath, name })),
+            }),
+        } });
+    }
+    return result.sort((a, b) => a.startLine - b.startLine || codeUnitCompare(a.name, b.name));
+}
+
+// Propagate only changed bindings. A key progresses from absent to
+// one origin to ambiguous, never back. Thus even a cycle of stars
+// terminates without a depth cutoff. Already completed providers can
+// supply later queries in the same project listing without recomputing.
+function esmApi(index) {
+    const tables = new Map();
+    const kinds = new Map();
+    const eligible = file => {
+        if (!kinds.has(file)) kinds.set(file, isEsm(file));
+        return kinds.get(file);
+    };
+    return entry => {
+        if (!eligible(entry)) return null;
+        if (tables.has(entry)) return rows(index, tables.get(entry));
+        const pending = [], queue = [];
+        function add(file) {
+            if (!tables.has(file)) {
+                const table = collect(index, file, eligible);
+                tables.set(file, table);
+                pending.push(table);
+            }
+            return tables.get(file);
+        }
+        const root = add(entry);
+        function offer(table, name, route, link) {
+            if (route.imported == null && (name === 'default' || table.explicit.has(name))) return;
+            const current = table.members.get(name);
+            if (current === null) return;
+            if (link && current?.origin.id === link.origin.id) {
+                // Equal origins may arrive via different statements on
+                // the same line. Prefer source order even on a warm table.
+                if (route.order < current.route.order) current.route = route;
+                return;
+            }
+            table.members.set(name, !link || current ? null : { origin: link.origin, route });
+            queue.push([table, name]);
+        }
+        for (const table of pending) {
+            for (const route of [...table.explicit.values(), ...table.stars]) {
+                if (!route.source || route.imported && table.members.has(route.key)) continue;
+                if (!eligible(route.source)) continue;
+                const provider = add(route.source);
+                provider.consumers.push({ table, route });
+                if (route.imported != null) {
+                    if (provider.members.has(route.imported)) {
+                        offer(table, route.key, route, provider.members.get(route.imported));
+                    }
+                } else {
+                    for (const [name, link] of provider.members) offer(table, name, route, link);
+                }
+            }
+        }
+        for (const [table, name] of queue) {
+            for (const sub of table.consumers) {
+                if (sub.route.imported == null || sub.route.imported === name) {
+                    offer(sub.table, sub.route.key ?? name, sub.route, table.members.get(name));
+                }
+            }
+        }
+        // A missing wildcard provider also limits the claims of parents
+        // that forward its inventory. Explicit forwards have fixed names.
+        const open = pending.filter(t => t.open || t.stars.some(s => tables.get(s.source).open));
+        for (const table of open) {
+            table.open = true;
+            for (const sub of table.consumers) {
+                if (!sub.table.open && sub.route.imported == null) {
+                    sub.table.open = true;
+                    open.push(sub.table);
+                }
+            }
+        }
+        return rows(index, root);
+    };
+}
+
+module.exports = { esmApi };

@@ -12,6 +12,7 @@ const path = require('path');
 const { codeUnitCompare } = require('./shared');
 const { extractImports, resolveImport, rustModDeclarationFiles, isUnresolvedExpression } = require('./imports');
 const { langTraits } = require('../languages');
+const { esmApi } = require('./esm-api');
 const { isTestFile } = require('./discovery');
 
 function importDeferralFields(imp, fileEntry) {
@@ -415,9 +416,10 @@ function pythonPublicImports(index, entry, api) {
  * @param {object} index - ProjectIndex instance
  * @param {string} filePath - File path
  * @param {Set} [_visited] - Internal visited set for re-export recursion
+ * @param {Function} [modules] - Per-query module export resolver
  * @returns {Array} Exported symbols from that file
  */
-function fileExports(index, filePath, _visited) {
+function fileExports(index, filePath, _visited, modules = esmApi(index)) {
     const resolved = index.resolveFilePathForQuery(filePath);
     if (typeof resolved !== 'string') return resolved;
 
@@ -431,6 +433,8 @@ function fileExports(index, filePath, _visited) {
         return [];
     }
 
+    const js = modules(fileEntry);
+    if (js) return js;
     const results = [];
     const exportedNames = new Set(fileEntry.exports);
 
@@ -519,7 +523,7 @@ function fileExports(index, filePath, _visited) {
                     if (sourceEntry) {
                         // For star re-exports, include all exported symbols from source
                         if (exp.type === 're-export-all') {
-                            const sourceExportsResult = fileExports(index, resolvedSrc, visited);
+                            const sourceExportsResult = fileExports(index, resolvedSrc, visited, modules);
                             for (const srcExp of sourceExportsResult) {
                                 // `export *` never re-exports a default export.
                                 if (srcExp.isDefault) continue;
@@ -686,6 +690,9 @@ function fileExports(index, filePath, _visited) {
  */
 function api(index, filePath, options = {}) {
     const results = [];
+    const modules = esmApi(index);
+    let incompleteStarFiles = 0, ambiguousExports = 0;
+    const ambiguousSamples = [];
     let scopedFiles = 0;
     let pythonImplicitFiles = 0;
     let pythonDynamicFiles = 0;
@@ -734,7 +741,13 @@ function api(index, filePath, options = {}) {
             if (api.dynamic) pythonDynamicFiles++;
             else if (!api.names) pythonImplicitFiles++;
         }
-        const exports = fileExports(index, absPath);
+        const exports = fileExports(index, absPath, null, modules);
+        const info = exports?.apiInfo;
+        if (info?.incompleteStarFiles) incompleteStarFiles++;
+        if (info?.ambiguousExports) {
+            ambiguousExports += info.ambiguousExports;
+            if (ambiguousSamples.length < 3) ambiguousSamples.push(...info.ambiguousSamples.slice(0, 3 - ambiguousSamples.length));
+        }
         if (Array.isArray(exports)) results.push(...exports);
     }
 
@@ -743,7 +756,9 @@ function api(index, filePath, options = {}) {
     results.sort((a, b) => codeUnitCompare(a.file, b.file) ||
         (a.startLine - b.startLine) || codeUnitCompare(a.name, b.name));
     Object.defineProperty(results, 'apiInfo', {
-        value: { scopedFiles, pythonImplicitFiles, excludedTestFiles, ...(pythonDynamicFiles && { pythonDynamicFiles }) },
+        value: { scopedFiles, pythonImplicitFiles, excludedTestFiles, ...(pythonDynamicFiles && { pythonDynamicFiles }),
+            ...(incompleteStarFiles && { incompleteStarFiles }),
+            ...(ambiguousExports && { ambiguousExports, ambiguousSamples }) },
         enumerable: false, writable: true, configurable: true,
     });
     return results;

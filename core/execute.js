@@ -517,6 +517,19 @@ function combineNotes(notes) {
     return notes.filter(Boolean).join('\n') || undefined;
 }
 
+function exportLimits(info) {
+    if (!info) return undefined;
+    const notes = [];
+    if (info.ambiguousExports) {
+        const samples = info.ambiguousSamples.map(s => s.file + ' (' + JSON.stringify(s.name) + ')').join(', ');
+        notes.push(`Omitted ${info.ambiguousExports} ambiguous wildcard export(s) with competing providers, including ${samples}.`);
+    }
+    if (info.incompleteStarFiles) {
+        notes.push(`Wildcard exports in ${info.incompleteStarFiles} file(s) have unresolved providers. The listing may be incomplete.`);
+    }
+    return combineNotes(notes);
+}
+
 // A bridge is one result even though it refers to two inventory records.
 // Limit the visible rows once, then keep only their associated JSON records.
 function limitEndpoints(result, limit, bridge) {
@@ -2307,9 +2320,9 @@ const HANDLERS = {
         const result = index.fileExports(p.file);
         const fileErr = checkFileError(result, p.file, index);
         if (fileErr) return { ok: false, error: fileErr };
-        return { ok: true, result, ...(result.apiInfo?.pythonDynamicFiles && {
-            note: 'This file has a dynamic __all__. Its public names are estimates.',
-        }) };
+        const note = combineNotes([exportLimits(result.apiInfo), result.apiInfo?.pythonDynamicFiles &&
+            'This file has a dynamic __all__. Its public names are estimates.']);
+        return { ok: true, result, ...(note && { note }) };
     },
 
     graph: (index, p) => {
@@ -2563,6 +2576,7 @@ const HANDLERS = {
             const excluded = `${result.apiInfo.excludedTestFiles} test file(s) excluded from API; use --include-tests to include them, or name an exact file.`;
             note = note ? `${note}\n${excluded}` : excluded;
         }
+        note = combineNotes([note, exportLimits(result.apiInfo)]);
         return { ok: true, result, note };
     },
 
