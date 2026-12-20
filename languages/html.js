@@ -303,13 +303,21 @@ function findExportsInCode(code, parser) {
     return result.jsModule.findExportsInCode(result.virtualJS, result.jsParser);
 }
 
-// Script positions are mapped by extractJS. Keep arity 3 so the project
-// does not pre-parse the HTML as a reusable JavaScript tree.
+// Script positions are mapped by extractJS, which builds its own JS tree.
 function findUsagesInCode(code, name, parser, _tree = null, options = {}) {
     const jsUsages = (() => {
         const result = extractJS(code, parser);
         if (!result) return [];
-        return result.jsModule.findUsagesInCode(result.virtualJS, name, result.jsParser, null, options);
+        const usages = result.jsModule.findUsagesInCode(result.virtualJS, name, result.jsParser, null, options);
+        if (options.lexicalScopes) {
+            // Blocks and functions in an inline script bind their locals.
+            // Its virtual program root joins independent scripts and cannot
+            // prove that a bare reference belongs to a file-level binding.
+            for (const usage of usages) {
+                if (usage.scopeBinding === 'module') delete usage.scopeBinding;
+            }
+        }
+        return usages;
     })();
     // Also check event handler attributes (onclick="foo()", onload="bar()")
     const handlerCalls = extractEventHandlerCalls(code, parser);

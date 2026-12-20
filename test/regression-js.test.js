@@ -14429,8 +14429,17 @@ describe('fix #802: defaulted object shorthand binds only the target', () => {
                 assert.ok(result.ok, result.error);
                 const changes = result.result.changes;
                 assert.deepStrictEqual(changes.map(c => c.line - offset).sort((a, b) => a - b), [1, 6, 7]);
-                assert.strictEqual(changes.find(c => c.line === 6 + offset).newExpression,
-                    'function init({fallback=calculate}) { return fallback; }');
+                const initializer = changes.find(c => c.line === 6 + offset);
+                if (ext === 'html') {
+                    // This is a read of an outer binding. The virtual JS
+                    // root cannot prove its identity on the HTML page.
+                    assert.strictEqual(initializer.needsReview, true);
+                    assert.strictEqual(initializer.newExpression, undefined);
+                    assert.match(initializer.suggestion, /Verify this reference resolves/);
+                } else {
+                    assert.strictEqual(initializer.newExpression,
+                        'function init({fallback=calculate}) { return fallback; }');
+                }
                 const context = execute(index, 'context', { name: 'compute' }).result;
                 assert.deepStrictEqual(context.callers.map(site => site.line), [7 + offset]);
                 const impact = index.impact('compute');
@@ -14454,6 +14463,43 @@ describe('fix #802: defaulted object shorthand binds only the target', () => {
                     }
                 } finally { rm(dir); }
             }
+        });
+    }
+});
+
+describe('fix #815: lexical facts delegated by inline scripts', () => {
+    const { getLanguageAdapter, getParser } = require('../languages');
+    for (const tag of ['<script>', '<script type="module">']) {
+        it(tag + ' carries local shadows without turning the virtual root into binding proof', () => {
+            const source = [
+                tag,
+                'function work() { return 1; } const alias = work;',
+                'function nested({work=()=>2}) { return work; }',
+                'function read() { return work; }',
+                '</script>',
+                '<button onclick="work()">Run</button>',
+            ].join('\n');
+            const html = getLanguageAdapter('html');
+            const usages = html.findUsagesInCode(source, 'work', getParser('html'), null, { lexicalScopes: true });
+            assert.ok(usages.some(u => u.line === 3 && u.scopeBinding === 'local'));
+            assert.ok(!usages.some(u => u.scopeBinding === 'module'));
+            const handler = usages.find(u => u.line === 6);
+            assert.strictEqual(handler.usageType, 'call');
+            assert.strictEqual(handler.scopeBinding, undefined);
+            const dir = tmp({ 'index.html': source });
+            try {
+                const done = execute(idx(dir), 'plan', { name: 'index.html:2:work', renameTo: 'calculate' });
+                assert.ok(done.ok, done.error);
+                const changes = done.result.changes;
+                assert.strictEqual(changes.find(c => c.isDefinition).newExpression,
+                    'function calculate() { return 1; } const alias = work;');
+                assert.ok(!changes.some(c => c.line === 3));
+                for (const line of [2, 4]) {
+                    const ref = changes.find(c => c.line === line && c.editKind === 'reference');
+                    assert.strictEqual(ref?.needsReview, true);
+                    assert.strictEqual(ref.newExpression, undefined);
+                }
+            } finally { rm(dir); }
         });
     }
 });
