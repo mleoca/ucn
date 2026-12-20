@@ -2018,6 +2018,7 @@ function findCallers(index, name, options = {}) {
                         routeUnverified(filePath, fileEntry, call, 'configuration-alternative', calledAs, {
                             uncertaintyClass: 'compile-time-dispatch',
                             dispatchFamily: `${name} conditional imports`,
+                            dispatchVia: 'conditional-import',
                         });
                         continue;
                     }

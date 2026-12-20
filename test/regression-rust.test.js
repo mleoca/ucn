@@ -10777,16 +10777,8 @@ describe('fix #803: Rust function imports follow the selected item, not just its
                     'use one::{finish as calculate};\nuse two::compute;\nfn main(){let _=calculate()+compute();}'],
             ]) {
                 const result = run(one + two + body, manifest);
-                if (!manifest && result.reviews.length) {
-                    // When a standalone file has no Cargo placement, a
-                    // caller and its explicit use can disagree. A partial
-                    // rename here changes which implementation is invoked.
-                    assert.strictEqual(result.code, one + two + body);
-                    assert.ok(result.plan.changes.every(c => !c.newExpression && c.reviewReason === 'rust-use-binding'));
-                } else {
-                    assert.deepStrictEqual(result.reviews, [], body);
-                    assert.strictEqual(result.code, renamed + two + after);
-                }
+                assert.deepStrictEqual(result.reviews, [], body);
+                assert.strictEqual(result.code, renamed + two + after);
             }
         });
     }
@@ -11174,5 +11166,148 @@ describe('fix #848: Rust macro expansions respect adjacent declaration spans', (
             }
             assert.deepStrictEqual(snapshot(cached), expected);
         });
+    });
+});
+
+describe('fix #827: positive Rust bindings in standalone files', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const { resolveRustName } = require('../core/rust-names');
+    const roots = 'mod one {pub fn compute()->i32{1}}\nmod two {pub fn compute()->i32{2}}\n';
+    const invoke = 'fn main(){let _=one::compute()+compute();}';
+    const source = roots + 'use two::compute;\n' + invoke;
+    const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
+
+    function binding(index, code, name = 'compute') {
+        const startIndex = code.lastIndexOf('compute()');
+        const line = code.slice(0, startIndex).split('\n').length;
+        return resolveRustName(index, path.join(index.root, 'single.rs'), line, name, 'value', null, { startIndex });
+    }
+
+    function query(index, command, line, file = 'single.rs') {
+        const answer = execute(index, command, { name: file + ':' + line + ':compute',
+            ...(command === 'plan' && { renameTo: 'finish' }) });
+        assert.ok(answer.ok, answer.error);
+        assert.ok((answer.result.account || answer.result.meta.account).conserved);
+        return answer.result;
+    }
+
+    for (const [label, statement] of [
+        ['explicit', 'use two::compute;'],
+        ['glob', 'use two::*;'],
+        ['grouped', 'use crate::{two::compute,one::compute as other};'],
+        ['qualified', 'use self::two::compute;'],
+    ]) it('selects only the direct path or the ' + label + ' import on a mixed line', () => {
+        const code = roots + statement + '\n' + invoke;
+        const dir = tmp({ 'single.rs': code });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(binding(index, code).defs.map(d => d.startLine), [2]);
+            assert.strictEqual(binding(index, code, 'unresolved'), null);
+            for (const line of [1, 2]) {
+                assert.strictEqual(query(index, 'context', line).callers.length, 1);
+                assert.strictEqual(query(index, 'verify', line).totalCalls, 1);
+                const plan = query(index, 'plan', line);
+                const { contents, reviews } = applyRenamePlan(dir, plan);
+                assert.deepStrictEqual(reviews, []);
+                assert.strictEqual(contents['single.rs'].split('\n')[3], line === 1
+                    ? 'fn main(){let _=one::finish()+compute();}'
+                    : 'fn main(){let _=one::compute()+finish();}');
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not turn a nested, conditional, malformed or recovered helper into an entry point', () => {
+        for (const entry of [
+            'fn wrap(){fn main(){}}', 'mod inner {fn main(){}}', 'fn main(arg:i32){}',
+            '#[cfg(any())] /* gap */ fn main(){}', '#[test] fn main(){}', 'fn main<T>(){}',
+            'fn main(){} fn main(){}', 'fn main(){let x=;}', 'fn helper(){}',
+            'macro_rules! wrap { ($item:item)=>{ $item } }\nwrap!{fn main(){}}',
+        ]) {
+            const code = roots + 'use two::compute;\nfn run(){compute();}\n' + entry;
+            const dir = tmp({ 'single.rs': code });
+            try { assert.strictEqual(binding(idx(dir), code), null, entry); }
+            finally { rm(dir); }
+        }
+    });
+
+    it('respects inbound module and include edges, even when the ordinary child file exists', () => {
+        for (const [label, files] of [
+            ['module', { 'parent.rs': 'mod single;' }],
+            ['path', { 'parent.rs': '#[path="single.rs"] mod worker;' }],
+            ['raw path', { 'parent.rs': '#[path=r#"single.rs"#] mod worker;', 'worker.rs': 'pub fn other(){}' }],
+            ['conditional path', { 'parent.rs': '#[cfg_attr(unix,path="single.rs")] mod worker;', 'worker.rs': 'pub fn other(){}' }],
+            ['literal include', { 'parent.rs': 'include!("./single.rs");' }],
+            ['dynamic include', { 'parent.rs': 'include!(concat!("single", ".rs"));' }],
+            ['escaped include', { 'parent.rs': 'include!("sin\\x67le.rs");' }],
+            ['non-target in a package', { 'Cargo.toml': cargo }],
+        ]) {
+            const dir = tmp({ 'single.rs': source, ...files });
+            try { assert.strictEqual(binding(idx(dir), source), null, label); }
+            finally { rm(dir); }
+        }
+    });
+
+    it('keeps independent roots and literal text inclusion separate from code inclusion', () => {
+        const dir = tmp({ 'single.rs': source, 'parent.rs': 'const X:&str=include_str!("single.rs");\nfn main(){}' });
+        try { assert.deepStrictEqual(binding(idx(dir), source).defs.map(d => d.startLine), [2]); }
+        finally { rm(dir); }
+    });
+
+    it('does not choose between incompatible 2015 and 2021 imports without a manifest', () => {
+        for (const head of ['one', '::one', 'self::one']) {
+            const code = roots + 'mod api {mod one {pub fn compute()->i32{3}} use ' + head +
+                '::compute;pub fn wrap()->i32{compute()}}\nfn main(){let _=one::compute()+api::wrap();}';
+            const dir = tmp({ 'single.rs': code });
+            try {
+                const plan = query(idx(dir), 'plan', 1);
+                if (head === 'self::one') {
+                    const { contents, reviews } = applyRenamePlan(dir, plan);
+                    assert.deepStrictEqual(reviews, []);
+                    assert.ok(contents['single.rs'].includes('one::finish()+api::wrap()'));
+                } else {
+                    assert.ok(plan.changes.length);
+                    assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+                }
+            } finally { rm(dir); }
+        }
+    });
+
+    it('withholds partial renames when a bare call uses different imports across builds', () => {
+        const code = roots + '#[cfg(unix)] use one::compute; #[cfg(not(unix))] use two::compute;\n' + invoke;
+        for (const file of ['single.rs', 'src/main.rs']) {
+            const dir = tmp({ [file]: code, ...(file === 'src/main.rs' && { 'Cargo.toml': cargo }) });
+            try {
+                const index = idx(dir);
+                for (const line of [1, 2]) {
+                    const plan = query(index, 'plan', line, file);
+                    assert.deepStrictEqual(plan.unverifiedSites.map(s => s.reason), ['configuration-alternative']);
+                    assert.ok(plan.changes.length);
+                    assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+                }
+            } finally { rm(dir); }
+        }
+    });
+
+    it('invalidates standalone placement after parent-only edits and across cache reloads', () => {
+        const dir = tmp({ 'single.rs': source, 'parent.rs': 'fn unrelated(){}' });
+        try {
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(binding(worker, source).defs.map(d => d.startLine), [2]);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(binding(cached, source).defs.map(d => d.startLine), [2]);
+            for (const parent of ['mod single;', '#[path="single.rs"] mod worker;', 'include!("single.rs");',
+                'include!(concat!("single",".rs"));', 'fn unrelated(){}']) {
+                fs.writeFileSync(path.join(dir, 'parent.rs'), parent);
+                cached.build(null, { quiet: true, workers: 0 });
+                const actual = binding(cached, source);
+                if (parent.startsWith('fn')) assert.deepStrictEqual(actual.defs.map(d => d.startLine), [2]);
+                else assert.strictEqual(actual, null, parent);
+                const edits = index => query(index, 'plan', 1).changes.map(c => [c.line, c.newExpression, c.needsReview]);
+                assert.deepStrictEqual(edits(cached), edits(idx(dir)), parent);
+            }
+        } finally { rm(dir); }
     });
 });

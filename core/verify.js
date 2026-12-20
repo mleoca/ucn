@@ -7139,7 +7139,8 @@ function plan(index, name, options = {}) {
     }
 
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
-        site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module');
+        site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module' ||
+        site.dispatchVia === 'conditional-import');
     if (conditionalPath) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'configuration-alternative',
             'Check which item this path reaches in each build at ' + conditionalPath.file + ':' + conditionalPath.line + '.');

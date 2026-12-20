@@ -144,6 +144,8 @@ function createFileEntryFromIR({
         ...(ir.asyncClosureNames?.length > 0 && {
             asyncClosureNames: ir.asyncClosureNames,
         }),
+        ...(ir.directMain && { directMain: true }),
+        ...(ir.uncertainModulePath && { uncertainModulePath: true }),
         ...(ir.itemMacros?.length > 0 && { itemMacros: ir.itemMacros }),
         ...(Array.isArray(ir.openCalls) && { openCalls: ir.openCalls }),
         ...(ir.typeConversions?.length > 0 && {

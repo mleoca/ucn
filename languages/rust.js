@@ -2212,10 +2212,7 @@ function parse(code, parser) {
             const names = rustAsyncClosureNames(tree);
             return names.length > 0 ? { asyncClosureNames: names } : {};
         })(),
-        ...(() => {
-            const itemMacros = rustModuleItemMacros(tree.rootNode);
-            return itemMacros.length > 0 ? { itemMacros } : {};
-        })(),
+        ...rustModuleFacts(tree.rootNode),
         imports: [], exports: [],
     };
 }
@@ -2225,13 +2222,34 @@ function parse(code, parser) {
  * directly in a file or an inline module body, with the identifier words
  * of their arguments. Such an invocation may declare items named by those
  * words, so a lookup of one of them in that module cannot rule out a name
- * the expansion binds.
+ * the expansion binds. The same walk records direct fn main evidence and
+ * module path qualifications a standalone root check must not assume away.
  */
-function rustModuleItemMacros(root) {
+function rustModuleFacts(root) {
     const out = [];
+    let directMain = 0;
+    let uncertain = root.hasError;
+    let uncertainModulePath = false;
     const visit = container => {
-        for (let i = 0; i < container.namedChildCount; i++) {
+        const topLevel = container.type === 'source_file';
+        for (let i = 0, count = container.namedChildCount; i < count; i++) {
             let item = container.namedChild(i);
+            if (topLevel) {
+                // A direct, unguarded fn main() is positive evidence for a
+                // standalone Rust target. A nested function, an item a
+                // token-tree recovery exposed or a conditional entry is not.
+                if (item.type === 'inner_attribute_item') uncertain = true;
+                if (item.type === 'function_item' && item.childForFieldName('name')?.text === 'main') {
+                    directMain++;
+                    let previous = item.previousNamedSibling;
+                    while (previous?.type === 'line_comment' || previous?.type === 'block_comment') {
+                        previous = previous.previousNamedSibling;
+                    }
+                    if (previous?.type === 'attribute_item' || item.childForFieldName('type_parameters') ||
+                        item.childForFieldName('parameters')?.namedChildCount !== 0 ||
+                        item.namedChildren.some(child => child.type === 'function_modifiers')) uncertain = true;
+                }
+            }
             if (item.type === 'expression_statement' && item.namedChildCount === 1) item = item.namedChild(0);
             if (item.type === 'macro_invocation') {
                 const macro = item.childForFieldName('macro');
@@ -2248,13 +2266,36 @@ function rustModuleItemMacros(root) {
                 continue;
             }
             if (item.type === 'mod_item') {
+                // A raw/escaped path or a conditional path attribute may
+                // redirect a module even when its default file exists.
+                for (let attr = item.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
+                    if (attr.type === 'line_comment' || attr.type === 'block_comment') continue;
+                    if (attr.type !== 'attribute_item') break;
+                    const attribute = attr.namedChildren.find(child => child.type === 'attribute');
+                    const name = attribute?.namedChildren.find(token => token.type === 'identifier')?.text;
+                    if ((name === 'cfg_attr' || name === 'r#cfg_attr') &&
+                        attribute.descendantsOfType('identifier').some(token => ['path', 'r#path'].includes(token.text))) {
+                        uncertainModulePath = true;
+                    }
+                    if (name === 'r#path') uncertainModulePath = true;
+                    if (name === 'path') {
+                        const value = attribute.childForFieldName('value');
+                        if (value?.type !== 'string_literal' || attr.descendantsOfType([
+                            'escape_sequence', 'line_comment', 'block_comment',
+                        ]).length > 0) uncertainModulePath = true;
+                    }
+                }
                 const body = item.childForFieldName('body');
                 if (body) visit(body);
             }
         }
     };
     visit(root);
-    return out;
+    return {
+        ...(out.length && { itemMacros: out }),
+        ...(!uncertain && directMain === 1 && { directMain: true }),
+        ...(uncertainModulePath && { uncertainModulePath: true }),
+    };
 }
 
 const DECLARATION_NODE_TYPES = [

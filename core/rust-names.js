@@ -61,7 +61,7 @@ function stateOf(index) {
     let state = memo.get('\x01rustNames');
     if (!state) {
         state = { lookups: new Map(), contents: new Map(), inProgress: new Set(), crates: new Map(),
-            properRoots: new Map(), standard: null, answers: new Map() };
+            properRoots: new Map(), standalone: new Set(), standard: null, answers: new Map() };
         memo.set('\x01rustNames', state);
     }
     return state;
@@ -81,10 +81,35 @@ function moduleAt(index, file, line, startIndex) {
 }
 
 /**
- * Is `root` a crate root a Cargo target loads (lib.rs/main.rs, a bin, test,
- * example or bench file, build.rs, a manifest path)? A file the module tree
- * leaves unloaded for any other reason (a `mod` inside a macro, an include)
- * is not a crate: its names cannot be resolved.
+ * File-level main evidence is insufficient when another source could
+ * consume this file as a fragment. Explicit mod and #[path] edges already
+ * have parents in the module tree. Keep unresolved placements and dynamic
+ * include! paths open rather than treating an apparent entry as a root.
+ */
+function standaloneRoot(index, root, state) {
+    if (!index.files.get(root)?.directMain) return false;
+    if (!state.fragments) {
+        state.fragments = new Set();
+        for (const [file, entry] of index.files) {
+            if (entry.language !== 'rust') continue;
+            const details = entry.importDetails || [];
+            if (entry.uncertainModulePath) state.uncertainPlacement = true;
+            for (const macro of entry.itemMacros || []) {
+                if (macro.name !== 'include') continue;
+                const arg = details.find(detail => detail.type === 'include' &&
+                    detail.statementStart === macro.statementStart);
+                if (!arg?.module || arg.dynamic || arg.module.includes('\\')) state.uncertainPlacement = true;
+                else state.fragments.add(path.resolve(path.dirname(file), arg.module));
+            }
+        }
+    }
+    return !state.uncertainPlacement && !state.fragments.has(root);
+}
+
+/**
+ * Is `root` a Cargo target or a standalone entry? An unplaced file alone
+ * is insufficient evidence of a crate root. A standalone target only
+ * supports positive value lookups, never a proof of an unbound name.
  */
 function isProperCrateRoot(index, root) {
     const state = stateOf(index);
@@ -101,6 +126,9 @@ function isProperCrateRoot(index, root) {
         else if (['tests', 'examples', 'benches'].includes(rel[0]) &&
             (rel.length === 2 || (rel.length === 3 && base === 'main.rs'))) proper = true;
         else if ((cargo.targetDirs || []).includes(path.dirname(root))) proper = true;
+    } else if (standaloneRoot(index, root, state)) {
+        state.standalone.add(root);
+        proper = true;
     }
     state.properRoots.set(root, proper);
     return proper;
@@ -547,6 +575,14 @@ function resolveGlob(index, tree, mod, glob, name, ns, depth) {
     return { unknown: true, cut };
 }
 
+// A standalone file gives no edition. A nested plain use starts at
+// the crate root in 2015 and in its own module since 2018. Absolute
+// paths may name an external crate instead of a root item.
+function editionDependent(index, mod, first, isUse) {
+    return stateOf(index).standalone.has(mod.root) && (first === '' ||
+        (isUse && mod.segs.length > 0 && !['crate', 'self', 'super', '$crate'].includes(first)));
+}
+
 /**
  * Resolve the module (or type) a path prefix names from `mod`. Returns `{
  * module }`, `{ enumDef }`, `{ typeDefs }`, `{ external }` or `{ unknown }`,
@@ -559,6 +595,7 @@ function resolvePathPrefix(index, tree, mod, use, segments, depth) {
     let cut = false;
     const done = result => (cut ? { ...result, cut } : result);
     const first = segments[0];
+    if (editionDependent(index, mod, first, use.isUse)) return UNKNOWN;
     if (first === 'crate' || first === '$crate') {
         current = moduleObject(tree, mod.root, []);
         i = 1;
@@ -725,6 +762,11 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    const standalone = stateOf(index).standalone.has(mod.root);
+    if (standalone && (ns !== 'value' || tree.placementsOf(file).length !== 1)) return null;
+    // Only positive local bindings, never failed lookups, are conclusive
+    // without a manifest.
+    const projectResult = result => standalone && !result.defs?.length ? null : publicResult(result, alternatives);
     // What a block's `use` or item binds, as a lookup result.
     const blockBinding = binding => {
         if (binding.kind === 'use') {
@@ -745,13 +787,12 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
                 result: blockBinding(binding), conditions: binding.conditions || null, use: binding.kind === 'use' }));
             const found = binders.filter(binder => !binder.result.absent);
             if (found.length === 0) return null;
-            return publicResult(bindExplicit(found, () => lookupInModule(index, tree, mod, name, ns, null, 0)),
-                alternatives);
+            return projectResult(bindExplicit(found, () => lookupInModule(index, tree, mod, name, ns, null, 0)));
         }
         if (scopeBinding.kind === 'use') {
             const result = blockBinding(scopeBinding);
             if (result.absent) return null;
-            return publicResult(result, alternatives);
+            return projectResult(result);
         }
         if (scopeBinding.kind === 'item') {
             const result = blockBinding(scopeBinding);
@@ -761,7 +802,7 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
             const results = scopeBinding.paths.map(globPath =>
                 resolveGlob(index, tree, mod, { path: globPath, file, line, startIndex, isUse: true }, name, ns, 0));
             const found = results.filter(result => result.defs?.length > 0);
-            if (found.length > 0) return publicResult(merge(found), alternatives);
+            if (found.length > 0) return projectResult(merge(found));
             if (results.some(result => result.unknown)) return null;
         }
     }
@@ -771,9 +812,9 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
         // prelude's; any other type name is unbound here.
         const prelude = ns === 'value' ||
             !!require('../languages').langTraits(entry.language)?.implicitPreludeNames?.has(name);
-        return prelude ? { external: true, unbound: true } : null;
+        return !standalone && prelude ? { external: true, unbound: true } : null;
     }
-    return publicResult(result, alternatives);
+    return projectResult(result);
 }
 
 /**
@@ -795,6 +836,7 @@ function resolveRustPathQualifierUncached(index, file, line, qualifier, receiver
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    if (stateOf(index).standalone.has(mod.root)) return null;
     if (segments.length === 1) {
         if (['Self', 'self', 'super', 'crate'].includes(segments[0])) return null;
         return resolveRustName(index, file, line, segments[0], 'type', receiverScopeBinding, { startIndex });
@@ -808,7 +850,9 @@ function resolveRustPathQualifierUncached(index, file, line, qualifier, receiver
 
 /**
  * What a module-level `use` path written in `file` at `line` binds in `ns`
- * (fix #422): `{ defs }`, `{ external: true }`, or null.
+ * (fix #422): `{ defs }`, `{ external: true }`, or null. An ambiguous
+ * standalone edition returns `{ uncertainEdition: root }` to prevent a
+ * module-relative fallback from editing the wrong import.
  */
 function resolveRustUsePath(index, file, line, usePath, ns, startIndex) {
     return answer(index, `u\0${file}\0${line}\0${startIndex ?? ''}\0${usePath}\0${ns}`,
@@ -820,7 +864,12 @@ function resolveRustUsePathUncached(index, file, line, usePath, ns, startIndex) 
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, line, startIndex);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    if (ns === 'value' && editionDependent(index, mod, usePath.split('::')[0], true)) {
+        return { uncertainEdition: mod.root };
+    }
     const result = resolveUsePath(index, tree, mod, { path: usePath, file, line, startIndex, isUse: true }, ns, 0);
+    if (stateOf(index).standalone.has(mod.root) &&
+        (ns !== 'value' || !result.defs?.length || tree.placementsOf(file).length !== 1)) return null;
     if (result.absent) return null;
     return publicResult(result);
 }
@@ -840,6 +889,7 @@ function rustPathFunction(index, file, call) {
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, call.line, call.callStart);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    if (stateOf(index).standalone.has(mod.root) && tree.placementsOf(file).length !== 1) return null;
     const name = call.name;
     const segments = call.receiver.split('::');
     const scope = resolvePathPrefix(index, tree, mod, { file, line: call.line, startIndex: call.callStart }, segments, 0);

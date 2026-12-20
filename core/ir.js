@@ -287,6 +287,8 @@ function createFileIR({
             asyncClosureNames: [...parsed.asyncClosureNames],
         }),
         // Rust item-position macro invocations of each module (fix #422).
+        ...(parsed.directMain && { directMain: true }),
+        ...(parsed.uncertainModulePath && { uncertainModulePath: true }),
         ...(parsed.itemMacros?.length > 0 && {
             itemMacros: parsed.itemMacros.map(item => ({ ...item })),
         }),

@@ -122,6 +122,13 @@ function rustUseRenameSites(index, file, name, closure, changes) {
             continue;
         }
         const named = resolveRustUsePath(index, file, leaf.line, leaf.path, 'value', leaf.statement.startIndex);
+        // A module-relative fallback can disagree with rustc's default
+        // edition in a standalone file. Hold only plans in this crate.
+        if (named?.uncertainEdition) {
+            if (closure.some(def => rustModulePathAt(index, def.file, def.startLine, def.sourceSpan?.start)
+                ?.root === named.uncertainEdition)) add(leaf.source, true);
+            continue;
+        }
         // resolveRustUsePath is a module-level lookup. A block-local
         // alias can redirect its first segment even in a Cargo target.
         // A disagreement with the call resolver needs review on either
