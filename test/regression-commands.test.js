@@ -8907,3 +8907,69 @@ describe('fix #841: parse runtime positions from the end of the frame', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #842: show the evidence for stack function attribution', () => {
+    it('uses the reported column to distinguish matching names, including repeated frames', () => {
+        const text = 'class A {run(x){return "😀"}} class B {run(y){return y}}';
+        const dir = tmp({ 'app.js': text });
+        try {
+            const stack = [text.indexOf('return') + 1, text.lastIndexOf('return') + 1, null]
+                .map(col => 'at run (app.js:1' + (col ? ':' + col : '') + ')').join('\n');
+            const result = idx(dir).parseStackTrace(stack);
+            const [a, b, either] = result.frames;
+            assert.strictEqual(a.functionInfo.params, 'x');
+            assert.strictEqual(b.functionInfo.params, 'y');
+            assert.ok(a.verifiedFunction && b.verifiedFunction);
+            assert.strictEqual(either.functionInfo, undefined);
+            assert.strictEqual(either.functionMatches, 2);
+            assert.match(output.formatStackTrace(result), /2 matching functions/);
+            const json = JSON.parse(output.formatStackTraceJson(result));
+            assert.strictEqual(json.frames[1].column, b.column);
+            assert.strictEqual(json.frames[2].functionMatches, 2);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes runtime names from a callable containing the actual position', () => {
+        const text = 'function old() {} function current(y) { return y; }';
+        const dir = tmp({ 'app.js': text });
+        try {
+            const col = text.indexOf('return') + 1;
+            const result = idx(dir).parseStackTrace('at old (app.js:1:' + col + ')\nat app.js:1:' + col);
+            for (const [i, frame] of result.frames.entries()) {
+                assert.strictEqual(frame.functionInfo.name, 'current');
+                assert.strictEqual(frame.functionInfo.inferred, true);
+                assert.strictEqual(frame.verifiedFunction, undefined);
+                assert.ok(frame.confidence < 1);
+                const json = JSON.parse(output.formatStackTraceJson(result)).frames[i];
+                assert.strictEqual(json.functionInfo.inferred, true);
+                assert.strictEqual(json.functionInfo.traceName, i === 0 ? 'old' : undefined);
+            }
+            const rendered = output.formatStackTrace(result);
+            assert.ok(rendered.includes('app.js:1:' + col));
+            assert.match(rendered, /Inferred from source \(trace reports old\)/);
+        } finally { rm(dir); }
+    });
+
+    it('shows the nearest definition for a stale line and never verifies a class as a method', () => {
+        const dir = tmp({ 'app.js': ['class A {', '  run(x) {}', '}', '', 'class B {', '  run(y) {}', '}'].join('\n') });
+        try {
+            const result = idx(dir).parseStackTrace('at run (app.js:22:4)\nat A (app.js:1:8)');
+            assert.strictEqual(result.frames[0].functionInfo.startLine, 6);
+            assert.strictEqual(result.frames[0].functionInfo.lineMismatch, true);
+            assert.strictEqual(result.frames[0].sourceLineCount, 7);
+            assert.match(output.formatStackTrace(result), /beyond the current file/);
+            assert.strictEqual(result.frames[1].verifiedFunction, undefined);
+            assert.strictEqual(result.frames[1].functionInfo, undefined);
+        } finally { rm(dir); }
+    });
+
+    it('retains the skipped-frame count even when every location is missing', () => {
+        const dir = tmp({ 'app.js': 'function f() {}' });
+        try {
+            const result = idx(dir).parseStackTrace('at A.run(Unknown Source)\nat A.run(Native Method)');
+            assert.strictEqual(result.frameCount, 0);
+            assert.strictEqual(JSON.parse(output.formatStackTraceJson(result)).skippedFrames, 2);
+            assert.match(output.formatStackTrace(result), /2 runtime frame/);
+        } finally { rm(dir); }
+    });
+});

@@ -7,7 +7,21 @@
 
 const fs = require('fs');
 const path = require('path');
-const { isPathInsideRoot, codeUnitCompare } = require('./shared');
+const { isPathInsideRoot, codeUnitCompare, CALLABLE_SYMBOL_KINDS } = require('./shared');
+const { containsCall } = require('./callable-scope');
+
+function frameCallable(symbol) {
+    return CALLABLE_SYMBOL_KINDS.has(symbol.type) || symbol.isMethod === true;
+}
+
+function matchesPosition(symbol, line, position) {
+    return frameCallable(symbol) && symbol.startLine <= line && line <= symbol.endLine &&
+        (!position || containsCall(symbol, position) !== false);
+}
+
+function functionLocation({ name, startLine, endLine, params }) {
+    return { name, startLine, endLine, params };
+}
 
 /**
  * Calculate path similarity score between two file paths
@@ -78,7 +92,7 @@ function unindexedLocation(index, exact) {
 
 // A trace often has hundreds of frames. Build the suffix lookup once,
 // only when the trace includes a path that needs it.
-function frameLocation(index, filePath, funcName, lineNum, lookup) {
+function frameLocation(index, filePath, funcName, lineNum, lookup, position) {
     const written = filePath.replace(/\\/g, '/');
     const exact = path.resolve(index.root, written);
     const qualified = written.includes('/');
@@ -114,7 +128,7 @@ function frameLocation(index, filePath, funcName, lineNum, lookup) {
     if (best.length === 1) return { ...best[0], confidence: score > 100 ? 0.8 : 0.6 };
     const symbols = funcName && index.symbols.get(funcName);
     if (symbols) {
-        const atLine = new Set(symbols.filter(s => s.startLine <= lineNum && lineNum <= s.endLine).map(s => s.file));
+        const atLine = new Set(symbols.filter(s => matchesPosition(s, lineNum, position)).map(s => s.file));
         const owners = best.filter(c => atLine.has(c.path));
         if (owners.length === 1) return { ...owners[0], confidence: 1, verifiedFunction: true };
         if (owners.length) best = owners;
@@ -150,11 +164,12 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
 
     // Recursion repeats the same (file, function, line) for many frames.
     // Cache the match only. Containment is checked again for every read.
-    const key = JSON.stringify([filePath, funcName, lineNum]);
+    const position = Number.isInteger(col) && col > 0 ? { line: lineNum, column: col - 1 } : null;
+    const key = JSON.stringify([filePath, funcName, lineNum, col]);
     lookup.matches ??= new Map();
     if (!lookup.matches.has(key)) {
         if (lookup.matches.size >= 256) lookup.matches.delete(lookup.matches.keys().next().value);
-        lookup.matches.set(key, frameLocation(index, filePath, funcName, lineNum, lookup));
+        lookup.matches.set(key, frameLocation(index, filePath, funcName, lineNum, lookup, position));
     }
     const match = lookup.matches.get(key);
     if (match?.candidates) return { ...frame, ...match };
@@ -174,9 +189,6 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
         frame.found = true;
         frame.resolvedFile = match.relativePath;
         frame.confidence = match.confidence;
-        if (match.verifiedFunction) {
-            frame.verifiedFunction = true;
-        }
 
         try {
             const lines = index._getFileLines(resolvedPath);
@@ -197,74 +209,40 @@ function createStackFrame(index, filePath, lineNum, funcName, col, rawLine, look
                 frame.context = contextLines;
             }
 
-            // Try to find function info — always use AST to find enclosing function at this line,
-            // then verify against the parsed function name from the stack trace
-            const enclosing = index.findEnclosingFunction(resolvedPath, lineNum, true);
-            if (funcName) {
-                const symbols = index.symbols.get(funcName);
-                if (symbols) {
-                    const funcMatch = symbols.find(s =>
-                        s.file === resolvedPath &&
-                        s.startLine <= lineNum && s.endLine >= lineNum
-                    );
-                    if (funcMatch) {
-                        frame.functionInfo = {
-                            name: funcMatch.name,
-                            startLine: funcMatch.startLine,
-                            endLine: funcMatch.endLine,
-                            params: funcMatch.params
-                        };
-                        frame.confidence = 1.0; // High confidence when function verified
-                    } else if (enclosing) {
-                        // Stack trace function name doesn't match — use AST-resolved function
-                        // (source may have changed, or the name was from a transpiled/minified trace)
-                        frame.functionInfo = {
-                            name: enclosing.name,
-                            startLine: enclosing.startLine,
-                            endLine: enclosing.endLine,
-                            params: enclosing.params,
-                            inferred: true,
-                            traceName: funcName  // preserve original name from stack trace
-                        };
-                        frame.confidence = Math.min(frame.confidence, 0.7);
-                    } else {
-                        // Function name doesn't match AND no enclosing function found
-                        const anyMatch = symbols?.find(s => s.file === resolvedPath);
-                        if (anyMatch) {
-                            frame.functionInfo = {
-                                name: anyMatch.name,
-                                startLine: anyMatch.startLine,
-                                endLine: anyMatch.endLine,
-                                params: anyMatch.params,
-                                lineMismatch: true
-                            };
-                            frame.confidence = Math.min(frame.confidence, 0.5);
-                        }
-                    }
-                } else if (enclosing) {
-                    // funcName not in symbol table — use AST enclosing function
-                    frame.functionInfo = {
-                        name: enclosing.name,
-                        startLine: enclosing.startLine,
-                        endLine: enclosing.endLine,
-                        params: enclosing.params,
-                        inferred: true,
-                        traceName: funcName
-                    };
-                    frame.confidence = Math.min(frame.confidence, 0.6);
+            // Runtime columns are one-based. Use the same half-open source
+            // spans as caller attribution, including on compressed lines.
+            const enclosing = index.findEnclosingFunction(resolvedPath, lineNum, true, position);
+            const symbols = funcName && index.symbols.get(funcName);
+            const named = symbols ? symbols.filter(s => s.file === resolvedPath && frameCallable(s)) : [];
+            const matches = named.filter(s => matchesPosition(s, lineNum, position));
+            if (matches.length === 1) {
+                frame.functionInfo = functionLocation(matches[0]);
+                frame.verifiedFunction = true;
+                frame.confidence = 1;
+            } else if (matches.length > 1) {
+                frame.functionMatches = matches.length;
+                frame.confidence = Math.min(frame.confidence, 0.5);
+            } else if (enclosing && frameCallable(enclosing)) {
+                frame.functionInfo = { ...functionLocation(enclosing), inferred: true };
+                if (funcName) {
+                    frame.functionInfo.traceName = funcName;
+                    frame.confidence = Math.min(frame.confidence, named.length ? 0.7 : 0.6);
                 }
-            } else if (enclosing) {
-                // No function name in stack - find enclosing function
-                frame.functionInfo = {
-                    name: enclosing.name,
-                    startLine: enclosing.startLine,
-                    endLine: enclosing.endLine,
-                    params: enclosing.params,
-                    inferred: true
-                };
+            } else if (named.length) {
+                const distance = s => Math.max(s.startLine - lineNum, lineNum - s.endLine, 0);
+                const nearest = named.reduce((a, b) => distance(a) <= distance(b) ? a : b);
+                if (distance(nearest) > 0) {
+                    frame.functionInfo = { ...functionLocation(nearest), lineMismatch: true };
+                }
+                frame.confidence = Math.min(frame.confidence, 0.5);
             }
-        } catch (e) {
-            frame.error = e.message;
+            if (!frame.context) {
+                frame.sourceLineCount = lines.length;
+                frame.confidence = Math.min(frame.confidence, 0.5);
+            }
+        } catch {
+            frame.error = 'source unavailable';
+            frame.confidence = 0;
         }
     }
 

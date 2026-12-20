@@ -514,7 +514,7 @@ function formatVerifyJson(result) {
  * Shows code context for each stack frame
  */
 function formatStackTrace(result) {
-    if (!result || result.frameCount === 0) {
+    if (!result || (!result.frameCount && !result.skippedFrames)) {
         return 'No stack frames found in input.';
     }
 
@@ -529,12 +529,18 @@ function formatStackTrace(result) {
 
     for (let i = 0; i < result.frames.length; i++) {
         const frame = result.frames[i];
+        const location = frame.column == null ? String(frame.line) : `${frame.line}:${frame.column}`;
         lines.push('');
         lines.push(`Frame ${i}: ${frame.function || '(anonymous)'}`);
         lines.push('─'.repeat(40));
 
-        if (frame.found) {
-            lines.push(`  ${frame.resolvedFile}:${frame.line}`);
+        if (frame.error) {
+            lines.push(`  ${frame.resolvedFile || frame.file}:${location} (${frame.error})`);
+        } else if (frame.found) {
+            lines.push(`  ${frame.resolvedFile}:${location}`);
+            if (frame.sourceLineCount != null) {
+                lines.push(`  ⚠ line ${frame.line} is beyond the current file (${frame.sourceLineCount} lines)`);
+            }
 
             // Show code context
             if (frame.context) {
@@ -546,11 +552,18 @@ function formatStackTrace(result) {
                 }
             }
 
+            if (frame.functionMatches > 1) {
+                lines.push(`  ${frame.functionMatches} matching functions at this location`);
+            }
             // Show function info if available
             if (frame.functionInfo) {
                 lines.push('');
                 lines.push(`  In: ${frame.functionInfo.name}(${frame.functionInfo.params || ''})`);
                 lines.push(`  Range: ${frame.functionInfo.startLine}-${frame.functionInfo.endLine}`);
+                if (frame.functionInfo.inferred) {
+                    const trace = frame.functionInfo.traceName;
+                    lines.push(`  Inferred from source${trace ? ' (trace reports ' + trace + ')' : ''}`);
+                }
                 // The engine computed this and both surfaces dropped it —
                 // an out-of-range line got an unqualified attribution
                 // (fix #251).
@@ -559,13 +572,13 @@ function formatStackTrace(result) {
                 }
             }
         } else if (frame.candidates?.length) {
-            lines.push(`  ${frame.file}:${frame.line} (${frame.candidateCount} matching files)`);
-            for (const candidate of frame.candidates) lines.push(`    ${candidate}:${frame.line}`);
+            lines.push(`  ${frame.file}:${location} (${frame.candidateCount} matching files)`);
+            for (const candidate of frame.candidates) lines.push(`    ${candidate}:${location}`);
             const more = frame.candidateCount - frame.candidates.length;
             if (more > 0) lines.push(`    (+${more} more)`);
             lines.push('  Supply a longer path to select a file.');
         } else {
-            lines.push(`  ${frame.file}:${frame.line} (file not found in project)`);
+            lines.push(`  ${frame.file}:${location} (file not found in project)`);
             lines.push(`  Raw: ${frame.raw}`);
         }
     }
@@ -582,6 +595,7 @@ function formatStackTraceJson(result) {
             frameCount: 0,
             frames: [],
             ...(result && result.advisory && { advisory: result.advisory }),
+            ...(result?.skippedFrames > 0 && { skippedFrames: result.skippedFrames }),
         }, null, 2);
     }
 
@@ -596,6 +610,11 @@ function formatStackTraceJson(result) {
             function: f.function || null,
             file: f.file,
             line: f.line,
+            ...(f.column != null && { column: f.column }),
+            ...(f.error && { error: f.error }),
+            ...(f.sourceLineCount != null && { sourceLineCount: f.sourceLineCount }),
+            ...(f.verifiedFunction && { verifiedFunction: true }),
+            ...(f.functionMatches && { functionMatches: f.functionMatches }),
             found: !!f.found,
             ...(f.candidates && { candidateCount: f.candidateCount, candidates: f.candidates }),
             ...(f.confidence !== undefined && { confidence: f.confidence }),
@@ -611,6 +630,8 @@ function formatStackTraceJson(result) {
                 startLine: f.functionInfo.startLine,
                 endLine: f.functionInfo.endLine,
                 ...(f.functionInfo.lineMismatch && { lineMismatch: true }),
+                ...(f.functionInfo.inferred && { inferred: true }),
+                ...(f.functionInfo.traceName && { traceName: f.functionInfo.traceName }),
             } }),
             ...(f.raw && { raw: f.raw })
         }))
