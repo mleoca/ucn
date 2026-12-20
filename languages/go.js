@@ -328,7 +328,7 @@ function goStableAlias(identNode, valueType) {
  * the end of the enclosing block (fix #378): `type testCase struct{...}` in one
  * test function never names the package-level testCase used elsewhere.
  */
-function goLocalTypeScope(node) {
+function goLocalScope(node) {
     for (let parent = node.parent; parent; parent = parent.parent) {
         if (parent.type === 'source_file') return null;
         if (parent.type === 'block') {
@@ -343,7 +343,7 @@ function goLocalTypeScope(node) {
 
 function _processClass(node, types, processedRanges, lines) {
     if (node.type !== 'type_declaration') return false;
-    const localScope = goLocalTypeScope(node);
+    const localScope = goLocalScope(node);
 
     const rangeKey = `${node.startIndex}-${node.endIndex}`;
     if (processedRanges.has(rangeKey)) return false;
@@ -368,11 +368,15 @@ function _processClass(node, types, processedRanges, lines) {
                     typeKind = 'interface';
                 }
 
-                const isExported = isGoExportedName(name);
+                const isExported = !localScope && isGoExportedName(name);
 
                 const members = typeKind === 'struct' ? extractStructFields(typeNode, lines)
                     : typeKind === 'interface' ? extractInterfaceMembers(typeNode, lines)
                     : [];
+
+                if (localScope) {
+                    for (const member of members) Object.assign(member, localScope);
+                }
 
                 const embeddedBases = members
                     .filter(m => m.embedded)
@@ -431,7 +435,7 @@ function _processClass(node, types, processedRanges, lines) {
                     ...(nameLine !== startLine && { nameLine }),
                     type: 'type',
                     members: [],
-                    modifiers: isGoExportedName(nameNode.text) ? ['export'] : [],
+                    modifiers: !localScope && isGoExportedName(nameNode.text) ? ['export'] : [],
                     ...(aliasOf && { aliasOf }),
                     ...(aliasOf && aliasQualifier && { aliasQualifier }),
                     ...localScope,
@@ -442,110 +446,39 @@ function _processClass(node, types, processedRanges, lines) {
     return true;
 }
 
-// Module-level state detection helpers
-const GO_STATE_PATTERN = /^(CONFIG|SETTINGS|[A-Z][A-Z0-9_]+|Default[A-Z][a-zA-Z]*|[A-Z][a-zA-Z]*(?:Config|Settings|Options))$/;
-
-function _isCompositeLiteral(valueNode) {
-    if (!valueNode) return false;
-    if (valueNode.type === 'composite_literal') return true;
-    for (let i = 0; i < valueNode.namedChildCount; i++) {
-        if (valueNode.namedChild(i).type === 'composite_literal') return true;
-    }
-    return false;
+// A grouped declaration can bind multiple names per specification.
+// tree-sitter nests grouped vars under var_spec_list, unlike constants.
+function goValueSpecs(declaration) {
+    return declaration.type === 'var_declaration' ? goVarSpecs(declaration)
+        : declaration.namedChildren.filter(spec => spec.type === 'const_spec');
 }
 
-function _blockHasIota(constDecl) {
-    for (let i = 0; i < constDecl.namedChildCount; i++) {
-        const spec = constDecl.namedChild(i);
-        if (spec.type === 'const_spec') {
-            const valueNode = spec.childForFieldName('value');
-            if (valueNode) {
-                const checkIota = (n) => {
-                    if (n.type === 'iota') return true;
-                    for (let j = 0; j < n.childCount; j++) {
-                        if (checkIota(n.child(j))) return true;
-                    }
-                    return false;
-                };
-                if (checkIota(valueNode)) return true;
-            }
-        }
-    }
-    return false;
-}
-
-/**
- * Process a node for state object extraction (single-pass helper)
- * Returns true if node was matched, false otherwise
- */
 function _processState(node, objects, lines) {
-    // Package variables and constants are bindings even when unexported.
-    // A grouped specification can declare several names with one value list.
-    if (['const_declaration', 'var_declaration'].includes(node.type) &&
-        node.parent?.type === 'source_file') {
-        const specs = node.namedChildren.flatMap(child => child.type === 'var_spec_list'
-            ? child.namedChildren : [child]);
-        for (const spec of specs) {
-            if (!['const_spec', 'var_spec'].includes(spec.type)) continue;
-            for (let i = 0; i < spec.childCount; i++) {
-                if (spec.fieldNameForChild(i) !== 'name') continue;
-                const name = spec.child(i);
+    if (node.type !== 'const_declaration' && node.type !== 'var_declaration') return false;
+    const isConst = node.type === 'const_declaration';
+    if (node.parent?.type === 'source_file') {
+        for (const spec of goValueSpecs(node)) {
+            for (const name of spec.childrenForFieldName('name')) {
                 if (name.type !== 'identifier' || name.text === '_') continue;
                 objects.push({ name: name.text, startLine: name.startPosition.row + 1,
-                    endLine: spec.endPosition.row + 1,
-                    ...(node.type === 'const_declaration' && { isConst: true }) });
-            }
-        }
-        return true;
-    }
-    if (node.type === 'const_declaration') {
-        const isIotaBlock = _blockHasIota(node);
-        for (let i = 0; i < node.namedChildCount; i++) {
-            const spec = node.namedChild(i);
-            if (spec.type === 'const_spec') {
-                const nameNode = spec.childForFieldName('name');
-                const valueNode = spec.childForFieldName('value');
-                if (!nameNode) continue;
-                const name = nameNode.text;
-
-                if (valueNode && _isCompositeLiteral(valueNode) && GO_STATE_PATTERN.test(name)) {
-                    const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
-                    objects.push({ name, startLine, endLine, sourceSpan });
-                } else if (isIotaBlock && isGoExportedName(name)) {
-                    const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
-                    objects.push({ name, startLine, endLine, sourceSpan, isConst: true });
-                } else if (isGoExportedName(name)) {
-                    const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
-                    objects.push({ name, startLine, endLine, sourceSpan, isConst: true });
-                }
+                    endLine: spec.endPosition.row + 1, ...(isConst && { isConst }) });
             }
         }
         return true;
     }
 
-    if (node.type === 'var_declaration') {
-        for (let i = 0; i < node.namedChildCount; i++) {
-            const spec = node.namedChild(i);
-            if (spec.type === 'var_spec') {
-                const nameNode = spec.childForFieldName('name');
-                const valueNode = spec.childForFieldName('value');
-
-                if (nameNode) {
-                    const name = nameNode.text;
-                    if (valueNode && _isCompositeLiteral(valueNode) && GO_STATE_PATTERN.test(name)) {
-                        const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
-                        objects.push({ name, startLine, endLine, sourceSpan });
-                    } else if (isGoExportedName(name)) {
-                        const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
-                        objects.push({ name, startLine, endLine, sourceSpan });
-                    }
-                }
-            }
-        }
-        return true;
+    // Retain the local state records used for navigation. Capitalization
+    // inside a block never creates a package binding. Keep exact scope even
+    // when a shadow and its package declaration are on the same line.
+    const scope = goLocalScope(node);
+    for (const spec of node.namedChildren) {
+        if (spec.type !== 'const_spec' && spec.type !== 'var_spec') continue;
+        const name = spec.childForFieldName('name')?.text;
+        if (!isGoExportedName(name)) continue;
+        const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
+        objects.push({ name, startLine, endLine, sourceSpan, ...(isConst && { isConst }), ...scope });
     }
-
-    return false;
+    return true;
 }
 
 // --- End single-pass helpers ---
@@ -3638,71 +3571,29 @@ function findExportsInCode(code, parser) {
     const tree = parseTree(parser, code);
     const exports = [];
 
-    traverseTreeCached(tree.rootNode, (node) => {
-        // Exported functions
-        if (node.type === 'function_declaration') {
-            const nameNode = node.childForFieldName('name');
-            if (nameNode && isGoExportedName(nameNode.text)) {
-                exports.push({
-                    name: nameNode.text,
-                    type: 'function',
-                    line: node.startPosition.row + 1
-                });
-            }
-            return true;
-        }
-
-        // Exported methods
-        if (node.type === 'method_declaration') {
-            const nameNode = node.childForFieldName('name');
-            if (nameNode && isGoExportedName(nameNode.text)) {
-                exports.push({
-                    name: nameNode.text,
-                    type: 'method',
-                    line: node.startPosition.row + 1
-                });
-            }
-            return true;
-        }
-
-        // Exported types (struct, interface, type alias)
-        if (node.type === 'type_declaration') {
-            for (let i = 0; i < node.namedChildCount; i++) {
-                const spec = node.namedChild(i);
-                if (spec.type === 'type_spec') {
-                    const nameNode = spec.childForFieldName('name');
-                    if (nameNode && isGoExportedName(nameNode.text)) {
-                        exports.push({
-                            name: nameNode.text,
-                            type: 'type',
-                            line: spec.startPosition.row + 1
-                        });
-                    }
+    const add = (name, type, line) => {
+        if (name && isGoExportedName(name.text)) exports.push({ name: name.text, type, line });
+    };
+    // Only the package declarations of this source file can be exports.
+    // Members keep their own owner and visibility on the type record.
+    for (const node of tree.rootNode.namedChildren) {
+        if (node.type === 'function_declaration' || node.type === 'method_declaration') {
+            add(node.childForFieldName('name'), node.type === 'function_declaration' ? 'function' : 'method',
+                node.startPosition.row + 1);
+        } else if (node.type === 'type_declaration') {
+            for (const spec of node.namedChildren) {
+                if (spec.type === 'type_spec' || spec.type === 'type_alias') {
+                    add(spec.childForFieldName('name'), 'type', spec.startPosition.row + 1);
                 }
             }
-            return true;
-        }
-
-        // Exported const/var
-        if (node.type === 'const_declaration' || node.type === 'var_declaration') {
-            for (let i = 0; i < node.namedChildCount; i++) {
-                const spec = node.namedChild(i);
-                if (spec.type === 'const_spec' || spec.type === 'var_spec') {
-                    const nameNode = spec.childForFieldName('name');
-                    if (nameNode && isGoExportedName(nameNode.text)) {
-                        exports.push({
-                            name: nameNode.text,
-                            type: node.type === 'const_declaration' ? 'const' : 'var',
-                            line: spec.startPosition.row + 1
-                        });
-                    }
+        } else if (node.type === 'const_declaration' || node.type === 'var_declaration') {
+            for (const spec of goValueSpecs(node)) {
+                for (const name of spec.childrenForFieldName('name')) {
+                    add(name, node.type === 'const_declaration' ? 'const' : 'var', name.startPosition.row + 1);
                 }
             }
-            return true;
         }
-
-        return true;
-    });
+    }
 
     return exports;
 }

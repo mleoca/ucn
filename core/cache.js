@@ -1048,7 +1048,8 @@ function clearAllCaches() {
 // v384 (fix #906): Recheck require receiver ownership through grouped or computed intrinsic mutations.
 // v385 (fix #909): Preserve Python module API scope and explicit export list facts.
 // v386 (fix #910): Index Unicode uppercase Go exports and visibility modifiers.
-const CACHE_FORMAT_VERSION = 386;
+// v387 (fix #920): Keep lexical scope on local Go members and state and enumerate package exports.
+const CACHE_FORMAT_VERSION = 387;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -21,6 +21,56 @@ const { detectEntrypoints } = require('../core/entrypoints');
 
 const os = require('os');
 
+describe('fix #920: Go package exports retain grouped names and exclude block-local declarations', () => {
+    it('keeps same-line shadows, local fields, aliases and interface methods out of public results', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const body = [
+            'package m',
+            'const (',
+            '    A, B, _ = 1, 2, 3',
+            '    hidden, Ц = 4, 5',
+            ')',
+            'var (',
+            '    Alpha, Бета int',
+            '    private, Public string',
+            ')',
+            'type (',
+            '    Alias = Box',
+            '    hiddenType = int',
+            ')',
+            'type Box struct{ Field int }; func Run(){ type Box struct{ Field int } }',
+            'func Work() {',
+            '    type Inner interface{ Probe() }',
+            '    type Local = Alias',
+            '    var Shadow int',
+            '    const Flag = 1',
+            '    _ = Shadow',
+            '}',
+            '',
+        ].join('\n');
+        const dir = tmp({ 'a.go': body, 'b.go': 'package m\n' });
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            const expected = ['A', 'B', 'Ц', 'Alpha', 'Бета', 'Public', 'Alias', 'Box', 'Run', 'Work'];
+            const names = items => items.map(item => item.name).sort();
+            for (const index of [idx(dir), parallel, cached]) {
+                const entry = index.files.get(path.join(dir, 'a.go'));
+                assert.deepStrictEqual(entry.exports, expected);
+                assert.deepStrictEqual(names(index.api()), [...expected, 'Field'].sort());
+                assert.deepStrictEqual(names(execute(index, 'search', { exported: true }).result.results),
+                    [...expected, 'Field'].sort());
+                const local = entry.symbols.filter(s => s.lexicalScopeStartLine != null);
+                assert.deepStrictEqual(names(local), ['Box', 'Field', 'Inner', 'Probe', 'Local', 'Shadow', 'Flag'].sort());
+                assert.ok(local.every(s => !s.modifiers?.includes('export')));
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #910: Go export visibility follows the first Unicode letter', () => {
     const files = {
         'go.mod': 'module example.org/demo\n\ngo 1.22\n',
