@@ -50,6 +50,108 @@ describe('fix #994: partial Go method renames must not strand unresolved calls',
     });
 });
 
+describe('fix #1037: Go element and copy types bind at the original declaration', () => {
+    it('does not restore inner closures into a function starting on the same line', () => {
+        const dir = tmp({
+            'api.go': 'package main\nfunc chosen() int { return 1 }\n',
+            'client.go': ['package main',
+                'func run() int { start := func(){ chosen := func() int { return 2 }; _ = chosen }; start()',
+                '    return chosen()', '}', ''].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const name = 'api.go:2:chosen';
+            const incoming = execute(index, 'show', { name }).result.context;
+            const plan = execute(index, 'plan', { name, renameTo: 'Pick' }).result;
+            assert.ok(incoming.meta.account.conserved && plan.account.conserved);
+            assert.deepStrictEqual(incoming.callers.map(c => c.line), [3]);
+            assert.ok(plan.changes.some(c => c.file === 'client.go' && c.newExpression?.trim() === 'return Pick()'));
+        } finally { rm(dir); }
+    });
+
+    const definitions = [
+        'package lib',
+        'type Token struct{}',
+        'func (Token) Choose() int { return 1 }',
+        'type Other struct{}',
+        'func (Other) Choose() int { return 2 }',
+    ].join('\n');
+    const shadow = 'type Token = Other';
+    for (const [label, body] of [
+        ['range outside a sibling block',
+            'xs := []Token{{}}; { type Token = Other; xs := []Token{{}}; _ = xs }; for _, v := range xs { return v.Choose() }; return 0'],
+        ['index after an if initializer',
+            'xs := []Token{{}}; type Token = Other; if xs := []Token{{}}; len(xs) > 0 { _ = xs }; v := xs[0]; return v.Choose()'],
+        ['copy after a sibling declaration',
+            'var x Token; { type Token = Other; var x Token; _ = x }; v := x; return v.Choose()'],
+        ['range over a shadowing allocation',
+            'xs := []Token{{}}; type Token = Other; _ = xs; { xs := make([]Token, 1); for _, v := range xs { return v.Choose() } }; return 0'],
+        ['index into a shadowing variable initializer',
+            'xs := []Token{{}}; type Token = Other; _ = xs; { var xs = []Token{{}}; v := xs[0]; return v.Choose() }'],
+        ['copy of a shadowing call result',
+            'var x Token; type Token = Other; _ = x; { x := func() Token { return Token{} }(); v := x; return v.Choose() }'],
+        ['two structs declaring a field of the same spelling',
+            'type Token = Other; type Inventory struct { items []Token }; var bag Inventory; for _, v := range bag.items { return v.Choose() }; return 0'],
+    ]) it('withholds partial provider edits for ' + label, () => {
+        const dir = tmp({
+            'go.mod': 'module example.org/app\n\ngo 1.22\n',
+            'lib/api.go': definitions,
+            'client.go': ['package app', 'import p "example.org/app/lib"', 'type Token = p.Token',
+                'type Other = p.Other', 'type Inventory struct { items []Token }',
+                'func run() int { ' + body + ' }'].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (const line of [3, 5]) {
+                const name = 'lib/api.go:' + line + ':Choose';
+                const incoming = execute(index, 'show', { name }).result.context;
+                const plan = execute(index, 'plan', { name, renameTo: 'Pick' }).result;
+                assert.ok(incoming.meta.account.conserved && plan.account.conserved);
+                assert.deepStrictEqual(incoming.callers, []);
+                assert.ok(incoming.unverifiedCallers.some(s => s.line === 6 && s.reason === 'ambiguous-binding'));
+                assert.ok(plan.changes.length && plan.changes.every(s => !s.newExpression));
+            }
+        } finally { rm(dir); }
+    });
+    const loop = 'for _, v := range xs { return v.Choose() }; return 0';
+    const read = 'v := xs[0]; return v.Choose()';
+    for (const [label, body, other = false] of [
+        ['range over a literal', 'xs := []Token{{}}; ' + shadow + '; ' + loop],
+        ['range over a parameter', shadow + '; ' + loop],
+        ['array index', 'var xs [1]Token; ' + shadow + '; ' + read],
+        ['map index', 'var xs map[int]Token; ' + shadow + '; v, ok := xs[0]; _ = ok; return v.Choose()'],
+        ['field element', 'var bag Inventory; ' + shadow + '; for _, v := range bag.items { return v.Choose() }; return 0'],
+        ['copied receiver', 'x := Token{}; ' + shadow + '; y := x; v := y; return v.Choose()'],
+        ['later declaration', shadow + '; xs := []Token{{}}; ' + read, true],
+        ['later alias and range', shadow + '; xs := []Token{{}}; ' + loop, true],
+    ]) it(label, () => {
+        const parameter = label === 'range over a parameter' ? 'xs []Token' : '';
+        const dir = tmp({
+            'go.mod': 'module example.org/app\n\ngo 1.22\n',
+            'lib/api.go': definitions,
+            'client.go': ['package app', 'import p "example.org/app/lib"', 'type Token = p.Token',
+                'type Other = p.Other', 'type Inventory struct { items []Token }',
+                'func run(' + parameter + ') int { ' + body + ' }'].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (const [line, active] of [[3, !other], [5, other]]) {
+                const name = 'lib/api.go:' + line + ':Choose';
+                const incoming = execute(index, 'show', { name }).result.context;
+                const plan = execute(index, 'plan', { name, renameTo: 'Pick' }).result;
+                assert.ok(incoming.meta.account.conserved && plan.account.conserved);
+                assert.deepStrictEqual(incoming.callers.map(c => c.receiver), active ? ['v'] : []);
+                assert.deepStrictEqual(plan.changes.filter(s => s.file === 'client.go').map(c => c.line),
+                    active ? [6] : []);
+            }
+            const outgoing = index.context('run');
+            assert.ok(outgoing.meta.calleeAccount.conserved);
+            assert.deepStrictEqual(outgoing.callees.filter(s => s.name === 'Choose').map(s => s.className),
+                [other ? 'Other' : 'Token']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #985: Go local aliases apply at the receiver type, not the method call', () => {
     const { applyRenamePlan } = require('./helpers');
     const owners = 'type Token struct{}\nfunc (Token) Choose() int {return 1}\n' +

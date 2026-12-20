@@ -4061,19 +4061,25 @@ function goUnresolvedMethod(index, def, unverified) {
     for (const site of unverified) {
         if (!['provenance-incomplete', 'method-ambiguous', 'ambiguous-binding'].includes(site.reason)) continue;
         const file = path.resolve(index.root, site.file);
-        if (!goSamePackage(index, file, def.file)) continue;
         if (!byFile.has(file)) {
             const lines = new Set();
+            byFile.set(file, lines);
+            const same = goSamePackage(index, file, def.file);
+            if (!same && ![...(index.importGraph.get(file) || [])].some(imported =>
+                goSamePackage(index, imported, def.file))) continue;
             const aliases = index.files.get(file).symbols.filter(d => d.aliasOf && d.lexicalScopeStartLine != null);
+            if (!same && !aliases.length) continue;
             for (const call of getCachedCallsBearing(index, file, def.name) || []) {
                 if (!call.isMethod || call.name !== def.name || call.receiverTypeQualifier) continue;
                 const receiver = goScopedReceiver(index, file, call);
-                if (receiver?.receiverType === def.className || (!receiver?.receiverType &&
-                    aliases.some(d => d.lexicalScopeStartLine <= call.line && call.line <= d.lexicalScopeEndLine))) {
-                    lines.add(call.line);
-                }
+                // A local alias can point at an imported type. An invalid
+                // flow witness must not leave the provider as the only edit,
+                // even if the alias block ended before the call (fix #1037).
+                const lostFlow = !receiver && call.receiverTypeEvidence?.source === 'flow' && aliases.length > 0;
+                const localAlias = !receiver?.receiverType && aliases.some(d =>
+                    d.lexicalScopeStartLine <= call.line && call.line <= d.lexicalScopeEndLine);
+                if (lostFlow || (same && (receiver?.receiverType === def.className || localAlias))) lines.add(call.line);
             }
-            byFile.set(file, lines);
         }
         if (byFile.get(file).has(site.line)) return site;
     }

@@ -1817,14 +1817,42 @@ function findCallsInCode(code, parser, options = {}) {
     // range-element typing (fix #300, mux-measured): `for _, route := range
     // r.routes` types route from the field's declared []*Route. Element
     // types are compiler-true — Go range yields the container's element.
-    const scopeContainerTypes = new Map();   // scopeStartLine -> Map<name, typeText>
+    // Keep the declaration node only for this walk. Its type name was
+    // bound there, possibly before an alias shadowed it (fix #1037).
+    const scopeContainerTypes = new Map();   // scopeStartLine -> Map<name, typeNode>
     const packageContainerTypes = new Map();
+    // A copy or iteration can refer to an inner declaration that the
+    // function-wide type map did not infer (a call returning a slice,
+    // for example). In a file with aliases, do not let an older binding
+    // supply the offset used to select a local type. Keep the type hint.
+    let hasTypeAliases;
+    const flowEvidence = (expression, target, origin) => {
+        const source = expression?.type === 'selector_expression'
+            ? expression.childForFieldName('operand') : expression;
+        if (source?.type !== 'identifier') return origin;
+        hasTypeAliases ??= tree.rootNode.descendantsOfType('type_alias').length > 0;
+        if (!hasTypeAliases) return origin;
+        const fn = goOuterFunction(source);
+        if (!fn) return origin;
+        const { declared } = goBindingFacts(fn);
+        const name = source.text;
+        const local = declared.get(name) || 0;
+        if (local > 1 || declared.get(target) > 1 ||
+            (local && (packageContainerTypes.has(name) || packageTypes.has(name)))) return { source: 'flow' };
+        return origin;
+    };
     // Local values bound from an indexed declared field. The file parser may
     // not own the receiver struct declaration, so preserve its exact root +
     // field provenance for project-index resolution after all files exist.
     const scopeIndexedSources = new Map();
     // Track function-typed parameter names per scope (scopeStartLine -> Set<name>)
     const funcParamScopes = new Map();
+    // A literal may start on its enclosing function's first line. Its
+    // temporary maps use the same line key. Restore the outer maps when
+    // leaving the literal so later copies keep their binding evidence.
+    const sameLineScopes = new Map();
+    const localMaps = [scopeTypes, scopeTypeQualifiers, scopeContainerTypes,
+        scopeIndexedSources, scopeGuesses, closureScopes, funcParamScopes];
 
     // Build set of import aliases for distinguishing pkg.Func() from obj.Method()
     // options.imports contains resolved alias names (e.g., 'utilversion' for renamed imports,
@@ -1895,7 +1923,7 @@ function findCallsInCode(code, parser, options = {}) {
                     } else if (CONTAINER_TYPE_NODES.has(typeNode.type)) {
                         // Container-typed parameter (fix #300): the range
                         // VALUE var over it gets the element type.
-                        for (const nn of nameNodes) containerMap.set(nn.text, typeNode.text);
+                        for (const nn of nameNodes) containerMap.set(nn.text, typeNode);
                     } else {
                         const typeName = extractTypeName(typeNode);
                         if (typeName) {
@@ -2201,7 +2229,7 @@ function findCallsInCode(code, parser, options = {}) {
                             if (!ftype) continue;
                             for (let x = 0; x < fd.namedChildCount; x++) {
                                 const fn = fd.namedChild(x);
-                                if (fn.type === 'field_identifier') fields.set(fn.text, ftype.text);
+                                if (fn.type === 'field_identifier') fields.set(fn.text, ftype);
                             }
                         }
                     }
@@ -2418,7 +2446,7 @@ function findCallsInCode(code, parser, options = {}) {
                     for (let j = 0; j < spec.namedChildCount; j++) {
                         const id = spec.namedChild(j);
                         if (id.type === 'identifier') {
-                            varContainerMap.set(id.text, declaredType.text);
+                            varContainerMap.set(id.text, declaredType);
                         }
                     }
                     return;
@@ -2483,6 +2511,15 @@ function findCallsInCode(code, parser, options = {}) {
                 startLine: node.startPosition.row + 1,
                 endLine: node.endPosition.row + 1
             };
+            if (functionStack.at(-1)?.startLine === entry.startLine) {
+                sameLineScopes.set(entry, localMaps.map(map => map.get(entry.startLine)));
+                // These two maps are updated in place. Nested functions
+                // can read outer entries, but writes belong to the literal.
+                const closures = closureScopes.get(entry.startLine);
+                const guesses = scopeGuesses.get(entry.startLine);
+                if (closures) closureScopes.set(entry.startLine, new Map(closures));
+                if (guesses) scopeGuesses.set(entry.startLine, new Set(guesses));
+            }
             functionStack.push(entry);
             const { typeMap, typeQualifierMap, funcParamNames, containerMap } = buildScopeTypeMap(node);
             scopeTypes.set(entry.startLine, typeMap);
@@ -2511,12 +2548,13 @@ function findCallsInCode(code, parser, options = {}) {
             const valueVar = vars.length === 2 && vars[1].type === 'identifier' &&
                 vars[1].text !== '_' ? vars[1].text : null;
             if (valueVar && right) {
-                const el = containerElementType(containerTypeOf(right));
+                const container = containerTypeOf(right);
+                const el = containerElementType(container?.text);
                 if (el) {
                     const scopeKey = functionStack[functionStack.length - 1].startLine;
                     const typeMap = scopeTypes.get(scopeKey);
                     if (typeMap) {
-                        typeMap.set(valueVar, el.type, 'flow', node);
+                        typeMap.set(valueVar, el.type, flowEvidence(right, valueVar, typeOrigin('flow', container)));
                         const qualifiers = scopeTypeQualifiers.get(scopeKey);
                         if (el.qualifier) qualifiers?.set(valueVar, el.qualifier);
                         else qualifiers?.delete(valueVar);
@@ -2607,6 +2645,7 @@ function findCallsInCode(code, parser, options = {}) {
                         let typeQualifier = null;
                         let typeGuessed = false;
                         let indexedSource = null;
+                        let flowOrigin;
                         // &Type{...} or Type{...}
                         if (val.type === 'composite_literal') {
                             const typeNode = val.childForFieldName('type');
@@ -2614,7 +2653,7 @@ function findCallsInCode(code, parser, options = {}) {
                                 // xs := []*Route{...} — container literal
                                 // feeds range-element typing (fix #300).
                                 scopeContainerTypes.get(scopeKey)
-                                    ?.set(names[vi], typeNode.text);
+                                    ?.set(names[vi], typeNode);
                                 continue;
                             }
                             typeName = extractTypeName(typeNode);
@@ -2678,10 +2717,12 @@ function findCallsInCode(code, parser, options = {}) {
                             // first LHS receives the value; the existing
                             // single-RHS pairing already selects that target.
                             const container = val.childForFieldName('operand');
-                            const element = containerElementType(containerTypeOf(container));
+                            const declared = containerTypeOf(container);
+                            const element = containerElementType(declared?.text);
                             if (element) {
                                 typeName = element.type;
                                 typeQualifier = element.qualifier;
+                                flowOrigin = flowEvidence(container, names[vi], typeOrigin('flow', declared));
                             }
                             if (container?.type === 'selector_expression') {
                                 const root = container.childForFieldName('operand');
@@ -2716,10 +2757,18 @@ function findCallsInCode(code, parser, options = {}) {
                                 typeQualifier =
                                     getReceiverTypeQualifier(val.text, val) || null;
                                 typeGuessed = isGuessedType(val.text);
+                                const previous = getReceiverType(val.text, val, true)?.receiverTypeEvidence;
+                                if (!typeGuessed && previous) {
+                                    flowOrigin = flowEvidence(val, names[vi], { ...previous, source: 'flow' });
+                                }
                             }
                         }
                         if (typeName) {
-                            typeMap.set(names[vi], typeName, typeGuessed ? 'guess' : val.type === 'type_assertion_expression' ? 'type-assertion' : ['composite_literal', 'unary_expression'].includes(val.type) ? 'constructor' : ['identifier', 'index_expression'].includes(val.type) ? 'flow' : 'unknown', val);
+                            const origin = flowOrigin || (typeGuessed ? 'guess' :
+                                val.type === 'type_assertion_expression' ? 'type-assertion' :
+                                ['composite_literal', 'unary_expression'].includes(val.type) ? 'constructor' :
+                                ['identifier', 'index_expression'].includes(val.type) ? 'flow' : 'unknown');
+                            typeMap.set(names[vi], typeName, origin, val);
                             const qualifiers = scopeTypeQualifiers.get(scopeKey);
                             if (typeQualifier) qualifiers?.set(names[vi], typeQualifier);
                             else qualifiers?.delete(names[vi]);
@@ -3511,10 +3560,12 @@ function findCallsInCode(code, parser, options = {}) {
             if (isFunctionNode(node)) {
                 const leaving = functionStack.pop();
                 if (leaving) {
-                    closureScopes.delete(leaving.startLine);
-                    scopeTypes.delete(leaving.startLine);
-                    scopeGuesses.delete(leaving.startLine);
-                    scopeIndexedSources.delete(leaving.startLine);
+                    const saved = sameLineScopes.get(leaving);
+                    for (let i = 0; i < localMaps.length; i++) {
+                        if (saved?.[i]) localMaps[i].set(leaving.startLine, saved[i]);
+                        else localMaps[i].delete(leaving.startLine);
+                    }
+                    if (saved) sameLineScopes.delete(leaving);
                 }
             }
         }

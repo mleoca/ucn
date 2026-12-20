@@ -160,6 +160,29 @@ function goPackageTypes(index, siteFile, name) {
         index.files.get(d.file)?.language === 'go' && goSamePackage(index, siteFile, d.file));
 }
 
+// A function-wide flow map can retain a value from a sibling block.
+// Such a witness cannot select a local type alias. A field lookup by
+// struct name alone also needs a unique declaration in this file.
+function visibleGoFlow(index, file, node, use) {
+    for (let cursor = node; cursor; cursor = cursor.parent) {
+        switch (cursor.type) {
+            case 'type_spec': {
+                const owner = cursor.childForFieldName('name')?.text;
+                if (!owner || index.files.get(file).symbols.filter(d =>
+                    d.name === owner && GO_TYPE_KINDS.has(d.type)).length !== 1) return false;
+                break;
+            }
+            case 'block': case 'expression_case': case 'type_case':
+            case 'communication_case': case 'default_case': case 'if_statement':
+            case 'for_statement': case 'expression_switch_statement': case 'type_switch_statement':
+            case 'func_literal': case 'function_declaration': case 'method_declaration':
+                return use >= cursor.startIndex && use < cursor.endIndex;
+            case 'source_file': return true;
+        }
+    }
+    return false;
+}
+
 // A local alias declared between a receiver's annotation and its call
 // cannot change the receiver's type. Resolve each hop where its RHS was
 // written. Line bounds alone conflate adjacent blocks and declarations
@@ -188,6 +211,19 @@ function goScopedReceiver(index, file, call) {
     let offset = call.receiverTypeEvidence?.start;
     if (!Number.isInteger(offset)) return null;
     let tree;
+    const nodeAt = start => {
+        if (!tree) {
+            const content = index._readFile(file);
+            const { getParser, safeParse } = require('../languages');
+            tree = index._getParsedTree(file, content, 'go') || safeParse(getParser('go'), content);
+        }
+        return tree?.rootNode.descendantForIndex(start, start + 1);
+    };
+    if (call.receiverTypeEvidence.source === 'flow') {
+        try {
+            if (!visibleGoFlow(index, file, nodeAt(offset), call.callStart)) return null;
+        } catch { return null; }
+    }
     const seen = new Set();
     for (let hop = 0; hop < 8; hop++) {
         let nearest, position = -1;
@@ -196,14 +232,8 @@ function goScopedReceiver(index, file, call) {
             const start = def.sourceSpan?.start;
             if (!Number.isInteger(start)) return null;
             if (start > offset) continue;
-            try {
-                if (!tree) {
-                    const content = index._readFile(file);
-                    const { getParser, safeParse } = require('../languages');
-                    tree = index._getParsedTree(file, content, 'go') || safeParse(getParser('go'), content);
-                }
-            } catch { return null; }
-            let declaration = tree?.rootNode.descendantForIndex(start, start + 1);
+            let declaration;
+            try { declaration = nodeAt(start); } catch { return null; }
             while (declaration && declaration.type !== 'type_declaration') declaration = declaration.parent;
             if (!declaration) return null;
             let scope = declaration.parent;
