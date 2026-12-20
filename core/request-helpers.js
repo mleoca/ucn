@@ -146,7 +146,7 @@ class RequestHelperProof {
 
     jsBinding(file, name) {
         const entry = this.sess.entry(file);
-        if (!entry) return null;
+        if (!entry || rg.isJsTypeImport(this.sess, file, name)) return null;
         const bindings = entry.importBindings || [];
         let binding = bindings.find(b => (b.alias || b.name) === name);
         let original = binding ? binding.name : name;

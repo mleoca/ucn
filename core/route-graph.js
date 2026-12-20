@@ -34,7 +34,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getParser, safeParse, langTraits } = require('../languages');
-const { hasTypeKeyword, starExport } = require('../languages/static-js');
+const { hasTypeKeyword, starExport, jsTypeImportNames } = require('../languages/static-js');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const {
     jsImportBinding, jsBoundValue, jsRequiredMember, jsRequiredSpecifier, jsObjectMembersWritten, jsWrittenNames,
@@ -756,6 +756,12 @@ function lookupGoPackageLevel(sess, dir, name, depth, skipFile) {
     return null;
 }
 
+function isJsTypeImport(sess, file, name) {
+    if (langTraits(sess.lang(file)).callExpressionSyntax !== 'typescript') return false;
+    const names = sess.once(`type-imports\0${file}`, null, () => jsTypeImportNames(sess.root(file)));
+    return names.has(name);
+}
+
 /** Resolve a name bound by an import statement. */
 function lookupImport(sess, file, name, depth) {
     const entry = sess.entry(file);
@@ -793,6 +799,7 @@ function lookupImport(sess, file, name, depth) {
         return rel ? { kind: 'module', file: abs(rel) } : null;
     }
     if (JS_LANGS.has(lang)) {
+        if (isJsTypeImport(sess, file, local)) return null;
         const rel = resolvedRel(binding.module);
         if (!rel) return null;
         const target = abs(rel);
@@ -1344,7 +1351,7 @@ class RouteGraph {
 
     jsImportRecord(file, name, depth) {
         const entry = this.sess.entry(file);
-        if (!entry) return null;
+        if (!entry || isJsTypeImport(this.sess, file, name)) return null;
         const bindings = entry.importBindings || [];
         let binding = bindings.find(b => (b.alias || b.name) === name);
         let original = binding ? binding.name : name;
@@ -2169,6 +2176,7 @@ function importedRegistrationHandler(sess, file, arg) {
     const entry = sess.entry(file);
     const callee = id?.type === 'call_expression' && unwrap(field(id, 'function'));
     const inline = callee?.type === 'identifier' && callee.text === 'require';
+    if (!inline && id?.type === 'identifier' && isJsTypeImport(sess, file, id.text)) return null;
     if (!inline && (id?.type !== 'identifier' || !entry.importBindings?.length)) return undefined;
     const ctx = sess.once(`http-imports\0${file}`, null, () => ({
         tree: id.tree, entry, sites: new Map(), names: new Set(entry.importBindings?.map(b => b.alias || b.name)),
@@ -2272,6 +2280,7 @@ module.exports = {
     unresolved,
     lookupValue,
     lookupImport,
+    isJsTypeImport,
     resolveJsExport,
     resolveJsDefaultExport,
     resolveJvmClass,

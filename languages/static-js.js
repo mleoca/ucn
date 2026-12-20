@@ -182,6 +182,34 @@ function hasTypeKeyword(node) {
     return false;
 }
 
+// Type-only imports introduce no runtime value. The type token can
+// qualify one renamed specifier in an otherwise ordinary import list.
+function jsTypeImportNames(root) {
+    const names = new Set();
+    const add = id => {
+        if (id?.type !== 'identifier') return;
+        names.add(id.text);
+        if (id.text.includes('\\')) names.add(decodeJsSpelling(id.text, false));
+    };
+    for (const statement of root?.namedChildren || []) {
+        if (statement.type !== 'import_statement') continue;
+        const erased = hasTypeKeyword(statement);
+        const clause = statement.namedChildren.find(n => n.type === 'import_clause' || n.type === 'import_require_clause');
+        for (const child of clause?.namedChildren || []) {
+            if (child.type === 'named_imports') {
+                for (const spec of child.namedChildren) {
+                    if (spec.type === 'import_specifier' && (erased || hasTypeKeyword(spec))) {
+                        add(spec.childForFieldName('alias') || spec.childForFieldName('name'));
+                    }
+                }
+            } else if (erased) {
+                add(child.type === 'namespace_import' ? child.namedChildren.find(n => n.type === 'identifier') : child);
+            }
+        }
+    }
+    return names;
+}
+
 function scopeState(tree) {
     let state = scopeIndexes.get(tree);
     if (!state) {
@@ -275,5 +303,5 @@ function jsMemberName(member) {
 
 module.exports = {
     decodeJsSpelling, jsString, jsConstValue, jsMayWriteModuleName, jsStaticKey, jsMemberName,
-    JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword, starExport,
+    JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword, starExport, jsTypeImportNames,
 };

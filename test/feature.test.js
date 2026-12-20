@@ -2939,6 +2939,85 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #943: type-only imports do not establish HTTP runtime bindings', () => {
+    const { execute } = require('../core/execute');
+    for (const ext of ['ts', 'tsx', 'mts', 'cts']) {
+        it('distinguishes erased aliases, ordinary type identifiers and live local values in .' + ext, () => {
+            const file = 'routes.' + ext;
+            const dir = tmp({
+                'api.ts': [
+                    'export function show() {}',
+                    'export function read() {}',
+                    'export function type() {}',
+                    'export default function handle() {}',
+                    'export type local = { value: number };',
+                ].join('\n'),
+                'other.ts': 'function renamed() {}',
+                [file]: [
+                    'import type {show} from "./api";',
+                    'import type send from "./api";',
+                    'import type * as table from "./api";',
+                    'import type loader = require("./api");',
+                    'import { type /* note */ show as renamed, read, type local } from "./api";',
+                    'import { type as ordinary } from "./api";',
+                    'const local = () => {};',
+                    'app.get("/direct", show);',
+                    'app.get("/default", send);',
+                    'app.get("/namespace", table.show);',
+                    'app.get("/require", loader.show);',
+                    'app.get("/alias", renamed);',
+                    'app.get("/read", read);',
+                    'app.get("/ordinary", ordinary);',
+                    'app.get("/local", local);',
+                ].join('\n'),
+            });
+            try {
+                const entries = execute(idx(dir), 'entrypoints', { type: 'http' }).result;
+                assert.deepStrictEqual(entries.filter(e => e.name === '<anonymous>').map(e => e.line), [8, 9, 10, 11, 12]);
+                assert.deepStrictEqual(entries.filter(e => e.name !== '<anonymous>').map(e => [e.file, e.name]),
+                    [['api.ts', 'read'], ['api.ts', 'type'], [file, 'local']]);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('does not use erased prefixes or request helpers to establish an endpoint', () => {
+        const dir = tmp({
+            'api.ts': [
+                'export const prefix = "/private";',
+                'export const publicUrl = "/public";',
+                'export const perform = (config: any) => fetch(config.url);',
+                'export const alternate = (config: any) => fetch(config.url);',
+            ].join('\n'),
+            'router.ts': [
+                'import express from "express";',
+                'const router = express.Router();',
+                'router.post("/add", () => {});',
+                'export default router;',
+            ].join('\n'),
+            'routes.ts': [
+                'import router from "./router";',
+                'import { type prefix, publicUrl } from "./api";',
+                'app.use(prefix, router);',
+                'app.use(publicUrl, router);',
+            ].join('\n'),
+            'client.ts': [
+                'import { type perform as erased, alternate as actual } from "./api";',
+                'import type * as dead from "./api";',
+                'import * as live from "./api";',
+                'erased({ method: "POST", url: "/erased" });',
+                'actual({ method: "POST", url: "/actual" });',
+                'dead.perform({ method: "POST", url: "/dead" });',
+                'live.perform({ method: "POST", url: "/live" });',
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.routes.map(r => r.path), ['/add', '/public/add']);
+            assert.deepStrictEqual(result.requests.map(r => r.path), ['/actual', '/live']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #942: route providers respect explicit exports over wildcards', () => {
     const { execute } = require('../core/execute');
     const registrations = index => execute(index, 'entrypoints', { type: 'http' }).result;
