@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "ucn@5.8.1",
+        "ucn@5.9.0",
         "--mcp"
       ]
     }
