@@ -1053,7 +1053,8 @@ function clearAllCaches() {
 // v389 (fix #923): Recover final grouped Go declarations without dropping the syntax warning.
 // v390 (fix #896): Rebuild Go HTTP records with method-first literal and qualified verb support.
 // v391 (fix #912): Record whole-object CommonJS forwards for shared write analysis.
-const CACHE_FORMAT_VERSION = 391;
+// v392 (fix #926): Read explicit TS type-only clauses and export star syntax.
+const CACHE_FORMAT_VERSION = 392;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

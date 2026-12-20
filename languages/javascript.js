@@ -2727,6 +2727,29 @@ function hasTypeKeyword(node) {
     return false;
 }
 
+// The star is a direct token or part of a namespace export. Comments,
+// module paths and aliased strings can also contain the words "export *".
+function starExport(node) {
+    if (node.hasError) return null;
+    for (let i = 0; i < node.childCount; i++) {
+        const child = node.child(i);
+        if (child.type === '*' || child.type === 'namespace_export') return child;
+    }
+    return null;
+}
+
+// This TS grammar recovers the single 'type' token of 'export type *'.
+// Only the exact recovered declaration proves a type dependency. Keep the
+// parse diagnostic and do not infer a runtime export from a damaged tree.
+function recoveredTypeStar(node) {
+    if (!node.hasError) return false;
+    const parts = node.children.filter(child => child.type !== 'comment' && child.type !== ';');
+    return parts.length === 5 && parts[0].type === 'export' &&
+        parts[1].type === 'ERROR' && parts[1].childCount === 1 && parts[1].child(0).type === 'type' &&
+        (parts[2].type === '*' || parts[2].type === 'namespace_export') && !parts[2].hasError &&
+        parts[3].type === 'from' && parts[4].type === 'string' && !parts[4].hasError;
+}
+
 // ESM can reproduce the file's normal CommonJS resolver. Only a
 // top-level const made by Node's own import and this file's URL
 // has a known base. Another URL can place the same path elsewhere.
@@ -5902,11 +5925,11 @@ function findImportsInCode(code, parser) {
 
             if (source) {
                 const line = node.startPosition.row + 1;
-                const isStarReExport = node.text.includes('export *');
-                const importType = isStarReExport ? 'namespace' : 'named';
+                const importType = starExport(node) ? 'namespace' : 'named';
+                const typeOnly = node.hasError ? recoveredTypeStar(node)
+                    : hasTypeKeyword(node) || (specifierCount > 0 && specifierCount === typeSpecifierCount);
                 imports.push({ module: source, names, type: importType, line, isReExport: true,
-                    ...((hasTypeKeyword(node) || (specifierCount > 0 && specifierCount === typeSpecifierCount)) &&
-                        { deferred: true, deferredReason: 'type-only' }) });
+                    ...(typeOnly && { deferred: true, deferredReason: 'type-only' }) });
             }
             return true;
         }
@@ -6114,21 +6137,14 @@ function findExportsInCode(code, parser) {
             }
 
             // Check for export * from 'x'
-            if (node.text.includes('export *') && source) {
-                // `export * as ns from 'x'` exposes ONLY the single name `ns`
-                // (a module namespace object), not x's flattened surface —
-                // record the alias so name-level chases don't walk through it
-                // (fix #218: zod's `export * as core` made z._default look
-                // reachable from core). Name stays '*' for shape stability.
-                let nsAlias = null;
-                for (let i = 0; i < node.namedChildCount; i++) {
-                    const child = node.namedChild(i);
-                    if (child.type === 'namespace_export') {
-                        const id = child.namedChild(0);
-                        if (id) nsAlias = id.text;
-                    }
-                }
-                exports.push({ name: '*', type: 're-export-all', line, source, ...(nsAlias && { alias: nsAlias }) });
+            const star = source && starExport(node);
+            if (star) {
+                // A namespace export exposes ONLY its alias, never flattened
+                // names from the source (#218). Comments can surround 'as'.
+                const alias = star.type === 'namespace_export' &&
+                    star.namedChildren.find(child => child.type !== 'comment')?.text;
+                exports.push({ name: '*', type: 're-export-all', line, source,
+                    ...(alias && { alias }), ...(hasTypeKeyword(node) && { isTypeExport: true }) });
                 return true;
             }
 
@@ -6136,6 +6152,7 @@ function findExportsInCode(code, parser) {
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 if (child.type === 'export_clause') {
+                    const typeOnly = hasTypeKeyword(node);
                     for (let j = 0; j < child.namedChildCount; j++) {
                         const specifier = child.namedChild(j);
                         if (specifier.type === 'export_specifier') {
@@ -6148,6 +6165,7 @@ function findExportsInCode(code, parser) {
                                 const exportType = source ? 're-export' : 'named';
                                 exports.push({
                                     name: nameNode.text, type: exportType, line,
+                                    ...(!node.hasError && (typeOnly || hasTypeKeyword(specifier)) && { isTypeExport: true }),
                                     ...(source && { source }),
                                     ...(aliasNode && aliasNode.text !== nameNode.text && { alias: aliasNode.text }),
                                 });

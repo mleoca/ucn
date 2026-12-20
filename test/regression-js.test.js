@@ -18,6 +18,70 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #926: structural wildcard and type re-exports', () => {
+    for (const ext of ['js', 'ts']) it('uses the star token and namespace alias in .' + ext, () => {
+        const dir = tmp({
+            ['api.' + ext]: 'export function probe(){}\nexport function other(){}',
+            ['bare.' + ext]: "export*from './api';",
+            ['space.' + ext]: "export /* note */ * from './api';",
+            ['named.' + ext]: "export /*export * */ {other} from './api';",
+            ['alias.' + ext]: "export* /* note */ as /* another */ ns from './api';",
+            ['path.' + ext]: "export {other} from './export *';",
+            ['reader.' + ext]: [
+                "import * as bare from './bare';",
+                "import * as space from './space';",
+                'export function first(){return bare.probe()}',
+                'export function second(){return space.probe()}',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const file = stem => index.files.get(path.join(dir, stem + '.' + ext));
+            for (const stem of ['bare', 'space', 'alias']) {
+                assert.strictEqual(file(stem).importDetails[0].type, 'namespace');
+                assert.strictEqual(file(stem).exportDetails[0].type, 're-export-all');
+            }
+            assert.strictEqual(file('alias').exportDetails[0].alias, 'ns');
+            for (const stem of ['named', 'path']) {
+                assert.strictEqual(file(stem).importDetails[0].type, 'named');
+                assert.strictEqual(file(stem).exportDetails[0].name, 'other');
+                assert.strictEqual(file(stem).exportDetails[0].type, 're-export');
+            }
+            const c = index.context('probe', { file: 'api.' + ext });
+            assert.ok(c.meta.account.conserved);
+            assert.deepStrictEqual(c.callers.map(r => r.callerName), ['first', 'second']);
+        } finally { rm(dir); }
+    });
+
+    it('separates type-only specifiers from value exports and retains recovery warnings', () => {
+        const dir = tmp({
+            'api.ts': 'export type T = number; export function run(){}',
+            'types.ts': "export type { T as TT } from './api';",
+            'mixed.ts': "export { type T as TT, run as go } from './api';",
+            'all.ts': "export type * from './api';",
+            'ns.ts': "export type * as ns from './api';",
+            'bad.ts': "export type ** from './api';",
+        });
+        try {
+            const index = idx(dir);
+            const file = stem => index.files.get(path.join(dir, stem + '.ts'));
+            assert.strictEqual(file('types').exportDetails[0].isTypeExport, true);
+            assert.deepStrictEqual(file('mixed').exportDetails.map(e => [e.alias, !!e.isTypeExport]),
+                [['TT', true], ['go', false]]);
+            assert.ok(!file('mixed').importDetails[0].deferred);
+            for (const stem of ['all', 'ns']) {
+                const f = file(stem);
+                assert.strictEqual(f.importDetails[0].deferredReason, 'type-only');
+                assert.ok(f.parseRecovery);
+                assert.deepStrictEqual(f.exportDetails, []);
+            }
+            assert.ok(file('bad').parseRecovery);
+            assert.ok(!file('bad').importDetails[0].deferred);
+            assert.deepStrictEqual(file('bad').exportDetails, []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #912: writes through forwarded CommonJS objects and namespace snapshots', () => {
     const api = 'function probe() {}\nmodule.exports={probe};';
     const check = (files, changed) => {
