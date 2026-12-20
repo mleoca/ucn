@@ -81,19 +81,22 @@ function isTestEntry(entry) {
     return isTestPath(entry.relativePath || entry.file || '');
 }
 
-function formatAmbiguityCandidates(lines, ambiguity) {
+function formatAmbiguityCandidates(lines, ambiguity, limit) {
     if (!ambiguity?.items?.length) return;
     const owners = ambiguity.dispatchOwners
         ? `; ${ambiguity.dispatchOwners} dispatch owners` : '';
-    lines.push(`  competing definitions (${ambiguity.totalDefinitions}${owners}):`);
-    for (const candidate of ambiguity.items) {
+    const heading = ambiguity.selectedIsDispatchOwner === false
+        ? 'selected target and competing method definitions' : 'competing definitions';
+    lines.push(`  ${heading} (${ambiguity.totalDefinitions}${owners}):`);
+    const shown = limit ? ambiguity.items.slice(0, limit) : ambiguity.items;
+    for (const candidate of shown) {
         const owner = candidate.owner
             ? ` on ${candidate.owner}${candidate.memberAssignment ? ' (member assignment)' : ''}` : '';
         const selected = candidate.selected ? ' [selected target]' : '';
         lines.push(`    - ${candidate.handle} — ${candidate.type}${owner}${selected}`);
     }
-    if (ambiguity.truncated) {
-        lines.push(`    (+${ambiguity.totalDefinitions - ambiguity.items.length} more — ` +
+    if (ambiguity.totalDefinitions > shown.length) {
+        lines.push(`    (+${ambiguity.totalDefinitions - shown.length} more — ` +
             `use find ${ambiguity.name})`);
     }
 }
@@ -1417,6 +1420,7 @@ function formatAboutJson(about) {
 module.exports = {
     formatContext,
     formatContextJson,
+    formatAmbiguityCandidates,
     formatImpact,
     callableReferenceLines,
     formatImpactJson,

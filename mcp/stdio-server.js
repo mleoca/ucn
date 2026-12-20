@@ -103,8 +103,9 @@ function validateToolArguments(value, schema) {
 }
 
 class StdioMcpServer {
-    constructor(serverInfo) {
+    constructor(serverInfo, instructions) {
         this.serverInfo = { ...serverInfo };
+        this.instructions = instructions;
         this.tools = new Map();
         this.initialized = false;
         this.inputBuffer = '';
@@ -232,6 +233,7 @@ class StdioMcpServer {
             protocolVersion,
             capabilities: { tools: { listChanged: false } },
             serverInfo: this.serverInfo,
+            instructions: this.instructions,
         });
     }
 

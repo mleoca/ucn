@@ -117,6 +117,8 @@ describe('dependency-free MCP stdio protocol', () => {
             assert.equal(response.result.protocolVersion, version);
             assert.deepEqual(response.result.capabilities, { tools: { listChanged: false } });
             assert.equal(response.result.serverInfo.name, 'ucn');
+            assert.match(response.result.instructions, /ambiguous references.*rename review/);
+            assert.match(response.result.instructions, /text search for simple literals/);
             client.close();
         }
 
@@ -135,6 +137,7 @@ describe('dependency-free MCP stdio protocol', () => {
 
         const tool = first.result.tools[0];
         assert.equal(tool.name, 'ucn');
+        assert.match(tool.description.slice(0, 4096), /ambiguous references.*rename review/);
         assert.equal(tool.execution.taskSupport, 'forbidden');
         assert.deepEqual(tool.annotations, {
             title: 'Universal Code Navigator',

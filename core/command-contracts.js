@@ -220,7 +220,7 @@ const COMMAND_CONTRACTS = Object.freeze({
         nonGoals: ['Applying edits.', 'Guaranteeing the preview compiles.', 'Guaranteeing a deletion is safe: a deletion assessment is static evidence.'],
         invalidCombinations: ['Exactly one of rename, add-parameter, remove-parameter, or delete is required.', '`defaultValue` only applies to add-parameter.'],
         examples: ['ucn plan parseRequest --rename-to=parseIncoming', 'ucn plan parseRequest --add-param=context --default-value=null'],
-        jsonData: 'Before/after signatures, concrete declaration/call/reference/import/export previews, changeSummary, reviewItems, non-source handoff, unverified sites, and account metadata.',
+        jsonData: 'Before/after signatures, concrete declaration/call/reference/import/export previews, changeSummary, reviewItems, non-source handoff, unverified sites, competing method definitions when available, and account metadata.',
         output: 'Targeted refactor preview; inspect every unverified or warning entry.',
         next: ['Use `impact` before editing.', 'Use `check` and the compiler after applying the change manually.'],
         benchmark: 'A11',

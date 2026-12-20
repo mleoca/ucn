@@ -7607,6 +7607,9 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const ambiguityCandidates = options.renameTo
+        ? require('./analysis').planAmbiguityCandidates(index, name, def, planUnverified)
+        : null;
     return {
         found: true,
         function: name,
@@ -7638,6 +7641,7 @@ function plan(index, name, options = {}) {
         // binding/receiver evidence — review manually before refactoring.
         unverifiedCount: planUnverified.length,
         unverifiedSites: planUnverified,
+        ...(ambiguityCandidates && { ambiguityCandidates }),
         account: planAccount,
         scopeWarning: impactScopeWarning,
         ...(options.renameTo && {

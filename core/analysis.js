@@ -52,8 +52,42 @@ function buildAmbiguityCandidates(index, name, selected, unverified) {
     const relevant = (unverified || []).filter(site =>
         site.reason === 'method-ambiguous' || site.reason === 'ambiguous-binding');
     if (relevant.length === 0) return null;
+    // reduce, not Math.max(...spread): a broad name on a monorepo can carry
+    // enough unverified sites to overflow the argument list.
+    const dispatchOwners = relevant.reduce(
+        (max, site) => Math.max(max, Number(site.dispatchCandidates) || 0), 0);
+    return ambiguityCandidates(name, selected, index.symbols.get(name) || [], dispatchOwners, 12);
+}
+
+// Plans expose owners only for method ambiguity. A bare same-name function
+// or an ordinary field cannot explain the reported method-owner count.
+// Keep every handle in plan JSON. Only the text presentation caps the list.
+function planAmbiguityCandidates(index, name, selected, unverified) {
+    const hasOwners = site => site.reason === 'method-ambiguous' && site.dispatchCandidates > 1;
+    if (!unverified.some(hasOwners)) return null;
+    const { methodOwnerKey } = require('./callers');
+    const target = methodOwnerKey(index, selected);
+    // A free function can be the pin while the untyped member calls
+    // describe other definitions. Keep the pin outside the owner count.
+    const owners = new Set(target ? [target] : []);
+    const candidates = [selected];
+    for (const definition of index.symbols.get(name) || []) {
+        const owner = methodOwnerKey(index, definition);
+        if (!owner || owner === target) continue;
+        owners.add(owner);
+        candidates.push(definition);
+    }
+    // A site may instead describe a narrower, receiver-specific family.
+    // Never present the name-wide list as the members of that subset.
+    if (!unverified.some(site => hasOwners(site) && site.dispatchCandidates === owners.size)) return null;
+    const group = ambiguityCandidates(name, selected, candidates, owners.size);
+    if (group && !target) group.selectedIsDispatchOwner = false;
+    return group;
+}
+
+function ambiguityCandidates(name, selected, candidates, dispatchOwners, limit) {
     const byHandle = new Map();
-    for (const definition of (index.symbols.get(name) || [])) {
+    for (const definition of candidates) {
         if (!definition.file || !definition.startLine) continue;
         const handle = formatSymbolHandle(definition);
         if (handle && !byHandle.has(handle)) byHandle.set(handle, definition);
@@ -71,7 +105,6 @@ function buildAmbiguityCandidates(index, name, selected, unverified) {
             return codeUnitCompare(a.type, b.type);
         });
     if (definitions.length < 2) return null;
-    const limit = 12;
     const items = definitions.slice(0, limit).map(definition => ({
         handle: formatSymbolHandle(definition),
         type: definition.type,
@@ -86,10 +119,6 @@ function buildAmbiguityCandidates(index, name, selected, unverified) {
         selected: definition.bindingId === selected.bindingId ||
             (definition.file === selected.file && definition.startLine === selected.startLine),
     }));
-    // reduce, not Math.max(...spread): a broad name on a monorepo can carry
-    // enough unverified sites to overflow the argument list.
-    const dispatchOwners = relevant.reduce(
-        (max, site) => Math.max(max, Number(site.dispatchCandidates) || 0), 0);
     return {
         name,
         totalDefinitions: definitions.length,
@@ -4313,6 +4342,7 @@ module.exports = {
     unquoteDiffPath,
     auditAsync,
     tagInTestCase,
+    planAmbiguityCandidates,
     // Exported for tests: with the callback-gate fix every natural producer
     // of call-not-resolved is closed — the listing contract (counted ⇒
     // listed) is pinned directly since no fixture can reach it end-to-end.

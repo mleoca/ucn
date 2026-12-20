@@ -119,6 +119,13 @@ skip the changed branch. Check possible links too. Where UCN can establish
 the runner, `tests` and `check` print commands for running linked tests.
 
 `plan` previews a rename or signature change without editing files.
+The headline separates proposed edits from calls and other items that
+need review. Unverified calls appear before the edits by file. If the preview is
+truncated, raise `--max-chars` or use CLI `--json` for the full lists.
+When a method call has competing owners, check the other definitions in
+the rename preview even when the target is a free function. A test double may need its own edit. The preview
+shows up to 12 definition handles, including the selected target. CLI JSON
+lists the full group in `data.ambiguityCandidates.items` when available.
 `plan --delete` reports `no-static-dependents`, `has-static-dependents`
 with the first use, or `review` with the reason.
 

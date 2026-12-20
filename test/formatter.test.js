@@ -16,6 +16,189 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, CLI_PATH } = require('./helpers');
 
+describe('fix #1045 and #1046: rename and signature previews disclose the full review workload', () => {
+    const { execute } = require('../core/execute');
+    const { applyOutputBudget } = require('../core/output-budget');
+
+    for (const [operation, expected] of [
+        [{ renameTo: 'send' }, 'RENAME: 1 proposed edit | REVIEW REQUIRED: 36 unverified calls, 1 text dependency'],
+        [{ addParam: 'code' }, 'ADD PARAMETER: 1 unflagged edit | REVIEW REQUIRED: 36 unverified calls, 1 flagged change'],
+        [{ removeParam: 'value' }, 'REMOVE PARAMETER: 0 unflagged edits | REVIEW REQUIRED: 36 unverified calls, 1 flagged change'],
+    ]) {
+        it(`${Object.keys(operation)[0]} keeps every uncertain location separate from edits and text`, () => {
+            const dir = tmp({
+                'api.js': 'export class Catalog { publish(value) {} }' +
+                    (operation.renameTo ? '\n// publish' : operation.addParam ? '\nconst books = new Catalog();\nbooks.publish(3);' : ''),
+                'use.js': ['function run(catalog) {',
+                    ...Array.from({ length: 36 }, () => '  catalog.publish(1);'), '}'].join('\n'),
+            });
+            try {
+                const params = { name: 'api.js:1:publish', ...operation };
+                const { result } = execute(idx(dir), 'plan', params);
+                const json = JSON.parse(output.formatPlanJson(result)).data;
+                assert.strictEqual(json.changes.length, operation.addParam ? 2 : 1);
+                assert.strictEqual(json.totalChanges, json.changes.length);
+                assert.strictEqual(json.changes.filter(change => change.needsReview).length, operation.renameTo ? 0 : 1);
+                assert.strictEqual(json.unverifiedSites.length, 36);
+                assert.strictEqual(json.reviewItems.length, operation.renameTo ? 1 : 0);
+                for (const surface of ['cli', 'mcp']) {
+                    const full = output.formatPublicText('plan', result, params, { surface });
+                    assert.ok(full.indexOf(expected) >= 0 && full.indexOf(expected) < full.indexOf('SIGNATURE CHANGE'));
+                    assert.match(full, /Files to inspect: 2/);
+                    assert.doesNotMatch(full, /CHANGES NEEDED|more unverified|manual review items/);
+                    assert.deepStrictEqual([...full.matchAll(/^  (use\.js:\d+): \[review required\]/gm)].map(m => m[1]),
+                        json.unverifiedSites.map(site => `${site.file}:${site.line}`));
+                    for (const maxChars of [300, 500, 1000, 1800]) {
+                        const { text } = applyOutputBudget(full, { command: 'plan', surface, maxChars });
+                        assert.ok(text.length <= maxChars);
+                        assert.ok(text.includes(expected), text);
+                        assert.match(text, /TRUNCATED/);
+                        assert.doesNotMatch(text, /--all|all=true/);
+                        for (const line of text.split('\n').filter(line => line.includes('use.js:'))) {
+                            assert.ok(full.split('\n').includes(line), line);
+                        }
+                    }
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('separates withheld changes and preserves external and module attribution in text', () => {
+        const plan = {
+            operation: 'rename', found: true, file: 'lib.py', startLine: 1,
+            before: { signature: 'load()' }, after: { signature: 'fetch()' },
+            changes: [{ file: 'lib.py', line: 1, needsReview: true, expression: 'def load():', suggestion: 'Check the binding.' }],
+            unverifiedSites: [
+                { file: 'other.py', line: 2, reason: 'alias-variants', externalContract: true },
+                { file: 'other.py', line: 3, reason: 'single-owner', moduleAttribute: true },
+            ],
+        };
+        const text = output.formatPlan(plan);
+        assert.match(text, /RENAME: 0 unflagged edits \| REVIEW REQUIRED: 2 unverified calls, 1 flagged change/);
+        assert.match(text, /other\.py:2: \[review required\] \[external contract\]/);
+        assert.match(text, /other\.py:3: \[review required\] \[module attribute\]/);
+        assert.match(output.formatPlan({ ...plan, contract: { blocked: true } }), /^RENAME: blocked/m);
+    });
+});
+
+describe('fix #1047: pinned rename plans identify competing dispatch owners', () => {
+    const { execute } = require('../core/execute');
+    const { applyOutputBudget } = require('../core/output-budget');
+
+    it('lists the replacement with its handle, separate from edits and same-spelled functions', () => {
+        const dir = tmp({
+            'api.js': 'export class Catalog { publish() {} }',
+            'stub.js': 'function setup(item) {\n  item.publish = () => 6;\n}',
+            'use.js': 'function run(item) { item.publish(); }',
+            'helpers.js': 'function publish() {}\nclass Field { publish = 1; }',
+        });
+        try {
+            const index = idx(dir);
+            const params = { name: 'api.js:1:publish', renameTo: 'send' };
+            const { result } = execute(index, 'plan', params);
+            const json = JSON.parse(output.formatPlanJson(result)).data;
+            assert.deepStrictEqual(json.changes.map(c => c.file), ['api.js']);
+            assert.strictEqual(json.unverifiedSites.length, 1);
+            assert.deepStrictEqual(json.ambiguityCandidates, {
+                name: 'publish', totalDefinitions: 2, dispatchOwners: 2, truncated: false,
+                items: [
+                    { handle: 'api.js:1:publish', type: 'method', owner: 'Catalog', selected: true },
+                    { handle: 'stub.js:2:publish', type: 'function', owner: 'item', memberAssignment: true, selected: false },
+                ],
+            });
+            for (const surface of ['cli', 'mcp']) {
+                const text = output.formatPublicText('plan', result, params, { surface });
+                const headline = 'RENAME: 1 proposed edit | REVIEW REQUIRED: 1 unverified call, 1 other definition';
+                assert.ok(text.includes(headline));
+                assert.match(text, /stub\.js:2:publish — function on item \(member assignment\)/);
+                assert.doesNotMatch(text, /helpers\.js|Use find/);
+                assert.match(text, /Files to inspect: 3/);
+                const cut = applyOutputBudget(text, { command: 'plan', surface, maxChars: 300 }).text;
+                assert.ok(cut.includes(headline), cut);
+            }
+            const signature = execute(index, 'plan', { name: params.name, addParam: 'count' }).result;
+            assert.ok(!signature.ambiguityCandidates);
+        } finally { rm(dir); }
+    });
+
+    it('distinguishes callable fields from ordinary properties and ignores bare functions', () => {
+        const dir = tmp({
+            'api.ts': 'export class Catalog { publish() {} }',
+            'others.ts': 'interface Other { publish: () => void }\ninterface Wrong { publish: number }\nfunction publish() {}',
+            'use.ts': 'function run(item: any) { item.publish(); }',
+        });
+        try {
+            const result = idx(dir).plan('publish', { file: 'api.ts', line: 1, renameTo: 'send' });
+            assert.deepStrictEqual(result.ambiguityCandidates.items.map(c => c.handle),
+                ['api.ts:1:publish', 'others.ts:1:publish']);
+        } finally { rm(dir); }
+    });
+
+    it('fix #1048: a function pin names the competing owners and keeps review rows ahead of a large edit list', () => {
+        const dir = tmp({
+            'api.js': 'export function publish() {}\n' + 'publish();\n'.repeat(230),
+            'other.js': 'function publish() {}\nclass A { publish() {} }\nclass B { publish() {} }',
+            'use.js': 'function use(item) {\n' + '  item.publish();\n'.repeat(33) + '}',
+        });
+        try {
+            const params = { name: 'api.js:1:publish', renameTo: 'send' };
+            const { result } = execute(idx(dir), 'plan', params);
+            const data = JSON.parse(output.formatPlanJson(result)).data;
+            const group = data.ambiguityCandidates;
+            assert.strictEqual(group.dispatchOwners, 2);
+            assert.strictEqual(group.selectedIsDispatchOwner, false);
+            assert.deepStrictEqual(group.items.map(row => row.handle),
+                ['api.js:1:publish', 'other.js:2:publish', 'other.js:3:publish']);
+            assert.ok(data.changes.every(row => row.file === 'api.js'));
+            assert.strictEqual(data.unverifiedSites.length, 33);
+            for (const surface of ['cli', 'mcp']) {
+                const full = output.formatPublicText('plan', result, params, { surface });
+                const { text } = applyOutputBudget(full, { command: 'plan', surface });
+                assert.match(text, /TRUNCATED/);
+                assert.match(text, /33 unverified calls, 2 other definitions/);
+                assert.match(text, /selected target and competing method definitions \(3; 2 dispatch owners\)/);
+                assert.deepStrictEqual([...text.matchAll(/^  (use\.js:\d+): \[review required\]/gm)].map(m => m[1]),
+                    data.unverifiedSites.map(site => `${site.file}:${site.line}`));
+                assert.match(text, /^ACCOUNT:/m);
+                assert.match(text, /^CONTRACT:/m);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not turn a collection of nested functions into dispatch owners', () => {
+        const dir = tmp({ 'f.py': Array.from({ length: 13 }, (_, i) =>
+            `def factory${i}():\n    def decorate(fn): return fn\n    return decorate\n`).join('\n') });
+        try {
+            const result = idx(dir).plan('decorate', { file: 'f.py', line: 2, renameTo: 'wrap' });
+            assert.ok(result.found && !result.error);
+            assert.ok(!result.ambiguityCandidates);
+            assert.doesNotMatch(output.formatPlan(result), /competing definitions|other definitions/);
+        } finally { rm(dir); }
+    });
+
+    it('counts unique handles and owners separately and retains all handles in JSON', () => {
+        const dir = tmp({
+            'api.js': 'export class Catalog { publish() {} }',
+            'use.js': 'function go(item) { item.publish(); }',
+            'both.js': 'function setup(a,b) {\n  a.publish = () => 1;\n  b.publish = () => 2;\n}',
+            ...Object.fromEntries(Array.from({ length: 12 }, (_, i) =>
+                [`owner${i}.js`, `class Class${i} { publish() {} }`])),
+        });
+        try {
+            const result = idx(dir).plan('publish', { file: 'api.js', line: 1, renameTo: 'send' });
+            const json = JSON.parse(output.formatPlanJson(result)).data;
+            assert.strictEqual(json.ambiguityCandidates.items.length, 15);
+            assert.strictEqual(json.ambiguityCandidates.dispatchOwners, 14);
+            assert.deepStrictEqual(json.ambiguityCandidates.items.slice(0, 3).map(c => c.handle),
+                ['api.js:1:publish', 'both.js:2:publish', 'both.js:3:publish']);
+            const text = output.formatPlan(result);
+            assert.match(text, /14 other definitions/);
+            assert.match(text, /\(\+3 more — use find publish\)/);
+            assert.match(text, /Files to inspect: 15/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #913: entrypoint locations identify the registration and definition separately', () => {
     it('never joins two line numbers or invents a symbol handle for an anonymous route', () => {
         const entries = [

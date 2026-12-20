@@ -3,11 +3,12 @@
  */
 
 const { unverifiedReasonLabel, advisoryLine } = require('./shared');
-const { callableReferenceLines, formatAccountLines } = require('./analysis');
+const { callableReferenceLines, formatAccountLines, formatAmbiguityCandidates } = require('./analysis');
+const { parseSymbolHandle } = require('../shared');
 const { formatSurfaceMessage } = require('../registry');
 
 /**
- * Render the v4 unverified band shared by verify and plan: capped one-liners
+ * Render the unverified band for verification: capped one-liners
  * with reasons. Returns [] when the band is empty.
  */
 function _unverifiedBandLines(sites, cap = 10) {
@@ -25,6 +26,22 @@ function _unverifiedBandLines(sites, cap = 10) {
         lines.push(`  (+${sites.length - cap} more unverified)`);
     }
     return lines;
+}
+
+// Render every location before the less urgent text dependencies. Only the
+// output budget may cut this list. Put the review label before any source.
+function appendPlanCandidates(lines, sites) {
+    if (!sites?.length) return;
+    lines.push('', `UNVERIFIED CALL SITES (${sites.length}) — check the target before editing:`);
+    for (const site of sites) {
+        const label = unverifiedReasonLabel(site);
+        const reason = label ? ` (${label})` : '';
+        const external = site.externalContract && site.reason !== 'possible-dispatch' ? ' [external contract]' : '';
+        const attribute = site.moduleAttribute ? ' [module attribute]' : '';
+        const caller = site.callerName ? ` [${site.callerName}]` : '';
+        const expr = site.expression ? ' ' + site.expression.replace(/\s+/g, ' ').slice(0, 100) : '';
+        lines.push(`  ${site.file}:${site.line}: [review required]${external}${attribute}${reason}${caller}${expr}`);
+    }
 }
 
 /**
@@ -67,10 +84,33 @@ function groupedReviewLines(items, cap = 20) {
     return lines;
 }
 
-/**
- * Format plan command output - text
- * Shows before/after signatures and all changes needed
- */
+// A change can itself be pending review (even a declaration). Keep those
+// entries out of the edit count, and never turn a candidate into an edit.
+function planHeadline(plan) {
+    const pending = plan.changes.filter(change => change.needsReview).length;
+    const edits = plan.changes.length - pending;
+    const calls = plan.unverifiedSites?.length || 0;
+    const other = plan.reviewItems?.length || 0;
+    const unit = pending ? 'unflagged edit' : 'proposed edit';
+    const result = plan.contract?.blocked ? 'blocked' : `${edits} ${unit}${edits === 1 ? '' : 's'}`;
+    const reviews = [];
+    if (calls) reviews.push(`${calls} unverified call${calls === 1 ? '' : 's'}`);
+    if (plan.ambiguityCandidates) {
+        const others = plan.ambiguityCandidates.totalDefinitions - 1;
+        reviews.push(`${others} other definition${others === 1 ? '' : 's'}`);
+    }
+    if (pending) reviews.push(`${pending} flagged change${pending === 1 ? '' : 's'}`);
+    if (other) {
+        const kind = other === plan.changeSummary?.textReferences
+            ? `text dependenc${other === 1 ? 'y' : 'ies'}`
+            : `other item${other === 1 ? '' : 's'}`;
+        reviews.push(`${other} ${kind}`);
+    }
+    const operation = plan.operation === 'add-param' ? 'ADD PARAMETER'
+        : plan.operation === 'remove-param' ? 'REMOVE PARAMETER' : 'RENAME';
+    return `${operation}: ${result}` + (reviews.length ? ' | REVIEW REQUIRED: ' + reviews.join(', ') : '');
+}
+
 /**
  * A deletion assessment: the verdict, its basis and where the declaration
  * is. What the verdict never means (a guarantee) is stated once, in the
@@ -124,11 +164,13 @@ function formatPlan(plan, options = {}) {
 
     // Header
     lines.push(`Refactoring plan: ${plan.operation}`);
+    lines.push(planHeadline(plan));
     lines.push('═'.repeat(60));
     lines.push(`${plan.file}:${plan.startLine}`);
     for (const warning of plan.warnings || []) {
         lines.push(`Note: ${warning.message}`);
     }
+    formatAmbiguityCandidates(lines, plan.ambiguityCandidates, 12);
     lines.push('');
 
     // Before/After
@@ -138,11 +180,18 @@ function formatPlan(plan, options = {}) {
     lines.push('');
 
     // Summary
-    lines.push(`CHANGES NEEDED: ${plan.totalChanges}`);
-    lines.push(`  Files affected: ${plan.filesAffected}`);
+    const files = new Set();
+    for (const group of [plan.changes, plan.reviewItems, plan.unverifiedSites]) {
+        for (const site of group || []) files.add(site.file);
+    }
+    for (const candidate of plan.ambiguityCandidates?.items || []) {
+        const handle = parseSymbolHandle(candidate.handle);
+        if (handle) files.add(handle.file);
+    }
+    lines.push(`  Files to inspect: ${files.size}`);
     if (plan.changeSummary) {
         const summary = plan.changeSummary;
-        lines.push(`  Definition ${summary.definitions}, calls ${summary.calls}, references ${summary.references || 0}, ${summary.examples ? `examples ${summary.examples}, ` : ''}text dependencies ${summary.textReferences || 0}, ${summary.contracts ? `contract sites ${summary.contracts}, ` : ''}imports ${summary.imports}, exports ${summary.exports}; manual review items ${summary.reviewRequired}`);
+        lines.push(`  Definition ${summary.definitions}, calls ${summary.calls}, references ${summary.references || 0}, ${summary.examples ? `examples ${summary.examples}, ` : ''}text dependencies ${summary.textReferences || 0}, ${summary.contracts ? `contract sites ${summary.contracts}, ` : ''}imports ${summary.imports}, exports ${summary.exports}`);
     }
     if (plan.unchangedSites > 0) {
         lines.push(`  ${plan.unchangedSites} existing call site${plan.unchangedSites === 1 ? '' : 's'} require no edit because the new parameter has a default.`);
@@ -150,12 +199,22 @@ function formatPlan(plan, options = {}) {
     if (plan.scopeWarning) {
         lines.push(`  Note: ${plan.scopeWarning.hint}`);
     }
+    // An assignment replacing a method (including a test double) can be
+    // counted as a separate definition. It need not appear in the call
+    // list or the edits. The counts alone cannot identify its receiver.
+    if (plan.operation === 'rename' && !plan.ambiguityCandidates && !plan.contract?.blocked && plan.unverifiedSites?.length &&
+        plan.account?.nonCall?.definitions > plan.changeSummary?.definitions) {
+        lines.push('  Note: Use find to check other definitions of this name for overrides and test doubles.');
+    }
     if (plan.outsideIndexedSource) {
         lines.push(`  Source boundary: ${plan.outsideIndexedSource.action}`);
     }
     for (const rename of plan.fileRenames || []) {
         lines.push(`  Rename file: ${rename.from} -> ${rename.to}`);
     }
+    // The edit list can exhaust the entire default budget. Show the
+    // unresolved sites while their reason and owner context are visible.
+    appendPlanCandidates(lines, plan.unverifiedSites);
     lines.push('');
 
     // Group by file
@@ -169,7 +228,10 @@ function formatPlan(plan, options = {}) {
 
     lines.push('BY FILE:');
     for (const [file, changes] of byFile) {
-        lines.push(`\n${file} (${changes.length} change${changes.length === 1 ? '' : 's'})`);
+        // A withheld rename may have no replacement. Parameter plans still
+        // describe signature changes even when they require manual editing.
+        const noun = plan.operation === 'rename' && changes.some(change => change.needsReview) ? 'item' : 'change';
+        lines.push(`\n${file} (${changes.length} ${noun}${changes.length === 1 ? '' : 's'})`);
         for (const change of changes) {
             const kind = change.editKind ? ` [${change.editKind}]` : '';
             const review = change.needsReview ? ' [review required]' : '';
@@ -208,10 +270,7 @@ function formatPlan(plan, options = {}) {
         lines.push(...groupedReviewLines(textItems));
     }
 
-    // v4 tiered contract: candidates without evidence are not planned but
-    // stay visible — a rename that misses one of these breaks at runtime.
     lines.push(...callableReferenceLines(plan.callableReferences, options));
-    lines.push(..._unverifiedBandLines(plan.unverifiedSites));
     const planAccountLines = formatAccountLines(plan.account);
     if (planAccountLines.length > 0) {
         lines.push('');
@@ -302,6 +361,7 @@ function formatPlanJson(plan) {
             ...(plan.callableReferences && { callableReferences: plan.callableReferences }),
             unverifiedCount: plan.unverifiedCount,
             unverifiedSites: plan.unverifiedSites,
+            ...(plan.ambiguityCandidates && { ambiguityCandidates: plan.ambiguityCandidates }),
         },
     }, null, 2);
 }

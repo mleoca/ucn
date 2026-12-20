@@ -21,10 +21,10 @@ const CONTRACT_LINE_RE = /^\s*(?:(?:Summary|ACCOUNT|CONTRACT|WARNING|FILTERED|CA
 // The pre-commit check's verdict line is one of them (`repo` prints a
 // TRUST level of its own, which is orientation, not a verdict).
 const TRUST_LINE_RE = /^(?:(?:ACCOUNT|CONTRACT|WARNING|FILTERED|CALLEE ACCOUNT|TREE ACCOUNT|VALUE ACCOUNT|TYPE ACCOUNT):|TRUST: (?:BLOCKED|REVIEW_REQUIRED|READY_FOR_TOOLCHAIN)\b)/;
-// A count or deletion verdict is the answer the warnings qualify. Preserve
+// A count, plan summary or deletion verdict is the answer the warnings qualify. Preserve
 // it with those warnings; when both cannot fit, the notice says which of
 // them the lines under it are.
-const RESULT_LINE_RE = /^(?:Dead code: \d+ unused symbol\(s\)|No dead code found\.|VERDICT: (?:no-static-dependents|has-static-dependents|review)\b)/;
+const RESULT_LINE_RE = /^(?:Dead code: \d+ unused symbol\(s\)|No dead code found\.|(?:RENAME|ADD PARAMETER|REMOVE PARAMETER): (?:blocked|\d+ (?:proposed|unflagged) edits?)\b|VERDICT: (?:no-static-dependents|has-static-dependents|review)\b)/;
 const MAX_PRESERVED_CONTRACT_LINES = 24;
 const MAX_PRESERVED_CONTRACT_CHARS = 8000;
 
@@ -511,7 +511,7 @@ function applyOutputBudget(text, {
     // number of complete source lines it holds.
     const headCut = (budget) => {
         if (budget <= 0) return { body: '', keptLines: 0 };
-        if (paired) {
+        if (paired || canonical === 'plan') {
             const kept = [];
             let used = -1;
             for (const line of text.split('\n')) {

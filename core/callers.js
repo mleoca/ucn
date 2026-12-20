@@ -918,6 +918,39 @@ function callableReferenceUse(call) {
         (!call.isJsxComponent && (call.isFunctionReference || call.isPotentialCallback) ? 'value' : null);
 }
 
+// The identity behind the method-ambiguous owner count. Plans must use
+// this same filter before disclosing the definitions behind that count.
+function methodOwnerKey(index, definition) {
+    // Callable structural fields (fix #219) can receive obj.f() too.
+    if (NON_CALLABLE_TYPES.has(definition.type) &&
+        !(definition.type === 'field' && definition.className && _callableFieldDef(index, definition))) return null;
+    const owner = definition.className ||
+        (definition.receiver && definition.receiver.replace(/^\*/, ''));
+    const language = definition.file && index.files.get(definition.file)?.language;
+    // Structural prototype/object-member assignments are callable member
+    // owners even though the parser represents their value as a function:
+    // `proto.locale = function (...) {}` can receive `obj.locale()`.
+    // Ignoring them manufactured "single method owner" evidence for an
+    // unrelated class method with the same spelling (Day.js measured).
+    if (!owner && definition.memberAssigned) {
+        return `${language || 'unknown'}:${definition.file || ''}:<member-assigned>`;
+    }
+    if (!owner) return null;
+    if (language === 'csharp') {
+        return `csharp:${definition.namespace || ''}:${owner}`;
+    }
+    if (language === 'go') {
+        return `go:${definition.file ? path.dirname(definition.file) : ''}:${owner}`;
+    }
+    // Java types cannot be partial: the compilation unit plus nested-owner
+    // chain is exact identity. File-scoping the remaining languages is a
+    // conservative guard against unrelated same-named types in other
+    // modules; multiple impl/declaration files may over-count, never
+    // manufacture unique-owner evidence.
+    return `${language || 'unknown'}:${definition.file || ''}:` +
+        `${definition.enclosingType || ''}:${owner}`;
+}
+
 /**
  * Find all call sites that invoke the named symbol.
  *
@@ -1054,33 +1087,6 @@ function findCallers(index, name, options = {}) {
         return types;
     };
     let _methodOwnerKeys = null;
-    const methodOwnerKey = (definition) => {
-        const owner = definition.className ||
-            (definition.receiver && definition.receiver.replace(/^\*/, ''));
-        const language = definition.file && index.files.get(definition.file)?.language;
-        // Structural prototype/object-member assignments are callable member
-        // owners even though the parser represents their value as a function:
-        // `proto.locale = function (...) {}` can receive `obj.locale()`.
-        // Ignoring them manufactured "single method owner" evidence for an
-        // unrelated class method with the same spelling (Day.js measured).
-        if (!owner && definition.memberAssigned) {
-            return `${language || 'unknown'}:${definition.file || ''}:<member-assigned>`;
-        }
-        if (!owner) return null;
-        if (language === 'csharp') {
-            return `csharp:${definition.namespace || ''}:${owner}`;
-        }
-        if (language === 'go') {
-            return `go:${definition.file ? path.dirname(definition.file) : ''}:${owner}`;
-        }
-        // Java types cannot be partial: the compilation unit plus nested-owner
-        // chain is exact identity. File-scoping the remaining languages is a
-        // conservative guard against unrelated same-named types in other
-        // modules; multiple impl/declaration files may over-count, never
-        // manufacture unique-owner evidence.
-        return `${language || 'unknown'}:${definition.file || ''}:` +
-            `${definition.enclosingType || ''}:${owner}`;
-    };
     const methodOwnerKeys = () => {
         // Depends only on the name's definitions: one set per operation
         // (fix #365; stats --hot pins each of a name's definitions in turn).
@@ -1092,22 +1098,7 @@ function findCallers(index, name, options = {}) {
             _methodOwnerKeys = new Set();
             ownerKeyMemo?.set(definitions, _methodOwnerKeys);
             for (const d of definitions) {
-                if (NON_CALLABLE_TYPES.has(d.type)) {
-                    // Function-typed FIELDS are callable owners (fix #219):
-                    // `effect.transform(...)` may be ZodType.transform OR the
-                    // $ZodTransformDef.transform property — single-method-owner
-                    // confirmation is a lie when an interface declares the same
-                    // name as a callable property. Structural only: Java/Rust
-                    // cannot call a field by name (obj.f() is always a method
-                    // there); Go CAN (func fields) but no measured Go board
-                    // carries the family — deferred until measured.
-                    if (d.type === 'field' && d.className && _callableFieldDef(index, d)) {
-                        const key = methodOwnerKey(d);
-                        if (key) _methodOwnerKeys.add(key);
-                    }
-                    continue;
-                }
-                const key = methodOwnerKey(d);
+                const key = methodOwnerKey(index, d);
                 if (key) _methodOwnerKeys.add(key);
             }
         }
@@ -35059,4 +35050,4 @@ function findCallbackUsages(index, name) {
 
 module.exports = { cppPathQualifierVerdict: _cppPathQualifierVerdict, csharpStaticCallTarget, callableReferenceUse, argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
     _isConfigurationAlternative, _isCrossFileConfigurationMember, _configurationAlternativeFiles, _sameOwnerPath,
-    _goFileConstraint, _typeQueryRecords, rustMethodCompetitors };
+    _goFileConstraint, _typeQueryRecords, rustMethodCompetitors, methodOwnerKey };
