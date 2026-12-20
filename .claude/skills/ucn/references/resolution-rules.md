@@ -100,7 +100,7 @@ A structural producer's imported alias and field path retain their own identity.
 
 ## Python
 
-For a module-level `from pkg.core import compute_total as total`, callers can reach `compute_total` through later named imports or through `import pkg.api` followed by `pkg.api.total()`. UCN follows unique import bindings across modules and stops at repeated module/name pairs. A shadowed package name or a competing binding cannot establish that connection. A confirmed call written under another name contributes to the beyond-text count.
+For a module-level `from pkg.core import compute_total as total`, callers can reach `compute_total` through later named imports or through `import pkg.api` followed by `pkg.api.total()`. UCN follows unique import bindings across modules and stops at repeated module/name pairs. A proven family of typing overloads with one implementation shares a runtime owner. An explicit import can replace an earlier wildcard binding. A later wildcard, a competing definition or a write to the imported name can leave a call unverified. Calls under an alias can appear outside the literal name count. Check both the confirmed and unverified sections.
 
 Member lookup preserves written base order and uses C3 for a complete project hierarchy. An unknown base cannot be skipped to confirm a later member. A known prefix can still establish ownership; unresolved lookup or proof evidence stays unverified. Explicit `super(Class, value)` calls retain their producer expression and remain unverified when its result cannot be proved. Only zero-argument `super()` uses the lexical parent lookup.
 

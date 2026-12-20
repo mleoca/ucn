@@ -155,7 +155,7 @@ function namespaceReadOnly(token, names, aliasUses) {
 // sys.modules[__name__] is another handle to the current namespace.
 // Record known writes by module and key. An escaping module object
 // can invalidate every member. Keep no nodes beyond this operation.
-function pythonTableWrites(tree) {
+function pythonTableWrites(tree, visit = null) {
     const { sameNode } = require('../languages/utils');
     const { pythonResolvedOrigins, pythonIdentity, pythonWriteTargets, pythonSourceName,
         pythonPossibleValues } = require('./python-binding-identity');
@@ -163,21 +163,54 @@ function pythonTableWrites(tree) {
     const memo = new Map(), writes = [];
     const indirect = new Set(['__dict__', '__setattr__', '__delattr__']);
     const ownName = node => node?.type === 'identifier' && pythonSourceName(node.text) === '__name__';
+    const registryKey = key => {
+        while (key?.type === 'parenthesized_expression') key = key.firstNamedChild;
+        if (!key) return null;
+        const self = ownName(key) || pythonPossibleValues(key, memo)?.some(ownName);
+        const module = self ? null : pythonStringLiteral(key);
+        return self || module ? { self, module } : null;
+    };
+    const replace = (call, key) => {
+        if (key && !visit?.(call, { ...key, replace: true })) writes.push({ ...key, member: null });
+    };
     let targets;
     for (const token of tree.rootNode.descendantsOfType(['subscript', 'call'])) {
         const call = token.type === 'call';
         const fn = token.childForFieldName(call ? 'function' : 'value');
-        if (call && fn?.childForFieldName('attribute')?.text !== 'get') continue;
-        if (!pythonResolvedOrigins(fn, memo).includes(call ? 'sys.modules.get' : 'sys.modules')) continue;
-        let key = call ? token.childForFieldName('arguments').firstNamedChild : token.childForFieldName('subscript');
-        while (key?.type === 'parenthesized_expression') key = key.firstNamedChild;
-        const self = ownName(key) || pythonPossibleValues(key, memo)?.some(ownName);
-        const module = self ? null : pythonStringLiteral(key);
+        const method = call && fn?.childForFieldName('attribute')?.text;
+        if (call && !['get', 'update', '__setitem__'].includes(method)) continue;
+        if (!pythonResolvedOrigins(fn, memo).includes(call ? 'sys.modules.' + method : 'sys.modules')) continue;
+        const args = call && token.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
+        if (call && !args?.length) continue;
+        // A registry update replaces only the named module slots. A keyword
+        // is the key itself, regardless of any variable with that spelling.
+        if (method === '__setitem__') {
+            if (args.length === 2) replace(token, registryKey(args[0]));
+            continue;
+        }
+        if (method === 'update') {
+            for (const arg of args) {
+                if (arg.type === 'keyword_argument') {
+                    const keyword = arg.childForFieldName('name');
+                    if (keyword) replace(token, { module: pythonSourceName(keyword.text) });
+                } else if (arg.type === 'dictionary') {
+                    for (const pair of arg.namedChildren) {
+                        if (pair.type === 'pair') replace(token, registryKey(pair.childForFieldName('key')));
+                    }
+                }
+            }
+            continue;
+        }
+        const key = registryKey(call ? args[0] : token.childForFieldName('subscript'));
         // An arbitrary registry lookup (e.g. metadata requested from
         // another module) alone does not identify this API or its provider.
-        if (!self && !module) continue;
+        if (!key) continue;
+        const { self, module } = key;
         let site = token;
         while (site.parent?.type === 'parenthesized_expression') site = site.parent;
+        // The namespace collector can classify the exact attribute or
+        // dictionary operation itself. Other readers treat escapes as writes.
+        if (visit?.(site, { self, module })) continue;
         const parent = site.parent;
         let member = null;
         if (parent?.type === 'attribute' && sameNode(parent.childForFieldName('object'), site)) {
@@ -207,12 +240,30 @@ function tableWritten(summary, writer, target, name, reader) {
             (writer.moduleResolved?.[site.module] || reader?.moduleResolved?.[site.module]) === target.relativePath));
 }
 
+// A spelling such as @other.overload is not proof of a typing stub.
+// Resolve each signature on the borrowed tree, then keep just its origin
+// and count. Recheck project-local typing modules against the current graph.
+function overloadOrigins(sites, identities) {
+    const { pythonIdentity } = require('./python-binding-identity');
+    const origins = [];
+    for (const site of sites.slice(0, -1)) {
+        const statement = site.node.parent;
+        if (statement.type !== 'decorated_definition' || statement.parent.type !== 'module') return null;
+        const decorators = statement.namedChildren.filter(child => child.type === 'decorator');
+        if (decorators.length !== 1) return null;
+        const origin = pythonIdentity(decorators[0].namedChild(0), identities);
+        if (origin !== 'typing.overload' && origin !== 'typing_extensions.overload') return null;
+        origins.push(origin.split('.')[0]);
+    }
+    return origins;
+}
+
 // The public spelling in __all__ is independent of the binding supplying
 // it. Check the same scope as audit-async, retaining only names across
 // operations, never nodes of the borrowed tree.
 const stableImports = new WeakMap(), apiImports = new WeakMap();
-function pythonStableImport(index, entry, name, { ordered = false, reader, wildcardNames } = {}) {
-    if (entry.parseRecovery) return false;
+function moduleSummary(index, entry, ordered) {
+    if (entry.parseRecovery) return null;
     const summaries = ordered ? apiImports : stableImports;
     let summary = summaries.get(entry);
     if (!summary || summary.hash !== entry.hash) {
@@ -222,16 +273,34 @@ function pythonStableImport(index, entry, name, { ordered = false, reader, wildc
             const source = index._readFile(entry.path);
             const tree = index._getParsedTree(entry.path, source, entry.language) ||
                 (owned = safeParse(getParser(entry.language), source));
-            if (!tree) return false;
+            if (!tree) return null;
             const bindings = pythonRuntimeBindings(tree.rootNode, ordered);
             const imports = new Set(), unresolved = new Set(), repeated = new Set();
+            // A later explicit top-level import replaces any earlier wildcard
+            // binding of its local name. A subsequent star may replace it again.
+            const wildcards = bindings.get('*') || [];
             const dynamic = bindings.has('<dynamic>');
+            const functions = new Map(), identities = new Map();
+            const signatures = new Set(entry.symbols.filter(d => d.isSignature).map(d => d.startLine));
             if (!dynamic) {
                 for (const [local, sites] of bindings) {
                     const [site] = sites;
                     if (sites.length > 1) repeated.add(local);
                     if (sites.some(s => s.normalized || s.namespaceWrite)) unresolved.add(local);
-                    if (sites.length === 1 && site.kind === 'external' && site.topLevel) imports.add(local);
+                    if (sites.length === 1 && site.kind === 'external' && site.topLevel &&
+                        wildcards.every(star => star.start < site.start)) imports.add(local);
+                    if (ordered || !sites.every(s => s.kind === 'def')) continue;
+                    const last = sites.at(-1);
+                    const body = last.node.parent.type === 'decorated_definition' ? last.node.parent : last.node;
+                    if (wildcards.length && (body.parent.type !== 'module' ||
+                        wildcards.some(star => star.start >= body.startIndex))) continue;
+                    if (signatures.has(body.startPosition.row + 1)) continue;
+                    if (sites.length === 1) functions.set(local, { count: 1 });
+                    else if (last.topLevel) {
+                        if (!sites.slice(0, -1).every(s => signatures.has(s.node.parent.startPosition.row + 1))) continue;
+                        const origins = overloadOrigins(sites, identities);
+                        if (origins) functions.set(local, { count: sites.length, origins });
+                    }
                 }
             }
             const stars = bindings.get('*')?.map(site => site.module);
@@ -242,11 +311,25 @@ function pythonStableImport(index, entry, name, { ordered = false, reader, wildc
                     source.normalize('NFKC').includes('modules');
                 tableWrites = inspect ? pythonTableWrites(tree) : null;
             }
-            summary = { hash: entry.hash, imports, unresolved, dynamic, repeated, stars, tableWrites };
+            summary = { hash: entry.hash, imports, functions, unresolved, dynamic, repeated, stars, tableWrites };
             summaries.set(entry, summary);
-        } catch { return false; }
+        } catch { return null; }
         finally { owned?.delete?.(); }
     }
+    return summary;
+}
+
+// Inspect one scope per file, including pattern captures, normalized
+// spellings and namespace writes absent from the declaration list (#1038).
+function pythonFunctionOwner(index, entry, name, declarations) {
+    const owner = moduleSummary(index, entry, false)?.functions.get(name);
+    if (!owner || owner.count !== declarations.length) return false;
+    return !owner.origins?.some(module => entry.moduleResolved?.[module]);
+}
+
+function pythonStableImport(index, entry, name, { ordered = false, reader, wildcardNames } = {}) {
+    const summary = moduleSummary(index, entry, ordered);
+    if (!summary) return false;
     // API has already resolved declaration order and TYPE_CHECKING
     // alternatives. Hidden namespace writes can still invalidate its source.
     if (ordered ? summary.dynamic || summary.unresolved.has(name) : !summary.imports.has(name)) return false;
@@ -259,7 +342,7 @@ function pythonStableImport(index, entry, name, { ordered = false, reader, wildc
     // A module may import itself and write through that alias. Writes
     // elsewhere require reader-specific evidence at the consumer.
     const selfWrite = entry.pythonNamespaceSites?.some(site => site.write &&
-        site.modules.some(spec => entry.moduleResolved?.[spec] === entry.relativePath));
+        (site.self || site.modules.some(spec => entry.moduleResolved?.[spec] === entry.relativePath)));
     return !selfWrite || !require('./loaded-modules').pythonModuleMemberWritten(
         index, entry.relativePath, name, entry.path);
 }
@@ -432,4 +515,5 @@ function pythonModuleTypes(index, file, name, definitions) {
         _importReaches(index, file, new Set([row.def.file]))).map(row => row.def);
 }
 
-module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes, pythonRuntimeBindings, pythonStableImport };
+module.exports = { pythonModulePath, pythonModuleScope, pythonModuleTypes, pythonRuntimeBindings, pythonStableImport,
+    pythonFunctionOwner, pythonTableWrites };

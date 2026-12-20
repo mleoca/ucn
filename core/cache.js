@@ -1077,7 +1077,8 @@ function clearAllCaches() {
 // v413 (fix #1005): Preserve C++ using positions, explicit global qualification and copied type locations.
 // v414 (fix #1007): Distinguish imported Python module writes from reads for caller and callee routing.
 // v415 (fix #1037): Use the original Go type declaration as evidence for indexed, ranged and copied receivers.
-const CACHE_FORMAT_VERSION = 415;
+// v416 (fix #1038): Preserve aliased Python overload signatures and module namespace writes.
+const CACHE_FORMAT_VERSION = 416;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

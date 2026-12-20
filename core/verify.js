@@ -2554,7 +2554,7 @@ function verify(index, name, options = {}, direct = null) {
     let declaredOverloadParams = null;
     const overloadDecorators = langTraits(lang)?.overloadDecorators;
     if (!ctorParamLists && !callableIdentityParams?.length && overloadDecorators && Array.isArray(def.paramsStructured)) {
-        const declaresOverload = member => (member.decorators || []).some(decorator =>
+        const declaresOverload = member => member.isSignature || (member.decorators || []).some(decorator =>
             overloadDecorators.includes(String(decorator).replace(/^@/, '').split('(')[0].trim().split('.').pop()));
         const family = (index.symbols.get(name) || []).filter(member => member.file === def.file &&
             (member.className || null) === (def.className || null) &&

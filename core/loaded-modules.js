@@ -207,22 +207,85 @@ function requiredMemberWritten(index, rel, name, namespace = false, staticReader
     return false;
 }
 
+// Only inspect a provider when a write through fn.__globals__ actually
+// reaches it. These are possible origins of a write, never call evidence.
+function pythonGlobalsSources(index, entry, name) {
+    let content;
+    try { content = index._readFile(entry.path); } catch { return []; }
+    return withTree(index, entry.path, content, 'python', tree => {
+        const { pythonScopeBindings, pythonImportedIdentity } = require('./python-binding-identity');
+        const bindings = pythonScopeBindings(tree.rootNode).get(name) || [];
+        const links = [];
+        function follow(spec, member) {
+            const target = entry.moduleResolved?.[spec];
+            if (typeof target === 'string') links.push({ target, name: member });
+        }
+        for (const { node, kind } of bindings) {
+            const value = node.parent.type === 'assignment' && node.parent.childForFieldName('right');
+            const origins = kind === 'import' ? [pythonImportedIdentity(node)] :
+                value ? pythonResolvedOrigins(value) : [];
+            for (const origin of origins) {
+                const dot = origin?.lastIndexOf('.');
+                if (dot > 0) follow(origin.slice(0, dot), origin.slice(dot + 1));
+            }
+        }
+        if (!bindings.length && entry.importNames?.includes('*')) {
+            for (const star of tree.rootNode.descendantsOfType('wildcard_import')) {
+                follow(star.parent.childForFieldName('module_name')?.text, name);
+            }
+        }
+        return links;
+    }) || [];
+}
+
 // A Python module object is shared across importers. Resolve only
 // indexed mutation sites and rebuild this small inventory per operation:
 // the importing file can stay cached while its provider changes.
 function pythonModuleMemberWritten(index, rel, name, reader = null) {
     if (!rel || typeof rel !== 'string') return false;
     const build = () => {
-        const byModule = new Map();
+        const byModule = new Map(), owners = new Map();
+        // A function's globals stay in its defining file when an importer
+        // exposes it under a new name. A wildcard can give a write several
+        // possible owners. Visit each (module, spelling) just once per walk.
+        function globalsOwners(source, member) {
+            const root = source + '\0' + member;
+            if (owners.has(root)) return owners.get(root);
+            const found = new Set(), seen = new Set(), queue = [{ target: source, name: member }];
+            for (const { target, name } of queue) {
+                const key = target + '\0' + name;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                const entry = index.files.get(path.resolve(index.root, target));
+                const links = entry && pythonGlobalsSources(index, entry, name);
+                if (links?.length) {
+                    for (const link of links) queue.push(link);
+                } else found.add(target);
+            }
+            owners.set(root, found);
+            return found;
+        }
+        const record = (target, site, writer) => {
+            for (const owner of site.globalsOf ? globalsOwners(target, site.globalsOf) : [target]) {
+                if (!byModule.has(owner)) byModule.set(owner, []);
+                byModule.get(owner).push({ site, writer });
+            }
+        };
         for (const entry of index.files.values()) {
             if (!entry.pythonNamespaceSites) continue;
             for (const site of entry.pythonNamespaceSites) {
                 if (!site.write) continue;
+                if (site.self) record(entry.relativePath, site, entry.path);
                 for (const spec of site.modules) {
                     const target = entry.moduleResolved?.[spec];
-                    if (typeof target !== 'string') continue;
-                    if (!byModule.has(target)) byModule.set(target, []);
-                    byModule.get(target).push({ site, writer: entry.path });
+                    if (typeof target === 'string') record(target, site, entry.path);
+                    else if (site.registry) {
+                        // A sibling may have loaded this literal module before
+                        // the writer accessed it through sys.modules (#1038).
+                        for (const file of require('./runtime-entrypoints').pythonModuleFiles(index, spec)) {
+                            record(index.files.get(file).relativePath, site, entry.path);
+                        }
+                    }
                 }
             }
         }
@@ -369,17 +432,27 @@ function withTree(index, filePath, content, language, read) {
 
 // Class bodies resolve names in execution order. Methods and comprehension
 // bodies skip that namespace, but the first iterable runs in it (#556).
-function pythonBareAliasInScope(index, entry, call) {
+function pythonBareAliasInScope(index, entry, call, { includeUnresolved = false } = {}) {
     const site = call.callSite;
-    if (site?.start == null || site.end == null || !entry.symbols?.some(s =>
-        s.type === 'class' && s.startLine <= call.line && s.endLine >= call.line)) return true;
+    if (site?.start == null || site.end == null) return true;
     let content;
     try { content = index._readFile(entry.path); } catch { return false; }
     return withTree(index, entry.path, content, 'python', tree => {
         const token = tree.rootNode.descendantForIndex(site.start, site.end);
         if (token?.type !== 'identifier') return false;
-        if (referenceScopeNode(token, call.name, new Map())) return true;
+        const scope = referenceScopeNode(token, call.name, new Map());
+        if (scope && scope.type !== 'module') {
+            // An except target, pattern capture or later local import
+            // shadows the module alias throughout the enclosing function.
+            const sites = require('./python-binding-identity').pythonScopeBindings(scope).get(call.name) || [];
+            return sites.length === 1 && sites[0].kind === 'import' && sites[0].node.endIndex <= token.startIndex;
+        }
+        if (scope) return true;
         for (let cursor = token.parent; cursor; cursor = cursor.parent) {
+            // A global declaration alone cannot certify ownership, but it
+            // also cannot rule out the module's imported value.
+            if (includeUnresolved && cursor.type === 'function_definition' &&
+                escapes(tree, call.name)) return true;
             if (cursor.type === 'class_definition') return pythonClassBodyOrder(cursor, token, call.name) === 'outer';
         }
         return false;

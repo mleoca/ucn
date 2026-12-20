@@ -346,7 +346,7 @@ function _processFunction(node, functions, processedRanges, lines, code) {
                 ...(decorators.length > 0 && { decorators }),
                 ...(decorators.length > 0 && { registrationUnknown: require('../core/python-binding-identity').registrationUnknown(node) }),
                 runtimeOwnerPath: require('../core/python-binding-identity').pythonRuntimeOwners(node),
-                ...(isOverloadDecorated(decorators) && { isSignature: true }),
+                ...(isOverloadDecorated(node, decorators) && { isSignature: true }),
                 ...(nameLine !== decoratorStartLine && { nameLine })
             });
         }
@@ -1135,7 +1135,7 @@ const contractSpellingsByTree = new WeakMap();
 function contractSpellings(node) {
     let spellings = contractSpellingsByTree.get(node.tree);
     if (spellings) return spellings;
-    spellings = { protocol: new Set(['Protocol']), abstract: new Set(PY_ABSTRACT_DECORATORS) };
+    spellings = { protocol: new Set(['Protocol']), abstract: new Set(PY_ABSTRACT_DECORATORS), overload: new Set() };
     for (const statement of node.tree.rootNode.descendantsOfType('import_from_statement')) {
         for (const part of statement.namedChildren) {
             if (part.type !== 'aliased_import') continue;
@@ -1143,6 +1143,8 @@ function contractSpellings(node) {
             const alias = part.childForFieldName('alias')?.text;
             if (!alias) continue;
             if (imported === 'Protocol') spellings.protocol.add(alias);
+            if (imported === 'overload' && ['typing', 'typing_extensions'].includes(
+                statement.childForFieldName('module_name')?.text)) spellings.overload.add(alias);
             if (PY_ABSTRACT_DECORATORS.has(imported)) spellings.abstract.add(alias);
         }
     }
@@ -1163,10 +1165,15 @@ function isRequiredPythonMember(classNode, decorators) {
     return isProtocolClass(classNode);
 }
 
-function isOverloadDecorated(decorators) {
+function isOverloadDecorated(node, decorators) {
     return decorators.some(d => {
         const head = d.split('(')[0].trim();
-        return head === 'overload' || head.endsWith('.overload');
+        if (head === 'overload' || head.endsWith('.overload')) return true;
+        if (!contractSpellings(node).overload.has(head)) return false;
+        const { pythonIdentity } = require('../core/python-binding-identity');
+        return node.parent.namedChildren.some(child => child.type === 'decorator' &&
+            child.namedChild(0)?.text === head &&
+            ['typing.overload', 'typing_extensions.overload'].includes(pythonIdentity(child.namedChild(0))));
     });
 }
 
@@ -1448,7 +1455,7 @@ function extractClassMembers(classNode, code) {
                     ...(memberDecorators.length > 0 && { decorators: memberDecorators }),
                     ...(memberDecorators.length > 0 && { registrationUnknown: require('../core/python-binding-identity').registrationUnknown(funcNode) }),
                     runtimeOwnerPath: require('../core/python-binding-identity').pythonRuntimeOwners(funcNode),
-                    ...(isOverloadDecorated(memberDecorators) && { isSignature: true }),
+                    ...(isOverloadDecorated(funcNode, memberDecorators) && { isSignature: true }),
                     ...(isRequiredPythonMember(classNode, memberDecorators) && { requiredMember: true }),
                     ...(nameLine !== startLine && { nameLine })
                 });
@@ -2421,6 +2428,13 @@ const PY_COMPREHENSIONS = new Set([
     'dictionary_comprehension',
 ]);
 
+// Only the first iterable is evaluated in the enclosing scope. In
+// [f for f in f(xs)] the call reads the original f, the body does not.
+function inFirstIterable(comprehension, refNode) {
+    const first = comprehension.namedChildren.find(n => n.type === 'for_in_clause');
+    return nodeContains(first?.childForFieldName('right'), refNode);
+}
+
 // Whether this reference is evaluated with `name` bound by an enclosing
 // for/comprehension target. Keep the check lexical: a nested function has its
 // own scope, and the iterable expression of `for x in source(x)` sees the
@@ -2433,6 +2447,7 @@ function isPythonIterationBindingAt(refNode, name) {
             if (nodeContains(body, refNode)) return true;
         }
         if (PY_COMPREHENSIONS.has(parent.type)) {
+            if (inFirstIterable(parent, refNode)) continue;
             for (let i = 0; i < parent.namedChildCount; i++) {
                 const clause = parent.namedChild(i);
                 if (clause.type !== 'for_in_clause' ||
@@ -2490,6 +2505,7 @@ function isPythonNameShadowedAt(refNode, name) {
     if (isPythonIterationBindingAt(refNode, name)) return true;
     for (let parent = refNode.parent; parent; parent = parent.parent) {
         if (PY_COMPREHENSIONS.has(parent.type)) {
+            if (inFirstIterable(parent, refNode)) continue;
             for (let i = 0; i < parent.namedChildCount; i++) {
                 const clause = parent.namedChild(i);
                 if (clause.type === 'for_in_clause' &&
@@ -2553,6 +2569,7 @@ function pythonClosureScopeLine(refNode, name) {
             continue;
         }
         if (PY_COMPREHENSIONS.has(parent.type)) {
+            if (inFirstIterable(parent, refNode)) continue;
             if (parent.namedChildren.some(clause => clause.type === 'for_in_clause' &&
                 pythonTargetBindsName(clause.childForFieldName('left'), name))) return null;
             continue;

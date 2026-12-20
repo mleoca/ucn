@@ -764,6 +764,163 @@ describe('fix #909: Python public names follow module scope and ordered __all__ 
     });
 });
 
+describe('fix #1038: Python aliases retain uncertain owners beyond literal-name accounting', () => {
+    const show = (index, name) => {
+        const answer = execute(index, 'show', { name, includeMethods: true });
+        assert.ok(answer.ok, answer.error);
+        const c = answer.result.context;
+        assert.strictEqual(c.meta.account.conserved, true);
+        return c;
+    };
+    const names = sites => sites.map(s => s.callerName);
+    const lib = 'def charge(x): return x\n';
+    const other = 'def bill(x): return 42\n';
+    const use = 'from lib import charge as bill\ndef pay(): return bill(2)\n';
+    const overload = (imports, decorator) => [
+        imports, '@' + decorator, 'def charge(x: int) -> int: ...',
+        '@' + decorator, 'def charge(x: str) -> str: ...', lib,
+    ].join('\n');
+
+    it('proves imported typing signatures and refuses lookalikes, tail stubs and competing bodies', () => {
+        for (const [source, proven] of [
+            [overload('from typing import overload as ov', 'ov'), true],
+            [overload('import typing as t', 't.overload'), true],
+            [overload('from typing_extensions import overload', 'overload'), true],
+            [overload('def overload(f): return f', 'overload'), false],
+            [overload('from other import overload', 'overload'), false],
+            [overload('from typing import overload', 'overload') + lib, false],
+            [overload('from typing import overload', 'overload') + '@overload\ndef charge(x): ...\n', false],
+        ]) {
+            const dir = tmp({ 'lib.py': source, 'app.py': use, 'other.py': 'def overload(f): return f\n' });
+            try {
+                const index = idx(dir);
+                const c = show(index, 'lib.py:6:charge');
+                assert.deepStrictEqual(names(c.callers), proven ? ['pay'] : [], source);
+                assert.deepStrictEqual(names(c.unverifiedCallers), proven ? [] : ['pay'], source);
+                assert.strictEqual(c.meta.account.beyondText.count, 1);
+                assert.strictEqual(show(index, 'pay').callees.some(c => c.relativePath === 'lib.py' &&
+                    c.startLine === 6), proven, source);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('proves explicit imports after a star at the caller and each re-export, respecting time of use', () => {
+        const star = 'from other import *\n';
+        const dir = tmp({
+            'lib.py': lib, 'other.py': other,
+            'api.py': star + 'from lib import charge as bill\n',
+            'bridge.py': 'from api import bill as take\ndef forwarded(): return take(1)\n',
+            'direct.py': star + use,
+            'after.py': 'from lib import charge as bill\n' + star + 'def uncertain(): return bill(1)\n',
+            'early.py': star + 'def defaulted(x=bill(1)): return x\n' + use.replace('pay', 'later'),
+            'same.py': 'from other import *; result = bill(1); from lib import charge as bill\n',
+        });
+        try {
+            const index = idx(dir);
+            const c = show(index, 'charge');
+            assert.deepStrictEqual(names(c.callers), ['forwarded', 'pay', 'later']);
+            assert.deepStrictEqual(c.unverifiedCallers.map(s => s.relativePath), ['after.py', 'early.py', 'same.py']);
+            // same.py also spells charge in the import on the call line.
+            assert.strictEqual(c.meta.account.beyondText.count, 5);
+            assert.strictEqual(show(index, 'forwarded').callees[0].name, 'charge');
+            assert.strictEqual(show(index, 'uncertain').callees.length, 0);
+        } finally { rm(dir); }
+    });
+
+    it('retains the exact ambiguous path through successive renames without borrowing unrelated calls', () => {
+        for (const source of [lib + 'charge = wrap(charge)\n', lib + lib, lib + 'from other import *\n',
+            lib + 'for charge in choices: pass\n', lib + 'ｃharge = other\n',
+            'try:\n    from other import charge\nexcept ImportError:\n    ' + lib]) {
+            const dir = tmp({
+                'lib.py': source, 'other.py': 'def charge(x): return 42\n',
+                'api.py': 'from lib import charge as item\n',
+                'use.py': use + 'from api import item as take\ndef indirect(): return take(1)\n' +
+                    'def shadow(bill): return bill(1)\n',
+                'other_user.py': 'from other import charge as bill\ndef separate(): return bill(1)\n',
+            });
+            try {
+                const index = idx(dir);
+                const c = show(index, 'lib.py:' + (source.startsWith('try') ? 4 : 1) + ':charge');
+                assert.deepStrictEqual(c.callers, [], source);
+                assert.deepStrictEqual(names(c.unverifiedCallers), ['pay', 'indirect'], source);
+                assert.strictEqual(c.meta.account.beyondText.count, 2);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('never promotes a signature without an implementation, and retains unresolved global reads', () => {
+        const dir = tmp({
+            'lib.py': 'from typing import overload\n@overload\ndef charge(x: int) -> int: ...\n',
+            'app.py': use,
+            'global_read.py': 'from lib import charge as bill\ndef read():\n    global bill\n    return bill(2)\n',
+        });
+        try {
+            const c = show(idx(dir), 'charge');
+            assert.deepStrictEqual(c.callers, []);
+            assert.deepStrictEqual(names(c.unverifiedCallers), ['pay', 'read']);
+            assert.strictEqual(c.meta.account.beyondText.count, 2);
+        } finally { rm(dir); }
+    });
+
+    it('tracks writes to a forwarded function’s globals through assignments and stars', () => {
+        for (const [facade, member, changed] of [
+            ['from lib import charge\nrelay = charge', 'relay', true],
+            ['import lib\nrelay = lib.charge', 'relay', true],
+            ['from lib import *', 'charge', true],
+            ['from lib import *\nfrom other import bill as charge', 'charge', false],
+            ['from other import bill\nrelay = bill', 'relay', false],
+        ]) {
+            const dir = tmp({
+                'lib.py': lib, 'other.py': other, 'facade.py': facade + '\n',
+                'app.py': 'from other import bill as replacement\nfrom facade import ' + member +
+                    ' as forwarded\nforwarded.__globals__["charge"] = replacement\n' + use,
+            });
+            try {
+                const index = idx(dir);
+                const c = show(index, 'lib.py:1:charge');
+                assert.deepStrictEqual(names(c.callers), changed ? [] : ['pay'], facade);
+                assert.deepStrictEqual(names(c.unverifiedCallers), changed ? ['pay'] : [], facade);
+                assert.strictEqual(show(index, 'pay').callees.some(s => s.relativePath === 'lib.py'), !changed, facade);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('does not count the aliased invocation against a same-name import from another provider', () => {
+        const dir = tmp({
+            'left.py': lib, 'right.py': lib,
+            'run.py': 'def pay():\n    from left import charge\n    from right import charge as bill\n' +
+                '    charge(1)\n    bill(2)\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(show(index, 'pay').callees.map(c => [c.relativePath, c.callCount]),
+                [['left.py', 1], ['right.py', 1]]);
+            assert.deepStrictEqual(show(index, 'left.py:1:charge').callers.map(s => s.line), [4]);
+            assert.deepStrictEqual(show(index, 'right.py:1:charge').callers.map(s => s.line), [5]);
+        } finally { rm(dir); }
+    });
+
+    it('checks local binding order, capture targets and the outermost comprehension iterable', () => {
+        const dir = tmp({
+            'lib.py': lib, 'other.py': other,
+            'app.py': use + 'def late():\n    return bill(1)\n    from lib import charge as bill\n' +
+                'def caught():\n    try: pass\n    except Exception as bill: pass\n    return bill(2)\n' +
+                'def captured(x):\n    match x:\n        case bill: pass\n    return bill(2)\n' +
+                'def first(): return [bill for bill in [bill(2)]]\n' +
+                'def body(items): return [bill(2) for bill in items]\n',
+            'local.py': 'from other import bill\ndef nearer():\n    from lib import charge as bill\n    return bill(3)\n',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(names(show(index, 'charge').callers), ['pay', 'first', 'nearer']);
+            for (const user of ['caught', 'captured', 'late', 'body']) {
+                assert.ok(!show(index, user).callees.some(c => c.name === 'charge'), user);
+            }
+            assert.deepStrictEqual(show(index, 'nearer').callees.map(c => c.name), ['charge']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #556: exact Python module aliases through dotted imports and long re-export chains', () => {
     const base = {
         'pyproject.toml': '',

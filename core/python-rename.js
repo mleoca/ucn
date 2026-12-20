@@ -409,21 +409,68 @@ function pythonNamespaceSites(tree, source, reflectionSites, imports) {
         if (!rows.has(site.line)) rows.set(site.line, []);
         rows.get(site.line).push(site);
     }
-    const special = ['__dict__', '__setattr__', '__delattr__', '__getattribute__'];
+    const special = ['__dict__', '__globals__', '__setattr__', '__delattr__', '__getattribute__'];
     const attributes = special.some(key => source.includes(key));
     const vars = source.includes('vars');
     if (!tree || (!rows.size && !attributes && !vars && !imports?.length)) return [];
     const { classifyNameExpression } = require('./reflection');
-    const { pythonResolvedOrigins, pythonWriteTargets, pythonSourceName } = require('./python-binding-identity');
+    const { pythonResolvedOrigins, pythonWriteTargets, pythonSourceName, pythonPossibleValues, pythonScopeBindings } =
+        require('./python-binding-identity');
+    const { referenceScopeNode } = require('../languages/lexical-scope');
     const { origins } = moduleOriginReader();
     const memo = new Map();
     const sites = [];
+    // sys.modules is a second way to reach an imported module (#1038).
+    // Remember the receiver, then classify the operation below just like
+    // a normal import. Merely looking up a module never writes its members.
+    const registry = new Map();
+    if (imports?.some(imp => imp.module === 'sys') && source.normalize('NFKC').includes('modules')) {
+        require('./python-modules').pythonTableWrites(tree, (node, { self, module, replace }) => {
+            const receiver = self ? { modules: [], self: true } : { modules: [module], registry: true };
+            if (replace) add(node, [receiver], { dynamic: true }, true);
+            else registry.set(node.id, receiver);
+            return true;
+        });
+    }
+    function receivers(owner) {
+        if (!owner) return [];
+        if (registry.has(owner.id)) return [registry.get(owner.id)];
+        const modules = origins(owner, memo);
+        const results = modules.length ? [{ modules }] : [];
+        if (registry.size && owner.type === 'identifier') {
+            for (const value of pythonPossibleValues(owner, memo) || []) {
+                if (registry.has(value.id)) results.push(registry.get(value.id));
+            }
+        }
+        return results;
+    }
+    // An imported function's globals belong to its defining module.
+    // Resolve both m.fn.__globals__ and from m import fn as callback.
+    function globalsOf(fn) {
+        while (fn?.type === 'parenthesized_expression') fn = fn.firstNamedChild;
+        if (fn?.type === 'attribute') {
+            const name = pythonSourceName(fn.childForFieldName('attribute')?.text);
+            return receivers(fn.childForFieldName('object')).map(owner => ({ ...owner, globalsOf: name }));
+        }
+        if (fn?.type !== 'identifier') return [];
+        const results = [];
+        for (const origin of origins(fn, memo)) {
+            const dot = origin.lastIndexOf('.');
+            if (dot < 0) continue;
+            const prefix = origin.slice(0, dot + 1);
+            const module = prefix === '.'.repeat(prefix.length) ? prefix : origin.slice(0, dot);
+            results.push({ modules: [module], globalsOf: origin.slice(dot + 1) });
+        }
+        const scope = referenceScopeNode(fn, fn.text, memo);
+        if (scope && pythonScopeBindings(scope).get(fn.text)?.some(site => site.kind === 'def')) {
+            results.push({ modules: [], self: true });
+        }
+        return results;
+    }
     function add(node, owner, key, write = false) {
         if (!key || !owner) return;
-        const modules = origins(owner, memo);
-        if (!modules.length) return;
-        sites.push({
-            line: node.startPosition.row + 1, modules, ...(write && { write: true }),
+        for (const receiver of Array.isArray(owner) ? owner : receivers(owner)) sites.push({
+            line: node.startPosition.row + 1, ...receiver, ...(write && { write: true }),
             ...(key.name && { name: key.name }),
             ...(key.patterns && { patterns: key.patterns }),
             ...(key.dynamic && { dynamic: true }),
@@ -440,7 +487,11 @@ function pythonNamespaceSites(tree, source, reflectionSites, imports) {
     }
     const attributesWritten = [];
     for (const target of writes) {
-        if (target.type === 'subscript') subscripts.add(target.startIndex);
+        if (target.type === 'subscript') {
+            subscripts.add(target.startIndex);
+            // Replacing a registry entry changes every later imported key.
+            if (registry.has(target.id)) add(target, target, { dynamic: true }, true);
+        }
         if (target.type === 'identifier') candidates.add(pythonSourceName(target.text));
         if (target.type === 'attribute') attributesWritten.push(target);
     }
@@ -470,9 +521,16 @@ function pythonNamespaceSites(tree, source, reflectionSites, imports) {
             add(node, owner, classify(parent.childForFieldName('subscript')), subscripts.has(parent.startIndex));
             return;
         }
+        if (parent?.type === 'comparison_operator' || parent?.type === 'expression_statement') return;
+        if (parent?.type === 'argument_list') {
+            const fn = parent.parent?.childForFieldName('function');
+            if (fn?.type === 'identifier' && ['len', 'list', 'set', 'tuple', 'sorted'].includes(fn.text) &&
+                !pythonScopeBindings(tree.rootNode).has(fn.text) &&
+                referenceScopeNode(fn, fn.text, memo)?.type === 'module') return;
+        }
         if (parent?.type === 'attribute') {
             const member = parent.childForFieldName('attribute')?.text;
-            if (['keys', 'items', 'values'].includes(member)) return;
+            if (['keys', 'items', 'values', 'copy', '__contains__', '__iter__', '__len__'].includes(member)) return;
             const call = parent.parent;
             if (call?.type === 'call' && sameNode(call.childForFieldName('function'), parent)) {
                 const args = call.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment') || [];
@@ -510,7 +568,9 @@ function pythonNamespaceSites(tree, source, reflectionSites, imports) {
         for (const access of tree.rootNode.descendantsOfType('attribute')) {
             if (!special.includes(access.childForFieldName('attribute')?.text)) continue;
             const key = access.childForFieldName('attribute').text;
-            namespace(access, access.childForFieldName('object'), key === '__dict__' ? null : key);
+            const owner = access.childForFieldName('object');
+            if (key === '__globals__') namespace(access, globalsOf(owner));
+            else namespace(access, owner, key === '__dict__' ? null : key);
         }
     }
     return sites.sort((a, b) => a.line - b.line);
