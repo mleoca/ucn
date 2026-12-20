@@ -638,8 +638,10 @@ function validatePublicParams(command, p) {
         return 'endpoints --bridge displays both sides. Use --unmatched to list one side without its matches.';
     }
     if (command === 'plan') {
-        const operations = [p.addParam, p.removeParam, p.renameTo]
-            .filter(value => value != null && String(value).trim() !== '');
+        const operations = [p.addParam, p.removeParam, p.renameTo].filter(value => value != null);
+        if (operations.some(value => typeof value !== 'string' || !value.trim())) {
+            return 'plan requires a non-empty string for each supplied rename or parameter operation.';
+        }
         if (p.delete) operations.push('delete');
         if (operations.length !== 1) {
             return 'plan requires exactly one operation: addParam, removeParam, renameTo, or delete.';
@@ -652,16 +654,14 @@ function validatePublicParams(command, p) {
         // syntax errors into every planned edit. Language-specific reserved
         // words are checked after symbol resolution (plan() knows the file).
         const IDENTIFIER_SHAPE = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
-        if (p.renameTo != null && String(p.renameTo).trim() !== '' &&
-            !IDENTIFIER_SHAPE.test(String(p.renameTo).trim())) {
-            return `plan renameTo "${String(p.renameTo).trim()}" is not a valid identifier.`;
+        if (p.renameTo != null && !IDENTIFIER_SHAPE.test(p.renameTo.trim())) {
+            return `plan renameTo "${p.renameTo.trim()}" is not a valid identifier.`;
         }
         // addParam also accepts a typed spec (`suffix: string`, `opt?: number`)
         // — only the NAME portion must be identifier-shaped.
         const ADD_PARAM_SHAPE = /^[A-Za-z_$][A-Za-z0-9_$]*\??(\s*:\s*\S.*)?$/;
-        if (p.addParam != null && String(p.addParam).trim() !== '' &&
-            !ADD_PARAM_SHAPE.test(String(p.addParam).trim())) {
-            return `plan addParam "${String(p.addParam).trim()}" is not a valid parameter name (use \`name\` or \`name: type\`).`;
+        if (p.addParam != null && !ADD_PARAM_SHAPE.test(p.addParam.trim())) {
+            return `plan addParam "${p.addParam.trim()}" is not a valid parameter name (use \`name\` or \`name: type\`).`;
         }
     }
     return null;
@@ -2397,9 +2397,10 @@ const HANDLERS = {
             return { ok: false, error: 'Plan requires an operation: add_param, remove_param, rename_to, or delete.' };
         }
         const result = index.plan(p.name, {
-            addParam: p.addParam,
-            removeParam: p.removeParam,
-            renameTo: p.renameTo,
+            // Use the spelling validated above for edits and conflict checks.
+            addParam: p.addParam?.trim(),
+            removeParam: p.removeParam?.trim(),
+            renameTo: p.renameTo?.trim(),
             defaultValue: p.defaultValue,
             file: p.file,
             className: p.className,

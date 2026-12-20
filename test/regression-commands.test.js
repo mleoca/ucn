@@ -6505,6 +6505,36 @@ describe('repo scope is consistent across every projection', () => {
 });
 
 describe('fix: plan rename/param-name validation', () => {
+    it('fix #826: edits and collisions use the same trimmed name as validation', () => {
+        const dir = tmp({ 'a.js': [
+            'class A {',
+            '  #compute() { return 1; }',
+            '  run() { return this.#compute(); }',
+            '}',
+            'function greet(name) { return name; }',
+            'greet("world");',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const makePlan = params => execute(index, 'plan', Object.freeze(params));
+            const name = 'a.js:2:#compute';
+            const rename = makePlan({ name, renameTo: '  evaluate\t' });
+            assert.ok(rename.ok, rename.error);
+            assert.deepStrictEqual(rename.result.changes.map(c => c.newExpression), [
+                '#evaluate() { return 1; }', 'run() { return this.#evaluate(); }',
+            ]);
+            assert.match(makePlan({ name, renameTo: ' constructor ' }).error, /#constructor/);
+            assert.ok(!makePlan({ name: 'greet', renameTo: ' class ' }).ok);
+            for (const [key, value] of [['addParam', 'suffix'], ['removeParam', 'name']]) {
+                const clean = makePlan({ name: 'greet', [key]: value });
+                assert.ok(clean.ok, clean.error);
+                assert.deepStrictEqual(makePlan({ name: 'greet', [key]: ' ' + value + ' ' }), clean);
+                assert.ok(!makePlan({ name: 'greet', [key]: ' ', renameTo: 'welcome' }).ok);
+            }
+            assert.ok(!makePlan({ name: 'greet', renameTo: ['class'] }).ok);
+        } finally { rm(dir); }
+    });
+
     it('rejects non-identifier renameTo at the execute layer', () => {
         const dir = tmp({
             'package.json': '{"name":"test"}',
