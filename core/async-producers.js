@@ -1697,7 +1697,7 @@ function auditRustFile(ctx) {
         if (flow.kind === 'member') return memberMayMisuse(name, flow.node);
         if (flow.kind !== 'stored') return true;
         const use = rustStoredFutureUse(index, flow.holder, flow.binding, null);
-        if (!use.read) return true;
+        if (!use.read || use.discarded) return true;
         if (!use.misuse) return false;
         const misuseFlow = rustValueFlow(index, use.misuse, null);
         return misuseFlow.kind !== 'member' || memberMayMisuse(name, misuseFlow.node);
@@ -1726,23 +1726,23 @@ function auditRustFile(ctx) {
                 const use = flow.kind === 'stored'
                     ? rustStoredFutureUse(index, flow.holder, flow.binding, future) : null;
                 const lost = flow.kind === 'discarded' || flow.kind === 'dropped' ||
-                    flow.kind === 'used-as-value' || (use && (!!use.misuse || !use.read));
+                    flow.kind === 'used-as-value' || (use && (use.misuse || use.discarded || !use.read));
                 if (lost && !lazy(future)) {
                     skipped.count++;
                 } else if (flow.kind === 'discarded') {
                     push(node, name, 'future-discarded');
                 } else if (flow.kind === 'dropped') {
-                    push(node, name, 'future-dropped');
+                    push(node, name, 'future-dropped', flow.dropAssignment ? { dropAssignment: true } : null);
                 } else if (flow.kind === 'used-as-value') {
                     push(node, name, 'async-result-used-as-value');
                 } else if (use) {
-                    if (use.misuse) {
+                    if (use.misuse || use.discarded) {
                         issues.push({
                             file: relativePath,
-                            line: use.misuse.startPosition.row + 1,
+                            line: (use.misuse || use.discarded).startPosition.row + 1,
                             callerName: rustEnclosingName(node),
                             calleeName: name,
-                            reason: 'stored-future-used-as-value',
+                            reason: use.misuse ? 'stored-future-used-as-value' : 'stored-future-discarded',
                             variable: flow.binding,
                             originLine: node.startPosition.row + 1,
                         });

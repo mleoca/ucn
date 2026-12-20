@@ -218,7 +218,7 @@ function rustValueFlow(exprNode, future, memberVerdict, startDepth = 0) {
             case 'assignment_expression': {
                 if (!fieldIs(parent, 'right', expr)) return { kind: 'flow' };
                 const left = parent.childForFieldName('left');
-                if (left?.text === '_') return { kind: 'dropped' };
+                if (left?.text === '_') return { kind: 'dropped', dropAssignment: true };
                 if (left?.type === 'identifier') {
                     return { kind: 'stored', holder: parent, binding: left.text, declared: false };
                 }
@@ -259,7 +259,8 @@ function rustValueFlow(exprNode, future, memberVerdict, startDepth = 0) {
 /**
  * Follow a local that received a future: the first use that takes it for its
  * Output, or whether it is used at all before it is shadowed, reassigned or
- * goes out of scope. Returns { read: bool, misuse: node|null }.
+ * goes out of scope. A sole read discarded as a statement or part of a
+ * discarded aggregate is itself a loss (#894).
  */
 function rustStoredFutureUse(holder, name, future, memberVerdict) {
     let statement = holder;
@@ -267,6 +268,7 @@ function rustStoredFutureUse(holder, name, future, memberVerdict) {
     const declBlock = statement.parent;
     if (!declBlock) return { read: true, misuse: null };
     let read = false;
+    let discarded = null;
     let misuse = null;
     let stop = false;
     // A loop around an assignment can read the value on the next iteration.
@@ -321,12 +323,18 @@ function rustStoredFutureUse(holder, name, future, memberVerdict) {
                 break;
             case 'token_tree':
                 // Macro arguments (`join!`, `select!`, `println!`) consume it.
-                if (tokenTreeNames(node, name)) read = true;
+                if (tokenTreeNames(node, name)) {
+                    read = true;
+                    discarded = null;
+                }
                 return;
             case 'identifier':
                 if (node.text === name) {
-                    read = true;
                     const flow = rustValueFlow(node, future, memberVerdict);
+                    // An earlier borrow may have polled it. An assignment
+                    // may also have uses beyond the enclosing block.
+                    discarded = !read && holder.type === 'let_declaration' && flow.kind === 'discarded' ? node : null;
+                    read = true;
                     if (flow.kind === 'used-as-value' || flow.kind === 'member') misuse = node;
                 }
                 return;
@@ -391,7 +399,7 @@ function rustStoredFutureUse(holder, name, future, memberVerdict) {
             }
         }
     }
-    return { read: read || !!misuse, misuse };
+    return { read: read || !!misuse, misuse, discarded };
 }
 
 function tokenTreeNames(node, name) {
@@ -435,7 +443,7 @@ function rustValueFacts(callNode) {
     }
     if (flow.kind !== 'stored') return open;
     const use = rustStoredFutureUse(flow.holder, flow.binding, null, null);
-    if (!use.read) return open;
+    if (!use.read || use.discarded) return open;
     if (!use.misuse) return { valueConsumed: 'stored', consumingMethod: null };
     const misuseFlow = rustValueFlow(use.misuse, null, null);
     if (misuseFlow.kind !== 'member') return open;

@@ -676,7 +676,9 @@ function formatAuditAsync(result) {
             const detail = issue.reason === 'future-discarded'
                 ? `${issue.calleeName}() — future created and never polled (discarded)`
                 : issue.reason === 'future-dropped'
-                    ? `${issue.calleeName}() — future dropped by \`let _ =\` without being polled`
+                    ? `${issue.calleeName}() — future dropped by ${issue.dropAssignment ? '`_ =`' : '`let _ =`'} without being polled`
+                : issue.reason === 'stored-future-discarded'
+                    ? `${issue.variable} discarded before polling the future from ${issue.calleeName}() at line ${issue.originLine}`
                 : issue.reason === 'future-unused'
                     ? `${issue.calleeName}() — future bound to ${issue.variable} and never used`
                 : issue.reason === 'stored-future-used-as-value'
@@ -718,6 +720,7 @@ function formatAuditAsyncJson(result) {
             ...(i.reason && { reason: i.reason }),
             ...(i.reason && i.reason.startsWith('stored-') && { variable: i.variable, originLine: i.originLine }),
             ...(i.reason === 'future-unused' && { variable: i.variable }),
+            ...(i.reason === 'future-dropped' && i.dropAssignment && { dropAssignment: true }),
         })),
         ...(result.skippedUnknown > 0 && { skippedUnknown: result.skippedUnknown }),
         ...(result.skippedFutures > 0 && { skippedFutures: result.skippedFutures }),

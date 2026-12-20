@@ -6940,6 +6940,60 @@ describe('fix #369: Rust crate aliases, re-export paths, blanket traits, std rec
     });
 });
 
+describe('fix #894: Rust futures discarded after storage', () => {
+    function inspect(lines, check) {
+        const dir = tmp({
+            'Cargo.toml': '[package]\nname="stored-test"\nversion="0.1.0"\nedition="2021"\n',
+            'src/lib.rs': ['pub async fn read() -> u32 { 1 }', 'pub async fn run() {', ...lines, '}'].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            check(result);
+        } finally { rm(dir); }
+    }
+
+    it('reports the sole discarded read with its origin and keeps wildcard labels precise', () => {
+        inspect([
+            '    let first = read();',
+            '    let second = read();',
+            '    let third = read();',
+            '    (first, 1);',
+            '    [second];',
+            '    third;',
+            '    let _ = read();',
+            '    _ = [read()];',
+        ], result => {
+            const output = require('../core/output');
+            const json = JSON.parse(output.formatAuditAsyncJson(result));
+            assert.deepStrictEqual(json.issues, result.issues);
+            assert.deepStrictEqual(json.issues.map(r => [r.line, r.reason, r.variable, r.originLine, r.dropAssignment]), [
+                [6, 'stored-future-discarded', 'first', 3, undefined],
+                [7, 'stored-future-discarded', 'second', 4, undefined],
+                [8, 'stored-future-discarded', 'third', 5, undefined],
+                [9, 'future-dropped', undefined, undefined, undefined],
+                [10, 'future-dropped', undefined, undefined, true],
+            ]);
+            const text = output.formatAuditAsync(result);
+            assert.match(text, /first discarded before polling the future from read\(\) at line 3/);
+            assert.match(text, /future dropped by `let _ =`/);
+            assert.match(text, /future dropped by `_ =`/);
+        });
+    });
+
+    it('withholds a stored loss after other reads, in alternate branches or under a shadow', () => {
+        inspect([
+            '    let a = read(); let _ = a; a.await;',
+            '    let b = read(); if true { b.await; } else { (b,); }',
+            '    let c = read(); if true { (c,); } else { c.await; }',
+            '    let d = read(); { let d = 2; (d,); } d.await;',
+            '    let e = read(); let keep = || (e,); keep().0.await;',
+            '    let f = read(); for item in [f] { item.await; }',
+        ], result => assert.deepStrictEqual(result.issues, []));
+    });
+});
+
 describe('fix #893: qualified Rust producer aliases', () => {
     const files = {
         'Cargo.toml': '[package]\nname="alias-test"\nversion="0.1.0"\nedition="2021"\n',
