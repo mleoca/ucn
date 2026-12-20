@@ -733,6 +733,39 @@ describe('tiered evidence survives composition', () => {
     });
 });
 
+describe('fix #820: plans follow source order after all passes', () => {
+    it('puts imports ahead of calls in every file, including the defining file in path order', () => {
+        const client = "import { work } from './middle';\nwork(1);\nwork(2);";
+        const dir = tmp({
+            'z.js': client,
+            'middle.js': 'export function work(value) { return value; }',
+            'B.js': client,
+            'a.js': client,
+        });
+        try {
+            const params = { name: 'work', renameTo: 'serve' };
+            const response = execute(idx(dir), 'plan', params);
+            assert.ok(response.ok, response.error);
+            const json = JSON.parse(formatPublicJson('plan', response.result, params, response));
+            const positions = json.data.changes.map(c => c.file + ':' + c.line);
+            assert.deepStrictEqual(positions, [
+                'B.js:1', 'B.js:2', 'B.js:3', 'a.js:1', 'a.js:2', 'a.js:3',
+                'middle.js:1', 'z.js:1', 'z.js:2', 'z.js:3',
+            ]);
+            const text = formatPublicText('plan', response.result, params, response);
+            const lines = text.split('BY FILE:')[1].split('\n');
+            let file;
+            const sites = [];
+            for (const line of lines) {
+                if (line.includes('.js (')) file = line.split(' ')[0];
+                const site = line.match(/^  :(\d+) /);
+                if (site) sites.push(file + ':' + site[1]);
+            }
+            assert.deepStrictEqual(sites, positions);
+        } finally { rm(dir); }
+    });
+});
+
 describe('rule 11: no locale-dependent ordering in shipped code', () => {
     // Output ordering is a public contract (byte-identical across runs and
     // machines). localeCompare depends on the host ICU locale, so no shipped

@@ -7035,6 +7035,12 @@ function plan(index, name, options = {}) {
             reviewItems.length,
     };
 
+    // Import, call, definition and review passes discover sites separately.
+    // Order the completed plan once for both JSON and grouped text output.
+    const byLocation = (a, b) => codeUnitCompare(a.file, b.file) || (a.line || 0) - (b.line || 0);
+    changes.sort(byLocation);
+    reviewItems.sort(byLocation);
+
     return {
         found: true,
         function: name,
