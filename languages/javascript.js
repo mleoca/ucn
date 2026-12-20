@@ -2816,6 +2816,97 @@ function jsLiteralRequireModule(node) {
     return loadArgument(args, fn, true)?.spec ?? undefined;
 }
 
+// Associate writes with the lexical declaration they reach. A module
+// alias can still hold the original object after a member was replaced.
+function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt) {
+    const reassigned = new Set();
+    const memberWrites = new Map();
+    if (!requireAliases.size || !writes.length) return { reassigned, memberWrites };
+
+    // Follow simple const copies for property writes only. Assigning a
+    // variable changes that variable alone. Cache by declaration, with
+    // a null during the walk to stop cycles in malformed programs.
+    const sources = new Map();
+    const sourceOf = (ref, write, member) => {
+        if (ref?.type !== 'identifier' && ref?.type !== 'shorthand_property_identifier_pattern') return null;
+        let name = decodeJsSpelling(ref.text, false);
+        if (!requireAliases.has(name) && !(member && constAliases.has(name))) return null;
+        let binding = receiverBindingAt(ref, name, write);
+        if (!member) return binding?.declarator;
+        const via = [];
+        while (binding?.declarator?.parent?.firstChild?.type === 'const') {
+            const { declarator, value } = binding;
+            const from = unwrapValueExpression(value, true);
+            if (from?.type !== 'identifier') break;
+            if (sources.has(declarator.id)) {
+                binding = sources.get(declarator.id);
+                break;
+            }
+            sources.set(declarator.id, null);
+            via.push(declarator.id);
+            name = decodeJsSpelling(from.text, false);
+            binding = receiverBindingAt(from, name);
+        }
+        for (const id of via) sources.set(id, binding);
+        return binding?.declarator;
+    };
+    const recordMember = (declaration, key) => {
+        if (!memberWrites.has(declaration.id)) memberWrites.set(declaration.id, new Set());
+        memberWrites.get(declaration.id).add(key ?? null);
+    };
+    // A write to a property of the module invalidates that property
+    // only. A computed key of unknown value can name any property.
+    const target = (pattern, write) => {
+        const node = unwrapValueExpression(pattern, true);
+        if (!node) return;
+        if (node.type === 'member_expression' || node.type === 'subscript_expression') {
+            const object = unwrapValueExpression(node.childForFieldName('object'), true);
+            const declaration = sourceOf(object, write, true);
+            if (!declaration) return;
+            const key = node.type === 'member_expression' ? classMethodName(node.childForFieldName('property'))
+                : cookedStringLiteral(node.childForFieldName('index'))?.name;
+            recordMember(declaration, key);
+        } else if (node.type === 'pair_pattern') {
+            target(node.childForFieldName('value'), write);
+        } else if (node.type === 'assignment_pattern' || node.type === 'object_assignment_pattern') {
+            target(node.childForFieldName('left'), write);
+        } else if (node.type === 'object_pattern' || node.type === 'array_pattern' || node.type === 'rest_pattern') {
+            for (const child of node.namedChildren) target(child, write);
+        } else {
+            const declaration = sourceOf(node, write, false);
+            if (declaration) reassigned.add(declaration.id);
+        }
+    };
+    for (const write of writes) {
+        if (write.type !== 'call_expression') {
+            target(write.childForFieldName('left') || write.childForFieldName('argument'), write);
+            continue;
+        }
+        const method = write.childForFieldName('function').childForFieldName('property').text;
+        const args = write.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
+        if (!args?.length) continue;
+        const declaration = sourceOf(unwrapValueExpression(args[0], true), write, true);
+        if (!declaration) continue;
+        if (method !== 'assign' && method !== 'defineProperties') {
+            recordMember(declaration, cookedStringLiteral(args[1])?.name);
+            continue;
+        }
+        for (const source of args.slice(1)) {
+            const value = unwrapValueExpression(source, true);
+            if (value?.type !== 'object') { recordMember(declaration, null); break; }
+            for (const prop of value.namedChildren) {
+                if (prop.type === 'comment') continue;
+                const key = prop.childForFieldName('key') || prop.childForFieldName('name');
+                const name = prop.type === 'shorthand_property_identifier' ? decodeJsSpelling(prop.text, false)
+                    : key?.type === 'computed_property_name' ? cookedStringLiteral(key.namedChild(0))?.name
+                    : classMethodName(key);
+                recordMember(declaration, name);
+            }
+        }
+    }
+    return { reassigned, memberWrites };
+}
+
 // Functions with their own `this`; an arrow function reads its enclosing one.
 const JS_THIS_FUNCTIONS = new Set(['function_declaration', 'function_expression', 'function',
     'generator_function', 'generator_function_declaration']);
@@ -2863,7 +2954,7 @@ function findCallsInCode(code, parser) {
     const moduleScopes = new Map();
     const escaped = code.includes('\\u') ? new Map() : null;
     const writes = [];
-    const reassigned = new Set();
+    const constAliases = new Set();
     const arrayAnnotationNames = new Set();
     const accessRoot = (node) => {
         let current = node;
@@ -2978,6 +3069,9 @@ function findCallsInCode(code, parser) {
             const loader = valueNode?.type === 'call_expression' && valueNode.childForFieldName('function');
             if (nameNode?.type === 'identifier' && loader?.type === 'identifier' && loader.text === 'require') {
                 requireAliases.add(nameNode.text);
+            } else if (nameNode?.type === 'identifier' && declaration?.type === 'lexical_declaration' &&
+                declaration.firstChild?.type === 'const' && unwrapValueExpression(valueNode, true)?.type === 'identifier') {
+                constAliases.add(nameNode.text);
             }
             if (nameNode?.type === 'identifier' && valueNode?.type === 'object' &&
                 declaration?.type === 'lexical_declaration' &&
@@ -3031,9 +3125,22 @@ function findCallsInCode(code, parser) {
             if (root) mutatedObjectRoots.add(root);
         }
         if (node.type === 'assignment_expression' || node.type === 'augmented_assignment_expression' ||
-            node.type === 'update_expression' || node.type === 'for_in_statement' && !node.childForFieldName('kind')) {
-            const target = node.childForFieldName('left') || node.childForFieldName('argument');
-            if (target?.type !== 'member_expression' && target?.type !== 'subscript_expression') writes.push(node);
+            node.type === 'update_expression' || node.type === 'for_in_statement' && !node.childForFieldName('kind') ||
+            node.type === 'unary_expression' && node.child(0)?.type === 'delete') {
+            writes.push(node);
+        }
+        const identifier = node.type === 'identifier' && node.text;
+        if (identifier === 'Object' || identifier === 'Reflect') {
+            const member = node.parent;
+            if (member?.type === 'member_expression' && member.parent?.type === 'call_expression' &&
+                sameNode(node, member.childForFieldName('object')) &&
+                sameNode(member, member.parent.childForFieldName('function'))) {
+                const method = member.childForFieldName('property')?.text;
+                if ((node.text === 'Object' ? ['assign', 'defineProperty', 'defineProperties']
+                    : ['set', 'defineProperty', 'deleteProperty']).includes(method) &&
+                    referenceScope(node, 'javascript', moduleScopes) === 'module' &&
+                    !declarationVisibleAt(node, node.text)) writes.push(member.parent);
+            }
         }
         if (escaped && (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') &&
             node.text.includes('\\')) {
@@ -3045,7 +3152,7 @@ function findCallsInCode(code, parser) {
         // object remains private and unmodified. Any use of the object value
         // itself (export, alias, return, argument, spread, etc.) can expose a
         // mutation; property reads/calls are the sole accepted uses.
-        if (node.type !== 'identifier' || !moduleCompositions.has(node.text)) return true;
+        if (!identifier || !moduleCompositions.has(identifier)) return true;
         const parent = node.parent;
         if (parent?.type === 'variable_declarator' &&
             parent.childForFieldName('name')?.id === node.id) return true;
@@ -3104,20 +3211,9 @@ function findCallsInCode(code, parser) {
         return binding;
     };
 
-    // Track writes by the declaration they reach, not by the spelling
-    // of an unrelated parameter in another function.
-    if (requireAliases.size) for (const write of writes) {
-        const names = [];
-        collectBoundPatternNames(write.childForFieldName('left') || write.childForFieldName('argument'), names, true);
-        for (const ref of names) {
-            const name = decodeJsSpelling(ref.text, false);
-            if (!requireAliases.has(name)) continue;
-            const declaration = receiverBindingAt(ref, name, write)?.declarator;
-            if (declaration) reassigned.add(declaration.id);
-        }
-    }
+    const { reassigned, memberWrites } = moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt);
 
-    const receiverAliasAt = ref => {
+    const receiverAliasAt = (ref, key) => {
         if (!ref || (!requireAliases.has(ref.text) && !importAliases.has(ref.text))) return null;
         const binding = receiverBindingAt(ref, ref.text);
         if (!binding) return 'local';
@@ -3128,7 +3224,9 @@ function findCallsInCode(code, parser) {
         const { declarator, value } = binding;
         if (!declarator || reassigned.has(declarator.id) || value?.type !== 'call_expression') return 'local';
         const loader = value.childForFieldName('function');
-        return loader?.type === 'identifier' && loader.text === 'require' && isNodeRequire(loader) ? 'module' : 'local';
+        if (loader?.type !== 'identifier' || loader.text !== 'require' || !isNodeRequire(loader)) return 'local';
+        const keys = memberWrites.get(declarator.id);
+        return keys && (keys.has(null) || keys.has(decodeJsSpelling(key, false))) ? 'written' : 'module';
     };
 
     const functionStack = [];  // Stack of { name, startLine, endLine }
@@ -3958,7 +4056,7 @@ function findCallsInCode(code, parser) {
             : (constructedReceiverType ||
                 (objNode ? JS_LITERAL_RECEIVER_TYPES[objNode.type] : undefined)));
         const receiverModuleSpecifier = jsLiteralRequireModule(objNode);
-        const alias = receiverAliasAt(receiverBindingNode);
+        const alias = receiverAliasAt(receiverBindingNode, receiverFieldName || propName);
         const receiverIsModule = !!receiverModuleSpecifier ||
             (receiver && alias === 'module' && !localVarTypes.has(receiver));
         const receiverModuleComposition = receiver &&
@@ -3984,10 +4082,10 @@ function findCallsInCode(code, parser) {
             ...(receiverModuleComposition && {
                 receiverModuleComposition,
             }),
-            ...(receiver && assignedMembers.has(`${receiver}.${propName}`) && {
+            ...(receiver && (alias === 'written' || assignedMembers.has(`${receiver}.${propName}`)) && {
                 receiverMemberAssigned: true,
             }),
-            ...(receiverBindingNode && (alias === 'local' ||
+            ...(receiverBindingNode && (alias === 'local' || alias === 'written' ||
                 (!alias && isShadowedByLocal(receiverBindingNode, receiverBindingNode.text))) &&
                 { receiverLocalBinding: true }),
             ...(receiverFieldName && { receiverRoot, receiverField: receiverFieldName }),

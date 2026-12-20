@@ -18,6 +18,102 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #844: method writes on a loaded JavaScript object', () => {
+    const defs = { 'api.js': 'export function probe(){}' };
+    const changed = [
+        'plug.probe = replacement',
+        'plug /*a*/ . probe &&= replacement',
+        'pl\\u0075g.pr\\u006fbe = replacement',
+        "plug['pr\\x6fbe'] = replacement",
+        'plug[`probe`] = replacement',
+        'plug[key] = replacement',
+        '({f: plug.probe} = obj)',
+        'for (plug.probe of values) {}',
+        'function install(){ plug.probe = replacement; } install()',
+        'const copy = plug; copy.probe = replacement',
+        'const copy = plug; const second = copy; Object.assign(second, {probe: replacement})',
+        'delete plug.probe',
+        'plug.probe++',
+        "Object.assign(plug, { ['probe']: replacement })",
+        "Object.defineProperty(plug, 'probe', {value: replacement})",
+        'Object.defineProperties(plug, {probe: {value: replacement}})',
+        "Reflect.set(plug, 'probe', replacement)",
+        "Reflect.defineProperty(plug, 'probe', {value: replacement})",
+    ];
+    const untouched = [
+        'plug.other = replacement',
+        "plug['other'] = replacement",
+        'plug.probe.other = replacement',
+        'function local(plug){ plug.probe = replacement; } local({})',
+        '{const plug = {}; plug.probe = replacement;}',
+        'Object.assign(plug, {other: replacement})',
+        "Reflect.set(plug, 'other', replacement)",
+        'const unused = plug.probe',
+        'const copy = plug; function change(copy){ copy.probe = replacement; } change({})',
+        'const copy = plug; copy.other = replacement',
+        'function stub(Object){ Object.assign(plug, obj); } stub({ assign(){} })',
+        'function dead(){ const a = b; const b = a; b.probe = replacement; }',
+    ];
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks the reached binding and property', () => {
+        for (const [writes, mutated] of [[changed, true], [untouched, false]]) {
+            const source = writes.map((write, i) => [
+                "function run" + i + "(replacement, key, values, obj){ const plug=require('./api');",
+                write + ';',
+                'return plug.probe(); }',
+            ].join('\n')).join('\n');
+            const dir = tmp({ ...defs, ['app.' + ext]: ext === 'html' ? '<script>' + source + '</script>' : source });
+            try {
+                const index = idx(dir);
+                const c = index.context('probe', { file: 'api.js' });
+                const lines = writes.map((_, i) => (i + 1) * 3);
+                assert.ok(c.meta.account.conserved);
+                assert.deepStrictEqual(c.callers.map(r => r.line), mutated ? [] : lines);
+                assert.deepStrictEqual(c.unverifiedCallers.map(r => r.line), mutated ? lines : []);
+                const calls = index.findCallees(index.symbols.get('run0')[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(calls.filter(r => r.name === 'probe' && r.tier === 'confirmed')
+                    .map(r => r.relativePath), mutated ? [] : ['api.js']);
+                assert.deepStrictEqual(calls.unverifiedCallees.filter(r => r.name === 'probe')
+                    .map(r => r.reason), mutated ? ['possible-dispatch'] : []);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('keeps an awaited import independent of a sibling require with the same spelling', () => {
+        const dir = tmp({ ...defs, 'other.js': 'export function probe(){}', 'app.js': [
+            "function change(fn){ const plug=require('./other'); plug.probe=fn; }",
+            "async function run(){ const plug=await import('./api.js');",
+            'return plug.probe(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const c = index.context('probe', { file: 'api.js' });
+            assert.ok(c.meta.account.conserved);
+            assert.deepStrictEqual(c.callers.map(r => r.line), [3]);
+        } finally { rm(dir); }
+    });
+
+    it('does not recover old ownership from a dynamic loader after a write', () => {
+        const dir = tmp({ ...defs, 'real.js': 'export function probe(){}', 'app.js': [
+            "const real = require('./real');",
+            "const file = './api';",
+            'const plug = require(file);',
+            "function run(){ Reflect.set(plug, 'probe', real.probe);",
+            'return plug.probe(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const file of ['api.js', 'real.js']) {
+                const c = index.context('probe', { file });
+                assert.ok(c.meta.account.conserved);
+                assert.ok(!c.callers.some(r => r.line === 5));
+                assert.ok(c.unverifiedCallers.some(r => r.line === 5 && r.reason === 'possible-dispatch'));
+            }
+            const calls = index.findCallees(index.symbols.get('run')[0], { collectAccount: true, includeMethods: true });
+            assert.ok(!calls.some(r => r.name === 'probe' && r.tier === 'confirmed'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #819: a module receiver needs the binding visible at that use', () => {
     const defs = {
         'api.ts': 'export function probe(){}',
@@ -14759,12 +14855,10 @@ describe('fix #513: a JavaScript or TypeScript module loaded by path is the modu
         try {
             const index = idx(dir);
             const rows = rowsOf(index, 'scripts/alpha.js');
-            for (const line of [14, 20]) {
-                assert.ok(rows.includes(`loads.js:${line} no-import-link`), `${line}: ${rows}`);
-            }
-            // A reassignment or a local loader leaves an unknown value
-            // that may dispatch to a method, not a proven module (#819).
-            for (const [line, name] of [[8, 'reassigned'], [27, 'shadowed']]) {
+            assert.ok(rows.includes('loads.js:20 no-import-link'), String(rows));
+            // A reassignment, a property write or a local loader invalidates
+            // the module's ownership of the called method (#819, #844).
+            for (const [line, name] of [[8, 'reassigned'], [14, 'memberWritten'], [27, 'shadowed']]) {
                 assert.ok(rows.includes('loads.js:' + line + ' possible-dispatch'), String(rows));
                 const callees = index.findCallees(index.symbols.get(name)[0], { collectAccount: true, includeMethods: true });
                 assert.deepStrictEqual(callees.unverifiedCallees.filter(r => r.name === 'main').map(r => r.reason),

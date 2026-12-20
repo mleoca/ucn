@@ -883,6 +883,9 @@ function javascriptLoadedModule(index, filePath, call, loadArgument) {
                 return jsPlace({ kind: 'module', module: imported.module, via: 'import *' }, ctx);
             }
         }
+        // A path cannot restore a require member the local binding
+        // replaced. An awaited import in a sibling scope is independent.
+        if (value?.type === 'call_expression' && call.receiverLocalBinding && call.receiverMemberAssigned) return null;
         const loaded = value && jsModuleOf(value, ctx, 0);
         return loaded ? jsPlace(loaded, ctx) : null;
     });

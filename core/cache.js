@@ -1031,7 +1031,8 @@ function clearAllCaches() {
 // v367 (fix #848): Rust expansions retain physical neighbors and distinct synthetic spans.
 // v368 (fix #827): cache Rust standalone entry and uncertain module placement evidence.
 // v369 (fix #867): guard computed dispatch against hoists, dynamic keys and shadowing.
-const CACHE_FORMAT_VERSION = 369;
+// v370 (fix #844): invalidate original JavaScript module ownership on property writes.
+const CACHE_FORMAT_VERSION = 370;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
