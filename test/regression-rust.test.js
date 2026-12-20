@@ -11622,3 +11622,71 @@ describe('fix #828: Rust block aliases are resolved at each import and path', ()
         });
     });
 });
+
+describe('fix #871: Rust macro visibility follows declaration and scope offsets', () => {
+    const cargo = '[package]\nname="macro_scope"\nversion="1.0.0"\nedition="2021"\n';
+    const make = name => 'macro_rules! make { () => { pub fn ' + name + '(){} } }';
+    const first = make('first');
+    const last = make('last');
+    const names = index => ['first', 'last'].flatMap(name => (index.symbols.get(name) || [])
+        .filter(d => d.type === 'function' && d.macroExpansion?.macro === 'make').map(d => d.name));
+
+    for (const [label, source, expected] of [
+        ['final line without newline', 'fn main(){first();}\n' + first + ' make!();', ['first']],
+        ['Unicode neighbor', 'const X:&str="🦀";' + first + ' make!(); fn main(){first();}', ['first']],
+        ['distinct definitions', first + ' make!();' + last + ' make!();fn main(){first();last();}', ['first', 'last']],
+        ['nearest definition', first + last + ' make!();fn main(){last();}', ['last']],
+        ['previous empty body', 'macro_rules! make{()=>{}}' + first + ' make!();fn main(){first();}', ['first']],
+        ['nearer empty body', first + ' macro_rules! make{()=>{}} make!();fn main(){}', []],
+        ['neighboring modules', first + '\nmod a{' + last + ' make!();}mod b{make!();}' +
+            'fn main(){a::last();b::first();}', ['first', 'last']],
+        ['end of module', first + '\nmod a{' + last + '}make!();fn main(){first();}', ['first']],
+        ['macro_use module', first + '\n#[macro_use]mod a{' + last + '}make!();fn main(){last();}', ['last']],
+        ['end of block', first + '\nfn main(){{' + last + ' make!();last();}make!();first();}', ['first', 'last']],
+        ['bracketed rules', 'macro_rules! make [()=>{fn first(){}}];make!();fn main(){first();}', ['first']],
+    ]) it('resolves ' + label, () => {
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/main.rs': source });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(names(index), expected);
+            for (const name of expected) {
+                const done = execute(index, 'context', { name });
+                assert.ok(done.ok, done.error);
+                assert.ok(done.result.meta.account.conserved);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('places exported macros at the child declaration and respects earlier invocations', () => {
+        for (const before of [true, false]) {
+            const use = '#[macro_use]mod sub;';
+            const dir = tmp({ 'Cargo.toml': cargo, 'src/sub.rs': last, 'src/main.rs': first + '\n' +
+                (before ? 'make!();' + use + 'fn main(){first();}' : use + 'make!();fn main(){last();}') });
+            try { assert.deepStrictEqual(names(idx(dir)), [before ? 'first' : 'last']); }
+            finally { rm(dir); }
+        }
+    });
+
+    it('distinguishes two child placements on one parent line across workers, cache and edits', () => {
+        const source = first + ' mod a;' + last + ' mod b;fn main(){a::first();b::last();}';
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/main.rs': source, 'src/a.rs': 'make!();', 'src/b.rs': 'make!();' });
+        try {
+            const files = index => names(index).map(name => index.symbols.get(name)[0].relativePath);
+            const expected = ['src/a.rs', 'src/b.rs'];
+            assert.deepStrictEqual(files(idx(dir)), expected);
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(files(worker), expected);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(files(cached), expected);
+            for (const text of [source.replace(first, last).replace(last + ' mod b;', first + ' mod b;'), source]) {
+                fs.writeFileSync(path.join(dir, 'src/main.rs'), text);
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(files(cached), files(idx(dir)));
+            }
+            assert.deepStrictEqual(files(cached), expected);
+        } finally { rm(dir); }
+    });
+});

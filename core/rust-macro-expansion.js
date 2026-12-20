@@ -139,7 +139,7 @@ function moduleParents(state) {
                 symbol.name === detail.module && symbol.startLine === detail.line &&
                 (detail.statementStart == null || symbol.sourceSpan?.start === detail.statementStart));
             parents.set(child, {
-                file, line: detail.line,
+                file, line: detail.line, start: detail.statementStart,
                 macroUse: !!decl?.modifiers?.includes('macro_use'),
             });
         }
@@ -213,18 +213,23 @@ function attributeNames(node) {
 
 /** Compiled definition + lexical scope, memoized per pass. */
 function compiledDef(state, def) {
-    const key = defKey(def);
-    if (state.compiled.has(key)) return state.compiled.get(key);
+    // Distinct declarations on one line share their display location.
+    // Use the inventory record itself as the per-pass identity.
+    if (state.compiled.has(def)) return state.compiled.get(def);
     // Attributes and textual scope are parser facts of the definition; the
     // rules are compiled from the definition's own text, parsed alone with
     // its lines kept (no re-parse of the defining file).
     const attrs = def.modifiers || [];
-    const start = lineOffset(state, def.file, def.startLine);
-    const end = lineOffset(state, def.file, def.endLine + 1);
+    // A definition can share its line with another definition, the
+    // invocation or a closing delimiter. No trailing newline is required.
+    const span = def.sourceSpan;
+    const exact = Number.isInteger(span?.start) && Number.isInteger(span.end) && span.end > span.start;
+    const start = exact ? span.start : lineOffset(state, def.file, def.startLine);
+    const end = exact ? span.end : lineEndOffset(state, def.file, def.endLine);
     const scope = def.macroScope ? {
         kind: def.macroScope.kind,
-        start: lineOffset(state, def.file, def.macroScope.startLine),
-        end: lineOffset(state, def.file, def.macroScope.endLine + 1),
+        start: def.macroScope.start ?? lineOffset(state, def.file, def.macroScope.startLine),
+        end: def.macroScope.end ?? lineEndOffset(state, def.file, def.macroScope.endLine),
         ...(def.macroScope.macroUse && { macroUse: true }),
     } : null;
     const base = { start, end, exported: attrs.includes('macro_export'), cfg: attrs.includes('cfg'), scope };
@@ -246,7 +251,7 @@ function compiledDef(state, def) {
             result = { ...base, error: error.reason };
         }
     }
-    state.compiled.set(key, result);
+    state.compiled.set(def, result);
     return result;
 }
 
@@ -268,7 +273,7 @@ function textualCandidates(state, file, offset, line, name, walkParents, seen = 
         if (offset !== Infinity && info.end > offset) continue;
         const scope = info.scope;
         if (scope) {
-            const inside = offset >= scope.start && offset <= scope.end;
+            const inside = offset >= scope.start && offset < scope.end;
             const after = scope.kind === 'mod' && scope.macroUse && offset >= scope.end;
             if (offset === Infinity ? !(scope.kind === 'mod' && scope.macroUse) : !(inside || after)) continue;
         }
@@ -278,17 +283,17 @@ function textualCandidates(state, file, offset, line, name, walkParents, seen = 
     const entry = state.index.files.get(file);
     const parents = moduleParents(state);
     for (const detail of entry?.importDetails || []) {
-        if (detail.type !== 'mod' || !(detail.line < line || line === Infinity)) continue;
+        if (detail.type !== 'mod') continue;
+        const declared = detail.statementStart ?? lineOffset(state, file, detail.line);
+        if (declared >= offset) continue;
         const rel = entry.moduleResolved?.[detail.module];
         if (!rel) continue;
         const child = path.join(state.index.root, rel);
         const link = parents.get(child);
         if (!link || link.file !== file || !link.macroUse) continue;
         const exported = textualCandidates(state, child, Infinity, Infinity, name, false, seen);
-        // Position: the declaration line (same-line declarations are not
-        // idiomatic), keeping the child's own order among its definitions
-        // so its cfg alternatives stay together.
-        const declared = lineOffset(state, file, detail.line);
+        // Keep the child's own order among definitions imported at
+        // this declaration so its cfg alternatives stay together.
         for (const candidate of exported) {
             candidates.push({ ...candidate, pos: declared + candidate.pos / 1e12 });
         }
@@ -299,10 +304,11 @@ function textualCandidates(state, file, offset, line, name, walkParents, seen = 
     if (!parent) return [];
     // What the parent sees at the child's `mod` declaration does not depend
     // on where in the child the invocation is.
-    const key = `${parent.file}\0${parent.line}\0${name}`;
+    const parentOffset = parent.start ?? lineOffset(state, parent.file, parent.line);
+    const key = `${parent.file}\0${parentOffset}\0${name}`;
     if (!state.textualMemo.has(key)) {
         state.textualMemo.set(key, textualCandidates(state, parent.file,
-            lineOffset(state, parent.file, parent.line), parent.line, name, true, new Set(seen)));
+            parentOffset, parent.line, name, true, new Set(seen)));
     }
     return state.textualMemo.get(key);
 }
@@ -451,10 +457,9 @@ function macroUseCrates(state, rootFile) {
  * project callable) or false.
  */
 function productivity(state, def, visiting = new Set()) {
-    const key = defKey(def);
-    if (state.productive.has(key)) return state.productive.get(key);
-    if (visiting.has(key)) return false;
-    visiting.add(key);
+    if (state.productive.has(def)) return state.productive.get(def);
+    if (visiting.has(def)) return false;
+    visiting.add(def);
     const info = compiledDef(state, def);
     let productive;
     if (info.compiled) {
@@ -472,7 +477,7 @@ function productivity(state, def, visiting = new Set()) {
         // A definition the engine cannot model is expanded (and disclosed).
         productive = true;
     }
-    state.productive.set(key, productive);
+    state.productive.set(def, productive);
     return productive;
 }
 
@@ -576,7 +581,7 @@ function expandTokens(state, site, def, toks, depth) {
     if (depth > MAX_DEPTH) throw new MacroBlind('recursion-depth');
     const info = compiledDef(state, def);
     if (info.error) throw new MacroBlind(info.error);
-    site.used.set(defKey(def), def);
+    site.used.set(def, def);
     const ctx = {
         macro: def.name,
         hygiene: ++state.hygieneSeq,
@@ -2360,6 +2365,7 @@ function workerSnapshot(index, workload, inventory, fullCalls = false) {
             if (symbol.type === 'macro') {
                 macros.push({ name: symbol.name, type: 'macro', file, relativePath: symbol.relativePath,
                     startLine: symbol.startLine, endLine: symbol.endLine, modifiers: symbol.modifiers || [],
+                    ...(symbol.sourceSpan && { sourceSpan: symbol.sourceSpan }),
                     ...(symbol.macroScope && { macroScope: symbol.macroScope }) });
             }
         }

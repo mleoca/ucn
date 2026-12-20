@@ -1037,7 +1037,8 @@ function clearAllCaches() {
 // v373 (fix #838): retain the selected static bracket member through adapter calls.
 // v374 (fix #852): recognize complete Rust async closure token shapes in asyncClosureNames.
 // v375 (fix #892): retain discarded and wildcard-dropped Rust aggregate futures.
-const CACHE_FORMAT_VERSION = 375;
+// v376 (fix #871): Rust macro definitions carry exact lexical scope offsets.
+const CACHE_FORMAT_VERSION = 376;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

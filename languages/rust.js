@@ -1222,6 +1222,7 @@ function _processClass(node, types, processedRanges, lines, code) {
                     const macroUse = mod && rustAttributeNames(parent.parent).includes('macro_use');
                     macroScope = {
                         kind: mod ? 'mod' : 'block',
+                        start: parent.startIndex, end: parent.endIndex,
                         startLine: parent.startPosition.row + 1, endLine: parent.endPosition.row + 1,
                         ...(macroUse && { macroUse: true }),
                     };
