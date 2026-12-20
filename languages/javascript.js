@@ -2175,6 +2175,13 @@ function findStateObjects(code, parser) {
     return objects;
 }
 
+// A const still denotes the loaded object. Copies and individual members
+// do not preserve identity. Every alias must precede its own use.
+function requiredObjectLoad(value) {
+    while (value?.type === 'identifier') value = unwrapValueExpression(jsConstValue(value), true);
+    return value?.type === 'call_expression' ? value : null;
+}
+
 // A final, unconditional module.exports = require(...) forwards the object
 // itself. Object spread and named member exports copy values instead.
 function jsRequiredForward(root, assignedNames, escaped) {
@@ -2211,9 +2218,7 @@ function jsRequiredForward(root, assignedNames, escaped) {
             value = unwrapValueExpression(value.childForFieldName('right'), true);
         }
         if (!forwarded) return null;
-        // Every const must be fully declared before the use being followed.
-        while (value?.type === 'identifier') value = unwrapValueExpression(jsConstValue(value), true);
-        return jsLiteralRequireModule(value);
+        return jsLiteralRequireModule(requiredObjectLoad(value));
     }
     return null;
 }
@@ -2904,20 +2909,98 @@ function forEachIntrinsicMember(method, args, visit) {
     }
 }
 
+function moduleObjectBase(member) {
+    if (member?.type !== 'member_expression' && member?.type !== 'subscript_expression') return null;
+    const base = unwrapValueExpression(member.childForFieldName('object'), true);
+    return base?.type === 'identifier' && decodeJsSpelling(base.text, false) === 'module' ? base : null;
+}
+
+function exportObjectBase(member) {
+    const base = moduleObjectBase(member);
+    if (!base) return null;
+    const key = jsMemberName(member);
+    return (member.type === 'member_expression' ? decodeJsSpelling(key, false) : key) === 'exports' ? base : null;
+}
+
+// A property written through module.exports also changes the object
+// returned by the original require. Track top-level replacements in source
+// order. A const copy reads the object at its initializer, even if a later
+// assignment installs a different export before the property is written.
+function exportedObjectAt(writes, mutations, scopes, escaped) {
+    let events;
+    const visible = token => {
+        const shadowed = name => referenceScope(token, 'javascript', scopes, name) !== 'module' ||
+            declarationVisibleAt(token, name);
+        if (shadowed('module')) return false;
+        for (const raw of escaped?.get('module') || []) if (shadowed(raw)) return false;
+        return true;
+    };
+    const assignments = root => {
+        if (root.hasError || jsModuleValueAliases(root).assignedNames.some(name =>
+            decodeJsSpelling(name, false) === 'module')) return [];
+        for (const { call } of mutations) {
+            const first = call.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
+            const object = unwrapValueExpression(first, true);
+            if (object?.type === 'identifier' && decodeJsSpelling(object.text, false) === 'module') return [];
+        }
+        const entries = [];
+        for (const write of writes) {
+            const left = unwrapValueExpression(write.childForFieldName('left') ||
+                write.childForFieldName('argument'), true);
+            const base = moduleObjectBase(left);
+            if (!base || !visible(base)) continue;
+            if (!exportObjectBase(left)) {
+                if (jsMemberName(left) == null) return [];
+                continue;
+            }
+            let outer = write;
+            while (JS_VALUE_WRAPPERS.has(outer.parent?.type) ||
+                outer.parent?.type === 'assignment_expression' &&
+                outer.parent.childForFieldName('left')?.text === 'exports') outer = outer.parent;
+            if (outer.parent?.type !== 'expression_statement' || !sameNode(outer.parent.parent, root)) return [];
+            let value = write.type === 'assignment_expression' &&
+                unwrapValueExpression(write.childForFieldName('right'), true);
+            if (value?.type === 'assignment_expression' && value.childForFieldName('left')?.text === 'exports') {
+                value = unwrapValueExpression(value.childForFieldName('right'), true);
+            }
+            entries.push({ end: write.endIndex, load: requiredObjectLoad(value) });
+        }
+        return entries;
+    };
+    return source => {
+        const base = exportObjectBase(source);
+        if (!base || !visible(base)) return null;
+        const root = source.tree.rootNode;
+        events ||= assignments(root);
+        if (!events.length) return null;
+        // A closure can run after its declaration. Only one installation
+        // can establish an unambiguous module in that case.
+        if (!sameNode(varOwnerOf(source), root)) return events.length === 1 ? events[0].load : null;
+        let lo = 0, hi = events.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (events[mid].end <= source.startIndex) lo = mid + 1;
+            else hi = mid;
+        }
+        return events[lo - 1]?.load;
+    };
+}
+
 // Associate writes with the lexical declaration they reach. A module
 // alias can still hold the original object after a member was replaced.
-function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations, onRequiredWrites) {
+function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations, onRequiredWrites, scopes, escaped) {
     const reassigned = new Set();
     const memberWrites = new Map();
     if (!writes.length && !mutations.length) return { reassigned, memberWrites };
     const requiredWrites = [];
+    const forwarded = exportedObjectAt(writes, mutations, scopes, escaped);
 
     // Follow simple const copies for property writes only. Assigning a
     // variable changes that variable alone. Cache by declaration, with
     // a null during the walk to stop cycles in malformed programs.
     const sources = new Map();
     const sourceOf = (ref, write, member) => {
-        if (member && ref?.type === 'call_expression') return ref;
+        if (member && (ref?.type === 'call_expression' || exportObjectBase(ref))) return ref;
         if (ref?.type !== 'identifier' && ref?.type !== 'shorthand_property_identifier_pattern') return null;
         let name = decodeJsSpelling(ref.text, false);
         if (!writeAliases.has(name)) return null;
@@ -2942,14 +3025,18 @@ function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations
         return binding?.kind === 'declarator' ? binding.declarator : null;
     };
     const recordMember = (declaration, key) => {
+        // Group direct writes and const aliases by the originating load,
+        // so a file attaching N properties records one shared object.
+        const object = declaration.type === 'variable_declarator'
+            ? unwrapValueExpression(declaration.childForFieldName('value'), true) : declaration;
+        declaration = forwarded(object) || declaration;
         if (!memberWrites.has(declaration.id)) {
             const members = new Set();
             memberWrites.set(declaration.id, members);
             // A second require can return the very same object. Preserve
             // the written specifier for the graph to place, never compare
             // paths by spelling. This includes require('./a').field = v.
-            const source = declaration.type === 'call_expression' ? declaration
-                : unwrapValueExpression(declaration.childForFieldName('value'), true);
+            const source = declaration.type === 'call_expression' ? declaration : object;
             const specifier = jsLiteralRequireModule(source);
             if (specifier) requiredWrites.push({ module: specifier, members });
         }
@@ -3167,7 +3254,7 @@ function findCallsInCode(code, parser, options = {}) {
                 if (loader?.type === 'identifier' && loader.text === 'require') {
                     if (valueNode.type === 'call_expression') requireAliases.add(nameNode.text);
                     writeAliases.add(decodeJsSpelling(nameNode.text, false));
-                } else if (value?.type === 'identifier' && declaration?.type === 'lexical_declaration' &&
+                } else if ((value?.type === 'identifier' || exportObjectBase(value)) && declaration?.type === 'lexical_declaration' &&
                     declaration.firstChild?.type === 'const') {
                     writeAliases.add(decodeJsSpelling(nameNode.text, false));
                 }
@@ -3312,7 +3399,7 @@ function findCallsInCode(code, parser, options = {}) {
     const mutations = hasRequire && intrinsics.length
         ? intrinsics.map(node => jsIntrinsicMutation(node, moduleScopes, escaped)).filter(Boolean) : [];
     const { reassigned, memberWrites } = moduleReceiverWrites(hasRequire ? writes : [],
-        writeAliases, receiverBindingAt, mutations, options?.onRequiredWrites);
+        writeAliases, receiverBindingAt, mutations, options?.onRequiredWrites, moduleScopes, escaped);
 
     const receiverAliasAt = (ref, key) => {
         if (!ref || (!requireAliases.has(ref.text) && !importAliases.has(ref.text))) return null;

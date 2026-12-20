@@ -321,6 +321,60 @@ describe('fix #926: structural wildcard and type re-exports', () => {
     });
 });
 
+describe('fix #931: member writes through module.exports can mutate the original required object', () => {
+    const install = "module.exports=require('./api');";
+    const write = 'module.exports.probe=next.probe;';
+    const alias = 'const live=module.exports;';
+    const source = 'function probe(){}\nmodule.exports={probe};';
+    const fixture = body => ({
+        'api.js': source,
+        'next.js': source,
+        'other.js': source,
+        'patch.js': "const next=require('./next');\n" + body,
+        'app.js': "const plug=require('./api');\nrequire('./patch');\nfunction use(){return plug.probe()}",
+    });
+    for (const [label, body, changed] of [
+        ['direct', install + write, true],
+        ['stable alias', install + alias + 'module.exports={}; live.probe=next.probe;', true],
+        ['alias chain', install + alias + 'const deep=live; deep.probe=next.probe;', true],
+        ['computed', install + "const field='exports'; module[field]['probe']=next.probe;", true],
+        ['unknown member', install + 'module.exports[key]=next.probe;', true],
+        ['intrinsic', install + "(Object)['assign']((module.exports),{probe:next.probe});", true],
+        ['closure', 'function patch(){' + write + '}' + install + 'patch();', true],
+        ['prior assignment', write + install, false],
+        ['later replacement', install + "module.exports=require('./other');" + write, false],
+        ['old alias', alias + install + 'live.probe=next.probe;', false],
+        ['original exports', install + 'exports.probe=next.probe;', false],
+        ['unrelated member', install + "Reflect.set(module.exports,'other',next.probe);", false],
+        ['shadowed module', install + 'function patch(module){' + write + '}patch({exports:{}});', false],
+        ['shadowed alias', install + alias + 'function patch(live){live.probe=next.probe}patch({});', false],
+        ['copy', "module.exports={...require('./api')};" + write, false],
+    ]) it('checks caller and callee evidence for ' + label, () => {
+        const dir = tmp(fixture(body));
+        try {
+            const index = idx(dir);
+            for (const file of ['api.js', 'next.js']) {
+                const c = index.context('probe', { file });
+                assert.ok(c.meta.account.conserved);
+                assert.strictEqual(c.callers.some(r => r.callerName === 'use'), !changed && file === 'api.js');
+                assert.strictEqual(c.unverifiedCallers.some(r => r.callerName === 'use' &&
+                    r.reason === 'possible-dispatch'), changed);
+            }
+            const c = index.findCallees(index.symbols.get('use')[0], { includeMethods: true, collectAccount: true });
+            assert.deepStrictEqual(c.filter(r => r.tier === 'confirmed').map(r => r.relativePath),
+                changed ? [] : ['api.js']);
+        } finally { rm(dir); }
+    });
+
+    it('stores direct and aliased writes once per load', () => {
+        const dir = tmp(fixture(install + alias + write + "live.key=42; Reflect.set(module.exports,'third',13);"));
+        try {
+            const entry = idx(dir).files.get(path.join(dir, 'patch.js'));
+            assert.deepStrictEqual(entry.requiredWrites, [{ module: './api', members: ['probe', 'key', 'third'] }]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #912: writes through forwarded CommonJS objects and namespace snapshots', () => {
     const api = 'function probe() {}\nmodule.exports={probe};';
     const check = (files, changed) => {
