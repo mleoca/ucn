@@ -12391,3 +12391,133 @@ describe('fix #933: Rust configuration variants distinguish external fields from
         });
     });
 });
+
+describe('fix #928: Rust method probes keep unplaced earlier choices visible', () => {
+    const file = 'src/lib.rs';
+    const cargo = '[package]\nname="probe_hidden"\nversion="1.0.0"\nedition="2021"\n';
+    const token = '#[derive(Clone,Copy)]pub struct Token;';
+    const inherent = 'impl Token{pub fn choose(&self)->u8{1}}';
+    const supplied = 'trait Select:Sized {fn choose(self)->u8{2}}';
+    const required = 'trait Select:Sized {fn choose(self)->u8;}';
+    const body = '{fn choose(self)->u8{2}}';
+    const side = 'mod side{pub ' + supplied + 'impl Select for super::Token{}}';
+    const value = 'let v:Token=Token;v.choose()';
+    const code = (setup, expr = value, selected = inherent) =>
+        [token, selected, setup, 'pub fn run()->u8{' + expr + '}'].join('\n');
+
+    function fixture(source, run, extra = {}) {
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: source, ...extra });
+        try { run(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function query(index, command, name = '2:choose') {
+        const response = execute(index, command, { name: file + ':' + name,
+            ...(command === 'plan' && { renameTo: 'replacement' }) });
+        assert.ok(response.ok, response.error);
+        const result = response.result;
+        assert.ok((result.account || result.meta?.account).conserved);
+        return result;
+    }
+
+    function check(index, hidden) {
+        const callers = query(index, 'context');
+        const callees = query(index, 'context', '4:run');
+        assert.ok(callees.meta.calleeAccount.conserved);
+        assert.deepStrictEqual(callers.callers.map(c => c.line), hidden ? [] : [4]);
+        assert.deepStrictEqual(callers.unverifiedCallers.map(c => [c.line, c.reason]),
+            hidden ? [[4, 'autoref-dispatch']] : []);
+        assert.deepStrictEqual(callees.callees.filter(c => c.name === 'choose').map(c => c.startLine),
+            hidden ? [] : [2]);
+        assert.deepStrictEqual(callees.unverifiedCallees.filter(c => c.name === 'choose').map(c => [c.sites, c.reason]),
+            hidden ? [[[4], 'autoref-dispatch']] : []);
+    }
+
+    function held(index) {
+        check(index, true);
+        const plan = query(index, 'plan');
+        assert.ok(plan.changes.length);
+        assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+    }
+
+    for (const [label, setup, expr] of [
+        ['an inherited trait method', supplied + 'impl Select for Token{}'],
+        ['an explicitly typed self', supplied.replace('(self)', '(self:Self)') + 'impl Select for Token{}'],
+        ['an override through a local alias', required + 'type Alias=Token;impl Select for Alias' + body],
+        ['a generic alias', supplied + 'type Alias<T>=T;impl Select for Alias<Token>{}'],
+        ['a wrapped generic alias', required + 'type Alias<T>=T;type Inner=Alias<Token>;impl Select for Inner' + body],
+        ['a neighboring reference override', supplied + 'impl Select for Token{}impl Select for &Token' + body],
+        ['a raw generic', supplied + 'struct T;impl<r#T> Select for r#T{}'],
+        ['a commented generic', supplied + 'struct T;impl</*a*/ T> Select for T{}'],
+        ['a literal value', supplied + 'impl Select for Token{}', 'Token.choose()'],
+        ['a stored value', supplied + 'impl Select for Token{}struct Bag{v:Token}', 'let b=Bag{v:Token};b.v.choose()'],
+        ['a returned value', supplied + 'impl Select for Token{}fn get()->Token{Token}', 'get().choose()'],
+        ['a typed macro argument', supplied + 'impl Select for Token{}', 'let v:Token=Token;assert_eq!(v.choose(),2);2'],
+        ['an anonymous import', side + 'use self::side::Select as _;'],
+        ['a renamed import', side + 'use self::side::Select as Other;'],
+        ['a glob', side + 'use self::side::*;'],
+        ['an alias re-export', side + 'mod nested{pub use super::side::Select as Other;}use self::nested::Other;'],
+        ['a block import', side, 'use self::side::Select;' + value],
+        ['an import in a block macro', side + 'macro_rules! bring{()=>{use self::side::Select;}}', 'bring!();' + value],
+    ]) it('holds a possible earlier method via ' + label, () => fixture(code(setup, expr), held));
+
+    for (const [label, setup, expr] of [
+        ['a same-step default', supplied.replace('(self)', '(&self)') + 'impl Select for Token{}'],
+        ['a later default', supplied.replace('(self)', '(&mut self)') + 'impl Select for Token{}', 'let mut v=Token;v.choose()'],
+        ['a borrowed value', supplied + 'impl Select for Token{}', 'let v:&Token=&Token;v.choose()'],
+        ['a private sibling trait', side.replace('pub trait', 'trait')],
+        ['an unimported sibling trait', side],
+        ['a glob in a sibling module', side + 'mod other{use super::side::*;}'],
+        ['a distinct qualified type', 'mod side{pub struct Token;}' + supplied + 'impl Select for side::Token{}'],
+        ['an unrelated generic alias', supplied + 'struct Other;type Alias<T>=T;impl Select for Alias<Other>{}'],
+        ['a trait namesake', 'mod side{pub trait Select{}}' + supplied + 'impl side::Select for Token{}'],
+    ]) it('retains the inherent claim with ' + label, () => fixture(code(setup, expr), index => check(index, false)));
+
+    it('probes self behind an alias to a mutable reference', () => {
+        const setup = supplied.replace('(self)', '(&self)') +
+            "type Alias<'a>=&'a mut Token;impl<'a> Select for Alias<'a>{}";
+        fixture(code(setup, 'let mut n=Token;let v:&mut Token=&mut n;v.choose()'), held);
+    });
+
+    it('keeps reference aliases in the candidate order for a shared reference', () => {
+        const setup = supplied + "type Alias<'a>=&'a Token;impl<'a> Select for Alias<'a>{}";
+        fixture(code(setup, 'let v:&Token=&Token;v.choose()', inherent.replace('(&self)', '(self)')), held);
+    });
+
+    it('does not borrow a free function return layer for a local closure', () => {
+        const setup = supplied.replace('(self)', '(&self)') + 'impl Select for Token{}fn get()->Token{Token}';
+        const source = code(setup, 'let n=Token;let get=|| &n;get().choose()', inherent.replace('(&self)', '(self)'));
+        fixture(source, held);
+    });
+
+    it('reports the same uncertain edge in about, impact, verify and plan without a deadcode claim', () => {
+        fixture(code(supplied + 'impl Select for Token{}'), index => {
+            for (const sites of [query(index, 'about').callers.unverified.top, query(index, 'impact').unverifiedSites,
+                query(index, 'verify').unverifiedSites, query(index, 'plan').unverifiedSites]) {
+                assert.deepStrictEqual(sites.map(s => [s.line, s.reason]), [[4, 'autoref-dispatch']]);
+            }
+            assert.ok(!index.deadcode().some(d => d.name === 'choose'));
+        });
+    });
+
+    it('keeps out-of-line defaults across worker, cache and incremental changes', () => {
+        const other = 'src/side.rs';
+        const src = code('mod side;use self::side::Select;');
+        const declaration = 'pub ' + supplied + 'impl Select for super::Token{}';
+        fixture(src, (index, dir) => {
+            held(index);
+            const workers = new ProjectIndex(dir);
+            workers.build(null, { quiet: true, workers: 2 });
+            held(workers);
+            workers.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            held(cached);
+            for (const earlier of [false, true]) {
+                fs.writeFileSync(path.join(dir, other), earlier ? declaration : declaration.replace('(self)', '(&self)'));
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, earlier);
+                check(idx(dir), earlier);
+            }
+        }, { [other]: declaration });
+    });
+});

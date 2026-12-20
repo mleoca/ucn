@@ -8019,7 +8019,8 @@ function findCallers(index, name, options = {}) {
                     }
                     const probe = _rustReceiverProbe(index, filePath, call,
                         options.targetDefinitions[0], callerSymbol);
-                    if (probe === 'unverified') {
+                    if (probe === 'unverified' || collectAccount && _rustHiddenMethodPossible(
+                        index, call, options.targetDefinitions[0], callerSymbol)) {
                         if (collectAccount) {
                             routeUnverified(filePath, fileEntry, call, 'autoref-dispatch', calledAs, {
                                 uncertaintyClass: 'compile-time-dispatch',
@@ -12489,9 +12490,15 @@ function findCallees(index, definition, options = {}) {
                     }
                 }
 
-                if (langTraits(language)?.inherentMethodsPrecedeTraitImpls && callee.traitImpl) {
-                    const undecided = siteIds.filter(siteId => _rustExternalInherentPossible(
-                        index, def.file, siteEvidence.get(siteId).call, callee));
+                if (langTraits(language)?.inherentMethodsPrecedeTraitImpls &&
+                    (callee.traitImpl || collectAccount && callee.selfParamKind)) {
+                    const undecided = siteIds.filter(siteId => {
+                        const { call, options } = siteEvidence.get(siteId);
+                        if (callee.traitImpl) return _rustExternalInherentPossible(index, def.file, call, callee);
+                        const typed = !call.receiverType && options.receiverType === callee.className
+                            ? { ...call, receiverType: options.receiverType } : call;
+                        return _rustHiddenMethodPossible(index, typed, callee, def);
+                    });
                     for (const siteId of undecided) noteUnverified(siteId,
                         siteEvidence.get(siteId).call, 'autoref-dispatch');
                     if (undecided.length === siteIds.length) continue;
@@ -23420,8 +23427,12 @@ function _rustCompetingOwners(index) {
         }
     }
     const impls = [];
+    const projections = [];
     for (const symbols of index.symbols.values()) {
-        for (const impl of symbols) if (impl.type === 'impl' && impl.traitName) impls.push(impl);
+        for (const impl of symbols) {
+            if (impl.type === 'impl' && impl.traitName) impls.push(impl);
+            if (impl.aliasOf && impl.aliasTypeParameters?.includes(impl.aliasOf)) projections.push(impl.name);
+        }
     }
     const roots = new Map();
     for (const key of adjacent.keys()) {
@@ -23439,12 +23450,12 @@ function _rustCompetingOwners(index) {
         if (!byTrait.has(trait)) byTrait.set(trait, []);
         byTrait.get(trait).push(impl);
     }
-    const result = { root, byTrait };
+    const result = { root, byTrait, projected: new Set(projections.map(root)) };
     memo.set('competingOwners', result);
     return result;
 }
 
-function _rustWrittenImpl(index, site) {
+function _rustWrittenItem(index, site, kind = 'impl_item') {
     // A member expansion inside a written impl has a fractional
     // span rooted at its invocation. A generated impl has no header
     // here and supplies no proof.
@@ -23454,7 +23465,7 @@ function _rustWrittenImpl(index, site) {
     try { tree = index._getParsedTree(site.file, index._readFile(site.file), 'rust'); }
     catch { return null; }
     let node = tree?.rootNode.descendantForIndex(Math.floor(start));
-    while (node && node.type !== 'impl_item') node = node.parent;
+    while (node && node.type !== kind) node = node.parent;
     return node;
 }
 
@@ -23463,7 +23474,7 @@ function _rustWrittenImpl(index, site) {
 // in the same header: names alone would conflate other::SameTrait.
 function _rustForwardingImpl(index, site, name) {
     if (!site.implSelfRef || !site.traitName) return false;
-    const impl = _rustWrittenImpl(index, site);
+    const impl = _rustWrittenItem(index, site);
     if (impl?.childForFieldName('type')?.childForFieldName('type')?.text !== name) return false;
     const trait = impl.childForFieldName('trait')?.text;
     return trait === site.traitName && impl.namedChildren.some(list =>
@@ -23472,14 +23483,11 @@ function _rustForwardingImpl(index, site, name) {
             p.childForFieldName('bounds')?.namedChildren.some(bound => bound.text === trait)));
 }
 
-// Which project receivers might have same-named methods both inside and
-// outside a rename? A blanket impl can apply to any concrete type, and
-// an impl inheriting a default has no method record under its type name.
-function rustMethodCompetitors(index, definitions, renamed, trait) {
-    const members = definitions.filter(d => d.className && d.type === 'method' &&
-        index.files.get(d.file)?.language === 'rust');
-    if (members.length < 2 || members.every(d => renamed.has(d))) return null;
-    const { root, byTrait } = _rustCompetingOwners(index);
+// A blanket impl can apply to any concrete type, and an impl inheriting
+// a default has no method record under its type name. Include both when
+// considering possible owners, never as positive identity evidence.
+function _rustMethodOwners(index, members, renamed = null, trait = null) {
+    const { root, byTrait, projected } = _rustCompetingOwners(index);
     const { rustProjectTraits } = require('./contract-membership');
     const mayImplement = (impl, declaration) => {
         const base = _rustTraitBase(impl.traitName);
@@ -23490,8 +23498,21 @@ function rustMethodCompetitors(index, definitions, renamed, trait) {
     const owners = new Map();
     const blankets = [];
     const add = (name, member, blanket, impl) => {
-        const key = root(name);
-        const info = { name, inside: renamed.has(member), site: impl || member, hidden: blanket || !!impl };
+        let key = root(name);
+        const site = impl || member;
+        if (!blanket && (projected.has(key) || site.generics || site.ownerGenerics)) {
+            const node = _rustWrittenItem(index, site);
+            if (_rustImplParameter(node, name)) blanket = true;
+            else if (projected.has(key)) {
+                // In type Id<T> = T the selected owner is the supplied
+                // argument, not an item coincidentally named T.
+                const type = _rustProbeBinding(index, site, node?.childForFieldName('type'));
+                if (type?.def) key = root(type.def.name);
+                else blanket = true;
+            }
+        }
+        const info = { name, member, blanket, inside: renamed?.has(member),
+            site, hidden: blanket || !!impl };
         if (blanket) {
             if (!_rustForwardingImpl(index, info.site, name)) blankets.push(info);
         } else {
@@ -23512,17 +23533,29 @@ function rustMethodCompetitors(index, definitions, renamed, trait) {
             if (!mayImplement(impl, declaration)) continue;
             const overridden = members.some(d => d.traitName === impl.traitName &&
                 d.className === impl.name && d.file === impl.file &&
-                d.startLine >= impl.startLine && d.startLine <= impl.endLine);
+                require('./rust-modules').rustItemEncloses(impl, d));
             if (!overridden) add(impl.name, member, _genericParamNames(impl.generics)?.has(impl.name), impl);
         }
     }
+    return { owners, blankets, root };
+}
+
+// Which project receivers might have same-named methods both inside and
+// outside a rename?
+function rustMethodCompetitors(index, definitions, renamed, trait) {
+    const members = definitions.filter(d => d.className && d.type === 'method' &&
+        index.files.get(d.file)?.language === 'rust');
+    if (members.length < 2 || members.every(d => renamed.has(d))) return null;
+    const groups = _rustMethodOwners(index, members, renamed, trait);
+    if (groups.missing) return groups;
+    const { owners, blankets, root } = groups;
     const overlap = new Set();
     const hidden = new Set();
     const sameOwner = entries => {
         const seen = new Map();
         for (const { name, site, inside } of entries) {
             if (site.macroExpansion) return true;
-            const node = _rustWrittenImpl(index, site);
+            const node = _rustWrittenItem(index, site);
             if (node?.childForFieldName('type')?.type !== 'type_identifier') return true;
             const binding = require('./rust-names').resolveRustName(index, site.file, site.startLine, name,
                 'type', null, { startIndex: site.sourceSpan.start, alternatives: true });
@@ -23546,6 +23579,180 @@ function rustMethodCompetitors(index, definitions, renamed, trait) {
         }
     }
     return overlap.size ? { overlap, hidden, root } : null;
+}
+
+// The flow witness may establish a type without carrying its reference
+// layer. An exact by-value field or producer declaration can still rule
+// out starting the probe with a reference.
+function _rustDirectOwnedProbe(index, call, caller, owner) {
+    let source;
+    if (call.receiverRootType && call.receiverField && !call.receiverFields?.length) {
+        const fields = _typedFieldDefinitions(index, index.symbols.get(call.receiverField) || []).byClass.get(call.receiverRootType);
+        if (fields?.length === 1 && fields[0].fieldType === owner.name) source = fields[0];
+    } else if (call.receiverIsChainRoot && call.receiverCallIsMethod && call.receiver === owner.name) {
+        const members = (index.symbols.get(call.receiverCall) || []).filter(d =>
+            d.className === owner.name && d.type === 'method');
+        return members.length === 1 && !members[0].selfParamKind && !members[0].traitImpl &&
+            members[0].returnType === 'Self' && ownerRefOf(index, members[0])?.def === owner;
+    } else if (call.receiverCall && !call.receiverCallIsMethod && !call.receiverCallIsMacro) {
+        if (!caller?.file || !Number.isInteger(call.receiverCallStart)) return false;
+        const producer = getCachedCallsBearing(index, caller.file, call.receiverCall)?.find(c =>
+            c.name === call.receiverCall && c.callStart === call.receiverCallStart);
+        if (!producer || producer.localShadow || producer.scopeBinding || producer.isMethod) return false;
+        const defs = index.symbols.get(call.receiverCall);
+        if (defs?.length === 1 && defs[0].type === 'function' && defs[0].returnType === owner.name) source = defs[0];
+    }
+    if (!source || source.generics || source.ownerGenerics || source.macroExpansion) return false;
+    const binding = require('./rust-names').resolveRustName(index, source.file, source.startLine, owner.name,
+        'type', null, { startIndex: source.sourceSpan?.start });
+    return binding?.defs?.length === 1 && binding.defs[0] === owner;
+}
+
+// Generic spelling is not reliable for raw identifiers and comments.
+// Read the parameter declarations from the written impl.
+function _rustImplParameter(node, name) {
+    const plain = text => text?.startsWith('r#') ? text.slice(2) : text;
+    return node?.childForFieldName('type_parameters')?.namedChildren.some(p => {
+        const id = p.type === 'type_identifier' ? p : p.childForFieldName('left');
+        return id?.type === 'type_identifier' && plain(id.text) === plain(name);
+    });
+}
+
+// A type alias can introduce references the impl header doesn't spell
+// (`type Alias<'a> = &'a Token`). Keep these behind the method's own self
+// layer. An opaque path cannot prove that two namespaces are distinct.
+function _rustProbeBinding(index, site, node, refs = [], depth = 0) {
+    if (!node || depth > 4 || site.macroExpansion) return null;
+    while (node?.type === 'reference_type') {
+        refs.push(node.namedChildren.some(c => c.type === 'mutable_specifier') ? '&mut' : '&');
+        node = node.childForFieldName('type');
+    }
+    const supplied = node?.childForFieldName('type_arguments')?.namedChildren.filter(c =>
+        !c.type.endsWith('comment'));
+    if (node?.type === 'generic_type') node = node.childForFieldName('type');
+    if (!node || site.aliasTypeParameters?.includes(node.text)) return null;
+    if ((site.generics || site.ownerGenerics) && _rustImplParameter(_rustWrittenItem(index, site), node.text)) return null;
+    const { resolveRustName, resolveRustPathQualifier } = require('./rust-names');
+    const startIndex = site.sourceSpan.start;
+    const binding = node.type === 'type_identifier'
+        ? resolveRustName(index, site.file, site.startLine, node.text, 'type', null, { startIndex })
+        : node.type === 'scoped_type_identifier'
+            ? resolveRustPathQualifier(index, site.file, site.startLine, node.text, null, startIndex) : null;
+    if (binding?.defs?.length !== 1) return null;
+    const def = binding.defs[0];
+    if (def.type === 'type') {
+        const param = def.aliasTypeParameters?.indexOf(def.aliasOf) ?? -1;
+        if (param !== -1) {
+            if (supplied?.length !== def.aliasTypeParameters.length || def.aliasTypeText !== def.aliasOf) return null;
+            return _rustProbeBinding(index, site, supplied[param], refs, depth + 1);
+        }
+        const alias = _rustWrittenItem(index, def, 'type_item');
+        return _rustProbeBinding(index, def, alias?.childForFieldName('type'), refs, depth + 1);
+    }
+    return ['trait', 'struct', 'enum', 'union'].includes(def.type) ? { def, refs } : null;
+}
+
+function _rustHiddenMember(index, info) {
+    const { member, site, blanket } = info;
+    const node = _rustWrittenItem(index, site);
+    const trait = _rustProbeBinding(index, site, node?.childForFieldName('trait'))?.def;
+    const owner = blanket ? null : _rustProbeBinding(index, site, node?.childForFieldName('type'));
+    const layers = _rustMemberReceiverLayers({ selfParamKind: member.selfParamKind,
+        implSelfRef: owner ? null : site.implSelfRef });
+    return { trait, owner: owner?.def, layers: owner && layers ? [...layers, ...owner.refs] : layers };
+}
+
+// A project trait in a different module must be brought into scope.
+// An anonymous or renamed import, a glob or generated code can all do
+// that. Absence of the plain trait name alone cannot settle it.
+function _rustHiddenTraitAvailable(index, trait, caller, call, root) {
+    if (!caller?.file || caller.traitImpl || trait.macroExpansion || call.macroExpansion || call.inMacro) return true;
+    const { rustModulePathAt, rustItemAccessible, moduleTree } = require('./rust-modules');
+    const tree = moduleTree(index);
+    if (tree.placementsOf(trait.file).length !== 1 || tree.placementsOf(caller.file).length !== 1) return true;
+    const declared = rustModulePathAt(index, trait.file, trait.startLine, trait.sourceSpan?.start);
+    const used = rustModulePathAt(index, caller.file, call.line, call.callStart);
+    if (!declared || !used) return true;
+    if (declared.root === used.root) {
+        if (declared.segs.join('::') === used.segs.join('::')) return true;
+        if (!trait.modifiers?.length && !rustItemAccessible(index, trait.modifiers, trait.file,
+            trait.startLine, caller.file, call.line, trait.sourceSpan?.start, call.callStart)) return false;
+    }
+    const entry = index.files.get(caller.file);
+    if (!entry || entry.itemMacros?.length || entry.rustMacroExpansion?.blind?.length) return true;
+    const name = root(trait.name);
+    for (const use of entry.importDetails || []) {
+        if (use.type === 'include') return true;
+        const scope = rustModulePathAt(index, caller.file, use.line, use.statementStart);
+        if (!scope) return true;
+        if (scope.segs.join('::') !== used.segs.join('::')) continue;
+        if (use.type === 'use-glob') return true;
+        if (use.type !== 'use') continue;
+        if (!use.names?.length || use.names.some(s => s === '_' || s === '*' || root(s) === name) ||
+            root(use.module?.split('::').at(-1)) === name) return true;
+    }
+    // A block macro preceding the call can introduce local imports.
+    const fn = _rustWrittenItem(index, caller, 'function_item');
+    return !fn || fn.hasError || !Number.isInteger(call.callStart) ||
+        fn.descendantsOfType('macro_invocation').some(m => m.startIndex < call.callStart);
+}
+
+// A method hidden behind a type alias, a blanket impl or an inherited
+// trait default is absent from the concrete type's member list. An earlier
+// probe step can therefore defeat a unique inherent method (fix #928).
+// Never use a possible owner to confirm a call or to exclude a declaration.
+function _rustHiddenMethodPossible(index, call, target, caller) {
+    if (!call.isMethod || call.isPathCall || !target.selfParamKind || target.traitImpl ||
+        target.type !== 'method' || !target.className || _definitionHasGenericOwner(target)) return false;
+    const layers = _rustMemberReceiverLayers(target);
+    if (!layers) return false;
+    const receiver = _rustCallReceiver(index, call, caller, target);
+    if (receiver && _rustProbeStep(layers, receiver.layers) === 0) return false;
+    const memo = index._opMemo?.('rustHiddenMethods', () => new Map());
+    let groups = memo?.get(target.name);
+    if (groups === undefined) {
+        const members = (index.symbols.get(target.name) || []).filter(d => d.className && d.type === 'method' &&
+            index.files.get(d.file)?.language === 'rust');
+        groups = members.length < 2 || !members.some(d => d.traitImpl ||
+            ownerRefOf(index, d)?.def?.type === 'trait') ? null : _rustMethodOwners(index, members);
+        memo?.set(target.name, groups);
+    }
+    if (!groups) return false;
+    const { owners, blankets, root } = groups;
+    const own = owners.get(root(target.className)) || [];
+    const others = own.filter(info => info.hidden || info.name !== target.className);
+    if (!others.length && !blankets.length) return false;
+    const actual = ownerRefOf(index, target);
+    if (!actual?.def || !['struct', 'enum', 'union'].includes(actual.def.type)) return false;
+    const possible = receiver ? [receiver.layers] :
+        _rustDirectOwnedProbe(index, call, caller, actual.def) ? [[]] : [[], ['&'], ['&mut']];
+    for (const info of others.concat(blankets)) {
+        const { member, site } = info;
+        if (member === target || !member.selfParamKind) continue;
+        const { trait, owner, layers: candidate } = info.probe ||= _rustHiddenMember(index, info);
+        if (owner && owner !== actual.def) {
+            const item = _rustWrittenItem(index, target);
+            const binding = _rustProbeBinding(index, target, item?.childForFieldName('type'));
+            if (binding?.def && binding.def !== owner) continue;
+        }
+        if (trait?.type === 'trait') {
+            if (site !== member && (trait.file !== member.file ||
+                !require('./rust-modules').rustItemEncloses(trait, member))) continue;
+            if (!_rustHiddenTraitAvailable(index, trait, caller, call, root)) continue;
+        }
+        if (!candidate) return true;
+        for (const view of possible) {
+            const wanted = _rustProbeStep(layers, view);
+            if (wanted <= 0) continue;
+            const earlier = other => {
+                const step = _rustProbeStep(other, view);
+                return step >= 0 && step < wanted;
+            };
+            if (earlier(candidate)) return true;
+            if (!owner && view.length && earlier([...candidate, ...view])) return true;
+        }
+    }
+    return false;
 }
 
 /**

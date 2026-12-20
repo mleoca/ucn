@@ -1660,12 +1660,20 @@ function rustTypeRefKind(typeNode) {
 
 /**
  * How a method takes `self`: 'value' (`self`, `mut self`), '&' (`&self`),
- * '&mut' (`&mut self`); null for associated functions or typed self
- * (`self: Box<Self>`), which method probing here does not model.
+ * '&mut' (`&mut self`). This includes the corresponding explicit forms
+ * (`self: &'a Self`). Associated functions and arbitrary self types such
+ * as `self: Box<Self>` have no layer in this probe.
  */
 function rustSelfParamKind(paramsNode) {
     const selfParameter = paramsNode?.namedChildren?.find(child => child.type === 'self_parameter');
-    if (!selfParameter) return null;
+    if (!selfParameter) {
+        const typed = paramsNode?.namedChildren?.find(p =>
+            p.type === 'parameter' && p.childForFieldName('pattern')?.type === 'self');
+        const type = typed?.childForFieldName('type');
+        const inner = type?.type === 'reference_type' ? type.childForFieldName('type') : type;
+        if (inner?.type !== 'type_identifier' || inner.text !== 'Self') return null;
+        return type.type === 'reference_type' ? rustTypeRefKind(type) : 'value';
+    }
     let reference = false;
     let mutable = false;
     for (let i = 0; i < selfParameter.childCount; i++) {
@@ -1974,6 +1982,7 @@ function extractTraitMembers(traitNode, codeOrLines) {
                 // OWN visibility — a method of a private trait is not `pub`,
                 // and 'public' is not a Rust modifier ('pub'/'pub(crate)'/...).
                 const traitVisibility = extractVisibility(traitNode.text);
+                const selfParamKind = rustSelfParamKind(paramsNode);
                 members.push({
                     name: nameNode.text,
                     startLine,
@@ -1981,6 +1990,7 @@ function extractTraitMembers(traitNode, codeOrLines) {
                     sourceSpan,
                     memberType: 'method',
                     isMethod: true,
+                    ...(selfParamKind && { selfParamKind }),
                     // A trait method without a body is one every impl must
                     // supply; one with a body is a provided default.
                     ...(child.type === 'function_signature_item' && { requiredMember: true }),
@@ -2154,6 +2164,7 @@ function extractImplMembers(implNode, codeOrLines, typeName) {
                 const memberGenerics = extractGenerics(child);
                 const genericBounds = extractGenericBounds(child);
                 const callbackParamTypes = extractRustCallbackParamTypes(paramsNode, child);
+                const selfParamKind = rustSelfParamKind(paramsNode);
                 let returnTypeResolved = returnType
                     ? rustResolveSelfProjections(child, associatedTypes) : null;
                 if (returnType && !returnTypeResolved && /\bSelf\s*::/.test(returnType)) {
@@ -2184,7 +2195,7 @@ function extractImplMembers(implNode, codeOrLines, typeName) {
                     ...(ownerSelfArgs && { ownerSelfArgs }),
                     ...(implSelfRef && { implSelfRef }),
                     ...(implSelfQualifier && { implSelfQualifier }),
-                    ...(rustSelfParamKind(paramsNode) && { selfParamKind: rustSelfParamKind(paramsNode) }),
+                    ...(selfParamKind && { selfParamKind }),
                     ...(iteratorItemType && { iteratorItemType }),
                     ...(docstring && { docstring }),
                     // Method-level type params (fix #229): generic-param receiver
