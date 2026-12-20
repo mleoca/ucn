@@ -3611,6 +3611,10 @@ function findCallsInCode(code, parser) {
         const scope = isFunctionNode(owner) ? owner.childForFieldName('body') : owner;
         if (!scope) return;
         if (!aliases.has(name)) aliases.set(name, []);
+        // Repeating a var declaration without a value leaves the old
+        // binding and its initializer intact.
+        if (target === null && !declarator.childForFieldName('value') &&
+            aliases.get(name).some(other => sameNode(other.scope, scope))) return;
         aliases.get(name).push({ target, declarator, scope });
     };
     // A loop's 'var' is hoisted to its containing function, including
@@ -3648,21 +3652,38 @@ function findCallsInCode(code, parser) {
         if (!reachesAlias(ref, localBlock ? block : scope, name)) return;
         const initializer = declarator.childForFieldName('value');
         const alternatives = Array.isArray(target);
+        let visible = target != null;
         let uncertain = alternatives && (target.length < 2 || target[0] !== target[1]);
-        if (!uncertain && declarator.childForFieldName('name').type === 'identifier') {
+        if (visible && !uncertain && declarator.childForFieldName('name').type === 'identifier') {
             // The initializer can itself be shadowed, e.g. a function
             // parameter with the same name as an outer export.
             const token = alternatives ? initializer.childForFieldName('consequence') : initializer;
             const source = token.text;
             if (!reachesAlias(token, tree.rootNode, source)) {
                 const binding = referenceScope(token, 'javascript', moduleScopes);
-                if (binding.local && !binding.defRows?.length) return;
+                if (binding.local && !binding.defRows?.length) visible = false;
                 if (!binding.local || statementsDeclaring(tree.rootNode, source).length ||
                     possiblyWritten(source)) uncertain = true;
             } else if (possiblyWritten(source, { scope: tree.rootNode })) uncertain = true;
         }
-        if (declarator.parent?.firstChild?.type !== 'const' &&
-            (varBindings.get(name)?.get(scope.id) === null || possiblyWritten(name, best, ref))) uncertain = true;
+        if (declarator.parent?.firstChild?.type !== 'const') {
+            if (varBindings.get(name)?.get(scope.id) === null) uncertain = true;
+            const writes = aliasWrites(name, best);
+            if (writes) {
+                const end = standaloneEnd(ref, declarator);
+                if (writes.first < end) uncertain = true;
+                // Keep all possible targets. The call's execution order
+                // and declared type are not proved by an assignment.
+                let names;
+                for (const [source, at] of writes.targets) {
+                    if (at >= end) continue;
+                    names ||= new Set(visible ? (alternatives ? target : [target]) : []);
+                    names.add(source);
+                }
+                if (names) return { resolvedNames: [...names], uncertain: true };
+            }
+        }
+        if (!visible) return;
         return {
             ...(alternatives ? { resolvedNames: target } : { resolvedName: target }),
             ...(uncertain && { uncertain: true }),
@@ -4302,21 +4323,19 @@ function findCallsInCode(code, parser) {
     // invocation in the very block that declared the alias. A closure may
     // run later and a loop may revisit the same site, so use no source
     // order proof across these boundaries.
-    const definitelyLater = (write, declarator, ref) => {
-        if (!ref) return false;
+    const standaloneEnd = (ref, declarator) => {
         const callee = ref.parent?.type === 'member_expression' || ref.parent?.type === 'subscript_expression'
             ? ref.parent : ref;
         const statement = callee.parent?.parent;
         const block = statement?.parent;
-        return statement?.type === 'expression_statement' && write.parent?.type === 'expression_statement' &&
-            statement.endIndex <= write.startIndex && sameNode(block, write.parent.parent) &&
-            sameNode(block, declarator.parent?.parent) && (block.type === 'program' ||
-                (block.type === 'statement_block' && isFunctionNode(block.parent)));
+        return statement?.type === 'expression_statement' && sameNode(block, declarator.parent?.parent) &&
+            (block.type === 'program' || block.type === 'statement_block' && isFunctionNode(block.parent))
+            ? statement.endIndex : Infinity;
     };
     // Index possible assignments lazily and ignore proven unrelated
     // writes to another binding of the same name.
     let writtenNames;
-    const possiblyWritten = (name, binding, ref) => {
+    const writesOf = name => {
         if (!writtenNames) {
             writtenNames = new Map();
             for (const write of writes) {
@@ -4334,11 +4353,54 @@ function findCallsInCode(code, parser) {
                 }
             }
         }
-        const list = writtenNames.get(name);
-        return !!list && (!binding || list.some(({ token, write }) =>
-            token.startIndex >= binding.scope.startIndex && token.endIndex <= binding.scope.endIndex &&
-            !definitelyLater(write, binding.declarator, ref) &&
-            (reachesAlias(token, binding.scope, name) || referenceScope(token, 'javascript', moduleScopes) === 'unknown')));
+        return writtenNames.get(name);
+    };
+    const affectsAlias = (name, { token }, binding) =>
+        token.startIndex >= binding.scope.startIndex && token.endIndex <= binding.scope.endIndex &&
+        (reachesAlias(token, binding.scope, name) || referenceScope(token, 'javascript', moduleScopes) === 'unknown');
+    const possiblyWritten = (name, binding) => {
+        const list = writesOf(name);
+        return !!list && (!binding || list.some(entry => affectsAlias(name, entry, binding)));
+    };
+    const assignedTargets = ({ token, write }, name, scope) => {
+        if (write.type !== 'assignment_expression' && !(write.type === 'augmented_assignment_expression' &&
+            ['&&=', '||=', '??='].includes(write.childForFieldName('operator')?.type))) return [];
+        const left = unwrapValueExpression(write.childForFieldName('left'), true);
+        if (!sameNode(token, left) || !reachesAlias(token, scope, name)) return [];
+        const right = unwrapValueExpression(write.childForFieldName('right'), true);
+        const choices = right?.type === 'ternary_expression'
+            ? [right.childForFieldName('consequence'), right.childForFieldName('alternative')] : [right];
+        const targets = [];
+        for (const choice of choices) {
+            const value = unwrapValueExpression(choice, true);
+            if (value?.type !== 'identifier') continue;
+            const source = decodeJsSpelling(value.text, false);
+            if (!source || source === name || !reachesAlias(value, tree.rootNode, source)) continue;
+            targets.push(source);
+        }
+        return targets;
+    };
+
+    // Summarize writes once per binding. Repeated assignments of the
+    // same function must not revisit every write for every invocation.
+    const aliasWrites = (name, binding) => {
+        const list = writesOf(name);
+        if (!list) return null;
+        if (binding.writes) return binding.writes;
+        const summary = binding.writes = { first: Infinity, targets: new Map() };
+        for (const entry of list) {
+            if (!affectsAlias(name, entry, binding)) continue;
+            const { write } = entry;
+            // Only a direct statement in the declaration's block can
+            // be ruled out by the call's position. Otherwise include it.
+            const at = write.parent?.type === 'expression_statement' &&
+                sameNode(write.parent.parent, binding.declarator.parent?.parent) ? write.startIndex : -1;
+            summary.first = Math.min(summary.first, at);
+            for (const source of assignedTargets(entry, name, binding.scope)) {
+                if (at < (summary.targets.get(source) ?? Infinity)) summary.targets.set(source, at);
+            }
+        }
+        return summary;
     };
 
     // The destructuring that binds `name` at `refNode`, when the innermost
@@ -4540,6 +4602,9 @@ function findCallsInCode(code, parser) {
             if (nameNode?.type === 'identifier' && initNode?.type === 'identifier') {
                 // Simple alias: const p = parse
                 recordAlias(nameNode.text, initNode.text, node);
+            } else if (nameNode?.type === 'identifier' && (!initNode || initNode.type === 'null') &&
+                node.parent?.firstChild?.type !== 'const') {
+                recordAlias(nameNode.text, null, node);
             }
             // One-hop const alias (fix #381): `const c = cfg` with a typed
             // cfg carries cfg's type; `const c = this.config` receives like

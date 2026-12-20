@@ -11132,8 +11132,11 @@ function findCallees(index, definition, options = {}) {
             }
 
             // Resolve binding within this file (without mutating cached call objects)
-            let calleeKey = call.bindingId || effectiveName;
-            let bindingResolved = call.bindingId;
+            // The shared binding of a mutable module variable describes
+            // the alias, not either candidate supplied to the opt-in list.
+            const aliasCandidate = !collectAccount && options.includeUncertain && ambiguousAliasTarget(call);
+            let bindingResolved = aliasCandidate ? undefined : call.bindingId;
+            let calleeKey = bindingResolved || effectiveName;
             let isUncertain = call.uncertain;
             let uncertainReason = ambiguousAliasTarget(call) ? 'ambiguous-binding' : null;
             let compilerResolvedBare = false;
@@ -11185,7 +11188,7 @@ function findCallees(index, definition, options = {}) {
                     }
                 }
             }
-            if (!call.bindingId && !compilerResolvedBare && fileEntry?.bindings) {
+            if (!call.bindingId && !compilerResolvedBare && !aliasCandidate && fileEntry?.bindings) {
                 // A method terminal resolves through its receiver in every
                 // supported language, not through a bare file/package binding.
                 // This includes deep/chained structural receivers and nominal

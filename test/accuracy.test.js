@@ -1731,7 +1731,7 @@ module.exports = { handleSuccess, handleError, main, doRequest };
 
 describe('12. Alias Tracking Edge Cases', () => {
 
-    it('LIMITATION: alias reassignment — only first assignment tracked', () => {
+    it('fix #881: alias reassignment retains both plausible targets for review', () => {
         const d = tmp({
             'package.json': '{"name":"t"}',
             'lib.js': `
@@ -1745,20 +1745,22 @@ module.exports = { parseCSV, parseJSON, process };
         try {
             const index = idx(d);
             const def = index.symbols.get('process')?.[0];
-            // The initializer remains visible as a candidate, but it
-            // cannot be the proven target of the call after reassignment.
+            const targets = ['parseCSV', 'parseJSON'];
             const callees = index.findCallees(def, { includeUncertain: true });
-            assert.deepStrictEqual(callees.map(c => [c.name, c.resolution]), [['parseCSV', 'uncertain']]);
+            assert.deepStrictEqual(callees.map(c => [c.name, c.resolution]),
+                targets.map(name => [name, 'uncertain']));
             assert.strictEqual(index.findCallees(def).length, 0);
             const counted = index.findCallees(def, { collectAccount: true });
             assert.deepStrictEqual(counted.unverifiedCallees.map(c => [c.name, c.reason, c.callCount]),
                 [['parser', 'ambiguous-binding', 1]]);
             assert.ok(counted.calleeAccount.conserved);
-            const impact = index.impact('parseCSV');
-            assert.strictEqual(impact.byFile.length, 0);
-            assert.deepStrictEqual(impact.unverifiedSites.map(c => [c.callerName, c.reason]),
-                [['process', 'ambiguous-binding']]);
-            assert.ok(impact.account.conserved);
+            for (const name of targets) {
+                const impact = index.impact(name);
+                assert.strictEqual(impact.byFile.length, 0);
+                assert.deepStrictEqual(impact.unverifiedSites.map(c => [c.callerName, c.reason]),
+                    [['process', 'ambiguous-binding']]);
+                assert.ok(impact.account.conserved);
+            }
         } finally { rm(d); }
     });
 

@@ -684,6 +684,92 @@ describe('fix #867: computed keys respect lexical scope at each use', () => {
     });
 });
 
+describe('fix #881: JavaScript alias calls retain possible assigned targets', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const functions = [
+        'function price(x) { return x; }',
+        'function tax(x) { return x * 2; }',
+        'function fee(x) { return x + 3; }',
+    ];
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) it('tracks writes without claiming dispatch in .' + ext, () => {
+        const source = [...functions,
+            'function run(flag) {',
+            '  let quote = price;',
+            '  quote(0);',
+            '  quote = tax;',
+            '  quote(1);',
+            '  quote = flag ? tax : fee;',
+            '  quote.apply(null, [2]);',
+            '  quote = tax;',
+            '  return quote.call(null, 3);',
+            '}',
+            'function later() { let q = price; function use() { return q(4); } q = tax; return use(); }',
+            'function choose(flag) { let q; if (flag) q = tax; else q = fee; return q(5); }',
+            'function loop() { let q = price; for (let n = 0; n < 2; n++) { q(6); q = tax; } }',
+        ].join('\n');
+        const file = 'rates.' + ext;
+        const dir = tmp({ [file]: ext === 'html' ? '<script>' + source + '</script>' : source });
+        try {
+            const fresh = idx(dir);
+            fresh.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const index of [fresh, cached]) {
+                const expected = { price: [8, 10, 12, 14, 16], tax: [8, 10, 12, 14, 15, 16], fee: [10, 12, 15] };
+                for (const [name, lines] of Object.entries(expected)) {
+                    const impact = index.impact(name);
+                    assert.deepStrictEqual(impact.byFile.flatMap(group => group.sites.map(s => s.line)),
+                        name === 'price' ? [6] : [], name);
+                    assert.deepStrictEqual(impact.unverifiedSites.map(site => site.line), lines, name);
+                    assert.ok(impact.unverifiedSites.every(site => site.reason === 'ambiguous-binding'), name);
+                    assert.ok(impact.account.conserved);
+                }
+                const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+                assert.strictEqual(trace.result.treeAccount.callSites.confirmed, 1);
+                assert.strictEqual(trace.result.treeAccount.callSites.unverified, 3);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('keeps module alias alternatives distinct from each other and from direct calls', () => {
+        const dir = tmp({ 'rates.js': [...functions,
+            'let quote = price; var backup = price; var backup;',
+            'quote = tax; backup = fee;',
+            'function run() { price(1); return quote(2) + backup(3); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const def = index.symbols.get('run')[0];
+            const visible = index.findCallees(def, { includeUncertain: true });
+            assert.deepStrictEqual(visible.map(c => [c.name, c.callCount, c.resolution]), [
+                ['price', 2, 'uncertain'], ['price', 1, 'exact-binding'], ['tax', 1, 'uncertain'], ['fee', 1, 'uncertain'],
+            ]);
+            assert.deepStrictEqual(index.findCallees(def).map(c => [c.name, c.callCount]), [['price', 1]]);
+        } finally { rm(dir); }
+    });
+
+    it('checks both bindings and ignores property writes, patterns and non-callable assignment operators', () => {
+        const dir = tmp({ 'rates.js': [...functions,
+            'function shadowed() { let q = price; function nested(tax) { q = tax; } nested(fee); return q(1); }',
+            'function other() { let q = price; { let q; q = tax; } return q(2); }',
+            'function member() { let q = price; q.prop = tax; return q(3); }',
+            'function pattern() { let q = price; ({ value: q } = tax); return q(4); }',
+            'function add() { let q = price; q += tax; return q(5); }',
+            'function escaped() { let q = price; (\\u0071) = ((t\\u0061x)); return q(6); }',
+            'function logical() { let q = price; q &&= tax; return q(7); }',
+            'function partial() { let q = null; q = tax; return q.bind(null, 8); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const tax = index.impact('tax');
+            assert.deepStrictEqual(tax.byFile, []);
+            assert.deepStrictEqual(tax.unverifiedSites.map(site => site.line), [9, 10]);
+            assert.deepStrictEqual(tax.callableReferences.map(site => [site.line, site.tier]), [[6, 'confirmed'], [11, 'unverified']]);
+            assert.deepStrictEqual(index.impact('price').byFile.flatMap(group => group.sites.map(s => s.line)), [5, 6]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #817: stable aliases resolve at their actual lexical binding', () => {
     const { applyRenamePlan } = require('./helpers');
     const sources = [

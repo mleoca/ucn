@@ -2412,4 +2412,21 @@ CASES.push(
             'const key = "send";', 'export function run(key: "other") { return new Handler()[key](1); }') } },
 );
 
+// The changed function is assigned to an alias. Its written call
+// arguments can be accepted or rejected depending on the alias type.
+CASES.push(
+    { id: 'ts-assigned-alias-inferred', lang: 'ts', expect: 'break', answer: 'REVIEW_REQUIRED',
+        detail: 'tax:modified=review(header)',
+        base: { 'cost.ts': L('export function tax(x: number) { return x * 2; }',
+            'export function run() { let q; q = tax; return q(1); }') },
+        after: { 'cost.ts': L('export function tax(x: number, y: number) { return x * 2; }',
+            'export function run() { let q; q = tax; return q(1); }') } },
+    { id: 'ts-assigned-alias-declared', lang: 'ts', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: 'tax:modified=review(header)',
+        base: { 'cost.ts': L('export function tax(x: number) { return x * 2; }', 'function price(x: number) { return x; }',
+            'export function run() { let q: (...args: number[]) => number = price; q = tax; return q(1); }') },
+        after: { 'cost.ts': L('export function tax(x: number, y: number) { return x * 2; }', 'function price(x: number) { return x; }',
+            'export function run() { let q: (...args: number[]) => number = price; q = tax; return q(1); }') } },
+);
+
 module.exports = { CASES };
