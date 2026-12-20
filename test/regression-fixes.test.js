@@ -2026,14 +2026,23 @@ describe('FIX 133 — Interactive --file value (space-separated)', () => {
 // BUG HUNT ROUND — March 2026
 // ============================================================================
 
-describe('Bug Hunt: find("*") bare wildcard returns all symbols', () => {
-    it('should return all symbols for bare wildcard patterns', () => {
+describe('fix #1022: bare wildcards in find follow the same rules as longer patterns', () => {
+    it('returns all names for a star and one-character names for a question mark', () => {
+        const dir = tmp({ 'app.js': 'function a() {}\nfunction ab() {}\nfunction abc() {}' });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.find('*').map(d => d.name), ['a', 'ab', 'abc']);
+            assert.deepStrictEqual(index.find('?').map(d => d.name), ['a']);
+            assert.deepStrictEqual(index.find('????'), []);
+        } finally { rm(dir); }
+    });
+
+    it('lists every definition in the JavaScript fixture and respects width there too', () => {
         const index = idx(FIXTURES_PATH + '/javascript');
-        // Bare wildcards should return all symbols (not hang or return empty)
-        const allStar = index.find('*');
-        assert.ok(allStar.length > 0, 'find("*") should return symbols');
-        const allQuestion = index.find('?');
-        assert.ok(allQuestion.length > 0, 'find("?") should return symbols');
+        const names = [...index.symbols.values()].flat().map(d => d.name).sort();
+        assert.ok(names.length > 0);
+        assert.deepStrictEqual(index.find('*').map(d => d.name).sort(), names);
+        assert.deepStrictEqual(index.find('?').map(d => d.name).sort(), names.filter(n => [...n].length === 1));
     });
 
     it('should still work for meaningful glob patterns', () => {

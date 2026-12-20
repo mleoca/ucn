@@ -271,9 +271,12 @@ Set `--max-chars` or discovery options at startup to give the session a
 default. Enter command-specific flags at the prompt. Use a one-shot command
 for JSON or a glob target.
 
-Text searches accept `--regex` and `--context`. Structural searches use
-name wildcards, for example `ucn search 'load*' --type=function`. Their
-default limit is 50. When `--top` and `--limit` bound the same list, the
+Text searches accept `--regex` and `--context`. Both `find` and structural
+searches such as `ucn search 'load*' --type=function` accept name wildcards.
+Use `*` for any number of characters and `?` for one Unicode code point.
+For example, `ucn find '?'` lists one-character names and `ucn find '*'`
+matches every name. Quote patterns so your shell passes them to UCN.
+Structural searches default to 50 results. When `--top` and `--limit` bound the same list, the
 smaller value applies.
 
 Some source is read without being analyzed: files named `*.min.js` and
