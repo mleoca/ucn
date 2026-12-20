@@ -10742,8 +10742,14 @@ describe('fix #803: Rust function imports follow the selected item, not just its
             const input = one + two + 'fn wrap()->i32 {\n use crate::two as one;\n' +
                 ' use one::compute;\n compute()\n}\nfn main(){let _=one::compute()+wrap();}';
             const result = run(input, manifest);
-            assert.strictEqual(result.code, input);
-            assert.ok(result.plan.changes.every(c => c.needsReview && c.reviewReason === 'rust-use-binding'));
+            if (manifest) {
+                assert.deepStrictEqual(result.reviews, []);
+                assert.strictEqual(result.code, input.replace(one, renamed).replace('one::compute()+wrap', 'one::finish()+wrap'));
+            } else {
+                assert.strictEqual(result.code, input);
+                assert.ok(result.plan.changes.length);
+                assert.ok(result.plan.changes.every(c => c.needsReview && c.reviewReason === 'rust-use-binding'));
+            }
         });
 
         it(mode + ' follows explicit module aliases, nested use trees and comments', () => {
@@ -11309,5 +11315,111 @@ describe('fix #827: positive Rust bindings in standalone files', () => {
                 assert.deepStrictEqual(edits(cached), edits(idx(dir)), parent);
             }
         } finally { rm(dir); }
+    });
+});
+
+describe('fix #828: Rust block aliases are resolved at each import and path', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const template = 'pub mod one {pub fn FIRST()->i32{1}}\npub mod two {pub fn SECOND()->i32{2}}\n';
+    const invoke = 'fn main(){let _=crate::one::FIRST()+crate::two::SECOND()+wrap();}';
+    const source = (body, extra = '') => template + extra + 'fn wrap()->i32{\n' + body + '\n}\n' + invoke;
+    const render = (text, pin) => text.replaceAll('FIRST', pin === 1 ? 'finish' : 'compute')
+        .replaceAll('SECOND', pin === 2 ? 'finish' : 'compute');
+
+    function fixture(text, edition, check) {
+        const file = edition ? 'src/main.rs' : 'main.rs';
+        const dir = tmp({ [file]: render(text), ...(edition && {
+            'Cargo.toml': '[package]\nname="alias_scope"\nversion="1.0.0"\nedition="' + edition + '"\n',
+        }) });
+        try { check(idx(dir), file, dir); } finally { rm(dir); }
+    }
+
+    function query(index, file, line, command) {
+        const result = execute(index, command, { name: file + ':' + line + ':compute',
+            ...(command === 'plan' && { renameTo: 'finish' }) });
+        assert.ok(result.ok, result.error);
+        assert.ok((result.result.account || result.result.meta?.account).conserved);
+        return result.result;
+    }
+
+    function callees(index) {
+        const targets = index.findCallees(index.symbols.get('wrap')[0], { collectAccount: true, includeMethods: true });
+        assert.ok(targets.calleeAccount.conserved);
+        return targets.filter(c => c.name === 'compute').map(c => c.startLine).sort();
+    }
+
+    for (const [label, body, owners, extra = '', edition = '2021'] of [
+        ['local qualifier', 'use crate::two as one; one::SECOND()', [2]],
+        ['qualifier in 2015', 'use two as one; one::SECOND()', [2], '', '2015'],
+        ['import in 2015', 'use crate::two as one; use one::FIRST; FIRST()', [1], '', '2015'],
+        ['forward use', 'let x=SECOND(); use one::SECOND; use crate::two as one; x', [2]],
+        ['grouped self and comments', 'use crate /* gap */ ::two::{self as one}; use one::{SECOND as go};go()', [2]],
+        ['alias chain', 'use crate::two as chosen; use chosen as one; use one::SECOND; SECOND()', [2]],
+        ['module alias', 'use chosen::SECOND; SECOND()', [2], 'use two as chosen;\n'],
+        ['later shadow', 'use crate::two as one; use one::SECOND; {use crate::one as one; SECOND()}', [2]],
+        ['nested binding', 'use one::FIRST; {use crate::two as one; FIRST()}', [1]],
+        ['nearer glob', 'use crate::one::FIRST;use crate::two as one; {use one::*;SECOND()}', [2]],
+        ['inner and outer globs', 'use crate::one::*;use crate::two as one; {use one::*;SECOND()}', [2]],
+        ['imported qualifier', 'use crate::api::*; one::SECOND()', [2], 'mod api{pub use crate::two as one;}\n'],
+        ['re-export through alias', 'use crate::api as one; one::SECOND()', [2], 'mod api{pub use crate::two::SECOND;}\n'],
+        ['adjacent blocks', 'let x={use crate::two as one;use one::SECOND;SECOND()};' +
+            'let y={use one::FIRST;FIRST()};x*10+y', [1, 2]],
+    ]) it('selects only the bound declaration for ' + label, () => {
+        const text = source(body, extra);
+        fixture(text, edition, (index, file, dir) => {
+            assert.deepStrictEqual(callees(index), owners);
+            for (const pin of [1, 2]) {
+                const expected = owners.includes(pin) ? ['wrap', 'main'] : ['main'];
+                const context = query(index, file, pin, 'context');
+                assert.deepStrictEqual(context.callers.map(c => c.callerName), expected);
+                assert.strictEqual(query(index, file, pin, 'verify').totalCalls, expected.length);
+                assert.strictEqual(query(index, file, pin, 'impact').totalCallSites, expected.length);
+                const plan = query(index, file, pin, 'plan');
+                const { contents, reviews } = applyRenamePlan(dir, plan);
+                assert.deepStrictEqual(reviews, []);
+                assert.strictEqual(plan.unverifiedCount, 0);
+                assert.strictEqual(contents[file], render(text, pin));
+            }
+        });
+    });
+
+    for (const [label, body, edition = '2021'] of [
+        ['conditional alias', '#[cfg(unix)]use crate::two as chosen;#[cfg(not(unix))]use crate::one as chosen;chosen::compute()'],
+        ['conditional glob', 'use crate::two as one;#[cfg(unix)]use one::*;#[cfg(not(unix))]use crate::one::*;compute()'],
+        ['local module', 'mod one {pub fn compute()->i32{3}} use one::compute; compute()'],
+        ['edition-dependent glob', 'use crate::two as one; use one::*; compute()', null],
+    ]) it('keeps both pins for review with ' + label, () => {
+        fixture(source(body), edition, (index, file) => {
+            assert.deepStrictEqual(callees(index), []);
+            for (const pin of [1, 2]) {
+                const plan = query(index, file, pin, 'plan');
+                assert.deepStrictEqual(plan.unverifiedSites.map(s => s.reason), ['ambiguous-binding']);
+                assert.ok(plan.changes.length);
+                assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression && c.reviewReason === 'rust-use-binding'));
+            }
+        });
+    });
+
+    it('retains declaration scopes through workers, a saved index and shadowing edits', () => {
+        const text = source('use crate::two as chosen;use chosen as one;use one::*;compute()');
+        fixture(text, '2021', (index, file, dir) => {
+            fs.writeFileSync(path.join(dir, 'src/lib.rs'), 'pub fn separate(){}');
+            const worker = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.deepStrictEqual(callees(worker), [2]);
+            worker.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(callees(cached), callees(index));
+            for (const name of ['one', 'two']) {
+                fs.writeFileSync(path.join(dir, file), render(text).replace('two as chosen', name + ' as chosen'));
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepStrictEqual(callees(cached), [name === 'one' ? 1 : 2]);
+                for (const pin of [1, 2]) {
+                    const edits = project => query(project, file, pin, 'plan').changes.map(c => [c.line, c.newExpression]);
+                    assert.deepStrictEqual(edits(cached), edits(idx(dir)));
+                }
+            }
+        });
     });
 });

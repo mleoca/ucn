@@ -2008,6 +2008,12 @@ function findCallers(index, name, options = {}) {
                 if (langTraits(fileEntry.language)?.itemScopeResolution &&
                     _itemScopeCandidate(call, pinnedLanguageTargets)) {
                     const scoped = _itemScopeVerdict(index, filePath, call, pinnedLanguageTargets);
+                    if (scoped === 'ambiguous-import') {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs, {
+                            dispatchVia: 'ambiguous-import',
+                        });
+                        continue;
+                    }
                     if (scoped === 'other') {
                         recordExcluded(filePath, call.line, 'other-definition-import');
                         continue;
@@ -2067,6 +2073,12 @@ function findCallers(index, name, options = {}) {
                 // qualifier; the item declared there IS the callee.
                 if (macroSyntax === 'marked' && call.isPathCall && call.receiver && !call.isMacro) {
                     const moduleRoute = _rustModulePathRoute(index, filePath, call, name, pinnedLanguageTargets);
+                    if (moduleRoute === 'ambiguous-import') {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs, {
+                            dispatchVia: 'ambiguous-import',
+                        });
+                        continue;
+                    }
                     if (moduleRoute === 'alternative' || moduleRoute === 'module-alternative') {
                         routeUnverified(filePath, fileEntry, call, 'configuration-alternative', calledAs, {
                             uncertaintyClass: 'compile-time-dispatch',
@@ -10176,7 +10188,11 @@ function findCallees(index, definition, options = {}) {
             // resolves `crate::f` / `super::f` / `self::m::f` / `m::f` to.
             if (langTraits(language)?.macroInvocationSyntax === 'marked' &&
                 call.isPathCall && call.receiver && !call.isMacro) {
-                const { items, conditional } = _rustModulePathBindings(index, def.file, call, call.name);
+                const { items, conditional, ambiguous } = _rustModulePathBindings(index, def.file, call, call.name);
+                if (ambiguous) {
+                    noteUnverified(siteId, call, 'ambiguous-binding');
+                    continue;
+                }
                 if (conditional) {
                     noteUnverified(siteId, call, 'configuration-alternative');
                     continue;
@@ -11017,6 +11033,10 @@ function findCallees(index, definition, options = {}) {
                 !call.isMethod && !call.receiver && !call.isConstructor && !call.localShadow &&
                 !call.inMacroDefinition && !call.macroScopeUnknown) {
                 const named = _rustCallName(index, def.file, call);
+                if (named?.ambiguous) {
+                    noteUnverified(siteId, call, 'ambiguous-binding');
+                    continue;
+                }
                 if (named?.external && !named.open) {
                     noteSite(siteId, 'external', null, call);
                     continue;
@@ -21985,8 +22005,15 @@ function _itemScopeCandidate(call, targets) {
  * pinned query visits the same records again.
  */
 function _rustCallName(index, filePath, call) {
-    return _rustRecordAnswer(index, '\x01rustCallName', call, () => require('./rust-names')
-        .resolveRustName(index, filePath, call.line, call.name, 'value', call.scopeBinding, { alternatives: true, startIndex: call.callStart }));
+    return _rustRecordAnswer(index, '\x01rustCallName', call, () => {
+        const binding = call.scopeBinding;
+        const named = require('./rust-names').resolveRustName(index, filePath, call.line, call.name, 'value',
+            binding, { alternatives: true, startIndex: call.callStart });
+        if (!named && binding && (binding.localPath !== undefined || binding.localPaths || binding.conditionalGlobs)) {
+            return { ambiguous: true };
+        }
+        return named;
+    });
 }
 
 function _rustCallQualifier(index, filePath, call) {
@@ -22016,6 +22043,7 @@ function _rustRecordAnswer(index, slot, call, compute) {
 function _itemScopeVerdict(index, filePath, call, targets) {
     const named = _rustCallName(index, filePath, call);
     if (!named) return null;
+    if (named.ambiguous) return 'ambiguous-import';
     // Conditional binders over a scope the tree cannot read (`open`) prove
     // no other item out.
     if (named.external) return named.open ? null : named.unbound ? 'unbound' : 'other';
@@ -22273,14 +22301,20 @@ function _rustModulePathBindings(index, filePath, call, name) {
         // A type in the module can share a name with an imported value.
         const hasValue = items.some(def => def.type === 'function' || def.type === 'state' ||
             def.type === 'struct' && (def.valueShape === 'tuple' || def.valueShape === 'unit'));
-        const imported = !hasValue && call.name === name &&
+        // An explicit block binding can hide a physical module of the
+        // same name. Only a resolved path through that binding is proof.
+        const binding = call.receiverScopeBinding;
+        const shadow = binding && (binding.module || binding.conditions || binding.localPath !== undefined ||
+            binding.conditionalGlobs || (hasValue && binding.kind !== 'globs'));
+        const imported = (binding || !hasValue) && call.name === name &&
             require('./rust-names').rustPathFunction(index, filePath, call);
         // A cfg-selected #[path] can bind one module path to different
         // source files. A rename pinned to just one file cannot safely
         // retarget a call shared by these configurations.
         const differentFiles = items.length > 1 && items.every(def => def.type === 'function') &&
             items.some(def => def.file !== items[0].file);
-        known = imported ? { name, ...imported } : { name, items, conditional: differentFiles && 'module' };
+        known = imported ? { name, ...imported } : shadow
+            ? { name, items: [], ambiguous: true } : { name, items, conditional: differentFiles && 'module' };
         byRecord.set(call, known);
     }
     return known;
@@ -22290,7 +22324,8 @@ function _rustModulePathBindings(index, filePath, call, name) {
  * 'other' for known different items, 'alternative' for configuration-
  * dependent imports and null when the module tree cannot decide. */
 function _rustModulePathRoute(index, filePath, call, name, targets) {
-    const { items, conditional } = _rustModulePathBindings(index, filePath, call, name);
+    const { items, conditional, ambiguous } = _rustModulePathBindings(index, filePath, call, name);
+    if (ambiguous) return 'ambiguous-import';
     if (items.length === 0) return null;
     const pinned = items.filter(item => targets.some(target =>
         sameDeclaration(declarationIdentity(item), declarationIdentity(target))));

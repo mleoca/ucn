@@ -621,7 +621,7 @@ function resolvePathPrefix(index, tree, mod, use, segments, depth) {
         // the crate root.
         const scope = use.isUse && findCargoRoot(path.dirname(use.file))?.edition === '2015'
             ? moduleObject(tree, mod.root, []) || mod : mod;
-        const local = lookupInModule(index, tree, scope, first, 'type', null, depth + 1);
+        const local = use.local || lookupInModule(index, tree, scope, first, 'type', null, depth + 1);
         if (local.cut) cut = true;
         // A segment only some configurations bind here (fix #525) names no
         // one module.
@@ -677,6 +677,16 @@ function resolveUsePath(index, tree, mod, use, ns, depth) {
     if (segments.length === 1 || (segments.length === 2 && segments[0] === '')) {
         // `use name;` binds a crate (type namespace) or an item in scope.
         if (ns === 'type') {
+            // `use m as local`: a module declared alongside the alias.
+            // Avoid recursively resolving imports of the same name.
+            if (segments.length === 1 && !editionDependent(index, mod, last, use.isUse)) {
+                const scope = use.isUse && findCargoRoot(path.dirname(use.file))?.edition === '2015'
+                    ? moduleObject(tree, mod.root, []) : mod;
+                const items = scope && moduleItems(index, tree, scope, last, ns);
+                if (items?.length === 1 && items[0].type === 'module' && !items[0].conditions) {
+                    return { defs: [{ def: items[0], module: scope }] };
+                }
+            }
             const crate = crateRef(index, tree, use.file, last);
             if (crate?.external) return EXTERNAL;
             if (crate?.module) return { defs: [{ def: { type: 'module', name: last, file: crate.module.root, startLine: 0 },
@@ -753,7 +763,43 @@ function bindingKey(binding) {
     if (!binding) return '';
     return `${binding.kind}\x02${binding.path || ''}\x02${binding.line ?? ''}\x02` +
         `${(binding.innerGlobs || []).join(',')}\x02${(binding.paths || []).join(',')}\x02` +
+        `${binding.localPath === null ? '?' : binding.localPath || ''}\x02${binding.localPaths?.join(',') ?? '-'}\x02` +
+        `${binding.globEnds?.join(',') || ''}\x02${binding.conditionalGlobs?.join(',') || ''}\x02` +
         `${(binding.conditions || []).join('\x03')}\x02${(binding.alternatives || []).map(bindingKey).join('\x04')}`;
+}
+
+// Block-local imports start at the crate root in 2015. Since 2018
+// they see enclosing block bindings, including aliases of other modules.
+// When the edition could change the answer, neither path is evidence.
+function rustUseBindingPath(file, written, local) {
+    if (local === undefined || local === written) return written;
+    const edition = findCargoRoot(path.dirname(file))?.edition;
+    return edition === '2015' ? written : edition ? local : null;
+}
+
+// Globs of a nearer block can hide an explicit use in an outer one.
+// Merge only the globs of one block. Conditional, unresolved or mixed
+// imports cannot prove which definition the call reaches.
+function blockGlobs(index, tree, mod, binding, site, name, ns) {
+    const paths = binding.innerGlobs || binding.paths;
+    if (!paths) return null;
+    let from = 0;
+    for (const end of [...binding.globEnds || [], paths.length]) {
+        const results = [];
+        let unknown = false;
+        for (; from < end; from++) {
+            const path = rustUseBindingPath(site.file, paths[from], binding.localPaths?.[from]);
+            if (!path) return UNKNOWN;
+            const result = resolveGlob(index, tree, mod, { ...site, path, isUse: true }, name, ns, 0);
+            if (result.defs?.length) {
+                if (binding.conditionalGlobs?.includes(from)) return UNKNOWN;
+                results.push(result);
+            } else if (result.unknown || result.external) unknown = true;
+        }
+        if (results.length) return merge(results);
+        if (unknown) return UNKNOWN;
+    }
+    return null;
 }
 
 function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alternatives, startIndex) {
@@ -770,14 +816,19 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
     // What a block's `use` or item binds, as a lookup result.
     const blockBinding = binding => {
         if (binding.kind === 'use') {
-            return resolveUsePath(index, tree, mod, { path: binding.path, file, line: binding.line, startIndex, isUse: true }, ns, 0);
+            const path = rustUseBindingPath(file, binding.path, binding.localPath);
+            return path ? resolveUsePath(index, tree, mod, { path, file, line: binding.line, startIndex, isUse: true }, ns, 0)
+                : UNKNOWN;
         }
         const defs = (index.symbols.get(name) || []).filter(def => def.file === file &&
             def.startLine === binding.line && inNamespace(def, ns));
         return defs.length > 0 ? { defs: defs.map(def => ({ def, module: null })) } : UNKNOWN;
     };
     if (scopeBinding) {
-        if (scopeBinding.innerGlobs) return null;
+        if (scopeBinding.innerGlobs || scopeBinding.kind === 'globs') {
+            const result = blockGlobs(index, tree, mod, scopeBinding, { file, line, startIndex }, name, ns);
+            if (result) return projectResult(result);
+        }
         // A block binding under `#[cfg(..)]` (fix #525): the block's other
         // bindings of the name are its alternatives, and where none is
         // compiled the module's scope binds it (a block between the two
@@ -797,13 +848,6 @@ function resolveRustNameUncached(index, file, line, name, ns, scopeBinding, alte
         if (scopeBinding.kind === 'item') {
             const result = blockBinding(scopeBinding);
             return result.defs ? { defs: result.defs.map(item => item.def) } : null;
-        }
-        if (scopeBinding.kind === 'globs') {
-            const results = scopeBinding.paths.map(globPath =>
-                resolveGlob(index, tree, mod, { path: globPath, file, line, startIndex, isUse: true }, name, ns, 0));
-            const found = results.filter(result => result.defs?.length > 0);
-            if (found.length > 0) return projectResult(merge(found));
-            if (results.some(result => result.unknown)) return null;
         }
     }
     const result = lookupInModule(index, tree, mod, name, ns, null, 0);
@@ -878,12 +922,12 @@ function resolveRustUsePathUncached(index, file, line, usePath, ns, startIndex) 
  * A module path can call an imported function without spelling the module
  * that declares it. Follow the value binding in the terminal module. The
  * written name has to survive every hop: `pub use f as g` reaches f but a
- * rename of f keeps the public spelling g. Leave cycles, block aliases and
- * ambiguous bindings to the other evidence rules.
+ * rename of f keeps the public spelling g. A block alias's own path
+ * follows use rules even when the ultimate use is a call expression.
  */
 function rustPathFunction(index, file, call) {
-    if (call.receiverScopeBinding || call.inMacroDefinition || call.macroScopeUnknown ||
-        !call.receiver || !call.name) return null;
+    if (call.inMacroDefinition || call.macroScopeUnknown || !call.receiver || !call.name) return null;
+    const binding = call.receiverScopeBinding;
     const free = def => def.type === 'function' && !def.className && !def.receiver;
     if (!index.symbols.get(call.name)?.some(free)) return null;
     const tree = moduleTree(index);
@@ -892,7 +936,21 @@ function rustPathFunction(index, file, call) {
     if (stateOf(index).standalone.has(mod.root) && tree.placementsOf(file).length !== 1) return null;
     const name = call.name;
     const segments = call.receiver.split('::');
-    const scope = resolvePathPrefix(index, tree, mod, { file, line: call.line, startIndex: call.callStart }, segments, 0);
+    const site = { file, line: call.line, startIndex: call.callStart };
+    if (binding) {
+        const glob = blockGlobs(index, tree, mod, binding, site, segments[0], 'type');
+        if (glob) {
+            if (glob.unknown || glob.conditional) return null;
+            site.local = glob;
+        } else if (binding.kind !== 'globs') {
+            if (binding.kind !== 'use' || binding.conditions) return null;
+            const path = rustUseBindingPath(file, binding.path, binding.localPath);
+            if (!path) return null;
+            segments.splice(0, 1, ...path.split('::'));
+            site.isUse = true;
+        }
+    }
+    const scope = resolvePathPrefix(index, tree, mod, site, segments, 0);
     if (scope.cut) return null;
     let current = scope.module;
     // A one-segment `use m as local` can name a module in this scope,
@@ -929,4 +987,4 @@ function rustPathFunction(index, file, call) {
     return null;
 }
 
-module.exports = { resolveRustName, resolveRustPathQualifier, resolveRustUsePath, rustPathFunction };
+module.exports = { resolveRustName, resolveRustPathQualifier, resolveRustUsePath, rustPathFunction, rustUseBindingPath };

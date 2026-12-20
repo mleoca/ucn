@@ -7138,6 +7138,8 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
+    if (ambiguousPath) unresolvedUse ||= ambiguousPath.file + ':' + ambiguousPath.line;
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
         site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module' ||
         site.dispatchVia === 'conditional-import');

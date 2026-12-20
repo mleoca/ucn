@@ -3,8 +3,8 @@
 const { getParser, safeParse, langTraits } = require('../languages');
 const { sameNode } = require('../languages/utils');
 const { declarationIdentity, sameDeclaration } = require('./provenance');
-const { walkRustUseTree } = require('../languages/rust');
-const { resolveRustUsePath } = require('./rust-names');
+const { walkRustUseTree, rustBlockUsePath, rustBlockScopeBinding } = require('../languages/rust');
+const { resolveRustUsePath, rustUseBindingPath, resolveRustName } = require('./rust-names');
 const { rustPathModule, rustModuleItems, rustModulePathAt } = require('./rust-modules');
 
 // Rust binds each terminal use-tree leaf separately. The module path and a
@@ -20,16 +20,9 @@ function importsOf(tree) {
             const source = path?.type === 'scoped_identifier' ? path.childForFieldName('name') : path;
             if (source?.type !== 'identifier') return;
             leaves.push({ ...leaf, statement, source, line: statement.startPosition.row + 1 });
-        }, pathText);
+        });
     }
     return leaves;
-}
-
-// Comments between path segments are never part of a name.
-function pathText(node) {
-    if (node?.type !== 'scoped_identifier') return node?.text;
-    const prefix = pathText(node.childForFieldName('path')) || '';
-    return prefix + '::' + node.childForFieldName('name')?.text;
 }
 
 function visibleImports(leaves, node, name) {
@@ -77,7 +70,7 @@ function directItems(index, file, leaf, leaves, seen = new Set()) {
 
 // A bare use in an unplaced crate can have weaker evidence than the import
 // itself. Do not offer a partial rename when those two answers disagree.
-function conflictingUse(tree, leaves, name, changes, relative) {
+function conflictingUse(index, file, tree, leaves, name, changes, relative, matches) {
     if (!leaves.some(leaf => leaf.other && leaf.local === name)) return null;
     for (const change of changes) {
         if (change.file !== relative || change._edit?.oldName !== name) continue;
@@ -86,7 +79,13 @@ function conflictingUse(tree, leaves, name, changes, relative) {
             if (node?.type !== 'identifier' || node.text !== name) continue;
             if (node.parent.type === 'scoped_identifier' || ['.', '::'].includes(node.previousSibling?.type)) continue;
             const imports = visibleImports(leaves, node, name);
-            if (imports.length === 1 && imports[0].other) return imports[0].line;
+            if (imports.length !== 1 || !imports[0].other) continue;
+            const binding = rustBlockScopeBinding(node, name, 'value');
+            if (binding?.innerGlobs || binding?.kind === 'globs') {
+                const named = resolveRustName(index, file, change.line, name, 'value', binding, { startIndex: node.startIndex });
+                if (named?.defs?.length && named.defs.every(matches)) continue;
+            }
+            return imports[0].line;
         }
     }
     return null;
@@ -121,7 +120,9 @@ function rustUseRenameSites(index, file, name, closure, changes) {
             } else if (leaf.local === name) leaf.other = true;
             continue;
         }
-        const named = resolveRustUsePath(index, file, leaf.line, leaf.path, 'value', leaf.statement.startIndex);
+        const localPath = rustBlockUsePath(leaf.statement.parent, leaf.path);
+        const path = rustUseBindingPath(file, leaf.path, localPath);
+        const named = path && resolveRustUsePath(index, file, leaf.line, path, 'value', leaf.statement.startIndex);
         // A module-relative fallback can disagree with rustc's default
         // edition in a standalone file. Hold only plans in this crate.
         if (named?.uncertainEdition) {
@@ -129,19 +130,16 @@ function rustUseRenameSites(index, file, name, closure, changes) {
                 ?.root === named.uncertainEdition)) add(leaf.source, true);
             continue;
         }
-        // resolveRustUsePath is a module-level lookup. A block-local
-        // alias can redirect its first segment even in a Cargo target.
-        // A disagreement with the call resolver needs review on either
-        // pin, including the pin whose calls the module lookup missed.
-        const head = leaf.path.split('::')[0];
-        const localPath = visibleImports(leaves, leaf.statement, head)
-            .some(other => other !== leaf && other.statement.parent.type === 'block');
-        const direct = localPath || !named ? directItems(index, file, leaf, leaves) : [];
-        if (localPath && (!direct.length || direct.some(matches) !== !!named?.defs?.some(matches))) {
-            if (!direct.length || direct.some(matches) || named?.defs?.some(matches)) add(leaf.source, true);
+        // A local alias or item shadows the module. Never resolve a
+        // failed lookup through the physical module of the old spelling.
+        if (!named && localPath !== leaf.path) {
+            if (closure.some(def => def.file === file ||
+                rustModulePathAt(index, file, leaf.line, leaf.statement.startIndex)?.root ===
+                rustModulePathAt(index, def.file, def.startLine, def.sourceSpan?.start)?.root)) add(leaf.source, true);
             continue;
         }
-        const items = named?.defs || direct;
+        const head = leaf.path.split('::')[0];
+        const items = named ? named.defs || [] : directItems(index, file, leaf, leaves);
         if (named?.external || items.length && !items.some(matches) ||
             !items.length && langTraits(entry.language).standardPathRoots.includes(head)) {
             leaf.other = true;
@@ -155,7 +153,7 @@ function rustUseRenameSites(index, file, name, closure, changes) {
         }
     }
     return { sites: [...lines.values()].sort((a, b) => a.line - b.line),
-        conflict: conflictingUse(tree, leaves, name, changes, entry.relativePath) };
+        conflict: conflictingUse(index, file, tree, leaves, name, changes, entry.relativePath, matches) };
 }
 
 module.exports = { rustUseRenameSites };

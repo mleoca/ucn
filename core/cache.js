@@ -1033,7 +1033,8 @@ function clearAllCaches() {
 // v369 (fix #867): guard computed dispatch against hoists, dynamic keys and shadowing.
 // v370 (fix #844): invalidate original JavaScript module ownership on property writes.
 // v371 (fix #843): read async from each callable token and its own span.
-const CACHE_FORMAT_VERSION = 371;
+// v372 (fix #828): retain Rust block import paths, glob boundaries and conditional bindings.
+const CACHE_FORMAT_VERSION = 372;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

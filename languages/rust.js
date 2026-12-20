@@ -3620,6 +3620,13 @@ function rustJoinUsePath(prefix, suffix) {
     return left && right ? `${left}::${right}` : left || right;
 }
 
+// Comments between path segments are never part of a name.
+function rustUsePathText(node) {
+    if (node?.type !== 'scoped_identifier') return node?.text;
+    const prefix = rustUsePathText(node.childForFieldName('path')) || '';
+    return prefix + '::' + node.childForFieldName('name')?.text;
+}
+
 /**
  * Every binding a `use` tree makes (fix #422): `visit({ path, local,
  * original })` for a named leaf (the path ends with the item's ORIGINAL
@@ -3627,7 +3634,7 @@ function rustJoinUsePath(prefix, suffix) {
  * `visit({ path, glob: true })` for `path::*`. `use a::b::{self}` binds
  * `b` to the path `a::b`.
  */
-function walkRustUseTree(node, prefix, visit, pathText = part => part?.text) {
+function walkRustUseTree(node, prefix, visit, pathText = rustUsePathText) {
     if (!node || node.type === 'visibility_modifier') return;
     if (node.type === 'scoped_use_list') {
         const pathNode = node.childForFieldName('path');
@@ -3644,12 +3651,13 @@ function walkRustUseTree(node, prefix, visit, pathText = part => part?.text) {
         const aliasNode = node.childForFieldName('alias') || node.namedChild(1);
         if (pathNode && aliasNode) {
             const original = String(pathText(pathNode)).replace(/\s+/g, '').split('::').pop();
-            visit({ path: rustJoinUsePath(prefix, pathText(pathNode)), local: aliasNode.text, original, node });
+            const path = original === 'self' && prefix ? prefix : rustJoinUsePath(prefix, pathText(pathNode));
+            visit({ path, local: aliasNode.text, original, node });
         }
         return;
     }
     if (node.type === 'use_wildcard') {
-        visit({ path: rustJoinUsePath(prefix, node.namedChild(0)?.text), glob: true, node });
+        visit({ path: rustJoinUsePath(prefix, pathText(node.namedChild(0))), glob: true, node });
         return;
     }
     if (node.type === 'identifier' || node.type === 'scoped_identifier' ||
@@ -3701,7 +3709,7 @@ function rustBlockBindingTable(block) {
             for (let j = 0; j < item.namedChildCount; j++) {
                 walkRustUseTree(item.namedChild(j), '', leaf => {
                     if (leaf.glob) {
-                        if (leaf.path) (globs || (globs = [])).push(leaf.path);
+                        if (leaf.path) (globs || (globs = [])).push(conditional({ path: leaf.path }, item));
                         return;
                     }
                     // One record per namespace: each keeps its own alternatives.
@@ -3723,7 +3731,8 @@ function rustBlockBindingTable(block) {
         const nameNode = (RUST_BLOCK_VALUE_ITEMS.has(item.type) || RUST_BLOCK_TYPE_ITEMS.has(item.type))
             ? item.childForFieldName('name') : null;
         if (!nameNode) continue;
-        const binding = () => conditional({ kind: 'item', line: item.startPosition.row + 1 }, item);
+        const binding = () => conditional({ kind: 'item', line: item.startPosition.row + 1,
+            ...(item.type === 'mod_item' && { module: true }) }, item);
         if (RUST_BLOCK_VALUE_ITEMS.has(item.type)) {
             value = bind(value, nameNode.text, binding());
             continue;
@@ -3908,25 +3917,78 @@ function rustReceiverScopeBindingField(node, receiver) {
     return binding ? { receiverScopeBinding: binding } : null;
 }
 
-function rustBlockScopeBinding(node, name, ns, tables) {
+function rustBlockTable(block, tables) {
+    let table = tables.get(block.id);
+    if (!table) {
+        table = rustBlockBindingTable(block);
+        tables.set(block.id, table);
+    }
+    return table;
+}
+
+// Resolve a use's leading block-local alias at its declaration, never at
+// a later call in a nearer scope. Since Rust 2018 this can shadow a real
+// module. Retain the written path too for 2015 and unknown editions.
+function rustBlockUsePath(scope, path, tables = rustBlockTables(scope)) {
+    let hops = 0;
+    for (let p = scope; p && p.type !== 'source_file' && p.type !== 'mod_item'; p = p.parent) {
+        if (p.type !== 'block') continue;
+        const table = rustBlockTable(p, tables);
+        while (table.type) {
+            const end = path.indexOf('::');
+            const head = end < 0 ? path : path.slice(0, end);
+            if (!head || head === 'crate' || head === 'self' || head === 'super') return path;
+            const next = table.type.get(head);
+            if (!next || next.path === head) break;
+            if (next.kind !== 'use' || next.conditions || ++hops > 16) return null;
+            path = next.path + (end < 0 ? '' : path.slice(end));
+        }
+    }
+    return path;
+}
+
+function rustBlockScopeBinding(node, name, ns, tables = rustBlockTables(node)) {
     let globs = null;
+    let localGlobs = null;
+    let boundaries = null;
+    let conditional = null;
+    const includeGlobs = binding => {
+        if (globs) {
+            if (binding.kind === 'globs') binding.paths = globs;
+            else binding.innerGlobs = globs;
+        }
+        if (localGlobs) binding.localPaths = localGlobs;
+        if (boundaries) binding.globEnds = boundaries;
+        if (conditional) binding.conditionalGlobs = conditional;
+        return binding;
+    };
     for (let p = node.parent; p; p = p.parent) {
         if (p.type === 'mod_item' || p.type === 'source_file') break;
         if (p.type !== 'block') continue;
-        let table = tables.get(p.id);
-        if (!table) {
-            table = rustBlockBindingTable(p);
-            tables.set(p.id, table);
-        }
+        const table = rustBlockTable(p, tables);
         const hit = table[ns]?.get(name);
         if (hit) {
-            const binding = { ...hit };
-            if (globs) binding.innerGlobs = globs;
-            return binding;
+            const resolve = item => {
+                if (item.kind !== 'use') return item;
+                const localPath = rustBlockUsePath(p, item.path, tables);
+                return localPath === item.path ? item : { ...item, localPath };
+            };
+            const binding = { ...resolve(hit) };
+            if (hit.alternatives) binding.alternatives = hit.alternatives.map(resolve);
+            return includeGlobs(binding);
         }
-        if (table.globs) globs = (globs || []).concat(table.globs);
+        if (table.globs) {
+            if (globs) (boundaries || (boundaries = [])).push(globs.length);
+            for (const { path, conditions } of table.globs) {
+                if (conditions) (conditional || (conditional = [])).push(globs?.length || 0);
+                const local = rustBlockUsePath(p, path, tables);
+                if (local !== path && !localGlobs) localGlobs = globs?.slice() || [];
+                if (localGlobs) localGlobs.push(local);
+                (globs || (globs = [])).push(path);
+            }
+        }
     }
-    return globs ? { kind: 'globs', paths: globs } : null;
+    return globs ? includeGlobs({ kind: 'globs' }) : null;
 }
 
 function rustBareNameShadowedByLocal(callNode, name) {
@@ -6669,6 +6731,8 @@ function isEntryPoint(symbol) {
 
 module.exports = {
     walkRustUseTree,
+    rustBlockUsePath,
+    rustBlockScopeBinding,
     // Query-time type lookup uses the same lexical ribs as call extraction.
     typePathScopeBinding: (node, written) => rustReceiverScopeBindingField(node, written)?.receiverScopeBinding || null,
     getPrimitiveTypeInfo,
