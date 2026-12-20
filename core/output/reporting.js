@@ -463,7 +463,10 @@ function formatEntrypoints(results, options = {}) {
             }
             itemNum++;
             const evidence = ep.evidence.join(', ');
-            lines.push(`    [${itemNum}] ${ep.name} (${ep.framework}) — ${evidence}${' '.repeat(Math.max(0, 40 - ep.name.length - ep.framework.length - evidence.length))}:${ep.line}`);
+            // Evidence can end with "registered at routes.js:14". Keep
+            // the definition's line separate from that file location.
+            const gap = Math.max(1, 40 - ep.name.length - ep.framework.length - evidence.length);
+            lines.push(`    [${itemNum}] ${ep.name} (${ep.framework}) — ${evidence}${' '.repeat(gap)}:${ep.line}`);
         }
         lines.push('');
     }
@@ -487,7 +490,8 @@ function formatEntrypointsJson(results) {
         },
         data: {
             entrypoints: results.map(ep => {
-                const handle = ep.line && ep.name ? `${ep.file}:${ep.line}:${ep.name}` : null;
+                const handle = ep.line && ep.name && ep.name !== '<anonymous>'
+                    ? `${ep.file}:${ep.line}:${ep.name}` : null;
                 return {
                     name: ep.name,
                     file: ep.file,

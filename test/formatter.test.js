@@ -16,6 +16,22 @@ const { ProjectIndex } = require('../core/project');
 const output = require('../core/output');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, CLI_PATH } = require('./helpers');
 
+describe('fix #913: entrypoint locations identify the registration and definition separately', () => {
+    it('never joins two line numbers or invents a symbol handle for an anonymous route', () => {
+        const entries = [
+            { type: 'http', framework: 'express', name: 'show', file: 'handlers.js', line: 2,
+                evidence: ['GET route handler — registered at routes.js:14'] },
+            { type: 'http', framework: 'express', name: '<anonymous>', file: 'routes.js', line: 17,
+                evidence: ['POST /save — inline anonymous handler'] },
+        ];
+        assert.match(output.formatEntrypoints(entries), /registered at routes\.js:14 +:2\n/);
+        const rows = JSON.parse(output.formatEntrypointsJson(entries)).data.entrypoints;
+        assert.strictEqual(rows[0].handle, 'handlers.js:2:show');
+        assert.ok(!('handle' in rows[1]));
+        assert.strictEqual(rows[1].line, 17);
+    });
+});
+
 describe('fix #571: receiver summaries yield to sites under a text limit', () => {
     it('keeps confirmed and unverified evidence as well as the trust lines', () => {
         const { execute } = require('../core/execute');
