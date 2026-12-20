@@ -14,6 +14,32 @@ runs:
   steps:
     - uses: ./.github/actions/python-witnesses
 
+    - name: Configure Maven downloads for the test matrix
+      shell: bash
+      id: matrix_maven
+      run: |
+        version=$(mvn -B --version | awk '/Apache Maven/ { print $3 }')
+        # Maven 3.9 introduced MAVEN_ARGS. Keep test artifacts separate
+        # from the Java language server's imports on a release rehearsal.
+        if [[ ! "$version" =~ ^(3\.(9|[1-9][0-9]+)|[4-9]\.[0-9]+)\. ]]; then
+          echo "The test matrix requires Maven 3.9 or newer (found $version)" >&2
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+        echo "MAVEN_ARGS=--strict-checksums --settings $GITHUB_ACTION_PATH/maven-settings.xml -Dmaven.repo.local=$RUNNER_TEMP/ucn-matrix-m2" >> "$GITHUB_ENV"
+
+    # Keep successful downloads only. Maven can cache a single HTTP 429
+    # in a .lastUpdated file and leave every Java case without a runner.
+    - name: Cache Maven test dependencies
+      uses: actions/cache@v5
+      with:
+        path: |
+          ${{ runner.temp }}/ucn-matrix-m2/**/*.pom
+          ${{ runner.temp }}/ucn-matrix-m2/**/*.jar
+          ${{ runner.temp }}/ucn-matrix-m2/**/_remote.repositories
+        key: matrix-maven-v1-${{ runner.os }}-${{ steps.matrix_maven.outputs.version }}-${{ hashFiles('eval/test-unit-matrix-cases.js', '.github/actions/matrix-toolchains/maven-settings.xml') }}
+        restore-keys: matrix-maven-v1-${{ runner.os }}-${{ steps.matrix_maven.outputs.version }}-
+
     # The test-unit matrix links this directory into every JavaScript case.
     - name: Install jest, vitest and mocha
       shell: bash

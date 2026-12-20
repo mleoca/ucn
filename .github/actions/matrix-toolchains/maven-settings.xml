@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
+  <!-- Add a second source for released artifacts. Keep Maven's built-in
+       Central repository available when the mirror lacks a dependency.
+       https://storage-download.googleapis.com/maven-central/index.html -->
+  <profiles>
+    <profile>
+      <id>matrix-dependencies</id>
+      <repositories>
+        <repository>
+          <id>gcs-central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>gcs-central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <snapshots><enabled>false</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>matrix-dependencies</activeProfile>
+  </activeProfiles>
+</settings>

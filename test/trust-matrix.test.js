@@ -515,6 +515,25 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         assert.match(workflow, /pattern: eval-reports-\*/);
     });
 
+    it('fix #1043: Maven can fetch plugins and dependencies separately from Central and never restores failed transfers', () => {
+        const dir = path.join(ROOT, TOOLCHAIN_ACTION);
+        const action = fs.readFileSync(path.join(dir, 'action.yml'), 'utf8');
+        const settings = fs.readFileSync(path.join(dir, 'maven-settings.xml'), 'utf8');
+        assert.ok(action.includes('MAVEN_ARGS=--strict-checksums --settings $GITHUB_ACTION_PATH/maven-settings.xml ' +
+            '-Dmaven.repo.local=$RUNNER_TEMP/ucn-matrix-m2" >> "$GITHUB_ENV"'));
+        const cache = action.match(/uses: actions\/cache@v\d+\s+with:\s+path: \|\n([\s\S]+?)\n +key: matrix-maven-/);
+        assert.ok(cache);
+        assert.deepStrictEqual(cache[1].trim().split('\n').map(line => line.trim()).sort(),
+            ['*.jar', '*.pom', '_remote.repositories'].map(file => '${{ runner.temp }}/ucn-matrix-m2/**/' + file));
+        assert.match(settings, /<activeProfile>matrix-dependencies<\/activeProfile>/);
+        assert.doesNotMatch(settings, /<mirrorOf>/);
+        for (const tag of ['pluginRepository', 'repository']) {
+            const body = settings.split('<' + tag + '>')[1].split('</' + tag + '>')[0];
+            assert.ok(body.includes('<url>https://maven-central.storage-download.googleapis.com/maven2/</url>'));
+            assert.ok(body.includes('<snapshots><enabled>false</enabled></snapshots>'));
+        }
+    });
+
     it('the matrices run with every toolchain they judge by, and a missing one fails them', () => {
         const { evaluationMatrix } = require('../eval/run-ci-plan');
         const { TOOLCHAINS } = require('../eval/run-deletion-matrix');
