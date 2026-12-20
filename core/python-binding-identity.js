@@ -299,6 +299,19 @@ function writeTargets(target, out) {
     return complete;
 }
 
+function pythonWriteTargets(tree) {
+    const writes = [];
+    let unknownWrites = false;
+    for (const statement of tree.rootNode.descendantsOfType(['assignment', 'augmented_assignment', 'delete_statement',
+        'for_statement', 'for_in_clause', 'as_pattern', 'named_expression'])) {
+        const targets = statement.type === 'delete_statement' ? statement.namedChildren
+            : [statement.childForFieldName(statement.type === 'as_pattern' ? 'alias'
+                : statement.type === 'named_expression' ? 'name' : 'left')].filter(Boolean);
+        for (const target of targets) if (!writeTargets(target, writes)) unknownWrites = true;
+    }
+    return { writes, unknownWrites };
+}
+
 function effectsOf(node) {
     const tree = node.tree;
     if (EFFECTS.has(tree)) return EFFECTS.get(tree);
@@ -312,15 +325,7 @@ function effectsOf(node) {
             escapedSites.get(identity).push(...bindingSites(declaration, name.text));
         }
     }
-    const writes = [];
-    let unknownWrites = false;
-    for (const statement of tree.rootNode.descendantsOfType(['assignment', 'augmented_assignment', 'delete_statement',
-        'for_statement', 'for_in_clause', 'as_pattern', 'named_expression'])) {
-        const targets = statement.type === 'delete_statement' ? statement.namedChildren
-            : [statement.childForFieldName(statement.type === 'as_pattern' ? 'alias'
-                : statement.type === 'named_expression' ? 'name' : 'left')].filter(Boolean);
-        for (const target of targets) if (!writeTargets(target, writes)) unknownWrites = true;
-    }
+    const { writes, unknownWrites } = pythonWriteTargets(tree);
     const wildcards = tree.rootNode.descendantsOfType('wildcard_import').map(imported => pythonSourceName(imported.parent.childForFieldName('module_name')?.text)).filter(Boolean);
     const identifiers = tree.rootNode.descendantsOfType('identifier');
     const moduleNames = new Set([...BUILTINS, '__builtins__']);
@@ -1455,4 +1460,4 @@ module.exports = { pythonScopeBindings: scopeBindings, pythonIdentity, pythonPos
     pythonDecoratorsRegisterNothing, pythonDecoratorsInert,
     pythonImportedIdentity: importedIdentity, pythonSourceName, pythonNormalizedNames, pythonProjectIdentityAffected, registrationUnknown,
     pythonPatchApi, pythonPatchSpelling, pythonPatchOwner, pythonPossibleValues, pythonContainerNodes: containerNodes,
-    fileNormalizedNames, fileNamespaceEffects };
+    fileNormalizedNames, fileNamespaceEffects, pythonWriteTargets };

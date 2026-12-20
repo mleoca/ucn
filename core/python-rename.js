@@ -399,7 +399,7 @@ function pythonRuntimeMemberRisk(index, def, providers, checker) {
 // Sparse source-only inventory (fix #997). The parser has both the tree
 // and reflection facts here. Retain possible imported module names, never
 // nodes or resolved files: a provider can change without another parse.
-function pythonNamespaceSites(tree, source, reflectionSites) {
+function pythonNamespaceSites(tree, source, reflectionSites, imports) {
     const rows = new Map();
     for (const site of reflectionSites || []) {
         if (!['getattr', 'setattr', 'delattr', 'hasattr'].includes(site.kind)) continue;
@@ -412,34 +412,82 @@ function pythonNamespaceSites(tree, source, reflectionSites) {
     const special = ['__dict__', '__setattr__', '__delattr__', '__getattribute__'];
     const attributes = special.some(key => source.includes(key));
     const vars = source.includes('vars');
-    if (!tree || (!rows.size && !attributes && !vars)) return [];
+    if (!tree || (!rows.size && !attributes && !vars && !imports?.length)) return [];
     const { classifyNameExpression } = require('./reflection');
-    const { pythonResolvedOrigins } = require('./python-binding-identity');
+    const { pythonResolvedOrigins, pythonWriteTargets, pythonSourceName } = require('./python-binding-identity');
     const { origins } = moduleOriginReader();
     const memo = new Map();
     const sites = [];
-    function add(node, owner, key) {
+    function add(node, owner, key, write = false) {
         if (!key || !owner) return;
         const modules = origins(owner, memo);
         if (!modules.length) return;
         sites.push({
-            line: node.startPosition.row + 1, modules,
+            line: node.startPosition.row + 1, modules, ...(write && { write: true }),
             ...(key.name && { name: key.name }),
             ...(key.patterns && { patterns: key.patterns }),
             ...(key.dynamic && { dynamic: true }),
         });
     }
-    function namespaceKey(value) {
+    const subscripts = new Set();
+    const { writes } = pythonWriteTargets(tree);
+    // Skip ordinary instance fields. An imported module must reach the
+    // receiver through an import, an assignment or a parameter default.
+    const candidates = new Set();
+    for (const imp of imports || []) {
+        for (const name of imp.names || []) candidates.add(pythonSourceName(name));
+        for (const rename of imp.renames || []) candidates.add(pythonSourceName(rename.local));
+    }
+    const attributesWritten = [];
+    for (const target of writes) {
+        if (target.type === 'subscript') subscripts.add(target.startIndex);
+        if (target.type === 'identifier') candidates.add(pythonSourceName(target.text));
+        if (target.type === 'attribute') attributesWritten.push(target);
+    }
+    if (attributesWritten.length) {
+        for (const param of tree.rootNode.descendantsOfType(['default_parameter', 'typed_default_parameter'])) {
+            candidates.add(pythonSourceName(param.childForFieldName('name')?.text));
+        }
+        for (const target of attributesWritten) {
+            const owner = target.childForFieldName('object');
+            if (owner?.type === 'identifier' && !candidates.has(pythonSourceName(owner.text))) continue;
+            const key = target.childForFieldName('attribute');
+            if (key) add(target, owner, { name: pythonSourceName(key.text) }, true);
+        }
+    }
+    function namespace(node, owner, method) {
+        let value = node;
+        while (value.parent?.type === 'parenthesized_expression') value = value.parent;
         const parent = value.parent;
-        let key;
+        const classify = key => key ? classifyNameExpression(key, { language: 'python' }) : { dynamic: true };
+        if (method) {
+            const key = parent?.type === 'call' && sameNode(parent.childForFieldName('function'), value)
+                ? parent.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment') : null;
+            add(node, owner, classify(key), method !== '__getattribute__');
+            return;
+        }
         if (parent?.type === 'subscript' && sameNode(parent.childForFieldName('value'), value)) {
-            key = parent.childForFieldName('subscript');
-        } else if (parent?.type === 'call' && sameNode(parent.childForFieldName('function'), value)) {
-            key = parent.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
-        } else if (parent?.type === 'attribute' &&
-            ['keys', 'items', 'values'].includes(parent.childForFieldName('attribute')?.text)) return null;
-        // A namespace or bound method passed on can receive any key.
-        return key ? classifyNameExpression(key, { language: 'python' }) : { dynamic: true };
+            add(node, owner, classify(parent.childForFieldName('subscript')), subscripts.has(parent.startIndex));
+            return;
+        }
+        if (parent?.type === 'attribute') {
+            const member = parent.childForFieldName('attribute')?.text;
+            if (['keys', 'items', 'values'].includes(member)) return;
+            const call = parent.parent;
+            if (call?.type === 'call' && sameNode(call.childForFieldName('function'), parent)) {
+                const args = call.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment') || [];
+                if (['get', '__getitem__', '__setitem__', '__delitem__', 'setdefault', 'pop'].includes(member)) {
+                    add(node, owner, classify(args[0]), !['get', '__getitem__'].includes(member));
+                    return;
+                }
+                if (member === 'update' && args.every(a => a.type === 'keyword_argument')) {
+                    for (const arg of args) add(node, owner, { name: pythonSourceName(arg.childForFieldName('name')?.text) }, true);
+                    return;
+                }
+            }
+        }
+        // A namespace or bound mutator passed on can receive any key.
+        add(node, owner, { dynamic: true }, true);
     }
     if (vars || rows.size) {
         for (const call of tree.rootNode.descendantsOfType('call')) {
@@ -448,20 +496,21 @@ function pythonNamespaceSites(tree, source, reflectionSites) {
             for (const site of rows.get(line) || []) {
                 if (site.expression === call.text ||
                     (site.expression.endsWith('...') && call.text.startsWith(site.expression.slice(0, -3)))) {
-                    add(call, arg(), site);
+                    add(call, arg(), site, ['setattr', 'delattr'].includes(site.kind));
                 }
             }
             if (!vars) continue;
             const fn = call.childForFieldName('function');
             if (fn?.text === 'vars' && pythonResolvedOrigins(fn, memo).includes('builtins.vars')) {
-                add(call, arg(), namespaceKey(call));
+                namespace(call, arg());
             }
         }
     }
     if (attributes) {
         for (const access of tree.rootNode.descendantsOfType('attribute')) {
             if (!special.includes(access.childForFieldName('attribute')?.text)) continue;
-            add(access, access.childForFieldName('object'), namespaceKey(access));
+            const key = access.childForFieldName('attribute').text;
+            namespace(access, access.childForFieldName('object'), key === '__dict__' ? null : key);
         }
     }
     return sites.sort((a, b) => a.line - b.line);

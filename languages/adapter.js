@@ -183,7 +183,7 @@ function createLanguageAdapter(config) {
                 const { safeParse } = require('./index');
                 const { fileNormalizedNames } = require('../core/python-binding-identity');
                 const { pythonNamespaceSites } = require('../core/python-rename');
-                const sites = pythonNamespaceSites(safeParse(parser, code), code, parsed.reflectionSites);
+                const sites = pythonNamespaceSites(safeParse(parser, code), code, parsed.reflectionSites, imports);
                 if (sites.length) parsed.pythonNamespaceSites = sites;
                 try {
                     parsed.normalizedIdentifiers = fileNormalizedNames(() => code, () => safeParse(parser, code));

@@ -16,6 +16,63 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #1007: imported Python module writes invalidate a call in every importer', () => {
+    const fixtures = {
+        'left.py': 'def choose(x): return 11',
+        'other.py': 'def choose(x): return 22',
+        'main.py': 'import left as api, patch\ndef invoke(): return api.choose(3)',
+    };
+    const prefix = 'import left as service, other\nm=service\n';
+    const check = (index, changed) => {
+        const incoming = execute(index, 'show', { name: 'left.py:1:choose' }).result.context;
+        const outgoing = execute(index, 'show', { name: 'invoke' }).result.context;
+        assert.ok(incoming.meta.account.conserved && outgoing.meta.calleeAccount.conserved);
+        assert.strictEqual(incoming.callers.some(s => s.relativePath === 'main.py'), !changed);
+        assert.strictEqual(incoming.unverifiedCallers.some(s =>
+            s.relativePath === 'main.py' && s.reason === 'possible-dispatch'), changed);
+        assert.strictEqual(outgoing.unverifiedCallees.some(s =>
+            s.name === 'choose' && s.reason === 'possible-dispatch'), changed);
+        if (changed) assert.ok(!outgoing.callees.some(s => s.name === 'choose'));
+    };
+    it('demotes direct, unpacked, reflected, and dictionary writes without losing the call', () => {
+        for (const statement of [
+            'm.choose=other.choose', 'm.choose, x = other.choose, 3',
+            'setattr(m, "choose", other.choose)', 'm.__setattr__("choose", other.choose)',
+            'm.__dict__["choose"]=other.choose', 'vars(m).update(choose=other.choose)',
+            'd=vars(m)\nd["choose"]=other.choose', 'for m.choose in [other.choose]: pass',
+        ]) {
+            const dir = tmp({ ...fixtures, 'patch.py': prefix + statement });
+            try { check(idx(dir), true); } finally { rm(dir); }
+        }
+    });
+    it('separates unrelated programs but notices writes reachable through a shared importer', () => {
+        const files = { ...fixtures, 'main.py': 'import left as api\ndef invoke(): return api.choose(3)',
+            'patch.py': prefix + 'm.choose=other.choose' };
+        for (const shared of [false, true]) {
+            const dir = tmp({ ...files, ...(shared && { 'app.py': 'import main, patch' }) });
+            try { check(idx(dir), shared); } finally { rm(dir); }
+        }
+    });
+    it('preserves reads and other keys, rechecking only the current writer after cache edits', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const source = prefix + 'x=m.__dict__["choose"]\ny=vars(m).get("choose")\nvars(m).update(ok=other.choose)';
+        const dir = tmp({ ...fixtures, 'patch.py': source });
+        try {
+            const built = new ProjectIndex(dir);
+            built.build(null, { quiet: true, workers: 2 });
+            built.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, false);
+            for (const changed of [true, false]) {
+                fs.writeFileSync(path.join(dir, 'patch.py'), changed ? source.replace('ok=', 'choose=') : source);
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, changed);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #997: sparse Python module namespace evidence survives workers and cache history', () => {
     const { clearProjectCache } = require('../core/cache');
     const base = {
@@ -58,8 +115,8 @@ describe('fix #997: sparse Python module namespace evidence survives workers and
             for (const index of [idx(dir), parallel, cached]) {
                 assert.strictEqual(index.files.get(path.join(dir, 'plain.py')).pythonNamespaceSites, undefined);
                 assert.deepStrictEqual(index.files.get(path.join(dir, 'relay.py')).pythonNamespaceSites, [
-                    { line: 2, modules: ['api'], name: 'choose' },
-                    { line: 3, modules: ['other'], name: 'unused' },
+                    { line: 2, modules: ['api'], name: 'choose', write: true },
+                    { line: 3, modules: ['other'], name: 'unused', write: true },
                 ]);
                 assert.ok(plan(index).changes.every(c => !c.newExpression));
             }

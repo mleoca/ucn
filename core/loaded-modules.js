@@ -19,7 +19,7 @@ const { moduleExportDetails } = require('./esm-api');
  *   { kind: 'file', file }       the module at that indexed file
  *   { kind: 'files', files }     one of these indexed files: the path has a
  *                                runtime part and these are the files it matches
- *   { kind: 'written' }          another require may have replaced this member
+ *   { kind: 'written' }          an importer may have replaced this member
  *   { kind: 'unread' }           a loader is proven, its path is not readable
  *   { kind: 'unresolved' }       a readable path that names no indexed file
  *   { kind: 'ambiguous', files } a relative path that names a different file
@@ -207,6 +207,55 @@ function requiredMemberWritten(index, rel, name, namespace = false, staticReader
     return false;
 }
 
+// A Python module object is shared across importers. Resolve only
+// indexed mutation sites and rebuild this small inventory per operation:
+// the importing file can stay cached while its provider changes.
+function pythonModuleMemberWritten(index, rel, name, reader = null) {
+    if (!rel || typeof rel !== 'string') return false;
+    const build = () => {
+        const byModule = new Map();
+        for (const entry of index.files.values()) {
+            if (!entry.pythonNamespaceSites) continue;
+            for (const site of entry.pythonNamespaceSites) {
+                if (!site.write) continue;
+                for (const spec of site.modules) {
+                    const target = entry.moduleResolved?.[spec];
+                    if (typeof target !== 'string') continue;
+                    if (!byModule.has(target)) byModule.set(target, []);
+                    byModule.get(target).push({ site, writer: entry.path });
+                }
+            }
+        }
+        return byModule;
+    };
+    const byModule = index._opMemo?.('pythonModuleWrites', build) || build();
+    const sites = byModule.get(rel);
+    if (!sites) return false;
+    const key = pythonSourceName(name);
+    return sites.some(({ site, writer }) => (site.dynamic || site.name === key ||
+        site.patterns?.some(pattern => require('./reflection').globMatches(pattern, key))) &&
+        (!reader || reader === writer || sharedPythonImporter(index, reader, writer)));
+}
+
+// Two independent programs importing one library do not share its
+// module instance. A common importer (including either file itself)
+// can put both in one interpreter, in an order we cannot assume.
+function sharedPythonImporter(index, reader, writer) {
+    const memo = index._opMemo?.('pythonImporters');
+    const importers = file => {
+        if (memo?.has(file)) return memo.get(file);
+        const files = new Set([file]);
+        for (const child of files) {
+            for (const parent of index.exportGraph?.get(child) || []) files.add(parent);
+        }
+        memo?.set(file, files);
+        return files;
+    };
+    const readers = importers(reader);
+    for (const file of importers(writer)) if (readers.has(file)) return true;
+    return false;
+}
+
 /** The module a call's receiver holds, or null (see the header). */
 function loadedModuleOfReceiver(index, filePath, call) {
     if (!call?.isMethod || call.receiverField || (!call.receiver && !call.receiverModuleSpecifier)) return null;
@@ -219,7 +268,8 @@ function loadedModuleOfReceiver(index, filePath, call) {
     // A graph-placed receiver normally stays on the import path. Distinct
     // require bindings of its name need the scope of this particular site.
     const mode = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver, call.name);
-    if (mode === 'written') return { kind: mode, via: 'require()' };
+    if (mode === 'written') return { kind: mode,
+        via: langTraits(entry.language)?.reflectionApi?.pythonBindingIdentity ? 'import' : 'require()' };
     if (call.receiverIsModule && !mode) return null;
     const reader = entry && langTraits(entry.language)?.loadedModule;
     if (!reader && mode !== 'mixed') return null;
@@ -263,6 +313,8 @@ function receiverLoadMode(index, entry, name, member) {
     }
     const info = modes.get(name);
     if (info?.unplaced) return 'dynamic';
+    if (info && langTraits(entry.language)?.reflectionApi?.pythonBindingIdentity &&
+        pythonModuleMemberWritten(index, entry.moduleResolved?.[info.first], member, entry.path)) return 'written';
     if (!info?.require) {
         return info?.namespace && requiredMemberWritten(index, entry.moduleResolved?.[info.first],
             member, true, entry.path) ? 'written' : null;
@@ -1674,7 +1726,7 @@ function jsPatternTail(body, rest) {
 
 module.exports = {
     pythonNameEscapes: escapes,
-    pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
+    pythonModuleMemberWritten, pythonPackageMemberStable, loadedModuleOfReceiver, pythonLoadedModule, pythonModuleAliasImport, pythonBareAliasInScope, javascriptLoadedModule,
     jsBoundValue, jsImportBinding, jsUnbound, jsObjectMembersWritten,
     jsRequiredSpecifier, jsRequiredMember, requiredMemberWritten, jsPathOf, jsUnwrap, isExact,
     jsIsParameter, jsWrittenNames,
