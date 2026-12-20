@@ -400,6 +400,16 @@ function callTokenColumnInTree(tree, content, range, name, line, site) {
     // A computed call need not spell its member as an identifier at
     // all. Never let a whole-line fallback edit an unrelated token.
     if (member?.type === 'subscript_expression' && jsMemberName(member) === name) {
+        // A literal here is exactly this member's spelling. Preserve the
+        // quotes. A reused key, escape or type assertion may require a
+        // different edit or affect another object and stays manual.
+        let key = member.childForFieldName('index');
+        while (key?.type === 'parenthesized_expression') {
+            key = key.namedChildren.find(n => n.type !== 'comment');
+        }
+        if ((key?.type === 'string' || key?.type === 'template_string') &&
+            key.startPosition.row === line - 1 && key.endPosition.row === line - 1 &&
+            key.text.slice(1, -1) === name) return key.startPosition.column + 1;
         if (site) site.computedMember = true;
         return null;
     }

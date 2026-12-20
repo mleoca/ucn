@@ -443,6 +443,74 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #865: quoted JavaScript method edits follow the exact call token', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const { clearProjectCache } = require('../core/cache');
+    const plan = (index, name) => execute(index, 'plan', { name, className: 'Handler', renameTo: 'deliver' }).result;
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it('changes only the selected keys and preserves the surrounding source in .' + ext, () => {
+            const file = 'rates.' + ext;
+            const source = method => [
+                'class Handler { ' + method + '(a, b) { return a + b; } }',
+                'class Other { send(a, b) { return a * b; } }',
+                'function run() {',
+                '  const h = new Handler(), other = new Other(), send = 2;',
+                '  const label = "💳"; h["' + method + '"]("send", send); other.send(8, 9);',
+                '  h[\'' + method + '\'].call(h, 3, 4); h[`' + method + '`]["apply"](h, [5, 6]);',
+                '  h?.[/*key*/ ("' + method + '")]?.(7, 8); other["send"](9, 10);',
+                '  h["' + method + '"](h.' + method + '(11, 12), 13);',
+                '  return h["' + method + '"].bind(h, 14);',
+                '}',
+            ].join('\r\n');
+            const code = method => ext === 'html'
+                ? '<header>💳</header>\r\n<script type="module">' + source(method) + '</script>' : source(method);
+            const dir = tmp({ [file]: code('send') });
+            try {
+                const fresh = idx(dir);
+                for (const index of [fresh, new ProjectIndex(dir)]) {
+                    if (index !== fresh) assert.ok(index.loadCache());
+                    const { contents, reviews } = applyRenamePlan(dir, plan(index, 'send'));
+                    assert.deepStrictEqual(reviews, []);
+                    assert.strictEqual(contents[file], code('deliver'));
+                    if (index === fresh) fresh.saveCache();
+                }
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+    }
+
+    it('leaves the Function.prototype adapter intact when it has the same spelling', () => {
+        for (const name of ['call', 'apply', 'bind']) {
+            const source = method => [
+                'class Handler { ' + method + '(a) { return a; } }',
+                'const h = new Handler();',
+                'h["' + method + '"](1); h["' + method + '"]["' + name + '"](h, ' + (name === 'apply' ? '[2]' : '2') + ');',
+            ].join('\n');
+            const dir = tmp({ 'rates.js': source(name) });
+            try {
+                const { contents, reviews } = applyRenamePlan(dir, plan(idx(dir), name));
+                assert.deepStrictEqual(reviews, []);
+                assert.strictEqual(contents['rates.js'], source('deliver'));
+            } finally { rm(dir); }
+        }
+    });
+
+    it('requires manual edits for escapes, type assertions and reused key expressions', () => {
+        const dir = tmp({ 'rates.ts': [
+            'class Handler { send(a: number) { return a; } }',
+            'class Other { send(a: number) { return -a; } }',
+            'const h = new Handler(), other = new Other(), key = "send";',
+            'h["s\\u0065nd"](1); other.send(2);',
+            'h["send" as "send"](3); other.send(4);',
+            'h[key](5); other.send(6);',
+        ].join('\n') });
+        try {
+            const sites = plan(idx(dir), 'send').changes.filter(c => !c.isDefinition);
+            assert.deepStrictEqual(sites.map(s => s.line), [4, 5, 6]);
+            assert.ok(sites.every(s => s.needsReview && s.newExpression === undefined));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #838: exact arguments for stable computed member calls', () => {
     const { clearProjectCache } = require('../core/cache');
     const { ProjectIndex } = require('../core/project');
