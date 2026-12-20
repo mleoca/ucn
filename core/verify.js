@@ -7334,6 +7334,9 @@ function plan(index, name, options = {}) {
         unresolvedQualifiedMember(index, name, planUnverified);
     const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
+    const methodRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.className &&
+        changes.some(change => change.newExpression) &&
+        require('./python-rename').pythonMethodRenameRisk(index, def, readPlanUsages(), changes);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
         (require('./python-rename').pythonReceiverRenameRisk(index, def, changes) ||
         (pythonProviders && !unresolvedPythonExports && require('./python-rename').uneditedPythonReceiver(
@@ -7448,6 +7451,10 @@ function plan(index, name, options = {}) {
     } else if (unresolvedPythonImport) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the fallback import at ' + unresolvedPythonImport + ' before renaming "' + name + '".');
+    } else if (methodRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the method reference at ' + methodRisk.file + ':' + methodRisk.line +
+            ' before renaming "' + name + '".');
     } else if (receiverRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check which module supplies this name at ' + receiverRisk.file + ':' + receiverRisk.line +

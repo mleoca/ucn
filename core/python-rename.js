@@ -413,7 +413,6 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
     const checker = moduleReceiverChecker(index, providers);
     const runtime = pythonRuntimeMemberRisk(index, def, providers, checker);
     if (runtime) return runtime;
-    const edits = new Map();
     for (const change of changes) {
         if (change.needsReview && change.editKind === 'reference' && stars.size) {
             const file = path.resolve(index.root, change.file);
@@ -423,6 +422,14 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
                 return binding.name === def.name && rel && stars.has(path.resolve(index.root, rel));
             })) return change;
         }
+    }
+    return uneditedAttribute(index, def, usages, changes, (file, object, memo) =>
+        checker.origins(object, memo).some(origin => checker.reaches(file, origin, new Set())));
+}
+
+function uneditedAttribute(index, def, usages, changes, reaches) {
+    const edits = new Map();
+    for (const change of changes) {
         if (!change.newExpression || !change._edit) continue;
         edits.set(change.file + ':' + change.line, change._edit.columns);
     }
@@ -432,11 +439,11 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
     for (const usage of usages) {
         const { file, line } = usage;
         const entry = index.files.get(file);
-        if (!entry?.moduleResolved || !langTraits(entry.language)?.assignmentDeclaresLocal) continue;
+        if (!langTraits(entry?.language)?.assignmentDeclaresLocal || (!def.className && !entry.moduleResolved)) continue;
         const edited = edits.get(entry.relativePath + ':' + line);
         for (const token of usage.sameLine ? [usage, ...usage.sameLine] : [usage]) {
             if (!Number.isInteger(token.column) || edited?.includes(token.column) ||
-                !['call', 'reference'].includes(token.usageType)) continue;
+                (token.usageType !== 'reference' && (def.className || token.usageType !== 'call'))) continue;
             if (previousFile !== file) {
                 previousFile = file;
                 tree = fileTree(index, file, entry);
@@ -446,7 +453,7 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
             if (node?.parent?.type !== 'attribute' || node.text !== def.name ||
                 !sameNode(node.parent.childForFieldName('attribute'), node)) continue;
             const object = node.parent.childForFieldName('object');
-            if (checker.origins(object, memo).some(origin => checker.reaches(file, origin, new Set()))) {
+            if (reaches(file, object, memo)) {
                 return { file: entry.relativePath, line };
             }
         }
@@ -454,4 +461,17 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
     return null;
 }
 
-module.exports = { pythonAlternativeImports, pythonReceiverRenameRisk, uneditedPythonReceiver };
+// A bound method can be kept as a default, placed in a container, or
+// selected through an imported class alias. Such a read need not produce
+// a parser call record (fix #980). Reuse Python's runtime owner lookup at
+// the precise token before allowing a definition-only rename.
+function pythonMethodRenameRisk(index, def, usages, changes) {
+    const { pythonPatchOwner } = require('./python-binding-identity');
+    const { knownPythonMemberOwner } = require('./runtime-entrypoints');
+    return uneditedAttribute(index, def, usages, changes, (file, object, memo) => {
+        const owner = pythonPatchOwner(object, memo);
+        return owner && knownPythonMemberOwner(index, file, owner, def);
+    });
+}
+
+module.exports = { pythonMethodRenameRisk, pythonAlternativeImports, pythonReceiverRenameRisk, uneditedPythonReceiver };

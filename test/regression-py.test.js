@@ -16,6 +16,46 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #980: a Python method reference can outlive a class alias', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const base = {
+        'api.py': 'class Worker:\n    def choose(self, x): return x + 1',
+        'other.py': 'class Worker:\n    def choose(self, x): return x + 5',
+        'relay.py': 'from api import Worker as Client',
+    };
+    const plan = dir => execute(idx(dir), 'plan', {
+        file: 'api.py', line: 2, name: 'choose', className: 'Worker', renameTo: 'deliver',
+    }).result;
+    it('holds a declaration when the selected method remains at another token', () => {
+        for (const [prefix, body] of [
+            ['from api import Worker as Client', 'h = Client()\n    f = h.choose\n    return f(1)'],
+            ['from relay import Client', 'return Client().choose'],
+            ['import api', 'return api.Worker.choose'],
+            ['from api import Worker', 'h = Worker()\n    return [h.choose]'],
+            ['from api import Worker', 'h = Worker()\n    return h.choose(1), h.choose'],
+            ['from api import Worker', 'h = Worker()\n    def invoke(f=h.choose): return f(3)\n    return invoke()'],
+        ]) {
+            const dir = tmp({ ...base, 'app.py': prefix + '\ndef run():\n    ' + body });
+            try {
+                const result = plan(dir);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), body);
+                assert.ok(result.changes.every(c => !c.newExpression), body);
+            } finally { rm(dir); }
+        }
+    });
+    it('keeps already-edited references and ignores an imported namesake', () => {
+        const dir = tmp({ ...base, 'app.py': [
+            'from api import Worker', 'from other import Worker as Client',
+            'def run():', '    h = Worker()', '    f = h.choose', '    return f(2), Client().choose',
+        ].join('\n') });
+        try {
+            const { contents } = applyRenamePlan(dir, plan(dir));
+            assert.ok(contents['app.py'].includes('f = h.deliver'));
+            assert.ok(contents['app.py'].includes('Client().choose'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #979: match captures and dotted Python value patterns keep their identity', () => {
     const base = {
         'api.py': 'def choose(x): return x + 1',

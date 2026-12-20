@@ -252,6 +252,14 @@ function ownerReaches(index, entry, symbol) {
     return terminalsReach(index, terminals, symbol);
 }
 
+// A plan checks transient expression sites, not indexed patch records.
+// Do not retain them in the project cache or count an unknown owner's
+// spelling-only fallback as evidence for one particular receiver.
+function knownPythonMemberOwner(index, file, owner, symbol) {
+    const terminals = ownerTerminals(index, { file, site: { owner } }, pythonSourceName(symbol.name));
+    return terminalsReach(index, terminals.filter(terminal => !terminal.any), symbol);
+}
+
 function ownerTerminals(index, entry, member) {
     const owner = entry.site.owner;
     const tail = [...(owner.path || []), member];
@@ -438,4 +446,4 @@ function runtimeEntrypoints(index) {
     return entries;
 }
 
-module.exports = { runtimeEntrypoints, runtimeTargetReaches, ownerReaches, pythonModuleFiles: moduleFiles, pythonStringLiteral: literal };
+module.exports = { runtimeEntrypoints, runtimeTargetReaches, ownerReaches, knownPythonMemberOwner, pythonModuleFiles: moduleFiles, pythonStringLiteral: literal };
