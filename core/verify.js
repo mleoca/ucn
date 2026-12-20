@@ -3623,7 +3623,12 @@ function applyTypeReferencePass(index, ctx) {
             if (item.textDependency && stringEdited.has(`${item.file}:${item.line}`)) reviewItems.splice(i, 1);
         }
     }
-    // Unverified call candidates on decided lines are settled.
+    return settleReferenceCalls(planUnverified, decided, reviewed);
+}
+
+// Keep the plan's listed sites and account aligned when a reference pass
+// settles call candidates, including calls that belong to another pin.
+function settleReferenceCalls(planUnverified, decided, reviewed = new Map()) {
     const removed = [];
     const kept = [];
     for (const site of planUnverified) {
@@ -3813,6 +3818,55 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
     return first.def;
 }
 
+/**
+ * Private keys have no import or dispatch surface. Resolve every use in
+ * the declaring class, including callback values and `#key in value`, and
+ * settle call candidates in other classes only on lexical evidence. Use
+ * each token's own spelling: an escaped identifier can have a different
+ * source width and need not appear in the literal-name ground set.
+ */
+function privateRenamePass(index, def, options, changes, planUnverified) {
+    const decided = new Map();
+    const files = new Set([def.file, ...planUnverified.map(site => path.resolve(index.root, site.file))]);
+    let conflict;
+    for (const file of files) {
+        const entry = index.files.get(file);
+        const traits = entry && langTraits(entry.language);
+        if (!traits?.privateNameSyntax) continue;
+        const parser = getParser(entry.language);
+        const content = index._readFile(file);
+        const tree = traits.embeddedSyntax ? embeddedTree(traits.embeddedSyntax, parser, content)
+            : index._getParsedTree(file, content, entry.language) || safeParse(parser, content);
+        const result = traits.privateNameSyntax.renameSites(tree, def, options.renameTo, options.className, file === def.file);
+        if (result?.error) return result;
+        if (!result) {
+            if (file !== def.file) continue;
+            return { error: 'Could not identify the private member in a complete class body. Check its source location and syntax.' };
+        }
+        conflict ||= result.conflict;
+        const lines = index._getFileLines(file);
+        for (const [line, site] of result.lines) {
+            decided.set(entry.relativePath + ':' + line, { abs: file, edited: !!site.edits.length });
+            if (!site.edits.length) continue;
+            const source = lines[line - 1];
+            let replaced = source;
+            for (const { column, text } of site.edits.sort((a, b) => b.column - a.column)) {
+                const at = tokenColumn(source, column, text);
+                if (at == null || source.slice(at, at + text.length) !== text) {
+                    return { error: 'Could not place the private member token at ' + entry.relativePath + ':' + line };
+                }
+                replaced = replaced.slice(0, at) + options.renameTo + replaced.slice(at + text.length);
+            }
+            changes.push({
+                file: entry.relativePath, line, expression: source.trim(), newExpression: replaced.trim(),
+                suggestion: 'Update ' + site.kind + ': ' + replaced.trim(), editKind: site.kind,
+                ...(site.kind === 'definition' && { isDefinition: true }),
+            });
+        }
+    }
+    return { ...settleReferenceCalls(planUnverified, decided), conflict };
+}
+
 function plan(index, name, options = {}) {
     index._beginOp();
     // Every slot member of a rename is swept over the same files: their call
@@ -3870,6 +3924,10 @@ function plan(index, name, options = {}) {
     // overloads the class def's own (empty) list stays, since plan cannot
     // know which overload the user means.
     const planLang = index.files.get(def.file)?.language;
+    const planTraits = langTraits(planLang);
+    const privateRename = !!options.renameTo && planTraits?.privateNameSyntax &&
+        planTraits.privateMemberName?.(def.name);
+    if (privateRename) options = { ...options, renameTo: planTraits.privateNameSyntax.prefix + options.renameTo };
     const planCtorLists = _constructorParamLists(index, def, planLang);
     const currentParams = (planCtorLists && planCtorLists.length === 1 && planCtorLists[0]) ||
         (arrowTypes?.paramsStructured) || def.paramsStructured || [];
@@ -3899,7 +3957,7 @@ function plan(index, name, options = {}) {
         groundSet: planGroundSet, accountParts: planAccountParts, callableReferences,
         valueReferenceRename = false } = computePlanCallSites(index, name, def,
         { analyzeArgs: !options.renameTo, constructionSites,
-            valueReferenceRename: !!options.renameTo && isValueDefinition(def) && !def.macroExpansion });
+            valueReferenceRename: !!options.renameTo && (privateRename || isValueDefinition(def)) && !def.macroExpansion });
     let planAccount = pinAccount;
     // Call sites a slot member's sweep contributed to this plan (fix #376):
     // the plan's ACCOUNT is rebuilt over the same sites it lists.
@@ -4154,8 +4212,14 @@ function plan(index, name, options = {}) {
         }
     }
 
-    // The rename's usage records, shared with the method-group pass below.
-    let planUsages = null;
+    // A rename plan is repository-wide. The caller sweep already includes
+    // tests; the import/reference sweep must not silently hide them via
+    // usages()' navigation-oriented default test exclusion.
+    const planUsages = options.renameTo && index.usages(name, {
+        codeOnly: false,
+        includeTests: true,
+        internalEvidence: !valueReferenceRename,
+    });
     // Rust paths name individual items, including siblings in the same
     // file. Defer them until the plan has closed over configuration peers.
     const rustUseFiles = options.renameTo && langTraits(planLang)?.itemScopeResolution &&
@@ -4163,7 +4227,10 @@ function plan(index, name, options = {}) {
     // The pin's scope binds its name by other statements too (fix #424): the
     // rename is the variable's, so references resolving there follow it.
     let pinScopeRebound = false;
-    if (options.renameTo) {
+    if (privateRename) {
+        operation = 'rename';
+        newSignature = currentSignature.replace(name, () => options.renameTo);
+    } else if (options.renameTo) {
         operation = 'rename';
         newSignature = currentSignature.replace(new RegExp('\\b' + escapeRegExp(name) + '\\b'), options.renameTo);
 
@@ -4397,15 +4464,7 @@ function plan(index, name, options = {}) {
         // `exports.render = ..`) is not what an import of the name binds.
         const renameTargetFiles = _moduleExposesTarget(index, def.file, name, [def])
             ? new Set([def.file]) : new Set();
-        // A rename plan is repository-wide. The caller sweep already includes
-        // tests; the import/reference sweep must not silently hide them via
-        // usages()' navigation-oriented default test exclusion.
-        const usages = index.usages(name, {
-            codeOnly: false,
-            includeTests: true,
-            internalEvidence: !valueReferenceRename,
-        });
-        planUsages = usages;
+        const usages = planUsages;
         const importUsages = usages.filter(u => u.usageType === 'import' && !u.isDefinition);
         // Import identity (fix #359, starlette-measured): an import binds a
         // module-level name. A MEMBER pin (method/field of a class, struct,
@@ -6132,12 +6191,14 @@ function plan(index, name, options = {}) {
                 });
             }
         }
+    }
 
+    if (options.renameTo) {
         // String/comment occurrences in indexed source can encode guards,
         // reflection keys, protocol names, snapshots, or documentation. AST
         // identifier replacement must never rewrite them automatically, but a
         // complete plan must list them as explicit review work.
-        for (const textRef of usages.filter(usage => usage.usageType === 'text')) {
+        for (const textRef of planUsages.filter(usage => usage.usageType === 'text')) {
             const rel = textRef.relativePath || textRef.file;
             if (reviewItems.some(item =>
                 item.file === rel && item.line === textRef.line)) continue;
@@ -6185,7 +6246,13 @@ function plan(index, name, options = {}) {
     // spelled in the macro's template, never at the invocation: the
     // template pass below edits or lists it; the invocation line is only
     // pointed at for review.
-    if (def.macroExpansion?.origin === 'template') {
+    let privatePass;
+    if (privateRename) {
+        // The lexical pass includes every declaration token, even when an
+        // accessor pair or another class shares the source line.
+        privatePass = privateRenamePass(index, def, options, changes, planUnverified);
+        if (privatePass.error) return { found: true, function: name, error: privatePass.error };
+    } else if (def.macroExpansion?.origin === 'template') {
         reviewItems.push({
             file: definitionFile,
             line: definitionLine,
@@ -6326,23 +6393,17 @@ function plan(index, name, options = {}) {
     // names, member initializers, qualified spellings and imports. Tokens
     // are resolved by the language's own name lookup; a token UCN cannot
     // resolve to exactly the renamed declaration is a review item.
-    let typePass = null;
+    let typePass = privatePass;
     const fileRenames = [];
-    if (options.renameTo && isValueDefinition(def) && planGroundSet && !def.macroExpansion) {
+    if (!privatePass && options.renameTo && isValueDefinition(def) && planGroundSet && !def.macroExpansion) {
         const { valueReferenceSites } = require('./value-references');
         const references = valueReferenceSites(index, def, name, planGroundSet);
         if (references.ambiguousDeclaration) return { found: true, function: name,
             error: references.ambiguityReason === 'storage'
                 ? 'This source handle names both a static and an instance field. Put the declarations on separate source lines to select one.'
                 : 'This source handle names multiple value declarations in different scopes. Put the declarations on separate source lines to select one.' };
-        const valueRename = references.privateIdentifier ? `#${options.renameTo}` : options.renameTo;
-        if (references.privateIdentifier) {
-            const at = currentSignature.indexOf(name);
-            if (at >= 0) newSignature = currentSignature.slice(0, at) + valueRename +
-                currentSignature.slice(at + name.length);
-        }
         typePass = applyTypeReferencePass(index, {
-            def, name, renameTo: valueRename, changes, reviewItems,
+            def, name, renameTo: options.renameTo, changes, reviewItems,
             planUnverified, groundSet: planGroundSet, referenceKind: 'value',
             referenceSites: references,
         });
@@ -7008,10 +7069,16 @@ function plan(index, name, options = {}) {
         }
     }
 
-    if (unresolvedUse) {
+    if (privatePass?.conflict) {
+        const { line, reason } = privatePass.conflict;
+        const message = reason === 'rename-target-conflict' ? 'is already a private member' :
+            'would change which private member this reference names';
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, reason,
+            'Choose another name. "' + options.renameTo + '" ' + message + ' at ' + definitionFile + ':' + line + '.');
+    } else if (unresolvedUse) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'rust-use-binding',
             'Check which item the use path at ' + unresolvedUse + ' binds before renaming "' + name + '".');
-    } else if (options.renameTo) {
+    } else if (options.renameTo && !privatePass) {
         require('./rename-conflicts').guardRenameDestination(index, {
             def, name, renameTo: options.renameTo, changes, fileRenames,
         });

@@ -381,6 +381,7 @@ const STRUCTURAL_TRAITS = {
     // (fix #397). Languages without the trait keep the conservative
     // underscore rule.
     privateMemberName: name => String(name).startsWith('#'),
+    privateNameSyntax: { prefix: '#', renameSites: (...args) => require('./javascript').privateRenameSites(...args) },
     // A bare (receiver-less) name can never denote a METHOD here — JS/Python
     // methods are reached through their receiver; only a rebound alias could,
     // which is separate name-level evidence. Java sets true: `execute()`
@@ -1415,6 +1416,7 @@ const LANGUAGES = {
             // from-imports bind values only (`import * as ns` is parser-marked).
             submoduleImports: true,
             // `__x` (not a dunder) is name-mangled per class (fix #397).
+            privateNameSyntax: null,
             privateMemberName: name => /^__/.test(String(name)) && !/__$/.test(String(name)),
             classesCallableWithoutNew: true,
             constructorInheritance: { order: 'c3', classNodes: ['class_definition'], headerField: 'superclasses', keywordNode: 'keyword_argument' },

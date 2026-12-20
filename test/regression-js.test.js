@@ -14595,3 +14595,119 @@ describe('fix #815: lexical facts delegated by inline scripts', () => {
         });
     }
 });
+
+describe('fix #805: private member renames stay in the declaring class body', () => {
+    const { applyRenamePlan } = require('./helpers');
+    function preview(source, { extension = 'js', line = 2, name = '#compute', renameTo = 'run',
+        className, extra = {} } = {}) {
+        const file = 'target.' + extension;
+        const dir = tmp({ [file]: source, ...extra });
+        try {
+            const answer = execute(idx(dir), 'plan', { name: file + ':' + line + ':' + name, renameTo, className });
+            if (!answer.ok) return { error: answer.error };
+            const plan = answer.result;
+            assert.ok(plan.account.conserved);
+            assert.strictEqual(plan.unverifiedCount, 0);
+            assert.strictEqual(plan.account.unverified, 0);
+            assert.ok(plan.changes.every(change => change.file === file));
+            assert.strictEqual(new Set(plan.changes.map(change => change.line)).size, plan.changes.length);
+            return { plan, content: applyRenamePlan(dir, plan).contents[file] };
+        } finally { rm(dir); }
+    }
+
+    for (const extension of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        const wrap = code => extension === 'html' ? '<script type="module">' + code + '</script>' : code;
+        it(extension + ' preserves private methods, callback values, optional calls and brand checks', () => {
+            const source = wrap([
+                'class A {',
+                '  #compute(x) { return x }',
+                '  run() { return 7 }',
+                '  wrap(other) {',
+                '    const copy = this.#compute;',
+                '    return #compute in other && [copy(1), other?.#compute(2), [3].map(this.#compute)];',
+                '  }',
+                '}',
+                'class B extends A { #compute(){return 2} b(){return this.#compute()} }',
+                'console.log("#compute");',
+            ].join('\n'));
+            const { plan, content } = preview(source, { extension,
+                extra: { 'other.js': 'class C { #compute(){} read(){ return this.#compute() } }' } });
+            assert.strictEqual(plan.after.signature, plan.before.signature.replace('#compute', '#run'));
+            assert.deepStrictEqual(plan.changes.map(change => change.line), [2, 5, 6]);
+            assert.ok(plan.changes.every(change => !change.needsReview));
+            assert.strictEqual(content, source.split('\n').map((line, i) =>
+                i < 8 ? line.replaceAll('#compute', '#run') : line).join('\n'));
+            assert.ok(plan.reviewItems.some(item => item.line === 10 && item.textDependency));
+            assert.ok(plan.account.excluded.total >= 2);
+        });
+
+        it(extension + ' edits a private accessor pair, static method and callable field as lexical declarations', () => {
+            for (const body of [
+                'get #compute(){return 1}\n set #compute(x){}\n run(){this.#compute=2;return this.#compute}',
+                'static #compute(){return 1}\n static run(){return A.#compute()}',
+                '#compute = () => 1;\n run(){return this.#compute()}',
+                '#compute = 1;\n run(){return #compute in this && this.#compute}',
+            ]) {
+                const source = wrap('class A {\n ' + body + '\n}');
+                const { plan, content } = preview(source, { extension });
+                assert.strictEqual(content, source.replaceAll('#compute', '#run'));
+                assert.strictEqual(plan.changeSummary.definitions, body.startsWith('get ') ? 2 : 1);
+            }
+        });
+    }
+
+    it('refuses private keys in two classes on the same line until the owner is selected', () => {
+        const a = 'class A { #compute(){return 1} wrap(){return this.#compute()} }';
+        const b = 'class B { #compute(){return 2} wrap(){return this.#compute()} }';
+        assert.match(preview(a + b, { line: 1 }).error, /multiple classes/);
+        assert.strictEqual(preview(a + b, { line: 1, className: 'B' }).content, a + b.replaceAll('#compute', '#run'));
+    });
+
+    it('follows a nested access to the outer declaration and respects private redeclarations', () => {
+        const source = [
+            'class A {',
+            '  #compute(){return 1}',
+            '  inner(){return class { read(x){return x.#compute()} }}',
+            '  local(){return class { #compute(){return 2} read(){return this.#compute()} }}',
+            '  separate(){return class { #run(){return 3} read(){return this.#run()} }}',
+            '}',
+        ].join('\n');
+        assert.strictEqual(preview(source).content, source.replace('#compute', '#run').replace('x.#compute', 'x.#run'));
+    });
+
+    for (const [label, source, line, hit, reason] of [
+        ['a static field', 'class A {\n #compute(){}\n static #run=2\n read(){this.#compute()}\n}', 2, 3, 'conflict'],
+        ['an escaped destination', 'class A {\n #compute(){}\n #\\u0072un(){}\n read(){this.#compute()}\n}', 2, 3, 'conflict'],
+        ['an inner declaration', 'class A {\n #compute(){}\n inner(){return class { #run(){} read(x){return x.#compute()} }}\n}', 2, 3, 'capture'],
+        ['an existing access to an outer declaration', 'class A { #run(){}\n inner(){return class B {\n #compute(){}\n read(x){return x.#run()}\n other(){return this.#compute()} }}\n}', 3, 4, 'capture'],
+    ]) it('withholds all replacements when the new private key conflicts with ' + label, () => {
+        const { plan, content } = preview(source, { line });
+        assert.strictEqual(content, source);
+        assert.strictEqual(plan.totalChanges, 2);
+        for (const change of plan.changes) {
+            assert.strictEqual(change.newExpression, undefined);
+            assert.strictEqual(change.reviewReason, 'rename-target-' + reason);
+            assert.ok(change.suggestion.includes('target.js:' + hit));
+        }
+    });
+
+    it('reads escaped private identifiers at their actual widths, including outside literal matches', () => {
+        const source = 'class A {\n #compute(){return 2}\n wrap(){return ["🦊",this.#\\u0063ompute(),this.#compute()]}\n f(){return this.#\\u{63}ompute()}\n}';
+        assert.strictEqual(preview(source).content, 'class A {\n #run(){return 2}\n wrap(){return ["🦊",this.#run(),this.#run()]}\n f(){return this.#run()}\n}');
+    });
+
+    it('keeps TypeScript overloads together and leaves ordinary private modifiers unsigiled', () => {
+        const source = 'class A {\n #compute(x: string): number;\n #compute(x: unknown){return 1}\n wrap(){return this.#compute("x")} }';
+        assert.strictEqual(preview(source, { extension: 'ts' }).content, source.replaceAll('#compute', '#run'));
+        const modifier = 'class A {\n private compute(){ return 2 }\n wrap(){ return this.compute() } }';
+        assert.strictEqual(preview(modifier, { extension: 'ts', name: 'compute' }).content, modifier.replaceAll('compute', 'run'));
+    });
+
+    it('rejects #constructor and no-ops, accepts legal private keywords and refuses damaged class bodies', () => {
+        const source = 'class A {\n #compute(){return 1} wrap(){return this.#compute()} }';
+        assert.match(preview(source, { renameTo: 'constructor' }).error, /#constructor/);
+        assert.match(preview(source, { renameTo: 'compute' }).error, /current name/);
+        assert.strictEqual(preview(source, { renameTo: 'default' }).content, source.replaceAll('#compute', '#default'));
+        assert.match(preview(source.replace('return this.', 'invalid + ; return this.')).error, /class body/);
+    });
+});

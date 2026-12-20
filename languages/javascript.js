@@ -7327,6 +7327,72 @@ function classHasNominalMember(classNode, ignoredLines = null) {
 }
 
 /**
+ * A private identifier names the nearest enclosing class body declaring it,
+ * independently of receiver type, inheritance and static storage. Gather
+ * declarations first: a private name is visible throughout its class body.
+ * Its getter, setter and any TS overloads all declare the same name.
+ */
+function privateRenameSites(tree, def, renameTo, ownerName, sameFile) {
+    const name = decodeJsSpelling(def.name, false);
+    if (!name || !tree) return null;
+    if (name === renameTo) return { error: 'The new private name matches the current name.' };
+    if (renameTo === '#constructor') return { error: '"#constructor" cannot be a private class member.' };
+    const tokens = [];
+    const oldScopes = new Set(), newScopes = new Set(), selected = new Set();
+    for (const node of tree.rootNode.descendantsOfType('private_property_identifier')) {
+        const key = decodeJsSpelling(node.text, false);
+        if (key !== name && key !== renameTo) continue;
+        const member = node.parent;
+        const body = member?.parent;
+        const declaration = body?.type === 'class_body' &&
+            sameNode(node, member.childForFieldName('name') || member.childForFieldName('property'));
+        const line = node.startPosition.row + 1;
+        if (declaration) {
+            (key === name ? oldScopes : newScopes).add(body.id);
+            if (sameFile && node.text === def.name && line === (def.nameLine || def.startLine) &&
+                (!ownerName || body.parent.childForFieldName('name')?.text === ownerName)) {
+                if (body.hasError) return null;
+                selected.add(body.id);
+            }
+        }
+        tokens.push({ node, key, declaration, line });
+    }
+    if (sameFile && !selected.size) return null;
+    if (selected.size > 1) return { error: 'This handle names private members in multiple classes. Select a class or put the declarations on separate lines.' };
+    const [target] = selected;
+    const lines = new Map();
+    let conflict;
+    for (const { node, key, declaration, line } of tokens) {
+        let oldOwner, newOwner;
+        for (let scope = node.parent; scope; scope = scope.parent) {
+            if (scope.type !== 'class_body') continue;
+            if (oldScopes.has(scope.id)) oldOwner ??= scope.id;
+            if (newScopes.has(scope.id) || scope.id === target) newOwner ??= scope.id;
+            if (oldOwner && newOwner) break;
+        }
+        if (key === renameTo) {
+            // An unchanged access naming an outer private member can become
+            // an access to this class's new name, even on an unedited line.
+            if (sameFile && newOwner === target) {
+                if (declaration) conflict = { line, reason: 'rename-target-conflict' };
+                else conflict ||= { line, reason: 'rename-target-capture' };
+            }
+            continue;
+        }
+        if (!oldOwner) continue;
+        if (!lines.has(line)) lines.set(line, { edits: [], kind: 'reference' });
+        const site = lines.get(line);
+        if (oldOwner !== target) continue;
+        if (newOwner !== target) conflict ||= { line, reason: 'rename-target-capture' };
+        if (declaration) site.kind = 'definition';
+        else if (site.kind !== 'definition' && node.parent.type === 'member_expression' &&
+            sameNode(node.parent, node.parent.parent?.childForFieldName('function'))) site.kind = 'call';
+        site.edits.push({ column: node.startPosition.column, text: node.text });
+    }
+    return { lines, conflict };
+}
+
+/**
  * How the member `name` of a class, declared on `line`, takes part in the
  * class's type: `role` is 'instance' (a member of every value), 'optional'
  * (`m?(): T`) or 'static' (a member of the constructor); `hidden` is true
@@ -8071,6 +8137,7 @@ module.exports = {
     writtenCallRisk,
     moduleObjectNames,
     classHasNominalMember,
+    privateRenameSites,
     classMemberRole,
     typedLiteralMembers,
     checkSuppressedAt,

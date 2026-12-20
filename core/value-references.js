@@ -2632,7 +2632,6 @@ class ValueReferenceResolver extends TypeReferenceResolver {
         }
         if (declaration && verdict.verdict === 'yes') {
             this.selectedDeclarations++;
-            if (privateToken) this.privateIdentifier = true;
             this.declarationRegions.add(this.declarationRegion(file, node, role));
         }
         if (!declaration) {
@@ -2698,8 +2697,7 @@ function valueReferenceSites(index, def, name, groundSet) {
             slot.reviews.push({ column: null, reason: 'value-declaration-identity' });
         }
     }
-    return { ...result, ambiguousDeclaration, ambiguityReason,
-        privateIdentifier: resolver.privateIdentifier === true, references: resolver.references };
+    return { ...result, ambiguousDeclaration, ambiguityReason, references: resolver.references };
 }
 
 function findValueReferences(index, name, def, options = {}) {
