@@ -34,7 +34,7 @@
 const fs = require('fs');
 const path = require('path');
 const { getParser, safeParse, langTraits } = require('../languages');
-const { hasTypeKeyword, starExport, jsTypeImportNames } = require('../languages/static-js');
+const { hasTypeKeyword, starExport, jsTypeImportNames, jsMayWriteModuleName } = require('../languages/static-js');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const {
     jsImportBinding, jsBoundValue, jsRequiredMember, jsRequiredSpecifier, jsObjectMembersWritten, jsWrittenNames,
@@ -2105,31 +2105,72 @@ function stableCommonJsExports(sess, file, tree) {
     });
 }
 
+function httpExports(sess, file) {
+    return sess.once(`http-exports\0${file}`, null, () => {
+        const named = new Map();
+        let star, commonjs = false;
+        for (const e of sess.entry(file).exportDetails || []) {
+            if (e.isTypeExport) continue;
+            if (e.type === 'module.exports' || e.type === 'exports') commonjs = true;
+            const key = e.defaultLike || e.type === 'default' ? 'default' : e.alias || e.name;
+            // Duplicates are ambiguous. A literal name still takes
+            // precedence over any number of re-export-all statements.
+            named.set(key, named.has(key) ? null : e);
+            if (e.type === 're-export-all' && !e.alias) star = star === undefined ? e : null;
+        }
+        return { named, star, commonjs };
+    });
+}
+
+function httpExport(surface, name) {
+    return surface.named.has(name) ? surface.named.get(name) : name !== 'default' && surface.star;
+}
+
+// Follow each selected name only through an actual namespace export.
+// A plain object, class, competing source or cycle cannot establish the
+// owner. A barrel can also forward or rename a namespace from elsewhere.
+function handlerNamespace(sess, file, binding, object) {
+    const names = [];
+    for (let node = object; node?.type !== 'identifier'; node = unwrap(field(node, 'object'))) {
+        if (node?.type !== 'member_expression' || names.length >= MAX_DEPTH) return null;
+        const key = field(node, 'property');
+        if (key?.type !== 'property_identifier') return null;
+        names.push(key.text);
+    }
+    if (binding.kind !== 'namespace') names.push(binding.kind === 'default' ? 'default' : binding.name);
+    let rel = sess.entry(file).moduleResolved?.[binding.module];
+    for (let depth = 0; names.length && depth < MAX_DEPTH; depth++) {
+        if (typeof rel !== 'string' || !rel) return null;
+        const target = path.join(sess.index.root, rel);
+        const entry = sess.entry(target);
+        if (!JS_LANGS.has(entry?.language) || entry.parseRecovery) return null;
+        const surface = httpExports(sess, target);
+        const exp = httpExport(surface, names.at(-1));
+        if (surface.commonjs || !exp?.source || exp.source.includes('\\')) return null;
+        if (exp.type === 're-export-all') {
+            if (exp.alias) names.pop();
+            else {
+                // A CommonJS object spread can also produce a synthetic
+                // re-export-all record. Require an actual ESM star.
+                const root = sess.root(target);
+                if (!root || !jsExportBindings(sess, target, root).stars.length) return null;
+            }
+        } else if (exp.type === 're-export') names[names.length - 1] = exp.name;
+        else return null;
+        rel = entry.moduleResolved?.[exp.source];
+    }
+    return names.length ? null : rel;
+}
+
 // Follow one unambiguous export chain. The registration argument may
 // have a different name at every step. An unresolved import must never
 // turn into a same-spelled function elsewhere in the project.
 function exportedHandler(sess, file, name, depth) {
     if (depth > MAX_DEPTH || !JS_LANGS.has(sess.lang(file))) return null;
     return sess.once(`http-handler\0${file}\0${name}`, null, () => {
-        const { named, star } = sess.once(`http-exports\0${file}`, null, () => {
-            const named = new Map();
-            let star;
-            for (const e of sess.entry(file).exportDetails || []) {
-                if (e.isTypeExport) continue;
-                if (e.type === 're-export-all' && e.alias) {
-                    named.set(e.alias, null);
-                    continue;
-                }
-                const key = e.defaultLike || e.type === 'default' ? 'default' : e.alias || e.name;
-                // Duplicates are ambiguous. A literal name still takes
-                // precedence over any number of re-export-all statements.
-                named.set(key, named.has(key) ? null : e);
-                if (e.type === 're-export-all') star = star === undefined ? e : null;
-            }
-            return { named, star };
-        });
-        const exp = named.has(name) ? named.get(name) : name !== 'default' && star;
-        if (!exp) return null;
+        const surface = httpExports(sess, file);
+        const exp = httpExport(surface, name);
+        if (!exp || exp.type === 're-export-all' && exp.alias) return null;
         if ((exp.type === 'module.exports' || exp.type === 'exports') &&
             !stableCommonJsExports(sess, file, sess.root(file)?.tree)) return null;
         if (exp.source) {
@@ -2137,7 +2178,7 @@ function exportedHandler(sess, file, name, depth) {
             return target ? exportedHandler(sess, target, exp.name === '*' ? name : exp.name, depth + 1) : null;
         }
 
-        if (star !== undefined && exp.type === 'named' && name !== 'default') {
+        if (surface.star !== undefined && exp.type === 'named' && name !== 'default') {
             // Share the caller graph's proof of an explicit local or
             // imported value that shadows a wildcard. An assignment may
             // change a live binding after the apparent declaration.
@@ -2154,7 +2195,8 @@ function exportedHandler(sess, file, name, depth) {
         // exports.save = function inner() {}, the indexed name is save.
         const token = record.declNode || record.valueNode;
         const local = record.declNode?.text || (exp.defaultLike && exp.localName) || name;
-        if (record.declNode && jsWrittenNames(token.tree).has(local)) return null;
+        if (record.declNode && (jsWrittenNames(token.tree).has(local) ||
+            (exp.type === 'named' || exp.type === 'default') && jsMayWriteModuleName(token, local))) return null;
         const line = token.startPosition.row + 1;
         const defs = (sess.index.symbols.get(local) || []).filter(d =>
             d.file === file && d.startLine === line && !d.className && !d.lexicalScopeStartLine &&
@@ -2182,21 +2224,27 @@ function importedRegistrationHandler(sess, file, arg) {
         tree: id.tree, entry, sites: new Map(), names: new Set(entry.importBindings?.map(b => b.alias || b.name)),
     }));
     if (!inline && !ctx.names.has(id.text)) return undefined;
-    if (nested) return null;
     const binding = !inline && jsImportBinding(id, ctx);
-    let source, name;
+    if (nested && !binding) return null;
+    let source, name, namespaceRel;
     if (inline) {
         source = jsRequiredSpecifier(id, ctx);
         name = field(arg, 'property')?.text;
     } else if (binding) {
         if (jsObjectMembersWritten(id, ctx)) return null;
         source = binding.module;
-        if (member && binding.kind === 'default') {
-            // A default import of CommonJS is its module.exports object.
-            const target = resolveJsSpecifier(sess, file, source);
-            if (!sess.entry(target)?.exportDetails?.some(e => e.type === 'module.exports' || e.type === 'exports')) return null;
-        } else if (member !== (binding.kind === 'namespace')) return null;
         name = member ? field(arg, 'property')?.text : binding.kind === 'default' ? 'default' : binding.name;
+        if (member && (nested || binding.kind !== 'namespace')) {
+            // A default import of CommonJS is its live module.exports
+            // object. An ESM namespace, even an aliased one, snapshots
+            // the selected CommonJS properties at import time.
+            const target = resolveJsSpecifier(sess, file, source);
+            const live = !nested && binding.kind === 'default' && sess.entry(target) && httpExports(sess, target).commonjs;
+            if (!live) {
+                namespaceRel = handlerNamespace(sess, file, binding, unwrap(field(arg, 'object')));
+                if (!namespaceRel) return null;
+            }
+        } else if (!member && binding.kind === 'namespace') return null;
     } else {
         const destructured = !member && jsRequiredMember(id, ctx);
         if (destructured) {
@@ -2209,12 +2257,12 @@ function importedRegistrationHandler(sess, file, arg) {
             name = member ? field(arg, 'property')?.text : selected ? field(value, 'property')?.text : 'default';
         }
     }
-    const rel = source && entry.moduleResolved?.[source];
+    const rel = namespaceRel || (source && entry.moduleResolved?.[source]);
     if (typeof rel !== 'string' || !rel || !name) return null;
     // A named or namespace import reads a snapshot of CommonJS exports.
     // A default import used as an object, like require(), reads its live
     // properties. Another file may have installed a different handler.
-    const snapshot = !!binding && !(member && binding.kind === 'default');
+    const snapshot = !!namespaceRel || !!binding && !(member && binding.kind === 'default');
     if (requiredMemberWritten(sess.index, rel, name, snapshot, snapshot ? file : null)) return null;
     return exportedHandler(sess, path.join(sess.index.root, rel), name, 0);
 }

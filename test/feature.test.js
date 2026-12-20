@@ -2939,6 +2939,96 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #944: HTTP callbacks through exported JavaScript namespaces', () => {
+    const { execute } = require('../core/execute');
+    const list = index => execute(index, 'entrypoints', { type: 'http' }).result;
+
+    it('follows renamed, nested and default namespaces to the owning declaration', () => {
+        const dir = tmp({
+            'a.ts': 'function show() {}',
+            'api.ts': 'export function show() {}\nexport function read() {}\nexport function send() {}',
+            'other.ts': 'export function show() {}',
+            'legacy.cjs': 'exports.show = function() {};',
+            'groups.ts': [
+                'export * /* note */ as /* note */ tools from "./api";',
+                'export * as default from "./other";',
+                'export * as legacy from "./legacy.cjs";',
+            ].join('\n'),
+            'barrel.ts': 'export * as nested from "./groups";\nexport { tools as handlers } from "./groups";',
+            'all.ts': 'export * from "./groups";',
+            'routes.ts': [
+                'import * as fx from "./barrel";',
+                'import { handlers as h } from "./barrel";',
+                'import another from "./groups";',
+                'import { tools, legacy } from "./all";',
+                'app.get("/users", fx.nested.tools.show);',
+                'app.get("/read", h.read);',
+                'app.post("/send", tools.send);',
+                'app.get("/other", another.show);',
+                'app.get("/old", legacy.show);',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const first = list(index);
+            assert.deepStrictEqual(first.map(e => [e.file, e.line, e.name, e.registeredAt.line]), [
+                ['api.ts', 1, 'show', 5], ['api.ts', 2, 'read', 6], ['api.ts', 3, 'send', 7],
+                ['legacy.cjs', 1, 'show', 9], ['other.ts', 1, 'show', 8],
+            ]);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(list(cached), first);
+            fs.writeFileSync(path.join(dir, 'writer.cjs'), 'require("./legacy.cjs").show = replacement;');
+            cached.build(null, { quiet: true, workers: 0 });
+            const edited = list(cached);
+            assert.deepStrictEqual(edited.filter(e => e.name === '<anonymous>').map(e => e.line), [9]);
+            assert.ok(!edited.some(e => e.file === 'legacy.cjs'));
+        } finally { rm(dir); }
+    });
+
+    it('does not cross dynamic, shadowed, written or ambiguous namespace boundaries', () => {
+        const dir = tmp({
+            'api.js': 'export function show() {}',
+            'unsafe.js': 'export function show() {}\nsh\\u006fw = other;',
+            'dynamic.js': 'export function show() {}\n(eval)(code);',
+            'barrel.js': [
+                'export * as tools from "./api";',
+                'export * as changed from "./unsafe";',
+                'export * as dynamic from "./dynamic";',
+                'export const object = { show: other };',
+            ].join('\n'),
+            'duplicate.js': 'export * as tools from "./api";\nexport * as tools from "./unsafe";',
+            'spread.cjs': 'module.exports = { ...require("./barrel") };',
+            'cycle.js': 'export { tools } from "./second";',
+            'second.js': 'export { tools } from "./cycle";',
+            'routes.js': [
+                'import * as fx from "./barrel";',
+                'import { tools, changed, dynamic, object } from "./barrel";',
+                'import { tools as duplicate } from "./duplicate";',
+                'import { tools as spread } from "./spread.cjs";',
+                'import { tools as cycle } from "./cycle";',
+                'function configure(tools) { app.get("/shadow", tools.show); }',
+                'app.get("/key", fx[key].show);',
+                'app.get("/written", changed.show);',
+                'app.get("/dynamic", dynamic.show);',
+                'app.get("/object", object.show);',
+                'app.get("/duplicate", duplicate.show);',
+                'app.get("/spread", spread.show);',
+                'app.get("/cycle", cycle.show);',
+            ].join('\n'),
+        });
+        try {
+            const entries = list(idx(dir));
+            assert.deepStrictEqual(entries.map(e => e.line), [6, 7, 8, 9, 10, 11, 12, 13]);
+            for (const e of entries) {
+                assert.strictEqual(e.name, '<anonymous>');
+                assert.match(e.evidence[0], /handler unresolved/);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #943: type-only imports do not establish HTTP runtime bindings', () => {
     const { execute } = require('../core/execute');
     for (const ext of ['ts', 'tsx', 'mts', 'cts']) {
