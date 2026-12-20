@@ -802,6 +802,67 @@ describe('fix #988: runner paths select the intended test and file', () => {
 });
 
 
+describe('fix #1024: computed and generated titles can invalidate a literal selector', () => {
+    for (const runner of ['node', 'mocha', 'jest', 'vitest']) it(runner + ' compares computed sibling paths', () => {
+        const file = 'test/labels.test.js';
+        const { facts, units } = answerFor({
+            'package.json': JSON.stringify({ scripts: { test: runner === 'node' ? 'node --test' : runner } }),
+            [file]: [
+                runner === 'node' ? "const { describe, it } = require('node:test');" :
+                    runner === 'vitest' ? "import { describe, it } from 'vitest';" : '',
+                "const prefix = 'cart';",
+                "it('ordinary', () => {});",
+                "it('ordinary' + '', () => {});",
+                "it('cart 3', () => {});",
+                'it(`${prefix} ${1 + 2}`, () => {});',
+                "it('cart item', () => {});",
+                "describe('car' + 't', () => { it('item', () => {}); });",
+                "it('other', () => {});",
+            ].join('\n'),
+        }, file);
+        assert.ok(facts.run);
+        assert.deepStrictEqual(units.filter(u => u.selector).map(u => u.name), ['other']);
+        assert.deepStrictEqual(units.filter(u => u.selectorWithheld === 'name-not-unique').map(u => u.name),
+            ['ordinary', 'cart 3', 'cart item']);
+        assert.strictEqual(units.filter(u => u.name == null && u.selectorWithheld === 'name-not-literal').length, 2);
+    });
+
+    for (const runner of ['jest', 'vitest']) it(runner + ' compares table cells and generated suites', () => {
+        const file = 'test/table.test.js';
+        const { facts, units } = answerFor({
+            'package.json': JSON.stringify({ scripts: { test: runner } }),
+            [file]: [
+                runner === 'vitest' ? "import { describe, it } from 'vitest';" : '',
+                'const rows = [1, 2];',
+                "it.each(rows)('batch %d', n => {});",
+                "it.each([[2, 'x']])('pair %i %s', (n, tag) => {});",
+                "it.each([{shade:'red'}])('case $shade', x => {});",
+                "describe.each(rows)('suite %#', n => { it('does', () => {}); });",
+                ...['batch 2', 'batch 3', 'pair 2 x', 'pair 1 x', 'case red', "case 'red'", 'suite 0 does', 'suite 2 does']
+                    .map(name => 'it(' + JSON.stringify(name) + ', () => {});'),
+            ].join('\n'),
+        }, file);
+        assert.ok(facts.run);
+        assert.deepStrictEqual(units.filter(u => u.selectorWithheld === 'name-not-unique').map(u => u.name),
+            ['batch 2', 'pair 2 x', runner === 'vitest' ? "case 'red'" : 'case red', 'suite 0 does']);
+        assert.strictEqual(units.filter(u => u.selector).length, 4);
+    });
+
+    it('bounds the Cartesian product of nested tables while preserving the file command', () => {
+        const file = 'test/table.test.js';
+        const { facts, units } = answerFor({
+            'package.json': '{"scripts":{"test":"jest"}}',
+            [file]: [
+                'const rows = [' + Array.from({ length: 200 }, (_, i) => i).join(',') + '];',
+                "describe.each(rows)('a %i', () => { describe.each(rows)('b %i', () => { it('do', () => {}); }); });",
+                "it('a 100 b 123 do', () => {});",
+            ].join('\n'),
+        }, file);
+        assert.ok(facts.run);
+        assert.strictEqual(units.at(-1).selectorWithheld, 'generated-cases');
+    });
+});
+
 describe('fix #771: unique selectors use each runner’s view of a title', () => {
     it('checks a linked test against unlinked tests in the same file only', () => {
         const dir = tmp({

@@ -1471,12 +1471,35 @@ function titleClashes(units, runner) {
     // Parent indexes refer to declaration order. Preserve whitespace
     // while extending the path. Node replaces an empty title with the
     // callback's name, including for a suite with named children.
-    const paths = [];
+    const paths = [], generated = new Map();
+    let remaining = 16384, characters = 1024 * 1024;
     for (const unit of units) {
+        if (unit.titleOverflow) return null;
         const name = node && unit.name === '' ? unit.callbackName || '<anonymous>' : unit.name ?? unit.callbackName;
         const prefix = unit.parent >= 0 ? paths[unit.parent] + ' ' : '';
         const joined = prefix + (name ?? '');
         paths.push(joined);
+        // A computed test remains unselectable, but a literal sibling's
+        // pattern can still run it. Include generated suites in the path.
+        const parents = generated.get(unit.parent);
+        if (unit.collisionNames || parents) {
+            const names = unit.collisionNames || [name ?? ''];
+            const prefixes = parents || [prefix];
+            // Nested generated suites multiply. Keep the whole-file
+            // command if we cannot establish uniqueness within the bound.
+            remaining -= names.length * prefixes.length;
+            if (remaining < 0) return null;
+            const children = [];
+            for (const head of prefixes) for (const label of names) {
+                characters -= head.length + label.length;
+                if (characters < 0) return null;
+                const path = head + label;
+                if (unit.kind === 'suite') children.push(path + ' ');
+                if (node || unit.kind === 'test') clashes.add(titleKey(node ? path.trim() : path, runner));
+                if (node) clashes.add(label);
+            }
+            if (children.length) generated.set(paths.length - 1, children);
+        }
         if (name == null || (!node && unit.kind !== 'test')) continue;
         const full = node ? joined.trim() : joined;
         add(titleKey(full, runner));
@@ -3499,7 +3522,9 @@ function createTestModel(index, options = {}) {
             if (!clashesByFile.has(filePath)) {
                 clashesByFile.set(filePath, titleClashes(model.declared(filePath).units, runner.id));
             }
-            if (clashesByFile.get(filePath).has(titleKey(title, runner.id))) return withheld('name-not-unique');
+            const clashes = clashesByFile.get(filePath);
+            if (!clashes) return withheld('generated-cases');
+            if (clashes.has(titleKey(title, runner.id))) return withheld('name-not-unique');
         } else if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
             other.name === unit.name && other.suite.length === unit.suite.length &&
             other.suite.every((name, i) => name === unit.suite[i]) &&

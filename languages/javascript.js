@@ -7668,6 +7668,96 @@ function testApiCall(node, resolve) {
     };
 }
 
+// Evidence against a sibling selector only. Never promote a computed
+// title to a literal or execute a user function to obtain its value.
+function testTitleValue(node) {
+    let remaining = 64;
+    function read(expr) {
+        const part = unwrapValueExpression(expr, true);
+        if (!part || part.hasError || --remaining < 0) return null;
+        if (part.type === 'identifier') return read(jsConstValue(part));
+        if (part.type === 'number') {
+            if (/^0\d/.test(part.text)) return null;
+            const n = Number(part.text.replaceAll('_', ''));
+            return Number.isFinite(n) ? n : null;
+        }
+        if (part.type === 'binary_expression' && part.childForFieldName('operator')?.text === '+') {
+            const left = read(part.childForFieldName('left'));
+            const right = read(part.childForFieldName('right'));
+            return left == null || right == null ? null : left + right;
+        }
+        if (part.type === 'template_string') {
+            let result = '';
+            for (const token of part.namedChildren) {
+                const value = token.type === 'template_substitution'
+                    ? read(token.namedChildren.find(child => child.type !== 'comment'))
+                    : decodeJsSpelling(token.text.replace(/\r\n?/g, '\n'), true);
+                if (value == null) return null;
+                result += value;
+            }
+            return result;
+        }
+        return cookedStringLiteral(part)?.name ?? null;
+    }
+    return read(node);
+}
+
+// Literal Jest/Vitest tables expose several concrete titles. Format
+// primitive cells only. No assumption about values supplied at runtime.
+function testTableTitles(rows, pattern, runner, budget) {
+    if (typeof pattern !== 'string' || !/[%$]/.test(pattern)) return null;
+    let table = unwrapValueExpression(rows, true);
+    if (table?.type === 'identifier') table = unwrapValueExpression(jsConstValue(table), true);
+    if (table?.type !== 'array') return null;
+    // Repeated references to one large array must not expand without
+    // bound. Retain the file command when title uniqueness is too costly.
+    budget.rows -= table.namedChildCount;
+    if (budget.rows < 0) return null;
+    const titles = new Set();
+    let rowIndex = 0;
+    for (const row of table.namedChildren) {
+        if (row.type === 'comment') continue;
+        const cells = row.type === 'array' ? row.namedChildren.filter(c => c.type !== 'comment') : [row];
+        let next = 0, known = true;
+        const fields = new Map();
+        if (row.type === 'object') {
+            for (const pair of row.namedChildren) {
+                if (pair.type === 'comment') continue;
+                const key = pair.type === 'pair' && classMethodName(pair.childForFieldName('key'));
+                if (!key) { fields.clear(); break; }
+                fields.set(key, pair.childForFieldName('value'));
+            }
+        }
+        let available = budget.chars;
+        const name = pattern.replace(/%([%#$sijdf])|\$([a-zA-Z_]\w*)/g, (token, spec, key) => {
+            if (available < 0) return '';
+            if (spec === '%') return '%';
+            if (spec === '#') return String(rowIndex);
+            if (spec === '$') return String(rowIndex + 1);
+            const value = testTitleValue(key ? fields.get(key) : cells[next++]);
+            if (value == null) { known = false; return token; }
+            if (typeof value === 'string') available -= value.length;
+            if (key) {
+                // Vitest prints quotes around strings in named columns.
+                if (runner === 'vitest' && typeof value === 'string') {
+                    return "'" + value.replaceAll('\\', '\\\\').replaceAll("'", "\\'") + "'";
+                }
+                return String(value);
+            }
+            if (spec === 's') return String(value);
+            if (spec === 'j') return JSON.stringify(value);
+            if (spec === 'i') return String(parseInt(value, 10));
+            if (spec === 'f') return String(parseFloat(value));
+            return String(Number(value));
+        });
+        budget.chars = Math.min(available, budget.chars - name.length);
+        if (budget.chars < 0) return null;
+        if (known && name !== pattern) titles.add(name);
+        rowIndex++;
+    }
+    return titles.size ? [...titles] : null;
+}
+
 // Node names an unnamed test after its body. Jest and Vitest can use
 // a function as a title. These names are possible clashes with literals,
 // never selectors of their own.
@@ -7793,6 +7883,7 @@ function testUnits(fileEntry, helpers) {
     if (!tree) return null;
     const binder = testBinderOf(helpers, tree);
     const units = [];
+    const titleBudget = { rows: 16384, chars: 1024 * 1024 };
     // ---- where a declaration stands in the flow of its function ----
     const CLASS_NODES = new Set(['class_declaration', 'class', 'class_body', 'abstract_class_declaration']);
     // Can running a statement leave the function it stands in: a return,
@@ -8015,6 +8106,9 @@ function testUnits(fileEntry, helpers) {
         } else rest = values.slice(1);
         const callbackName = title === '' || (nodeTest && first?.type === 'object')
             ? testCallbackName(rest.at(-1), call.scope, binder) : functionName;
+        const computed = title == null && !callbackName && !args?.hasError ? testTitleValue(first) : null;
+        const collisionNames = api.table ? testTableTitles(api.rows, title ?? computed, helpers.runnerId, titleBudget)
+            : typeof computed === 'string' ? [computed] : null;
         const kinds = rest.map(value => argumentKind(value, call.scope));
         const callback = rest.filter((value, i) => kinds[i] === 'function').pop() || null;
         const given = kinds.filter(kind => kind === 'expression').length;
@@ -8044,6 +8138,8 @@ function testUnits(fileEntry, helpers) {
         units.push({
             kind: api.kind, name: title, titled: true, suite: ctx.suites.map(suite => suite.name),
             ...(callbackName && { callbackName }),
+            ...(collisionNames && { collisionNames }),
+            ...((titleBudget.rows < 0 || titleBudget.chars < 0) && { titleOverflow: true }),
             line: node.startPosition.row + 1, startLine: node.startPosition.row + 1,
             endLine: node.endPosition.row + 1,
             sourceSpan: { start: node.startIndex, end: node.endIndex,
