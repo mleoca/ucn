@@ -18,6 +18,82 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #814: quoted loads require a proven Node loader', () => {
+    const { extractImports } = require('../core/imports');
+    const { parseRevision } = require('../core/change-kinds');
+    const { langTraits } = require('../languages');
+    const request = "require('./api')";
+    const placed = (source, language = 'javascript') => extractImports(source, language).imports
+        .filter(row => row.module === './api' && !row.dynamic).map(row => row.line);
+
+    it('does not trust parameters, hoists, writes or escaped bindings, while retaining sibling loads', () => {
+        for (const source of [
+            "function local({require}){ require('./api'); }",
+            "function local(requ\\u0069re){ require('./api'); }",
+            "function local(){ if(ok){var require=other;} require('./api'); }",
+            "if(ok){ var require=other; } require('./api');",
+            "function local(){for (var require of loaders){} require('./api');}",
+            "try{}catch(require){ require('./api'); }",
+            "switch(n){ case 1: const require=other; require('./api'); }",
+            "with(obj){ require('./api'); }",
+            "({require}=other); require('./api');",
+            "require=other; require(__dirname + '/api');",
+        ]) {
+            const [load] = extractImports(source, 'javascript').imports;
+            assert.strictEqual(load?.dynamic, true, source);
+            assert.strictEqual(langTraits('javascript').checkedImportAt(parseRevision(source, 'javascript'), 1, './api'),
+                false, source);
+        }
+        for (const local of ['function y(){var require=other;}', 'function y(require){require=other;}',
+            'function y(requ\\u0069re){}', 'function y(){for(const require of loaders){}}']) {
+            assert.deepStrictEqual(placed(local + '\nrequire.cache[key]=null; ' + request), [2], local);
+        }
+        assert.deepStrictEqual(placed("function y(require: Function){ require('./api'); }\n" + request,
+            'typescript'), [2]);
+    });
+
+    it('keeps createRequire based on this file, including named aliases, and refuses other bases and factories', () => {
+        for (const [imports, factory] of [
+            ["import {createRequire} from 'node:module';", 'createRequire'],
+            ["import {createRequire as make} from 'module';", 'make'],
+            ["import * as Module from 'node:module';", 'Module.createRequire'],
+            ["import Module from 'node:module';", 'Module.createRequire'],
+        ]) {
+            const source = imports + '\nconst require=' + factory + '(import.meta.url);\n' + request;
+            assert.deepStrictEqual(placed(source), [3]);
+            assert.deepStrictEqual(placed(source.replace('import.meta.url', "new URL('./sub/x',import.meta.url)")), []);
+            assert.deepStrictEqual(placed(source.replace(/'(?:node:)?module'/, "'./factory'")), []);
+        }
+        assert.deepStrictEqual(placed("import Module from 'node:module'; Module.createRequire=other; " +
+            'const require=Module.createRequire(import.meta.url); ' + request), []);
+        assert.deepStrictEqual(placed("import type {createRequire} from 'node:module'; " +
+            'const require=createRequire(import.meta.url); ' + request, 'typescript'), []);
+    });
+
+    it('uses the same loader and decoded path for graph and caller evidence', () => {
+        const dir = tmp({
+            'api.js': 'export function probe(){}',
+            'real.js': 'export function probe(){}',
+            'app.js': "function run(require){\nconst plug=require('./api');\nplug.probe();\n}\n" +
+                "function run2(){\nconst plug=require('./re\\x61l');\nplug.probe();\n}\n",
+            'direct.js': "function local(require){\nrequire('./api').probe();\n}",
+            'named.js': "function local(require){\nconst {probe:run}=require('./api');\nrun();\n}",
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.exporters('api.js'), []);
+            assert.deepStrictEqual(index.exporters('real.js'), [{ file: 'app.js', importLine: 6, module: './real' }]);
+            for (const file of ['api.js', 'real.js']) {
+                const ctx = index.context('probe', { file });
+                assert.ok(ctx.meta.account.conserved);
+                assert.deepStrictEqual(ctx.callers.map(c => [c.relativePath, c.line]), file === 'api.js' ? [] : [['app.js', 7]]);
+                assert.deepStrictEqual(ctx.unverifiedCallers.map(c => [c.relativePath, c.line]),
+                    [['app.js', 3], ['direct.js', 2], ['named.js', 3]]);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #804: literal templates in require and import calls', () => {
     const { extractImports } = require('../core/imports');
     const { parseRevision } = require('../core/change-kinds');

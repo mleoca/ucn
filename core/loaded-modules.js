@@ -847,7 +847,7 @@ const JS_WRAPPERS = new Set(['parenthesized_expression', 'as_expression', 'non_n
     'satisfies_expression', 'type_assertion']);
 
 /** The module the receiver of a JavaScript or TypeScript call record holds (trait `loadedModule`). */
-function javascriptLoadedModule(index, filePath, call) {
+function javascriptLoadedModule(index, filePath, call, loadArgument) {
     let content;
     try { content = index._readFile(filePath); } catch { return null; }
     const entry = index.files.get(filePath);
@@ -870,7 +870,7 @@ function javascriptLoadedModule(index, filePath, call) {
         if (!receiver) return null;
         let sites = JS_SCOPE_SITES.get(tree);
         if (!sites) { sites = new Map(); JS_SCOPE_SITES.set(tree, sites); }
-        const ctx = { index, filePath, entry, tree, sites };
+        const ctx = { index, filePath, entry, tree, sites, loadArgument };
         const value = jsBoundValue(receiver, ctx);
         if (!value && mixed) {
             // An unshadowed namespace import can share this name with
@@ -1211,18 +1211,18 @@ function jsModuleOf(expression, ctx, depth) {
         call = jsUnwrap(node.namedChild(0));
         if (call?.type !== 'call_expression' || call.childForFieldName('function')?.type !== 'import') return null;
         via = 'import()';
-    } else {
-        if (node.type !== 'call_expression') return null;
-        const callee = jsUnwrap(node.childForFieldName('function'));
-        if (callee?.type !== 'identifier' || callee.text !== 'require' || !jsUnbound(callee, ctx)) return null;
-    }
+    } else if (node.type !== 'call_expression') return null;
+    const callee = jsUnwrap(call.childForFieldName('function'));
+    if (via === 'require()' && (callee?.type !== 'identifier' || callee.text !== 'require')) return null;
     const argumentList = call.childForFieldName('arguments');
     if (argumentList?.type !== 'arguments') return null;
-    const args = argumentList.namedChildren.filter(arg => arg.type !== 'comment');
-    // `import(p, options)` takes import attributes; a spread is not read.
-    if (args.length === 0 || args.some(arg => arg.type === 'spread_element') ||
-        (via === 'require()' && args.length !== 1)) return { kind: 'unread', via };
-    const value = jsPathOf(args[0], ctx, 0);
+    const load = ctx.loadArgument(argumentList, callee, via === 'require()');
+    if (load?.shadowed) return null;
+    // Import attributes are a second argument. Spreads are not read.
+    if (!load || argumentList.namedChildren.some(arg => arg.type === 'spread_element')) {
+        return { kind: 'unread', via };
+    }
+    const value = load.spec == null ? jsPathOf(load.arg, ctx, 0) : exact(load.spec);
     if (!value || value.unknown || value.parts.every(part => part === WILD)) return { kind: 'unread', via };
     const first = value.parts[0];
     if (typeof first !== 'string') return { kind: 'unread', via };

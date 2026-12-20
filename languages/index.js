@@ -1198,6 +1198,13 @@ const TS_STRUCTURAL_CONTRACT = typeDef => typeDef.type === 'interface' || typeDe
 // parser records the fact (`protocolClass`), import aliases resolved.
 const PY_STRUCTURAL_CONTRACT = typeDef => typeDef.protocolClass === true;
 
+// The parser and the receiver reader must agree about the loader and
+// the exact argument it sees. Both modules load lazily.
+function jsLoadedModule(index, filePath, call) {
+    return require('../core/loaded-modules').javascriptLoadedModule(index, filePath, call,
+        require('./javascript').loadArgument);
+}
+
 // Language configurations
 const LANGUAGES = {
     javascript: {
@@ -1216,7 +1223,7 @@ const LANGUAGES = {
             checkDirectiveBarrier: text => text.startsWith('/*'),
             testUnits: (fileEntry, helpers) => require('./javascript').testUnits(fileEntry, helpers),
             moduleObjectNames: tree => require('./javascript').moduleObjectNames(tree),
-            loadedModule: (index, filePath, call) => require('../core/loaded-modules').javascriptLoadedModule(index, filePath, call),
+            loadedModule: jsLoadedModule,
             testRunnerModules: () => require('./javascript').TEST_RUNNER_MODULES,
             testExport: (fileEntry, helpers, name) => require('./javascript').testExport(fileEntry, helpers, name),
             testRunnerFamily: 'javascript',
@@ -1261,7 +1268,7 @@ const LANGUAGES = {
             checkDirectiveBarrier: text => text.startsWith('/*'),
             testUnits: (fileEntry, helpers) => require('./javascript').testUnits(fileEntry, helpers),
             moduleObjectNames: tree => require('./javascript').moduleObjectNames(tree),
-            loadedModule: (index, filePath, call) => require('../core/loaded-modules').javascriptLoadedModule(index, filePath, call),
+            loadedModule: jsLoadedModule,
             testRunnerModules: () => require('./javascript').TEST_RUNNER_MODULES,
             testExport: (fileEntry, helpers, name) => require('./javascript').testExport(fileEntry, helpers, name),
             testRunnerFamily: 'javascript',
@@ -1315,7 +1322,7 @@ const LANGUAGES = {
             checkDirectiveBarrier: text => text.startsWith('/*'),
             testUnits: (fileEntry, helpers) => require('./javascript').testUnits(fileEntry, helpers),
             moduleObjectNames: tree => require('./javascript').moduleObjectNames(tree),
-            loadedModule: (index, filePath, call) => require('../core/loaded-modules').javascriptLoadedModule(index, filePath, call),
+            loadedModule: jsLoadedModule,
             testRunnerModules: () => require('./javascript').TEST_RUNNER_MODULES,
             testExport: (fileEntry, helpers, name) => require('./javascript').testExport(fileEntry, helpers, name),
             testRunnerFamily: 'javascript',

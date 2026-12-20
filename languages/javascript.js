@@ -243,15 +243,15 @@ function collectStatementBindings(stmt, table) {
         for (const clause of stmt.namedChildren) {
             if (clause.type !== 'import_clause') continue;
             for (const part of clause.namedChildren) {
-                if (part.type === 'identifier') add(part.text, { kind: 'import' });
+                if (part.type === 'identifier') add(part.text, { kind: 'import', spec: part, statement: stmt });
                 else if (part.type === 'namespace_import') {
                     for (const child of part.namedChildren) {
-                        if (child.type === 'identifier') add(child.text, { kind: 'import' });
+                        if (child.type === 'identifier') add(child.text, { kind: 'import', spec: part, statement: stmt });
                     }
                 } else if (part.type === 'named_imports') {
                     for (const spec of part.namedChildren) {
                         const local = spec.childForFieldName('alias') || spec.childForFieldName('name');
-                        if (local) add(local.text, { kind: 'import' });
+                        if (local) add(local.text, { kind: 'import', spec, statement: stmt });
                     }
                 }
             }
@@ -2744,7 +2744,6 @@ function jsConstructorTypeQualifier(ctorNode) {
 function loadArgument(args, callee, single = false) {
     if (args?.type !== 'arguments') return null;
     let first = args.namedChild(0);
-    const commented = first?.type === 'comment';
     while (first?.type === 'comment') first = first.nextNamedSibling;
     if (!first) return null;
     if (single) {
@@ -2752,52 +2751,119 @@ function loadArgument(args, callee, single = false) {
         while (next?.type === 'comment') next = next.nextNamedSibling;
         if (next) return null;
     }
-    return { arg: first, spec: literalLoadSpecifier(first, callee, commented) };
+    const shadowed = callee.type === 'identifier' && !isNodeRequire(callee);
+    return { arg: first, spec: shadowed ? null : literalLoadSpecifier(first), shadowed };
 }
 
-// A template can only be promoted to a require path if require itself
-// is free. Module writes and escaped aliases are ambiguous, while a
-// parameter in a different function does not shadow a real load.
+function hasTypeKeyword(node) {
+    for (let i = 0; i < node.childCount; i++) {
+        if (node.child(i).type === 'type') return true;
+    }
+    return false;
+}
+
+// ESM can reproduce the file's normal CommonJS resolver. Only a
+// top-level const made by Node's own import and this file's URL
+// has a known base. Another URL can place the same path elsewhere.
+function sameFileRequire(binding) {
+    const { declarator, value } = binding;
+    const declaration = declarator?.parent;
+    if (declaration?.parent?.type !== 'program' || declaration.child(0)?.type !== 'const' ||
+        value?.type !== 'call_expression') return false;
+    const factory = value.childForFieldName('function');
+    const object = factory?.type === 'member_expression' ? factory.childForFieldName('object') : null;
+    const local = object || factory;
+    if (local?.type !== 'identifier') return false;
+    const { spec, statement } = declarationVisibleAt(local, local.text) || {};
+    if (!spec || hasTypeKeyword(spec) || hasTypeKeyword(statement)) return false;
+    const source = cookedStringLiteral(statement.childForFieldName('source'))?.name;
+    if (source !== 'node:module' && source !== 'module') return false;
+    if (object) {
+        if (factory.childForFieldName('property')?.text !== 'createRequire' ||
+            (spec.type !== 'identifier' && spec.type !== 'namespace_import')) return false;
+        // A default import holds a mutable object. Accept it only when its
+        // sole use is this read, so an assignment or alias cannot replace it.
+        if (spec.type === 'identifier' && statement.tree.rootNode.descendantsOfType(['identifier', 'shorthand_property_identifier'])
+            .some(id => decodeJsSpelling(id.text, false) === local.text &&
+                !sameNode(id, spec) && !sameNode(id, local))) return false;
+    } else if (spec.childForFieldName('name')?.text !== 'createRequire') return false;
+    const args = value.childForFieldName('arguments');
+    const arg = args?.namedChild(0);
+    const meta = arg?.childForFieldName('object');
+    return args?.type === 'arguments' && args.namedChildCount === 1 && arg?.type === 'member_expression' &&
+        meta?.type === 'meta_property' && meta.child(0)?.type === 'import' &&
+        arg.childForFieldName('property')?.text === 'url';
+}
+
+// A write to the module binding can change any load. A write to a
+// parameter or local binding can only shadow calls in its own scope.
 const loaderScopes = new WeakMap();
-function freeRequire(callee) {
-    if (declarationVisibleAt(callee, 'require')) return false;
+function isNodeRequire(callee) {
     const tree = callee.tree;
-    let memo = loaderScopes.get(tree);
-    if (memo === undefined) {
+    let state = loaderScopes.get(tree);
+    if (state === undefined) {
         const root = tree.rootNode;
+        const memo = new Map();
+        const hoisted = new Set();
         const writes = root.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
-            'update_expression', 'for_in_statement', 'variable_declaration']);
+            'update_expression', 'for_in_statement', 'variable_declaration', 'function_declaration']);
         const written = writes.some(node => {
             const names = [];
             if (node.type === 'variable_declaration') {
-                for (const part of node.namedChildren) collectPatternNames(part.childForFieldName('name'), names);
+                for (const part of node.namedChildren) collectPatternNames(part.childForFieldName('name'), names, true);
+            } else if (node.type === 'function_declaration') {
+                collectPatternNames(node.childForFieldName('name'), names, true);
             } else {
                 const target = node.childForFieldName('left') || node.childForFieldName('argument');
                 if (target?.type === 'member_expression' || target?.type === 'subscript_expression') return false;
-                collectPatternNames(target, names);
+                collectPatternNames(target, names, true);
             }
-            return names.includes('require');
+            return names.some(id => {
+                if (decodeJsSpelling(id.text, false) !== 'require') return false;
+                if (node.type !== 'variable_declaration' && node.type !== 'function_declaration' &&
+                    node.childForFieldName('kind')?.text !== 'var') {
+                    return !referenceScope(id, 'javascript', memo)?.local;
+                }
+                // var and sloppy block functions may bind beyond their block.
+                let scope = node.parent;
+                while (scope && !JS_SHADOW_FUNCTIONS.has(scope.type) && scope.type !== 'class_static_block' &&
+                    scope.type !== 'program') scope = scope.parent;
+                if (!scope || scope.type === 'program') return true;
+                hoisted.add(scope.id);
+                return false;
+            });
         });
-        const escaped = root.text.includes('\\u') &&
-            root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])
-                .some(id => id.text.includes('\\') && decodeJsSpelling(id.text, false) === 'require');
-        memo = written || escaped ? null : new Map();
-        loaderScopes.set(tree, memo);
+        const spellings = new Set(['require']);
+        if (root.text.includes('\\u')) {
+            for (const id of root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])) {
+                if (id.text.includes('\\') && decodeJsSpelling(id.text, false) === 'require') spellings.add(id.text);
+            }
+        }
+        state = written ? null : { memo, spellings, hoisted, factories: new Map() };
+        loaderScopes.set(tree, state);
     }
-    return !!memo && referenceScope(callee, 'javascript', memo) === 'module';
+    if (!state) return false;
+    if (state.hoisted.size) {
+        for (let p = callee.parent; p; p = p.parent) if (state.hoisted.has(p.id)) return false;
+    }
+    for (const name of state.spellings) {
+        if (referenceScope(callee, 'javascript', state.memo, name) !== 'module') return false;
+        const binding = declarationVisibleAt(callee, name);
+        if (!binding) continue;
+        if (!state.factories.has(binding)) state.factories.set(binding, sameFileRequire(binding));
+        if (!state.factories.get(binding)) return false;
+    }
+    return true;
 }
 
-function literalLoadSpecifier(arg, callee, commented) {
-    if (arg.type === 'string') {
-        if (commented && callee.type === 'identifier' && !freeRequire(callee)) return null;
-        return arg.text.slice(1, -1);
-    }
-    const token = unwrapValueExpression(arg, true);
-    if (token?.type !== 'template_string' || arg.hasError || arg.parent?.hasError) return null;
-    const value = cookedStringLiteral(token)?.name;
-    if (!value || callee.type === 'identifier' && !freeRequire(callee)) return null;
+function literalLoadSpecifier(arg) {
+    const token = arg.type === 'string' ? arg : unwrapValueExpression(arg, true);
+    if ((token?.type !== 'template_string' && arg.type !== 'string') ||
+        arg.hasError || arg.parent?.hasError) return null;
+    const literal = cookedStringLiteral(token);
+    const value = literal?.name;
     // Keep malformed escapes and unsafe path text out of resolved records.
-    return /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(value) ? null : value;
+    return !value || literal.legacy || /[\p{Cc}\p{Cs}\p{Bidi_Control}\u2028\u2029]/u.test(value) ? null : value;
 }
 
 // CommonJS permits direct namespace calls without a local alias:
@@ -5280,13 +5346,6 @@ function findImportsInCode(code, parser) {
         if (normalized.startsWith('/') || normalized === '.') return null;
         return normalized.startsWith('.') ? normalized : `./${normalized}`;
     };
-    const hasTypeKeyword = (node) => {
-        for (let i = 0; i < node.childCount; i++) {
-            if (node.child(i).type === 'type') return true;
-        }
-        return false;
-    };
-
     traverseTreeCached(tree.rootNode, (node) => {
         // ES6 import statements
         if (node.type === 'import_statement') {
@@ -5444,7 +5503,7 @@ function findImportsInCode(code, parser) {
                     let modulePath;
                     let dynamic = false;
 
-                    const composedPath = literal == null ? staticDirnamePath(firstArg) : null;
+                    const composedPath = !load.shadowed && literal == null ? staticDirnamePath(firstArg) : null;
                     if (literal != null) {
                         modulePath = literal;
                     } else if (composedPath) {
@@ -7612,7 +7671,7 @@ function checkedImportAt(root, line, typed, module) {
         if (!callee || (callee.type !== 'import' &&
             (typed || callee.type !== 'identifier' || callee.text !== 'require'))) continue;
         const load = loadArgument(call.childForFieldName('arguments'), callee);
-        if (!load) continue;
+        if (!load || load.shadowed) continue;
         const { arg, spec } = load;
         // TypeScript resolves only a direct literal here. Parentheses and
         // assertions still load the path at runtime, but bypass TS2307.
@@ -8166,6 +8225,7 @@ module.exports = {
     checkDirectiveComment,
     checkFileDirectiveComment,
     checkedImportAt,
+    loadArgument,
     CLASS_DECLARATION_NODES,
     findFunctions,
     findClasses,
