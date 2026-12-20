@@ -2501,6 +2501,33 @@ function diffImpact(index, options = {}) {
         change.oldOid && (change.recreated || change.addedLines.length || change.deletedLines.length) &&
         (index.files.has(change.filePath) || (change.isDeleted && index.languageOf(change.filePath)))));
 
+    // Lazy: only a changed file with generated Rust callables needs the
+    // old expansion. A scoped diff cannot rule out changes to a macro in
+    // another file. Changed file sets and manifests also make the old
+    // module or crate graph unsuitable for comparison (fix #888).
+    let retainedExpansion;
+    const baseExpansions = (current, baseEntry, oldText) => {
+        if (file || !baseEntry) return null;
+        const revisions = new Map();
+        // Keep this optional reconstruction small even for a large diff.
+        let bytes = 2 * 1024 * 1024;
+        for (const c of changes) {
+            if (path.basename(c.filePath) === 'Cargo.toml') return null;
+            if (!langTraits(index.languageOf(c.filePath))?.macroTemplateBodies) continue;
+            if (c.isNew || c.untracked || c.isDeleted || c.recreated || !c.oldOid ||
+                !index.files.has(c.filePath) || !(c.addedLines.length || c.deletedLines.length)) return null;
+            const live = index.files.get(c.filePath);
+            if (revisions.size >= 32 || live.uncertainModulePath) return null;
+            const content = c === current ? oldText : getBase(c);
+            bytes -= Buffer.byteLength(content) + (live.size || 0);
+            if (bytes < 0) return null;
+            const entry = c === current ? baseEntry : index.fileEntryForContent(c.filePath, content);
+            if (!entry || entry.uncertainModulePath) return null;
+            revisions.set(c.filePath, { entry, content });
+        }
+        return require('./rust-macro-expansion').retainedRustMacroMembers(index, revisions);
+    };
+
     for (const change of changes) {
         const lang = index.languageOf(change.filePath);
         if (!lang || (change.untracked && !index.files.has(change.filePath))) {
@@ -2602,8 +2629,16 @@ function diffImpact(index, options = {}) {
         const identity = require('./diff-callable-scope').callableScopes(langTraits(fileEntry.language),
             baseEntry?.symbols, fileEntry.symbols, readRoots, isDiffCallable);
         const oldSymbolIdentities = oldCallables && new Set(oldCallables.map(identity.before));
+        let retainedMembers;
+        if (oldSymbolIdentities && langTraits(fileEntry.language)?.macroTemplateBodies &&
+            fileEntry.symbols.some(s => s.macroExpansion && isDiffCallable(s))) {
+            if (retainedExpansion === undefined) retainedExpansion = baseExpansions(change, baseEntry, oldText);
+            retainedMembers = retainedExpansion?.(change.filePath, ...readRoots());
+        }
         const contractChange = symbol => {
-            if (change.untracked || oldText == null) return { kind: 'unknown', reasons: ['contract-unreadable'] };
+            if (change.untracked || oldText == null || retainedMembers?.has(symbol)) {
+                return { kind: 'unknown', reasons: ['contract-unreadable'] };
+            }
             const fileLang = fileEntry.language;
             readRoots();
             const root = currentText == null ? null :
@@ -2673,6 +2708,11 @@ function diffImpact(index, options = {}) {
                     line <= s.sourceSpan.endLine;
                 lineSymbols = [primary, ...siblings].filter(s => !(spans(s) && unchangedCallable(s)));
             }
+            // Invocation arguments can cover lines outside the synthetic
+            // declaration. Attribute changes in either revision's own coordinates.
+            if (retainedMembers) for (const [member, { after, changed }] of retainedMembers) {
+                if (changed && line >= after[0] && line <= after[1] && !lineSymbols.includes(member)) lineSymbols.push(member);
+            }
             if (lineSymbols.length > 0) {
                 for (const symbol of lineSymbols) {
                     affected(symbol).addedLines.push(line);
@@ -2720,6 +2760,12 @@ function diffImpact(index, options = {}) {
             // current-range heuristic only when git couldn't produce the base.
             let matched = false;
             if (oldCallables !== null) {
+                if (retainedMembers) for (const [member, { before, changed }] of retainedMembers) {
+                    if (changed && line >= before[0] && line <= before[1]) {
+                        affected(member).deletedLines.push(line);
+                        matched = true;
+                    }
+                }
                 const oldMatches = [];
                 let bestRange = Infinity;
                 for (const oldFn of oldCallables) {
@@ -2814,7 +2860,7 @@ function diffImpact(index, options = {}) {
                 // fix #346: nothing in an untracked file existed at the base.
                 isNew = true;
             } else if (oldSymbolIdentities !== null) {
-                isNew = !oldSymbolIdentities.has(identityKey);
+                isNew = !oldSymbolIdentities.has(identityKey) && !retainedMembers?.has(symbol);
             } else {
                 // Fallback: 80% of body lines added and no deletions hit this symbol.
                 const fnLineCount = symbol.endLine - symbol.startLine + 1;
@@ -3012,7 +3058,7 @@ function diffImpact(index, options = {}) {
                 name: symbol.name,
                 // Empty is an explicit free-function pin when a member
                 // shares this file, name and line.
-                ...(pinOwner && { className: owner }),
+                ...((pinOwner || (owner && retainedMembers?.has(symbol))) && { className: owner }),
                 filePath: change.filePath,
                 relativePath: change.relativePath,
                 startLine: symbol.startLine,

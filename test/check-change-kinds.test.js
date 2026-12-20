@@ -3138,3 +3138,152 @@ describe('fix #785: review the changed declaration metadata', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #888: compare generated Rust members with the base expansion', () => {
+    const cargo = '[package]\nname="generated"\nversion="1.0.0"\nedition="2021"\n';
+    const file = 'src/lib.rs';
+    const macros = 'src/macros.rs';
+    const rules = 'macro_rules! gen { ($v:vis $n:ident, $body:expr) => { $v fn $n(&self)->i32{$body} } }';
+    const external = '#[macro_use]mod macros;';
+    const call = 'gen!(pub run, 1);';
+    const changed = 'gen!(pub run, 2);';
+    const code = (invocation = call, head = rules) =>
+        [head, 'pub struct S;', 'impl S {', invocation, '}', ''].join('\n');
+
+    function compare(before, after, run, dependencies = {}) {
+        const dir = repo({ 'Cargo.toml': cargo, [file]: before, ...dependencies });
+        try {
+            write(dir, file, after);
+            run(dir);
+        } finally { rm(dir); }
+    }
+
+    function member(result, name = 'run') {
+        const found = result.changed.filter(item => item.name === name);
+        assert.strictEqual(found.length, 1, verdicts(result).join(', '));
+        return found[0];
+    }
+
+    function retained(result, owner = 'S') {
+        const item = member(result);
+        assert.strictEqual(item.className, owner || undefined);
+        assert.strictEqual(item.kind, 'modified');
+        assert.strictEqual(item.change, 'unknown');
+        assert.ok(item.reasons.includes('contract-unreadable'));
+        assert.strictEqual(item.verdict, 'review');
+        assert.ok(item.account.conserved);
+    }
+
+    it('attributes replacement lines to the old and new invocations in their respective coordinates', () => {
+        compare(code(), code('gen!(\n pub run,\n 2\n);'), dir => {
+            const index = idx(dir);
+            const first = execute(index, 'diffImpact', {});
+            assert.ok(first.ok, first.error);
+            const d = first.result;
+            assert.strictEqual(d.newFunctions.length, 0);
+            const fn = d.functions.find(f => f.name === 'run');
+            assert.deepStrictEqual(fn.addedLines, [4, 5, 6, 7]);
+            assert.deepStrictEqual(fn.deletedLines, [4]);
+            assert.ok(fn.account.conserved);
+            assert.deepStrictEqual(execute(index, 'diffImpact', {}), first);
+            retained(checked(dir));
+        });
+    });
+
+    it('finds deletion-only edits in the old invocation', () => {
+        compare(code('gen!(pub run, 1\n +2\n);'), code('gen!(pub run, 1\n);'), dir => {
+            const fn = execute(idx(dir), 'diffImpact', {}).result.functions.find(f => f.name === 'run');
+            assert.deepStrictEqual(fn.addedLines, []);
+            assert.deepStrictEqual(fn.deletedLines, [5]);
+            retained(checked(dir));
+        });
+    });
+
+    it('keeps visibility changes under review for generated free functions', () => {
+        const define = rules.replace('(&self)', '()');
+        compare(define + '\n' + call, define + '\ngen!(run, 1);', dir => retained(checked(dir), null));
+    });
+
+    it('separates a retained member from the same name on a new owner', () => {
+        compare(code(), code(changed) + 'pub struct T;impl T{gen!(pub run, 3);}\n', dir => {
+            const result = execute(idx(dir), 'diffImpact', {}).result;
+            assert.deepStrictEqual(result.functions.map(f => [f.className, f.name]), [['S', 'run']]);
+            assert.deepStrictEqual(result.newFunctions.map(f => [f.className, f.name]), [['T', 'run']]);
+        });
+    });
+
+    it('keeps a generated name change separate from prior existence', () => {
+        compare(code(), code('gen!(pub other, 1);'), dir => {
+            assert.strictEqual(member(checked(dir), 'other').kind, 'added');
+        });
+    });
+
+    for (const [label, before, after] of [
+        ['inline module', 'mod left {' + code() + '}', 'mod right {' + code(changed) + '}'],
+        ['instantiation', code().replace('struct S;', 'struct S<T>(T);').replace('impl S', 'impl S<u8>'),
+            code(changed).replace('struct S;', 'struct S<T>(T);').replace('impl S', 'impl S<u16>')],
+        ['qualified owner', code().replace('struct S;', 'mod a{pub struct S;}mod b{pub struct S;}').replace('impl S', 'impl a::S'),
+            code(changed).replace('struct S;', 'mod a{pub struct S;}mod b{pub struct S;}').replace('impl S', 'impl b::S')],
+    ]) it('does not pair a different ' + label + ' with the same spelling', () => {
+        compare(before, after, dir => assert.strictEqual(member(checked(dir)).kind, 'added'));
+    });
+
+    it('expands old arguments with the old cross-file rules in staged and live checks', () => {
+        compare(code(call, external), code(changed, external), dir => {
+            write(dir, macros, rules.replace('{$body}', '{$body + 1}'));
+            retained(checked(dir));
+            git(dir, 'add', '-A');
+            write(dir, macros, rules.replace('fn $n', 'fn other'));
+            assert.strictEqual(member(checked(dir), 'other').kind, 'added');
+            retained(checked(dir, { staged: true }));
+        }, { [macros]: rules });
+    });
+
+    it('does not project new macro output onto old input, including a scoped diff', () => {
+        compare(code(call, external), code(changed, external), dir => {
+            write(dir, macros, rules);
+            assert.strictEqual(member(checked(dir)).kind, 'added');
+            assert.strictEqual(member(checked(dir, { file })).kind, 'added');
+        }, { [macros]: rules.replace('fn $n', 'fn other') });
+    });
+
+    it('requires the definition module as well as a matching macro name and path', () => {
+        compare(code(call, external), code(changed, '#[macro_use]#[path="macros.rs"]mod moved;'), dir => {
+            assert.strictEqual(member(checked(dir)).kind, 'added');
+        }, { [macros]: rules });
+    });
+
+    it('compares owners by binding when the same local spelling changes its import', () => {
+        const source = (module, invocation) => 'mod a{pub struct S;}mod b{pub struct S;}use ' + module + '::S;\n' +
+            code(invocation).replace('pub struct S;', '');
+        compare(source('a', call), source('b', changed), dir => {
+            assert.strictEqual(member(checked(dir)).kind, 'added');
+        });
+    });
+
+    it('does not pair a generated member with a hand-written sibling in a different module', () => {
+        const source = invocation => 'mod a{' + code(invocation) + '}\n' +
+            'mod b{pub struct S;impl S{pub fn run(&self,x:i32){}}pub fn caller(s:S){s.run(2)}}';
+        compare(source(call), source(changed), dir => retained(checked(dir)));
+    });
+
+    it('does not collapse conditional alternatives into a unique pair', () => {
+        const source = invocation => code('#[cfg(unix)]' + invocation + '\n#[cfg(not(unix))]gen!(pub run, 3);');
+        compare(source(call), source(changed), dir => {
+            const item = member(checked(dir));
+            assert.strictEqual(item.kind, 'added');
+            assert.strictEqual(item.verdict, 'review');
+        });
+    });
+
+    it('keeps a changed generated signature with a concrete arity break blocked', () => {
+        const caller = 'pub fn caller()->i32{S.run()}';
+        compare(code() + caller, code(changed, rules.replace('(&self)', '(&self,b:i32)')) + caller, dir => {
+            const item = member(checked(dir));
+            assert.strictEqual(item.kind, 'modified');
+            assert.strictEqual(item.verdict, 'blocked');
+            assert.strictEqual(item.signatureMismatches, 1);
+            assert.ok(item.reasons.includes('signature-mismatch'));
+        });
+    });
+});

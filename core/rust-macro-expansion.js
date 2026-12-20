@@ -1379,7 +1379,11 @@ function expandFile(state, filePath, mode = 'symbols') {
     const fileEntry = index.files.get(filePath);
     const content = readContent(state, filePath);
     if (!fileEntry || content === null) return null;
-    if (!fileMayExpand(state, filePath)) return { sites: 0, blind: [], used: new Map(), expanded: false };
+    // A detached base revision has no persisted call records. Its
+    // invocations are discovered directly from the syntax tree below.
+    if (!state.revision && !fileMayExpand(state, filePath)) {
+        return { sites: 0, blind: [], used: new Map(), expanded: false };
+    }
     const tree = safeParse(state.parser, content, undefined, PARSE_OPTIONS);
     const rec = { sites: 0, blind: [], used: new Map(), expanded: false };
     const regions = [];
@@ -1394,7 +1398,12 @@ function expandFile(state, filePath, mode = 'symbols') {
         ? tree.rootNode.descendantsOfType(['macro_invocation', ...NON_CODE_TOKENS]) : null;
     const invocations = walked ? walked.filter(node => node.type === 'macro_invocation') : null;
     const nonCode = walked ? walked.filter(node => node.type !== 'macro_invocation') : [];
-    for (const item of plannedInvocations(state, filePath, content, tree, rec, invocations)) {
+    const planned = plannedInvocations(state, filePath, content, tree, rec, invocations);
+    if (state.revision) {
+        state.revision.sites -= planned.length;
+        if (state.revision.sites < 0) return null;
+    }
+    for (const item of planned) {
         const hygiene = state.hygieneSeq;
         const region = expandPlanned(state, filePath, content, item, rec);
         if (expansions) expansions.push(item.node.startIndex, hygiene, region ? region.layout.text.length : -1);
@@ -3194,8 +3203,116 @@ function rustMacroExpansionSummary(index) {
     return summary;
 }
 
+/**
+ * Recover only unique old/new generated callable pairs (fix #888).
+ * The ordinary diff reads raw declarations, where the old invocation
+ * has no generated member. Expand in a detached view using the base
+ * blobs and module declarations, never the current macro on old input.
+ * The pairing identifies prior existence only.
+ */
+function retainedRustMacroMembers(index, revisions) {
+    const { rustModuleDeclarationsResolved } = require('./imports');
+    const { moduleTree, rustModulePathAt } = require('./rust-modules');
+    const { resolveRustPathQualifier } = require('./rust-names');
+    const files = new Map(index.files);
+    const replaced = new Map();
+    const before = {
+        root: index.root, files,
+        symbols: { get: name => [
+            ...(index.symbols.get(name) || []).filter(d => !revisions.has(d.file) && !d.macroExpansion),
+            ...(replaced.get(name) || []),
+        ] },
+        _readFile: file => revisions.get(file)?.content ?? index._readFile(file),
+    };
+    const current = macroInventory(index);
+    const inventory = new Map();
+    for (const [name, defs] of current) inventory.set(name, defs.filter(d => !revisions.has(d.file) && !d.macroExpansion));
+    for (const [file, { entry }] of revisions) {
+        files.set(file, { ...entry });
+        for (const def of entry.symbols) {
+            if (!replaced.has(def.name)) replaced.set(def.name, []);
+            replaced.get(def.name).push(def);
+            if (def.type !== 'macro') continue;
+            if (!inventory.has(def.name)) inventory.set(def.name, []);
+            inventory.get(def.name).push(def);
+        }
+    }
+    for (const file of revisions.keys()) {
+        const entry = files.get(file);
+        entry.moduleResolved = rustModuleDeclarationsResolved(before, file, entry);
+    }
+    const state = createState(before, inventory);
+    // Each site has its own output-token budget. Also bound the number
+    // of sites compared across both versions for a single diff.
+    state.revision = { sites: 128 };
+    return (file, baseRoot, currentRoot) => {
+        const entry = index.files.get(file);
+        state.revision.sites -= entry.rustMacroExpansion?.sites || 0;
+        if (!baseRoot || !currentRoot || state.revision.sites <= 0) return null;
+        const prior = expandFile(state, file);
+        if (!prior?.symbols) return null;
+        function unique(view, definitions, members, root, blind) {
+            const byKey = new Map();
+            const tree = moduleTree(view);
+            if (tree.placementsOf(file).length !== 1) return byKey;
+            for (const d of members) {
+                const m = d.macroExpansion;
+                if (!m || m.ambiguous || !d.sourceSpan || blind?.some(site => site.line === m.line)) continue;
+                const kind = d.type || d.kind;
+                if (kind !== 'function' && kind !== 'method' && kind !== 'static') continue;
+                const defs = (definitions.get(m.macro) || []).filter(def => defKey(def) === m.definition);
+                if (defs.length !== 1 || defs[0].macroScope?.kind === 'block') continue;
+                const def = defs[0];
+                if (tree.placementsOf(def.file).length !== 1) continue;
+
+                // Fractional template offsets identify the physical
+                // invocation. Resolve its owner from that revision's AST:
+                // two impls of T can specialize different argument types.
+                let node = root.descendantForIndex(Math.floor(d.sourceSpan.start));
+                while (node && node.type !== 'macro_invocation') node = node.parent;
+                if (!node || node.hasError || node.startPosition.row + 1 !== m.line) continue;
+                const parent = node.parent?.type === 'expression_statement' ? node.parent.parent : node.parent;
+                const owner = parent?.type === 'declaration_list' ? parent.parent : parent;
+                const className = d.className || d.owner;
+                if (className ? owner?.type !== 'impl_item' && owner?.type !== 'trait_item'
+                    : owner?.type !== 'source_file' && owner?.type !== 'mod_item') continue;
+                let declared;
+                if (className) {
+                    const type = owner.childForFieldName('type') || owner.childForFieldName('name');
+                    const head = type?.type === 'generic_type' ? type.childForFieldName('type') : type;
+                    const binding = resolveRustPathQualifier(view, file, m.line, head?.text, null, node.startIndex);
+                    const [target] = binding?.defs || [];
+                    if (binding?.defs?.length !== 1 || target.macroExpansion ||
+                        !['struct', 'enum', 'union', 'trait'].includes(target.type)) continue;
+                    declared = [target.file, target.type, target.name,
+                        rustModulePathAt(view, target.file, target.startLine, target.sourceSpan?.start)];
+                }
+                const key = JSON.stringify([
+                    d.name, className, kind, d.traitName, owner.type, declared,
+                    owner.childForFieldName('type')?.text, owner.childForFieldName('trait')?.text,
+                    rustModulePathAt(view, file, d.startLine, d.sourceSpan.start),
+                    m.macro, m.origin, def.file, rustModulePathAt(view, def.file, def.startLine, def.sourceSpan?.start),
+                ]);
+                byKey.set(key, byKey.has(key) ? null : { symbol: d, node });
+            }
+            return byKey;
+        }
+        const old = unique(before, inventory, prior.symbols.symbols, baseRoot, prior.blind);
+        const retained = new Map();
+        for (const [key, member] of unique(index, current, entry.symbols, currentRoot, entry.rustMacroExpansion?.blind)) {
+            const previous = old.get(key);
+            if (!member || !previous) continue;
+            const range = node => [node.startPosition.row + 1, node.endPosition.row + 1];
+            retained.set(member.symbol, { before: range(previous.node), after: range(member.node),
+                changed: previous.node.text !== member.node.text });
+        }
+        return retained;
+    };
+}
+
 module.exports = {
     EXPANSION_WORKERS,
+    retainedRustMacroMembers,
     planRustMacroExpansion,
     startRustMacroExpansion,
     // worker-side (core/build-worker.js)
