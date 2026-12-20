@@ -1047,7 +1047,8 @@ function clearAllCaches() {
 // v383 (fix #859): Regenerate reachable symbols for bound Python router decorators.
 // v384 (fix #906): Recheck require receiver ownership through grouped or computed intrinsic mutations.
 // v385 (fix #909): Preserve Python module API scope and explicit export list facts.
-const CACHE_FORMAT_VERSION = 385;
+// v386 (fix #910): Index Unicode uppercase Go exports and visibility modifiers.
+const CACHE_FORMAT_VERSION = 386;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -5,6 +5,7 @@
  * as the first argument instead of using `this`.
  */
 
+const { isGoExportedName } = require('../languages/utils');
 const { detectLanguage, getParser, getLanguageAdapter, safeParse, langTraits } = require('../languages');
 const fs = require('fs');
 const path = require('path');
@@ -842,7 +843,7 @@ function symbolIsExported(index, symbol, fileEntry) {
         }
     }
     if (traits?.exportVisibility === 'capitalization') {
-        return /^[A-Z]/.test(name);
+        return isGoExportedName(name);
     }
     // fix #367f: members of an interface/trait carry the container's
     // visibility (Rust trait items cannot be marked `pub`; Java and C#

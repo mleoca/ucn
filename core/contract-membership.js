@@ -33,6 +33,7 @@
  * reported for review, never silently joined or silently dropped.
  */
 
+const { isGoExportedName } = require('../languages/utils');
 const path = require('path');
 const { langTraits } = require('../languages');
 const { NON_CALLABLE_TYPES, isOverrideMarked } = require('./shared');
@@ -2290,7 +2291,7 @@ function goContractClosure(index, def) {
             `; rename ${ifaceLabel(ifaceKey)}.${name} too if the type is used as that interface`);
     }
     // (2) Joined types used as interfaces outside the closure.
-    const exported = /^[A-Z]/.test(name);
+    const exported = isGoExportedName(name);
     for (const typeKey of joinedTypes) {
         for (const { target, site } of conversions.get(typeKey) || []) {
             const typeLabel = _goTypeLabel(index, typeKey);

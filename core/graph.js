@@ -7,6 +7,7 @@
 
 'use strict';
 
+const { isGoExportedName } = require('../languages/utils');
 const path = require('path');
 const { codeUnitCompare } = require('./shared');
 const { extractImports, resolveImport, rustModDeclarationFiles, isUnresolvedExpression } = require('./imports');
@@ -206,7 +207,7 @@ function symbolIsExported(symbol, fileEntry, exportedNames) {
     if (modifiers.includes('export') || modifiers.includes('public')) return true;
     if (modifiers.some(m => typeof m === 'string' && /^pub\b/.test(m))) return true;
     if (langTraits(fileEntry.language)?.exportVisibility === 'capitalization' &&
-        /^[A-Z]/.test(symbol.name || '')) return true;
+        isGoExportedName(symbol.name)) return true;
     // Rust trait-impl members cannot carry `pub` (the compiler forbids it) —
     // their visibility IS the implementing type's (fix #251:
     // `impl Default for Config` methods of a pub Config are publicly

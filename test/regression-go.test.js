@@ -21,6 +21,62 @@ const { detectEntrypoints } = require('../core/entrypoints');
 
 const os = require('os');
 
+describe('fix #910: Go export visibility follows the first Unicode letter', () => {
+    const files = {
+        'go.mod': 'module example.org/demo\n\ngo 1.22\n',
+        'a.go': [
+            'package demo',
+            'import "example.org/hooks"',
+            'type Box struct{ État int; 𐐀elta int; 中文 int }',
+            'func (b Box) Écho(){}',
+            'func (b Box) écho(){}',
+            'func (b Box) ǅelta(){}',
+            'func Run() { hooks.Accept(Box{}) }',
+            'func Γάτα(){}',
+            'func _Hidden(){}',
+            'const Δelta = 1',
+            'var Бета func()',
+            'type Ωmega struct{}',
+            'type ÖAlias = Box',
+        ].join('\n'),
+        'b.go': 'package demo\n',
+    };
+
+    it('agrees across API, search and deadcode on Unicode methods, fields and declarations', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const dir = tmp(files);
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            const expected = ['Box', 'État', '𐐀elta', 'Écho', 'Run', 'Γάτα', 'Δelta', 'Бета', 'Ωmega', 'ÖAlias'].sort();
+            for (const index of [idx(dir), parallel, cached]) {
+                const names = items => [...new Set(items.map(item => item.name))].sort();
+                assert.deepStrictEqual(names(index.api()), expected);
+                assert.deepStrictEqual(names(execute(index, 'search', { exported: true }).result.results), expected);
+                const dead = names(index.deadcode({}));
+                assert.deepStrictEqual(dead.filter(name => expected.includes(name)), []);
+                assert.ok(dead.includes('_Hidden'));
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+
+    it('reviews a possible external interface dependency for uppercase but not titlecase or lowercase', () => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const name of ['Écho', 'écho', 'ǅelta']) {
+                const plan = execute(index, 'plan', { name, file: 'a.go', renameTo: 'Moved' });
+                assert.ok(plan.ok, plan.error);
+                assert.deepStrictEqual(plan.result.reviewItems.filter(item =>
+                    item.reviewReason === 'go-external-position').map(item => item.line), name === 'Écho' ? [7] : []);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 // ============================================================================
 // Go entry points not flagged as deadcode
 // ============================================================================

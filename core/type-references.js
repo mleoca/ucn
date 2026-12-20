@@ -39,7 +39,7 @@
 
 const path = require('path');
 const { getParser, safeParse, langTraits, LANGUAGES } = require('../languages');
-const { sameNode } = require('../languages/utils');
+const { isGoExportedName, sameNode } = require('../languages/utils');
 const { jsPatternTarget } = require('../languages/lexical-scope');
 const { classKeyOf } = require('./class-identity');
 const { projectHas, sharedRead, containingDeclarations } = require('./provenance-overload');
@@ -1503,7 +1503,7 @@ class TypeReferenceResolver {
     resolveGoDotImports(file, name) {
         const entry = this.index.files.get(file);
         const dots = (entry?.importDetails || []).filter(detail => detail.type === 'dot-import' && detail.module);
-        if (dots.length === 0 || !/^\p{Lu}/u.test(name)) return { verdict: 'no', reason: 'other-package' };
+        if (dots.length === 0 || !isGoExportedName(name)) return { verdict: 'no', reason: 'other-package' };
         const { bindingIsExternal } = require('./type-denotation');
         const verdicts = [];
         for (const detail of dots) {

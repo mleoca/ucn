@@ -21,6 +21,7 @@ const {
     parseErrorRegions,
     cachedNodeRange,
     goPathPackageName,
+    isGoExportedName,
 } = require('./utils');
 const { PARSE_OPTIONS, safeParse } = require('./index');
 
@@ -110,7 +111,7 @@ function _processFunction(node, functions, processedRanges, lines) {
         }
         const { startLine, endLine, indent, sourceSpan } = nodeToLocation(node, lines);
         for (const nameNode of names) {
-            const isExported = /^[A-Z]/.test(nameNode.text);
+            const isExported = isGoExportedName(nameNode.text);
             functions.push({
                 name: nameNode.text,
                 params: extractGoParams(paramsNode),
@@ -141,7 +142,7 @@ function _processFunction(node, functions, processedRanges, lines) {
             const returnedFunctionResult = extractReturnedFunctionResult(node);
             const docstring = extractGoDocstring(lines, startLine);
             const typeParams = extractTypeParams(node);
-            const isExported = /^[A-Z]/.test(nameNode.text);
+            const isExported = isGoExportedName(nameNode.text);
 
             functions.push({
                 name: nameNode.text,
@@ -176,7 +177,7 @@ function _processFunction(node, functions, processedRanges, lines) {
             const returnType = extractReturnType(node);
             const returnedFunctionResult = extractReturnedFunctionResult(node);
             const docstring = extractGoDocstring(lines, startLine);
-            const isExported = /^[A-Z]/.test(nameNode.text);
+            const isExported = isGoExportedName(nameNode.text);
 
             functions.push({
                 name: nameNode.text,
@@ -367,7 +368,7 @@ function _processClass(node, types, processedRanges, lines) {
                     typeKind = 'interface';
                 }
 
-                const isExported = /^[A-Z]/.test(name);
+                const isExported = isGoExportedName(name);
 
                 const members = typeKind === 'struct' ? extractStructFields(typeNode, lines)
                     : typeKind === 'interface' ? extractInterfaceMembers(typeNode, lines)
@@ -430,7 +431,7 @@ function _processClass(node, types, processedRanges, lines) {
                     ...(nameLine !== startLine && { nameLine }),
                     type: 'type',
                     members: [],
-                    modifiers: /^[A-Z]/.test(nameNode.text) ? ['export'] : [],
+                    modifiers: isGoExportedName(nameNode.text) ? ['export'] : [],
                     ...(aliasOf && { aliasOf }),
                     ...(aliasOf && aliasQualifier && { aliasQualifier }),
                     ...localScope,
@@ -443,10 +444,6 @@ function _processClass(node, types, processedRanges, lines) {
 
 // Module-level state detection helpers
 const GO_STATE_PATTERN = /^(CONFIG|SETTINGS|[A-Z][A-Z0-9_]+|Default[A-Z][a-zA-Z]*|[A-Z][a-zA-Z]*(?:Config|Settings|Options))$/;
-
-function _isGoExportedName(name) {
-    return /^[A-Z]/.test(name);
-}
 
 function _isCompositeLiteral(valueNode) {
     if (!valueNode) return false;
@@ -514,10 +511,10 @@ function _processState(node, objects, lines) {
                 if (valueNode && _isCompositeLiteral(valueNode) && GO_STATE_PATTERN.test(name)) {
                     const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
                     objects.push({ name, startLine, endLine, sourceSpan });
-                } else if (isIotaBlock && /^[A-Z]/.test(name)) {
+                } else if (isIotaBlock && isGoExportedName(name)) {
                     const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
                     objects.push({ name, startLine, endLine, sourceSpan, isConst: true });
-                } else if (_isGoExportedName(name)) {
+                } else if (isGoExportedName(name)) {
                     const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
                     objects.push({ name, startLine, endLine, sourceSpan, isConst: true });
                 }
@@ -538,7 +535,7 @@ function _processState(node, objects, lines) {
                     if (valueNode && _isCompositeLiteral(valueNode) && GO_STATE_PATTERN.test(name)) {
                         const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
                         objects.push({ name, startLine, endLine, sourceSpan });
-                    } else if (_isGoExportedName(name)) {
+                    } else if (isGoExportedName(name)) {
                         const { startLine, endLine, sourceSpan } = nodeToLocation(spec, lines);
                         objects.push({ name, startLine, endLine, sourceSpan });
                     }
@@ -3645,7 +3642,7 @@ function findExportsInCode(code, parser) {
         // Exported functions
         if (node.type === 'function_declaration') {
             const nameNode = node.childForFieldName('name');
-            if (nameNode && /^[A-Z]/.test(nameNode.text)) {
+            if (nameNode && isGoExportedName(nameNode.text)) {
                 exports.push({
                     name: nameNode.text,
                     type: 'function',
@@ -3658,7 +3655,7 @@ function findExportsInCode(code, parser) {
         // Exported methods
         if (node.type === 'method_declaration') {
             const nameNode = node.childForFieldName('name');
-            if (nameNode && /^[A-Z]/.test(nameNode.text)) {
+            if (nameNode && isGoExportedName(nameNode.text)) {
                 exports.push({
                     name: nameNode.text,
                     type: 'method',
@@ -3674,7 +3671,7 @@ function findExportsInCode(code, parser) {
                 const spec = node.namedChild(i);
                 if (spec.type === 'type_spec') {
                     const nameNode = spec.childForFieldName('name');
-                    if (nameNode && /^[A-Z]/.test(nameNode.text)) {
+                    if (nameNode && isGoExportedName(nameNode.text)) {
                         exports.push({
                             name: nameNode.text,
                             type: 'type',
@@ -3692,7 +3689,7 @@ function findExportsInCode(code, parser) {
                 const spec = node.namedChild(i);
                 if (spec.type === 'const_spec' || spec.type === 'var_spec') {
                     const nameNode = spec.childForFieldName('name');
-                    if (nameNode && /^[A-Z]/.test(nameNode.text)) {
+                    if (nameNode && isGoExportedName(nameNode.text)) {
                         exports.push({
                             name: nameNode.text,
                             type: node.type === 'const_declaration' ? 'const' : 'var',

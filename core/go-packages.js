@@ -12,6 +12,7 @@
 
 'use strict';
 
+const { isGoExportedName } = require('../languages/utils');
 const path = require('path');
 
 const GO_OS = new Set(['aix', 'android', 'darwin', 'dragonfly', 'freebsd', 'hurd', 'illumos', 'ios', 'js',
@@ -98,7 +99,7 @@ function goDotImportDirs(index, siteFile) {
 function goBareNameReaches(index, siteFile, def) {
     if (!def?.file) return false;
     if (goSamePackage(index, siteFile, def.file)) return true;
-    if (isTestFile(def.file) || !/^\p{Lu}/u.test(def.name || '')) return false;
+    if (isTestFile(def.file) || !isGoExportedName(def.name)) return false;
     const dirs = goDotImportDirs(index, siteFile);
     if (!dirs || !dirs.has(path.dirname(def.file))) return false;
     // The imported package is the directory's non-test package.

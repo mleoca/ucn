@@ -1373,6 +1373,12 @@ function branchClausesExclusive(a, b) {
     return false;
 }
 
+// Go classifies a declared name by the first Unicode code point.
+// Titlecase (Lt) and letters without case do not count as uppercase.
+function isGoExportedName(name) {
+    return /^\p{Lu}/u.test(name);
+}
+
 /**
  * The package name a Go import path suggests when the import writes none,
  * by the Go tools' convention: the last element, or the one before a major
@@ -1437,6 +1443,7 @@ module.exports = {
     genericArityOf,
     hasParameterizedQualifier,
     goPathPackageName,
+    isGoExportedName,
     parseErrorRegions,
     containsOwnNode,
     nodeTextWithoutComments,
