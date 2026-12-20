@@ -1957,12 +1957,12 @@ function queryRoot(index, file) {
 
 // http.HandlerFunc(handler) converts the handler. A same-named
 // constructor on another package or a local value need not do that.
-function goHandlerConversion(arg, entry) {
+function goHandlerConversion(arg, entry, memo) {
     const fn = field(arg, 'function');
     if (fn?.type !== 'selector_expression' || field(fn, 'field')?.text !== 'HandlerFunc') return arg;
     const pkg = field(fn, 'operand');
     if (pkg?.type !== 'identifier' || !entry.importBindings?.some(b => b.module === 'net/http' && b.name === pkg.text) ||
-        require('../languages/lexical-scope').referenceScope(pkg, 'go') !== 'module') return arg;
+        require('../languages/lexical-scope').referenceScope(pkg, 'go', memo) !== 'module') return arg;
     const args = namedChildren(field(arg, 'arguments')).filter(a => !isComment(a));
     return args.length === 1 ? unwrap(args[0]) : arg;
 }
@@ -1972,7 +1972,7 @@ function goHandlerConversion(arg, entry) {
 // JS and Go record the whole call span. C# records the selected member token.
 // Never infer that a reference elsewhere on the line belongs to this call.
 function registrationReader(index, file) {
-    let root;
+    let root, goScopes;
     const entry = index.files.get(file);
     return call => {
         if (root === undefined) root = queryRoot(index, file);
@@ -2000,7 +2000,8 @@ function registrationReader(index, file) {
         return values.map(n => {
             if (n.type === 'argument') n = namedChildren(n).filter(c => !isComment(c)).at(-1);
             const arg = unwrap(n);
-            return entry?.language === 'go' && arg?.type === 'call_expression' ? goHandlerConversion(arg, entry) : arg;
+            return entry?.language === 'go' && arg?.type === 'call_expression'
+                ? goHandlerConversion(arg, entry, goScopes ||= new Map()) : arg;
         });
     };
 }

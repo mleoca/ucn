@@ -4348,6 +4348,76 @@ describe('Feature A: Go call-site classification', () => {
 // endpoints command — Go (net/http + gorilla/gin patterns)
 // ============================================================================
 
+describe('fix #927: ordered Go block binding reuse', () => {
+    it('uses the declaration end for every query order, scope and source tree', () => {
+        const { getParser, safeParse } = require('../languages');
+        const { referenceScope } = require('../languages/lexical-scope');
+        const parser = getParser('go');
+        const memo = new Map();
+        const code = [
+            'package p',
+            'import h "net/http"',
+            'func probe(c chan any, xs []any, v any) {',
+            '    h.Before()',
+            '    { h := h.Initializer(); h.Nested() }',
+            '    h.Outside()',
+            '    if h := h.Condition(); true { h.Branch() }',
+            '    for _, h := range xs { h.Range() }',
+            '    for h := h.Start(); true; { h.Loop(); break }',
+            '    switch h := v.(type) { case string: h.Case(); default: h.Default() }',
+            '    select { case h := <-c: h.Received(); default: h.Other() }',
+            '    _, x := h.First(); _ = x',
+            '    h, _ := h.Late()',
+            '    h.Bound()',
+            '    h, y := h.Again(); _ = y',
+            '    h.End()',
+            '}',
+        ].join('\n');
+        for (const edited of [false, true, false]) {
+            const source = edited ? code.replace('h, _ :=', 'z, _ :=').replace('h, y :=', 'z, y :=') : code;
+            const tree = safeParse(parser, source);
+            const sites = tree.rootNode.descendantsOfType('selector_expression');
+            const local = new Set(['Nested', 'Branch', 'Range', 'Loop', 'Case', 'Default', 'Received']);
+            if (!edited) for (const name of ['Bound', 'Again', 'End']) local.add(name);
+            assert.strictEqual(sites.length, 18);
+            for (const order of [[...sites].reverse(), sites, [...sites].reverse()]) {
+                for (const site of order) {
+                    const name = site.childForFieldName('field').text;
+                    const expected = local.has(name) ? { local: true, defRows: null } : 'module';
+                    assert.deepStrictEqual(referenceScope(site.childForFieldName('operand'), 'go', memo), expected, name);
+                }
+            }
+        }
+    });
+
+    it('updates qualified HTTP conversions after a same-width shadow edit', () => {
+        const source = [
+            'package service',
+            'import h "net/http"',
+            'func before() {}; func after() {}',
+            'func configure() {',
+            '    r.Method("GET", "/before", h.HandlerFunc(before))',
+            '    h := other()',
+            '    r.Method("GET", "/after", h.HandlerFunc(after))',
+            '}',
+        ].join('\n');
+        const dir = tmp({ 'service.go': source });
+        try {
+            const index = idx(dir);
+            for (const shadow of [true, false, true]) {
+                fs.writeFileSync(path.join(dir, 'service.go'), shadow ? source : source.replace('h :=', 'z :='));
+                index.build(null, { quiet: true, workers: 0 });
+                const expected = ['before', shadow ? '<anonymous>' : 'after'];
+                const endpoints = () => execute(index, 'endpoints', {}).result.routes.map(r => r.handler);
+                const entries = () => execute(index, 'entrypoints', { type: 'http' }).result.map(r => r.name);
+                assert.deepStrictEqual(endpoints(), expected);
+                assert.deepStrictEqual(entries(), expected);
+                assert.deepStrictEqual(endpoints(), expected);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #896: method-first Go HTTP registrations', () => {
     it('keeps literal methods, mounted paths and callback positions through workers and cache', () => {
         const dir = tmp({

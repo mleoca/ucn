@@ -782,7 +782,33 @@ function goExpressionTypeArgument(qualifiedType) {
     return current?.type === 'type_instantiation_expression';
 }
 
-function goReferenceScope(node, name) {
+// All block-local declarations establish the same verdict. Remember
+// the first end offset per name so earlier lookups never see a later
+// binding, even if a different reference already extended the scan.
+function goBlockBinds(scope, name, start, memo) {
+    let trees = memo.get('go-block-bindings');
+    if (!trees) { trees = new WeakMap(); memo.set('go-block-bindings', trees); }
+    let blocks = trees.get(scope.tree);
+    if (!blocks) { blocks = new Map(); trees.set(scope.tree, blocks); }
+    let block = blocks.get(scope.id);
+    if (!block) {
+        block = { statements: namedChildrenOf(scope), next: 0, first: new Map() };
+        blocks.set(scope.id, block);
+    }
+    while (block.next < block.statements.length) {
+        const statement = block.statements[block.next];
+        if (statement.endIndex > start) break;
+        block.next++;
+        if (statement.type === 'communication') continue;
+        for (const id of goStatementNames(statement)) {
+            const key = id.text;
+            if (!block.first.has(key)) block.first.set(key, statement.endIndex);
+        }
+    }
+    return block.first.get(name) <= start;
+}
+
+function goReferenceScope(node, name, memo) {
     // The package of an expression type argument may be a value (fix #431).
     if (node.type !== 'identifier' && !(node.type === 'package_identifier' &&
         node.parent?.type === 'qualified_type' && goExpressionTypeArgument(node.parent))) return 'none';
@@ -797,12 +823,7 @@ function goReferenceScope(node, name) {
         switch (scope.type) {
             case 'block': case 'expression_case': case 'default_case': case 'type_case':
             case 'communication_case': {
-                for (const statement of namedChildrenOf(scope)) {
-                    if (statement.endIndex > start) break;
-                    if (statement.type === 'communication' || sameNode(statement, child)) continue;
-                    const names = goStatementNames(statement);
-                    if (names.some(n => n.text === name)) return { local: true, defRows: null };
-                }
+                if (goBlockBinds(scope, name, start, memo)) return { local: true, defRows: null };
                 if (scope.type === 'communication_case') {
                     const comm = scope.childForFieldName('communication');
                     if (comm && comm.endIndex <= start &&
