@@ -409,7 +409,18 @@ function confirmationFacts(index, file, call, targets, options = {}) {
     // A type name resolves where it was written: a field typed by
     // `self.x = Local()` names the class visible at that write (fix #381).
     const typeLine = Number.isInteger(options.receiverTypeLine) ? options.receiverTypeLine : call.line;
-    let resolved = resolveType(type, receiverContext, receiverContext === file ? typeLine : undefined, qualifier);
+    // The local alias chain was followed from the annotation (fix #985).
+    // Looking the resulting package type up again at the call's line would
+    // silently replace it with a block alias of that name in the same file.
+    let resolved;
+    if (call.goScopedType && !qualifier && type === call.receiverType) {
+        const types = require('./go-packages').goPackageTypes(index, file, type);
+        if (types.length === 1 && types[0].file === originFile && !types[0].aliasOf) {
+            resolved = { declaration: types[0], chain: [] };
+        }
+    } else {
+        resolved = resolveType(type, receiverContext, receiverContext === file ? typeLine : undefined, qualifier);
+    }
     if (resolved && receiverContext !== originFile && resolved.declaration.file !== originFile) resolved = null;
     if (!resolved && language === 'rust') {
         const enclosing = index.findEnclosingFunction(file, call.line, true, call);

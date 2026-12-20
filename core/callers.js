@@ -39,7 +39,7 @@ const { confirmationFacts, occurrenceIdentity, definitionsInFile, definitionAt, 
 const { BUILTIN_RECEIVER_TYPES, isProvenanceBuiltinReceiver } = require('./receiver-types');
 const { findGoModule, resolveRustImport, resolveRustModuleFile } = require('./imports');
 const { goFileConstraint: _goFileConstraint, goSamePackage, goBuildAlternatives, goAlternativesAt,
-    goPackageTypes, goBareNameReaches } = require('./go-packages');
+    goPackageTypes, goBareNameReaches, goScopedReceiver } = require('./go-packages');
 const { rustWrapperContract, validateRustWrapperContract } = require('./rust-result-flow');
 const { pythonFixtureReceiver, pythonFixtureType } = require('./python-fixture-flow');
 const { sameConfigurationItem, itemsNamed, moduleItemNamed, siteExcludedAt, sitesReachableAt,
@@ -2485,6 +2485,14 @@ function findCallers(index, name, options = {}) {
                     continue;
                 }
 
+                if (langTraits(fileEntry.language)?.packageScope === 'directory' && call.receiverType) {
+                    const scoped = goScopedReceiver(index, filePath, call);
+                    if (!scoped) {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
+                        continue;
+                    }
+                    call = scoped;
+                }
                 // A package-level variable of another file of the Go package
                 // (or an importer's `pkg.Var`) has one static type (fix #399).
                 if (fileEntry.language === 'go' && call.isMethod && !call.receiverType &&
@@ -6195,7 +6203,7 @@ function findCallers(index, name, options = {}) {
                 // the file that defines URL.join name-binds to the method def,
                 // but the receiver IS a str — the literal type outranks the
                 // name binding (str/dict/Array are never project classes).
-                const normalizedReceiverType = call.receiverType
+                const normalizedReceiverType = call.goScopedType ? call.receiverType : call.receiverType
                     ? (_importRenamedTypeName(index, call.receiverTypeFlowFile || filePath, call.receiverType) ||
                         _aliasBaseAtOrigin(
                         index, call.receiverType,
@@ -6236,7 +6244,7 @@ function findCallers(index, name, options = {}) {
                         // ALL-CAPS convention as fallback.
                         let knownType = call.receiverType || fieldHopType;
                         let renamedTypeQualifier;
-                        if (knownType) {
+                        if (knownType && !call.goScopedType) {
                             const renamed = call.receiverType
                                 ? _importRenamedTypeName(index, call.receiverTypeFlowFile || filePath, knownType,
                                     { withQualifier: true })
@@ -9368,6 +9376,9 @@ function findCallees(index, definition, options = {}) {
                 call = { ...call, name: projectTypes[0].name };
                 if (!resolved.decided) targetTypedUndecided = projectTypes.map(type => type.name);
             }
+            const scopedCall = langTraits(language)?.packageScope === 'directory' && call.receiverType
+                ? goScopedReceiver(index, def.file, call) : call;
+            if (scopedCall) call = scopedCall;
             // Go package-level variables declared in another file (fix #399).
             let importQualifier = false;
             if (language === 'go' && call.isMethod && !call.receiverType &&
@@ -9458,6 +9469,10 @@ function findCallees(index, definition, options = {}) {
             if (call.isFunctionReference && call.isPathCall &&
                 !(index.symbols.get(call.name) || []).some(d => CALLABLE_SYMBOL_KINDS.has(d.type))) continue;
             if (calleeAccount) calleeAccount.totalSites++;
+            if (!scopedCall) {
+                noteUnverified(siteId, call, 'ambiguous-binding');
+                continue;
+            }
             // A refused local construction is still a call in this
             // function's ground set. Enroll it only after scope filtering;
             // an inner class method must not enter the surrounding answer.
@@ -10562,7 +10577,7 @@ function findCallees(index, definition, options = {}) {
                         call.receiverType || fieldHopType;
                     // Type aliases are the SAME type (#208): resolve the
                     // alias chain as the caller side does.
-                    const localBase = spelledType && (_aliasBaseAtOrigin(
+                    const localBase = call.goScopedType ? spelledType : spelledType && (_aliasBaseAtOrigin(
                         index, spelledType, call.receiverTypeFlowFile || def.file,
                         call.receiverTypeFlowFile && call.receiverTypeFlowFile !== def.file
                             ? undefined : call.line) || spelledType);

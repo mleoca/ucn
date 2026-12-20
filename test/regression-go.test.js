@@ -21,6 +21,59 @@ const { detectEntrypoints } = require('../core/entrypoints');
 
 const os = require('os');
 
+describe('fix #985: Go local aliases apply at the receiver type, not the method call', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const owners = 'type Token struct{}\nfunc (Token) Choose() int {return 1}\n' +
+        'type Other struct{}\nfunc (Other) Choose() int {return 4}\n';
+    const calls = 'return x.Choose()*10+y.Choose()';
+    for (const same of [true, false]) {
+        const files = text => ({
+            ...(!same && { 'api.go': 'package p\n' + owners }),
+            'run.go': 'package p\n' + (same ? owners : '') + text + '\n',
+        });
+        const method = { file: same ? 'run.go' : 'api.go', name: 'Choose' };
+        it('distinguishes variables before and after the declaration' + (same ? ' in one file' : ' across files'), () => {
+            for (const source of [
+                'func run()int {var x Token;{type Token=Other;var y Token;' + calls + '}}',
+                'func run(x Token)int {type (Rival=Other;Token=Rival);var y Token;' + calls + '}',
+                'func run()int {x:=Token{}\ntype Token=Other\nvar y Token\n' + calls + '}',
+                'type Outer = Token\nfunc run()int {var x Outer;type Token=Other;var y Token;' + calls + '}',
+            ]) {
+                const dir = tmp(files(source));
+                try {
+                    const index = idx(dir);
+                    for (const [line, receiver] of [[3, 'x'], [5, 'y']]) {
+                        const opts = { ...method, line };
+                        const ctx = index.context('Choose', opts);
+                        assert.ok(ctx.meta.account.conserved);
+                        assert.deepStrictEqual(ctx.callers.map(c => c.receiver), [receiver], source);
+                        const plan = execute(index, 'plan', { ...opts, renameTo: 'Deliver' }).result;
+                        const { contents } = applyRenamePlan(dir, plan);
+                        assert.ok(contents['run.go'].includes(calls.replace(receiver + '.Choose', receiver + '.Deliver')), source);
+                    }
+                    assert.deepStrictEqual(index.context('run').callees.filter(c => c.name === 'Choose').map(c => [c.className, c.callCount]),
+                        [['Token', 1], ['Other', 1]]);
+                } finally { rm(dir); }
+            }
+        });
+        it('ignores a sibling block and a later alias' + (same ? ' in one file' : ' across files'), () => {
+            for (const body of [
+                '{type Token=Other;var z Token;_=z};var y Token;',
+                'var y Token;type Token=Other;',
+            ]) {
+                const dir = tmp(files('func run(x Token)int {' + body + calls + '}'));
+                try {
+                    const index = idx(dir);
+                    assert.deepStrictEqual(index.context('Choose', { ...method, line: 3 }).callers.map(c => c.receiver),
+                        ['x', 'y']);
+                    assert.deepStrictEqual(index.context('Choose', { ...method, line: 5 }).callers, []);
+                    assert.deepStrictEqual(index.context('run').callees.map(c => [c.className, c.callCount]), [['Token', 2]]);
+                } finally { rm(dir); }
+            }
+        });
+    }
+});
+
 describe('fix #923: retain final grouped Go declarations without a trailing newline', () => {
     for (const [statement, expected] of [
         ['var (Alpha int; Бета int)', ['Alpha', 'Бета']],

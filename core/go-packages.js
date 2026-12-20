@@ -160,7 +160,84 @@ function goPackageTypes(index, siteFile, name) {
         index.files.get(d.file)?.language === 'go' && goSamePackage(index, siteFile, d.file));
 }
 
+// A local alias declared between a receiver's annotation and its call
+// cannot change the receiver's type. Resolve each hop where its RHS was
+// written. Line bounds alone conflate adjacent blocks and declarations
+// separated by semicolons (fix #985).
+function goScopedReceiver(index, file, call) {
+    if (!call.isMethod || !call.receiverType || call.receiverTypeFlowFile) return call;
+    let name = call.receiverType;
+    const memo = index._opMemo?.('goLocalAliases', () => new Map());
+    let aliases = memo?.get(file);
+    if (!aliases) {
+        aliases = new Set(index.files.get(file).symbols
+            .filter(d => d.aliasOf && d.lexicalScopeStartLine != null).map(d => d.name));
+        memo?.set(file, aliases);
+    }
+    if (!aliases.size) return call;
+    // A package-level alias can also lead to the shadowed spelling.
+    let spelling = name;
+    for (let hop = 0; hop < 8 && !aliases.has(spelling); hop++) {
+        const types = goPackageTypes(index, file, spelling);
+        if (types.length !== 1 || !types[0].aliasOf || types[0].aliasQualifier) return call;
+        spelling = types[0].aliasOf;
+    }
+    if (!aliases.has(spelling)) return call;
+    // A qualified annotation cannot refer to this file's block alias.
+    if (call.receiverTypeQualifier) return { ...call, goScopedType: true };
+    let offset = call.receiverTypeEvidence?.start;
+    if (!Number.isInteger(offset)) return null;
+    let tree;
+    const seen = new Set();
+    for (let hop = 0; hop < 8; hop++) {
+        let nearest, position = -1;
+        if (offset >= 0) for (const def of index.symbols.get(name) || []) {
+            if (def.file !== file || def.lexicalScopeStartLine == null || !GO_TYPE_KINDS.has(def.type)) continue;
+            const start = def.sourceSpan?.start;
+            if (!Number.isInteger(start)) return null;
+            if (start > offset) continue;
+            try {
+                if (!tree) {
+                    const content = index._readFile(file);
+                    const { getParser, safeParse } = require('../languages');
+                    tree = index._getParsedTree(file, content, 'go') || safeParse(getParser('go'), content);
+                }
+            } catch { return null; }
+            let declaration = tree?.rootNode.descendantForIndex(start, start + 1);
+            while (declaration && declaration.type !== 'type_declaration') declaration = declaration.parent;
+            if (!declaration) return null;
+            let scope = declaration.parent;
+            while (scope && !['block', 'expression_case', 'type_case', 'communication_case',
+                'default_case'].includes(scope.type)) scope = scope.parent;
+            if (!scope) return null;
+            if (offset >= scope.endIndex) continue;
+            const spec = declaration.namedChildren.find(n => n.childForFieldName('name')?.text === name);
+            if (!spec || spec.hasError) return null;
+            if (spec.startIndex <= offset && spec.startIndex > position) {
+                nearest = def;
+                position = spec.startIndex;
+            }
+        }
+        if (!nearest) {
+            const types = goPackageTypes(index, file, name);
+            if (types.length !== 1) return null;
+            nearest = types[0];
+            if (!nearest.aliasOf) return { ...call, receiverType: name,
+                receiverTypeFlowFile: nearest.file, goScopedType: true };
+        }
+        if (!nearest.aliasOf || seen.has(nearest)) return null;
+        seen.add(nearest);
+        if (nearest.aliasQualifier) return nearest.file !== file ? null : {
+            ...call, receiverType: nearest.aliasOf, receiverTypeQualifier: nearest.aliasQualifier, goScopedType: true,
+        };
+        name = nearest.aliasOf;
+        offset = position;
+    }
+    return null;
+}
+
 module.exports = {
+    goScopedReceiver,
     goFileConstraint,
     goSamePackage,
     goDotImportDirs,
