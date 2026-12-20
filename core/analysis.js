@@ -3696,7 +3696,7 @@ function auditAsync(index, options = {}) {
             let calleeMemo;
             if (!candidates.some(call => call.localShadow && asyncClosures.has(call.name))) {
                 const resolved = producers.rustResolveCandidates(
-                    { index, futureTypes, fileEntry, filePath }, candidates);
+                    { index, futureTypes, futureDefs, fileEntry, filePath }, candidates);
                 if (!resolved.needsTree) return;
                 calleeMemo = resolved.calleeMemo;
             }

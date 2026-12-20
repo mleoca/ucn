@@ -1421,6 +1421,8 @@ function rustProducerReturnsSyncOwner(index, producer, name, owners) {
 function rustRecordMayReachFuture(record, futureDefs, index, filePath) {
     const all = record?.name ? futureDefs.get(record.name) : null;
     if (!all) return false;
+    if (all.mayAlias && record.isPathCall && record.receiver &&
+        !['std', 'core', 'alloc'].includes(record.receiver.split('::')[0])) return true;
     if (all.mayAlias && !record.isMethod && !record.localShadow) {
         const file = index?.files.get(filePath);
         if (!file || file.importBindings?.some(binding => binding.kind === 'use' &&
@@ -1534,8 +1536,10 @@ function rustRecordValueConsumed(index, futureDefs, futureTypes, record) {
  * implementation must match it). [] when a dispatch trait has no declared
  * member of that name.
  */
-function rustSiteTargets(index, callees, record) {
+function rustSiteTargets(ctx, callees, record) {
+    const { index, futureDefs, filePath } = ctx;
     const { callStart: start, callEnd: end, line, name } = record;
+    const aliasFits = defs => require('./callers')._callArityCompatible(record, defs, ctx.fileEntry.language);
     const atSite = callee => callee.name === name && (callee.siteProvenance || []).some(site =>
         (site.start === start && (!Number.isInteger(site.end) || site.end === end)) ||
         (!Number.isInteger(site.start) && site.line === line));
@@ -1546,12 +1550,22 @@ function rustSiteTargets(index, callees, record) {
         !record.isMethod && !record.localShadow && callee.name !== name &&
         callee.type === 'function' && !callee.className && !callee.receiver &&
         callee.siteProvenance?.some(site => site.start === start && site.end === end &&
-            site.provenance?.rules?.includes('item-scope'))));
+            site.provenance?.rules?.includes('item-scope')) && aliasFits([callee])));
     for (const entry of callees.unverifiedCallees || []) {
         if (entry.reason !== 'possible-dispatch' || !entry.dispatchVia || !atSite(entry)) continue;
         const declared = rustOwnedMethods(index, name, entry.dispatchVia);
         if (declared.length === 0) return [];
         targets.push(...declared);
+    }
+    // A qualified public alias has no source-spelling edge to rename.
+    // The exact record must also resolve through a complete, unchanged
+    // chain of module bindings before attributing a producer (#893).
+    if (!targets.length && record.isPathCall && futureDefs.get(name)?.mayAlias &&
+        callees.unverifiedCallees?.some(entry =>
+            (entry.reason === 'provenance-incomplete' || entry.reason === 'method-ambiguous') &&
+            entry.name === name && entry.siteProvenance?.some(site => site.start === start && site.end === end))) {
+        const resolved = require('./rust-names').rustPathFunction(index, filePath, record, { followRenames: true });
+        if (resolved?.renamed && aliasFits(resolved.items)) return resolved.items;
     }
     return targets;
 }
@@ -1586,7 +1600,7 @@ function rustResolveCandidates(ctx, records) {
     for (const record of records) {
         const owner = siteOwner(record.line, record.callStart, record.callEnd);
         if (!owner) continue;
-        const targets = rustSiteTargets(index, calleeMemo.get(owner), record);
+        const targets = rustSiteTargets(ctx, calleeMemo.get(owner), record);
         if (targets.length > 0 && targets.every(def => rustTargetTypeNamed(index, filePath, record, def) &&
             rustDefFuture(def, futureTypes))) {
             needsTree = true;
@@ -1632,7 +1646,7 @@ function auditRustFile(ctx) {
             }
             calleeMemo.set(owner, callees);
         }
-        return rustSiteTargets(index, calleeMemo.get(owner), record);
+        return rustSiteTargets(ctx, calleeMemo.get(owner), record);
     };
     const futureOfCall = (callNode, fnNode, record) => {
         let target = fnNode;

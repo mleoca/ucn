@@ -924,17 +924,20 @@ function resolveRustUsePathUncached(index, file, line, usePath, ns, startIndex) 
  * written name has to survive every hop: `pub use f as g` reaches f but a
  * rename of f keeps the public spelling g. A block alias's own path
  * follows use rules even when the ultimate use is a call expression.
+ * An async audit needs the producer's identity even across public renames
+ * (#893). Its opt-in requires one accessible target at every hop. This
+ * proof does not transfer the rename of a definition to an alias.
  */
-function rustPathFunction(index, file, call) {
+function rustPathFunction(index, file, call, { followRenames = false } = {}) {
     if (call.inMacroDefinition || call.macroScopeUnknown || !call.receiver || !call.name) return null;
     const binding = call.receiverScopeBinding;
     const free = def => def.type === 'function' && !def.className && !def.receiver;
-    if (!index.symbols.get(call.name)?.some(free)) return null;
+    if (!followRenames && !index.symbols.get(call.name)?.some(free)) return null;
     const tree = moduleTree(index);
     const mod = moduleAt(index, file, call.line, call.callStart);
     if (!mod || !isProperCrateRoot(index, mod.root)) return null;
     if (stateOf(index).standalone.has(mod.root) && tree.placementsOf(file).length !== 1) return null;
-    const name = call.name;
+    let name = call.name;
     const segments = call.receiver.split('::');
     const site = { file, line: call.line, startIndex: call.callStart };
     if (binding) {
@@ -961,17 +964,27 @@ function rustPathFunction(index, file, call) {
         if (!alias || alias.conditions || alias.path.includes('::') || alias.path === segments[0]) return null;
         current = resolvePathPrefix(index, tree, mod, alias, [alias.path, ...segments.slice(1)], 0).module;
     }
+    let from = site, target = null;
+    let renamed = false;
     for (let depth = 0; current && depth < 16; depth++) {
         const result = lookupInModule(index, tree, current, name, 'value', null, 0);
         if (!result.defs?.length || result.unknown || result.open || result.external || result.cut) return null;
         const items = result.defs.map(item => item.def);
-        if (!items.every(def => free(def) && def.name === name)) return null;
+        if (!items.every(def => free(def) && (followRenames || def.name === name))) return null;
+        if (followRenames) {
+            if (items.length !== 1 || result.conditional || result.widened || (target && target !== items[0])) return null;
+            target = items[0];
+        }
         // A module declared in multiple cfg arms can re-export different
         // functions even though its individual use statements are ungated.
         if (result.conditional || result.widened || items.length > 1 &&
             result.defs.some(item => item.module?.key !== current.key)) return { items, conditional: true };
         if (items.length !== 1) return null;
-        if (result.defs[0].module?.key === current.key) return { items };
+        if (result.defs[0].module?.key === current.key && items[0].name === name) {
+            if (followRenames && !visibleFrom(index, target.modifiers, target.file, target.startLine,
+                target.sourceSpan?.start, from)) return null;
+            return renamed ? { items, renamed } : { items };
+        }
         const content = moduleContent(index, tree, current);
         const explicit = content.uses.get(name);
         const paths = explicit || content.globs;
@@ -980,9 +993,21 @@ function rustPathFunction(index, file, call) {
         const [use] = paths;
         if (!use || content.opaque || content.macroWords.has(name) ||
             paths.some(other => other.path !== use.path || other.file !== use.file)) return null;
+        if (followRenames && paths.some(path => path.conditions ||
+            !visibleFrom(index, path.visibility, path.file, path.line, path.startIndex, from))) return null;
         const prefix = use.path.split('::');
-        if (explicit && prefix.pop() !== name) return null;
-        current = resolvePathPrefix(index, tree, current, use, prefix, 0).module;
+        if (explicit) {
+            const original = prefix.pop();
+            if (original !== name) {
+                if (!followRenames) return null;
+                name = original;
+                renamed = true;
+            }
+        }
+        const next = resolvePathPrefix(index, tree, current, use, prefix, 0);
+        if (followRenames && next.cut) return null;
+        current = next.module;
+        from = use;
     }
     return null;
 }

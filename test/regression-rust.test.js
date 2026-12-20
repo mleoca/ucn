@@ -6940,6 +6940,67 @@ describe('fix #369: Rust crate aliases, re-export paths, blanket traits, std rec
     });
 });
 
+describe('fix #893: qualified Rust producer aliases', () => {
+    const files = {
+        'Cargo.toml': '[package]\nname="alias-test"\nversion="0.1.0"\nedition="2021"\n',
+        'src/network.rs': 'pub async fn read() -> u32 { 1 }',
+        'src/cache.rs': 'pub fn read() -> u32 { 2 } pub use self::read as load;',
+        'src/api.rs': 'pub use crate::network::read as load;',
+        'src/bridge.rs': 'pub use crate::api::load as open;',
+    };
+
+    it('follows a public rename only for producer identity, including through another module', () => {
+        const dir = tmp({ ...files, 'src/lib.rs': [
+            'pub mod network; pub mod cache; pub mod api; pub mod bridge;',
+            'pub async fn run() {',
+            '    crate::api::load();',
+            '    bridge::open(); cache::load();',
+            '    { use crate::api as local; local::load(); }',
+            '    { use crate::cache as local; local::load(); }',
+            '    crate::api::load().await;',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const run = index.symbols.get('run')[0];
+            const call = index.getCachedCalls(run.file).find(c => c.line === 3);
+            const { rustPathFunction } = require('../core/rust-names');
+            const plan = () => execute(index, 'plan', { name: 'src/network.rs:1:read', renameTo: 'moved' });
+            const before = plan();
+            assert.ok(before.ok);
+            assert.strictEqual(rustPathFunction(index, run.file, call), null);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(result.issues.map(r => [r.line, r.calleeName, r.reason]), [
+                [3, 'load', 'future-discarded'], [4, 'open', 'future-discarded'], [5, 'load', 'future-discarded'],
+            ]);
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            assert.strictEqual(rustPathFunction(index, run.file, call), null);
+            assert.deepStrictEqual(plan(), before);
+        } finally { rm(dir); }
+    });
+
+    it('requires an accessible, unconditional target and compatible arguments', () => {
+        const dir = tmp({ ...files, 'src/lib.rs': [
+            'pub mod network; pub mod cache; pub mod api; pub mod bridge;',
+            'mod hidden { use crate::network::read as load; }',
+            'mod variants {',
+            '    #[cfg(test)] pub use crate::network::read as load;',
+            '    #[cfg(not(test))] pub use crate::cache::read as load;',
+            '}',
+            'pub fn run() {',
+            '    { use crate::cache as api; api::load(); }',
+            '    { struct Local; impl Local { fn load(){} } Local::load(); }',
+            '    hidden::load(); variants::load();',
+            '    crate::api::load(1);',
+            '    { use crate::network::read as fetch; fetch(1); }',
+            '}',
+        ].join('\n') });
+        try {
+            assert.deepStrictEqual(idx(dir).auditAsync({}).issues, []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #892: discarded Rust tuples and arrays lose their futures', () => {
     function inspect(lines) {
         const dir = tmp({
