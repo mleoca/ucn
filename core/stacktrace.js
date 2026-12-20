@@ -80,12 +80,19 @@ function findBestMatchingFile(index, filePath, funcName, lineNum) {
     return result?.path ? result : null;
 }
 
-// A caller-supplied path can name a non-indexed file. As in #285,
+// A caller-supplied path can name a real file outside the index. As in #285,
 // never read one unless its real path is inside the project.
-function unindexedLocation(index, exact) {
+function localStackLocation(index, exact) {
     try {
         if (isPathInsideRoot(index.root, exact) && fs.statSync(exact).isFile()) {
-            return { path: exact, relativePath: path.relative(index.root, exact), confidence: 0.5 };
+            // A runtime reports its physical path even when the project
+            // was opened through a directory symlink. Rebase that path on
+            // the index before treating this as unindexed source (#1002).
+            const relativePath = path.relative(fs.realpathSync(index.root), fs.realpathSync(exact));
+            const file = path.resolve(index.root, relativePath);
+            const entry = index.files.get(file);
+            return entry ? { path: file, relativePath: entry.relativePath, confidence: 0.9 }
+                : { path: file, relativePath, confidence: 0.5 };
         }
     } catch { /* Missing or inaccessible. */ }
     return null;
@@ -148,7 +155,7 @@ function frameLocation(index, filePath, funcName, lineNum, lookup, position, jav
     if (qualified) {
         const entry = index.files.get(exact);
         if (entry) return { path: exact, relativePath: entry.relativePath, confidence: 0.9 };
-        const fallback = unindexedLocation(index, exact);
+        const fallback = localStackLocation(index, exact);
         if (fallback) return fallback;
     }
     if (!lookup.names) {
@@ -160,7 +167,7 @@ function frameLocation(index, filePath, funcName, lineNum, lookup, position, jav
         }
     }
     const candidates = lookup.names.get(path.posix.basename(written));
-    if (!candidates) return qualified ? null : unindexedLocation(index, exact);
+    if (!candidates) return qualified ? null : localStackLocation(index, exact);
     if (candidates.length === 1) return { ...candidates[0], confidence: 0.9 };
 
     // A trace name may be stale or transformed. It can disambiguate the

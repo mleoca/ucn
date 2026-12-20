@@ -8750,6 +8750,44 @@ describe('fix #433: source <file> --range=N-M', () => {
     });
 });
 
+describe('fix #1002: native stacks and the indexed project can use different names for one root', () => {
+    it('uses the owner and relative path from the same project even with a competing basename', (t) => {
+        const dir = tmp({
+            'real/src/app.js': 'function run() { return "source"; }',
+            'real/another/app.js': 'function run() { return "other"; }',
+            'real/src/notes.txt': 'first\nsecond',
+            'outside.txt': 'never read',
+        });
+        try {
+            const real = fs.realpathSync(path.join(dir, 'real'));
+            const alias = path.join(dir, 'workspace');
+            try { fs.symlinkSync(real, alias, 'dir'); }
+            catch (err) {
+                if (err.code === 'EPERM') return t.skip('directory symlinks unavailable');
+                throw err;
+            }
+            for (const [root, runtime] of [[alias, real], [real, alias]]) {
+                const index = idx(root);
+                const stack = [
+                    'at run (' + path.join(runtime, 'src/app.js') + ':1:19)',
+                    'File "' + path.join(runtime, 'src/notes.txt') + '", line 2',
+                    'File "' + path.join(dir, 'outside.txt') + '", line 1',
+                ].join('\n');
+                const [app, note, outside] = index.parseStackTrace(stack).frames;
+                assert.strictEqual(app.resolvedFile, 'src/app.js');
+                assert.strictEqual(app.verifiedFunction, true);
+                assert.strictEqual(app.confidence, 1);
+                assert.match(app.code, /source/);
+                assert.strictEqual(note.resolvedFile, path.join('src', 'notes.txt'));
+                assert.strictEqual(note.code, 'second');
+                assert.strictEqual(outside.found, false);
+                assert.strictEqual(outside.code, null);
+            }
+        } finally { rm(dir); }
+    });
+});
+
+
 describe('fix #840: stacktrace path evidence beats a stale function name', () => {
     it('uses the exact project path even when another file has the old name', () => {
         const dir = tmp({
