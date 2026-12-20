@@ -2937,6 +2937,105 @@ describe('test units: Java annotations are read by each framework\'s own rule', 
     });
 });
 
+describe('fix #1029: dotnet test matches compiled names in the whole project', () => {
+    const project = '<Project><ItemGroup><PackageReference Include="xunit" /></ItemGroup></Project>';
+    const testClass = (namespace, name, ...methods) => [
+        'using Xunit;', namespace && `namespace ${namespace};`, `public class ${name} {`,
+        ...methods.map(method => `    [Fact] public void ${method}() {}`), '}',
+    ].join('\n');
+    const tests = (index, file) => rowsOf(index, file).units.filter(row => row.kind === 'test');
+
+    it('keeps source spelling and selects the compiled namespace, nested type and method', () => {
+        const dir = tmp({
+            'Orders.csproj': project,
+            'Nested.cs': [
+                'using Xunit;', 'namespace @out.@case;', 'public class @class {', '    public class @struct {',
+                '        [Fact] public void @return() {}', '        [Fact] public void \\u0041bc() {}',
+                '        [Fact] public void V\\U00000061lue() {}', '        [Fact] public void P\u200Day() {}',
+                '    }', '}',
+            ].join('\n'),
+            'Plain.cs': testClass('', '@struct', 'Other'),
+        });
+        try {
+            const index = idx(dir);
+            const rows = tests(index, 'Nested.cs');
+            assert.deepStrictEqual(rows[0].suite, ['@class', '@struct']);
+            assert.strictEqual(rows[0].name, '@return');
+            assert.deepStrictEqual(rows.map(row => row.selector.command),
+                ['return', 'Abc', 'Value', 'Pay'].map(name =>
+                    `dotnet test --filter FullyQualifiedName=out.case.class+struct.${name}`));
+            assert.strictEqual(rowsOf(index, 'Nested.cs').facts.run.command,
+                "dotnet test --filter 'FullyQualifiedName~out.case.class.|FullyQualifiedName~out.case.class+'");
+            assert.strictEqual(rowsOf(index, 'Plain.cs').facts.runWithheld, 'name-not-unique');
+            assert.ok(tests(index, 'Plain.cs')[0].selector);
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('holds both sides of a case collision across files in one project only', () => {
+        const dir = tmp({
+            'one/Orders.csproj': project, 'two/More.csproj': project,
+            'one/A.cs': testClass('Billing', 'Orders', 'Save', 'Total'),
+            'one/sub/B.cs': testClass('billing', 'orders', '@save', 'Price'),
+            'two/C.cs': testClass('Billing', 'Orders', 'Save', 'Price'),
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['one/A.cs', 'one/sub/B.cs']) {
+                const [first, second] = tests(index, file);
+                assert.strictEqual(first.selectorWithheld, 'name-not-unique');
+                assert.ok(second.selector);
+                assert.strictEqual(rowsOf(index, file).facts.runWithheld, 'name-not-unique');
+            }
+            assert.ok(tests(index, 'two/C.cs').every(row => row.selector));
+            assert.ok(rowsOf(index, 'two/C.cs').facts.run);
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('compares escapes and case within the file without blocking the whole file', () => {
+        const dir = tmp({
+            'Orders.csproj': project,
+            'Tests.cs': testClass('Billing', 'Orders', 'Cost', '\\u0063ost', 'TestΣ', 'Testσ', 'Testς', 'Next'),
+        });
+        try {
+            const index = idx(dir);
+            const rows = tests(index, 'Tests.cs');
+            assert.strictEqual(rows.length, 6);
+            assert.ok(rows.slice(0, 5).every(row => row.selectorWithheld === 'name-not-unique'));
+            assert.ok(rows[5].selector);
+            assert.ok(rowsOf(index, 'Tests.cs').facts.run);
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('distinguishes a substring file filter from a method equality filter', () => {
+        const dir = tmp({
+            'Orders.csproj': project,
+            'A.cs': testClass('Billing', 'Orders', 'Save'),
+            'B.cs': testClass('OtherBilling', 'Orders', 'Save'),
+            'C.cs': testClass('Reports', 'Daily', 'Save'),
+            'D.cs': testClass('Reports.Daily.Core', 'Orders', 'Save'),
+            'E.cs': testClass('Billing', 'OrdersExtra', 'Save'),
+            'F.cs': testClass('Billing', 'Paid', 'Save').replace('public class', 'public partial class'),
+            'G.cs': testClass('Billing', 'Paid', 'Load').replace('public class', 'public partial class'),
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['A.cs', 'C.cs', 'F.cs', 'G.cs']) {
+                assert.strictEqual(rowsOf(index, file).facts.runWithheld, 'name-not-unique');
+                assert.ok(tests(index, file)[0].selector);
+            }
+            for (const file of ['B.cs', 'D.cs', 'E.cs']) assert.ok(rowsOf(index, file).facts.run);
+        } finally {
+            rm(dir);
+        }
+    });
+});
+
 describe('test units: C# rows, fixtures and overrides are read by each framework\'s own rule', () => {
     const stateOf = unit => unit.skipped ? 'skipped' : unit.conditional ? 'conditional' : 'runs';
     const PROJ = name => `<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><PackageReference Include="${name}" Version="1.0.0" /></ItemGroup></Project>\n`;

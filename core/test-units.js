@@ -1515,6 +1515,29 @@ function pytestNodeId(file, unit) {
     return [file, ...unit.suite.map(pythonSourceName), pythonSourceName(unit.name)].join('::');
 }
 
+// The compiled name of an AST identifier drops a leading @, resolves
+// Unicode escapes and ignores formatting characters. Namespace components
+// are identifiers too. Source labels and paths keep the written spelling.
+function dotnetName(value) {
+    if (value.includes('@')) value = value.split('.').map(part => part.startsWith('@') ? part.slice(1) : part).join('.');
+    if (value.includes('\\')) {
+        value = value.replace(/\\(?:u[\da-fA-F]{4}|U[\da-fA-F]{8})/g, escape => {
+            const point = Number.parseInt(escape.slice(2), 16);
+            return point <= 0x10ffff ? String.fromCodePoint(point) : escape;
+        });
+    }
+    return value.replace(/\p{Cf}/gu, '');
+}
+
+function dotnetUnreadName(name) {
+    return unselectableTitle(name) || name.includes('\\') || name.includes('/');
+}
+
+function dotnetTestName(unit) {
+    const prefix = unit.namespace ? dotnetName(unit.namespace) + '.' : '';
+    return prefix + unit.suite.map(dotnetName).join('+') + '.' + dotnetName(unit.name);
+}
+
 const SELECTORS = {
     'pytest'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
@@ -1638,18 +1661,22 @@ const SELECTORS = {
         // The filter's own operators are escaped; '+' (a nested type) is not one.
         const quoted = text => String(text).replace(/[()&|=!~\\]/g, '\\$&');
         if (!unit) {
-            const classes = topLevelTestClasses(model, filePath);
+            const classes = topLevelTestClasses(model, filePath).map(dotnetName);
             if (classes.length === 0) return withheld('no-test-class');
             // A fixture built once for each set of arguments runs under
             // names that carry them: no filter by the class's name holds them.
             if ((model.declared(filePath)?.classes || []).some(cls => cls.dynamic === 'generated-cases')) {
                 return withheld('generated-cases');
             }
+            if (classes.some(dotnetUnreadName)) return withheld('name-not-selectable');
+            if (model.dotnetFileClash(runner, filePath, classes)) return withheld('name-not-unique');
             const terms = classes.flatMap(name => [`FullyQualifiedName~${quoted(name)}.`, `FullyQualifiedName~${quoted(name)}+`]);
             return command(runner, ['dotnet', 'test', '--filter', shellWord(terms.join('|'))]);
         }
-        const owner = `${unit.namespace ? unit.namespace + '.' : ''}${unit.suite.join('+')}`;
-        return command(runner, ['dotnet', 'test', '--filter', shellWord(`FullyQualifiedName=${quoted(`${owner}.${unit.name}`)}`)]);
+        const name = dotnetTestName(unit);
+        if (dotnetUnreadName(name)) return withheld('name-not-selectable');
+        if (model.dotnetMethodClash(runner, filePath, unit, name)) return withheld('name-not-unique');
+        return command(runner, ['dotnet', 'test', '--filter', shellWord(`FullyQualifiedName=${quoted(name)}`)]);
     },
 };
 
@@ -3546,6 +3573,115 @@ function createTestModel(index, options = {}) {
         return 'support';
     };
 
+    // Uppercase keys conservatively include case expansions (e.g. ß
+    // and ss) that a particular VSTest version may distinguish.
+    // VSTest matches FullyQualifiedName case-insensitively across the
+    // project. Narrow by indexed type first, before reading another file's
+    // units (including tests inherited from a base and partial classes).
+    let dotnetTypes;
+    const dotnetTypeFiles = () => {
+        if (dotnetTypes) return dotnetTypes;
+        dotnetTypes = new Map();
+        for (const [file, entry] of index.files) {
+            if (langTraits(entry.language)?.testRunnerFamily !== 'dotnet') continue;
+            for (const symbol of entry.symbols || []) {
+                if (!CONTAINER_KINDS.has(symbol.type) || !symbol.name) continue;
+                const name = dotnetName((symbol.namespace ? symbol.namespace + '.' : '') + symbol.name).toUpperCase();
+                if (!dotnetTypes.has(name)) dotnetTypes.set(name, new Set());
+                dotnetTypes.get(name).add(file);
+            }
+        }
+        return dotnetTypes;
+    };
+    const dotnetUnits = new Map();
+    const dotnetNames = file => {
+        if (dotnetUnits.has(file)) return dotnetUnits.get(file);
+        const names = new Map();
+        for (const test of model.unitsOf(file).units) {
+            if (test.kind !== 'test' || !test.name) continue;
+            const key = dotnetTestName(test).toUpperCase();
+            if (!names.has(key)) names.set(key, []);
+            names.get(key).push(test);
+        }
+        dotnetUnits.set(file, names);
+        return names;
+    };
+    const sameProject = (file, runner) => {
+        const other = model.runnerOf(file);
+        return other.id === runner.id && other.dir === runner.dir;
+    };
+    const dotnetSharedNames = new Map();
+    model.dotnetMethodClash = (runner, filePath, unit, name) => {
+        const key = name.toUpperCase();
+        // Keep the existing exception for repeated inherited rows of the
+        // very same declaration, never for two different case spellings.
+        for (const other of dotnetNames(filePath).get(key) || []) {
+            if (other !== unit && !(other.inherited && unit.inherited && other.startLine !== unit.startLine &&
+                other.name === unit.name && other.namespace === unit.namespace &&
+                other.suite.join('+') === unit.suite.join('+'))) return true;
+        }
+        const outer = dotnetName((unit.namespace ? unit.namespace + '.' : '') + unit.suite[0]).toUpperCase();
+        const files = dotnetTypeFiles().get(outer);
+        if (!files || files.size === 1) return false;
+        // A partial class can have many files and many test methods.
+        // Compare their keys once per project and outer type.
+        const group = runner.dir + '\0' + outer;
+        if (!dotnetSharedNames.has(group)) {
+            const seen = new Set(), shared = new Set();
+            for (const file of files) {
+                if (!sameProject(file, runner)) continue;
+                for (const method of dotnetNames(file).keys()) {
+                    if (seen.has(method)) shared.add(method);
+                    seen.add(method);
+                }
+            }
+            dotnetSharedNames.set(group, shared);
+        }
+        return dotnetSharedNames.get(group).has(key);
+    };
+    // A substring (~) filter for Billing.Orders. also matches
+    // OtherBilling.Orders. The match ends at a type or namespace
+    // component boundary. Reversing those prefixes turns the suffix
+    // search into a binary search shared by the file filters.
+    let dotnetSuffixes;
+    const reversed = text => [...text].reverse().join('');
+    const dotnetFileCandidates = function* (filter) {
+        if (!dotnetSuffixes) {
+            dotnetSuffixes = [];
+            for (const [type, files] of dotnetTypeFiles()) {
+                const key = reversed(type);
+                dotnetSuffixes.push({ key, files });
+                for (let i = key.indexOf('.'); i >= 0; i = key.indexOf('.', i + 1)) {
+                    dotnetSuffixes.push({ key: key.slice(i + 1), files });
+                }
+            }
+            dotnetSuffixes.sort((a, b) => codeUnitCompare(a.key, b.key));
+        }
+        const prefix = reversed(filter);
+        let low = 0, high = dotnetSuffixes.length;
+        while (low < high) {
+            const middle = (low + high) >>> 1;
+            if (dotnetSuffixes[middle].key < prefix) low = middle + 1;
+            else high = middle;
+        }
+        for (let i = low; i < dotnetSuffixes.length && dotnetSuffixes[i].key.startsWith(prefix); i++) {
+            yield* dotnetSuffixes[i].files;
+        }
+    };
+    model.dotnetFileClash = (runner, filePath, classes) => {
+        const filters = classes.map(name => name.toUpperCase());
+        const hits = name => filters.some(filter => name.includes(filter + '.') || name.includes(filter + '+'));
+        const seen = new Set([filePath]);
+        for (const filter of filters) {
+            for (const file of dotnetFileCandidates(filter)) {
+                if (seen.has(file)) continue;
+                seen.add(file);
+                if (sameProject(file, runner) && [...dotnetNames(file).keys()].some(hits)) return true;
+            }
+        }
+        return false;
+    };
+
     // Build the title index once per file. A listing can request every
     // selector in a file, and a single-site query must still see siblings.
     const clashesByFile = new Map();
@@ -3574,7 +3710,8 @@ function createTestModel(index, options = {}) {
             if (!unit.notInEveryBuild && goTitleClashes(fileEntry.relativePath).has(unit.name)) {
                 return withheld('name-not-unique');
             }
-        } else if (unit && model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
+        } else if (unit && runner.id !== 'dotnet-test' &&
+            model.unitsOf(filePath).units.some(other => other !== unit && other.kind === 'test' &&
             other.name === unit.name && other.suite.length === unit.suite.length &&
             other.suite.every((name, i) => name === unit.suite[i]) &&
             !(other.inherited && unit.inherited && other.startLine !== unit.startLine))) {
