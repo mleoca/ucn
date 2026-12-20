@@ -16,6 +16,70 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #978: runtime member names in sibling modules can survive a Python rename', () => {
+    const base = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4',
+        'app.py': 'import api, relay\ndef run(): return api.choose(1)',
+    };
+    const plan = index => execute(index, 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+    const prefix = 'import api as svc, other\n';
+    it('holds runtime reads, writes and test patches at a matching owner', () => {
+        for (const action of [
+            'setattr(svc, "choose", other.choose)',
+            'from builtins import setattr as replace\nreplace(svc, "cho\\u006fse", other.choose)',
+            'selected = getattr(svc, "cho" + "ose")',
+            'field = "CHOOSE"\nsetattr(svc, field.lower(), other.choose)',
+            'target = svc\ndelattr(target, "choose")',
+            'from unittest.mock import patch\nreplacement = patch.object(svc, "choose", other.choose)',
+            'from unittest.mock import patch\nreplacement = patch("api.choose", other.choose)',
+        ]) {
+            const dir = tmp({ ...base, 'relay.py': prefix + action });
+            try {
+                const result = plan(idx(dir));
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), action);
+                assert.ok(result.changes.every(c => !c.newExpression), action);
+            } finally { rm(dir); }
+        }
+    });
+    it('follows relative package modules through a second importer', () => {
+        const dir = tmp({
+            'pkg/__init__.py': '',
+            'pkg/api.py': base['api.py'], 'other.py': base['other.py'],
+            'pkg/bridge.py': 'from . import api as svc',
+            'pkg/relay.py': 'from .bridge import svc\nimport other\nsetattr(svc, "choose", other.choose)',
+            'app.py': 'import pkg.api\nimport pkg.relay\ndef run(): return pkg.api.choose(1)',
+        });
+        try {
+            const result = execute(idx(dir), 'plan', {
+                file: 'pkg/api.py', line: 1, name: 'choose', renameTo: 'deliver',
+            }).result;
+            assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding' && c.suggestion.includes('pkg/relay.py:3')));
+            assert.ok(result.changes.every(c => !c.newExpression));
+        } finally { rm(dir); }
+    });
+    it('ignores a different key, shadow or owner and rechecks after edits', () => {
+        const dir = tmp({ ...base, 'relay.py': prefix });
+        try {
+            const index = idx(dir);
+            for (const [action, held] of [
+                ['setattr(svc, "elsewhere", other.choose); setattr(other, "choose", other.choose)', false],
+                ['setattr(svc, "choose", other.choose)', true],
+                ['def configure(svc): setattr(svc, "choose", other.choose)\nconfigure(other)', false],
+                ['def setattr(*args): pass\nsetattr(svc, "choose", other.choose)', false],
+            ]) {
+                fs.writeFileSync(path.join(dir, 'relay.py'), prefix + action);
+                index.build(null, { quiet: true, workers: 0 });
+                const first = plan(index);
+                assert.strictEqual(first.changes.every(c => !c.newExpression), held, action);
+                assert.deepStrictEqual(plan(index).changes, first.changes);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #977: a forwarded Python module can hide a function call or reference', () => {
     const { applyRenamePlan } = require('./helpers');
     const base = {

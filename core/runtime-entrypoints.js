@@ -438,4 +438,4 @@ function runtimeEntrypoints(index) {
     return entries;
 }
 
-module.exports = { runtimeEntrypoints, runtimeTargetReaches, ownerReaches, pythonStringLiteral: literal };
+module.exports = { runtimeEntrypoints, runtimeTargetReaches, ownerReaches, pythonModuleFiles: moduleFiles, pythonStringLiteral: literal };

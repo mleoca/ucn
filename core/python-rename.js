@@ -219,6 +219,13 @@ function pythonReceiverRenameRisk(index, def, changes) {
 function moduleReceiverChecker(index, providers) {
     const { pythonScopeBindings, pythonResolvedOrigins, pythonImportedIdentity } = require('./python-binding-identity');
     const { referenceScopeNode } = require('../languages/lexical-scope');
+    // The generic identity joins module and member with a dot. With
+    // "from . import child" the module specifier already ends in one.
+    function importOrigin(node) {
+        const origin = pythonImportedIdentity(node);
+        const source = node.parent?.parent?.childForFieldName('module_name');
+        return source?.text.endsWith('.') ? origin?.slice(1) : origin;
+    }
     // Most spelling collisions are ordinary instance calls. Only an
     // import or an alias of an imported module can supply this receiver.
     // Avoid the full Python origin walk for lexical imports and parameters.
@@ -235,7 +242,7 @@ function moduleReceiverChecker(index, providers) {
         if (!scope) return pythonResolvedOrigins(node, memo);
         const sites = pythonScopeBindings(scope).get(root.text) || [];
         if (sites.length && sites.every(site => site.kind === 'import')) {
-            return sites.map(site => pythonImportedIdentity(site.node)).filter(Boolean).map(spec => spec + tail);
+            return sites.map(site => importOrigin(site.node)).filter(Boolean).map(spec => spec + tail);
         }
         if (sites.length && sites.every(site => ['parameters', 'typed_parameter'].includes(site.node.parent?.type))) return [];
         return pythonResolvedOrigins(node, memo);
@@ -251,7 +258,7 @@ function moduleReceiverChecker(index, providers) {
             const memo = new Map();
             for (const { kind, node } of pythonScopeBindings(tree.rootNode).get(name) || []) {
                 if (kind === 'import') {
-                    const origin = pythonImportedIdentity(node);
+                    const origin = importOrigin(node);
                     if (origin) origins.add(origin);
                     continue;
                 }
@@ -291,12 +298,62 @@ function moduleReceiverChecker(index, providers) {
         }
         return false;
     }
-    return (file, node, memo) => origins(node, memo).some(origin => reaches(file, origin, new Set()));
+    return { origins, reaches };
+}
+
+// A module can expose a function through a runtime member name even in a
+// sibling with no occurrence of that spelling (fix #978). Reconcile the
+// indexed builtin and patch sites with the current provider graph. Only
+// a matching site needs a lookup of the receiver's lexical binding.
+function pythonRuntimeMemberRisk(index, def, providers, checker) {
+    const { reflectionPatternReferences, globMatches } = require('./reflection');
+    const { pythonSourceName } = require('./python-binding-identity');
+    const { pythonModuleFiles } = require('./runtime-entrypoints');
+    const name = pythonSourceName(def.name);
+    const matches = site => site.dynamic || site.name === name ||
+        site.patterns?.some(pattern => globMatches(pattern, name));
+    for (const { site, relativePath } of reflectionPatternReferences(index, def)) {
+        if (site.open || !matches(site)) continue;
+        const target = site.kind === 'runtime-target' && site.runtimeTarget;
+        if ((site.kind === 'runtime-member' && site.owner) || (target && target.endsWith('.' + name) &&
+            pythonModuleFiles(index, target.slice(0, -name.length - 1)).some(file => providers.has(file)))) {
+            return { file: relativePath, line: site.line };
+        }
+    }
+    for (const [file, entry] of index.files) {
+        if (!entry.reflectionSites?.length || !langTraits(entry.language)?.assignmentDeclaresLocal) continue;
+        const rows = new Map();
+        for (const site of entry.reflectionSites) {
+            if (!['getattr', 'setattr', 'delattr', 'hasattr'].includes(site.kind) || !matches(site)) continue;
+            // getattr(mod, x) for x in dir(mod) names nothing specific.
+            // A dynamic write can install the old binding.
+            if (!site.name && !site.patterns && !['setattr', 'delattr'].includes(site.kind)) continue;
+            if (!rows.has(site.line)) rows.set(site.line, []);
+            rows.get(site.line).push(site);
+        }
+        if (!rows.size) continue;
+        const tree = fileTree(index, file, entry);
+        if (!tree) continue;
+        const memo = new Map();
+        for (const call of tree.rootNode.descendantsOfType('call')) {
+            const line = call.startPosition.row + 1;
+            const sites = rows.get(line);
+            if (!sites?.some(site => site.expression === call.text ||
+                (site.expression.endsWith('...') && call.text.startsWith(site.expression.slice(0, -3))))) continue;
+            const owner = call.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
+            if (checker.origins(owner, memo).some(module => checker.reaches(file, module, new Set()))) {
+                return { file: entry.relativePath, line };
+            }
+        }
+    }
+    return null;
 }
 
 function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
     if (!providers.size) return null;
-    const reaches = moduleReceiverChecker(index, providers);
+    const checker = moduleReceiverChecker(index, providers);
+    const runtime = pythonRuntimeMemberRisk(index, def, providers, checker);
+    if (runtime) return runtime;
     const edits = new Map();
     for (const change of changes) {
         if (change.needsReview && change.editKind === 'reference' && stars.size) {
@@ -330,7 +387,9 @@ function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
             if (node?.parent?.type !== 'attribute' || node.text !== def.name ||
                 !sameNode(node.parent.childForFieldName('attribute'), node)) continue;
             const object = node.parent.childForFieldName('object');
-            if (reaches(file, object, memo)) return { file: entry.relativePath, line };
+            if (checker.origins(object, memo).some(origin => checker.reaches(file, origin, new Set()))) {
+                return { file: entry.relativePath, line };
+            }
         }
     }
     return null;
