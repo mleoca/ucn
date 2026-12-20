@@ -16886,6 +16886,72 @@ describe('fix #889: audit-async assigns receiver calls to their enclosing source
     });
 });
 
+describe('fix #855: stored awaitable evidence stays local to each scope and assignment', () => {
+    const audit = (ext, rows) => {
+        const dir = tmp({ ['app.' + ext]: rows.join('\n') });
+        try {
+            const index = idx(dir);
+            const first = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), first);
+            return first.issues.map(r => [r.line, r.originLine, r.variable]);
+        } finally { rm(dir); }
+    };
+
+    for (const ext of ['js', 'ts']) it(ext + ' skips shadows and restarts analysis at a later assignment', () => {
+        assert.deepStrictEqual(audit(ext, [
+            'async function load(){return {count:1}}',
+            'async function run(){',
+            '  let p=load(); await p;',
+            '  p=load();',
+            '  { const {p}=other; p.count; }',
+            '  try {} catch(p){ p.count; }',
+            '  p=await p; p.count;',
+            '  p=load();',
+            '  p.count;',
+            '  const a=load(), b=load(), c=load();',
+            '  function later(){return a}',
+            '  b.then(String);',
+            '  c.count;',
+            '  const unused=load();',
+            '}',
+        ]), [[9, 8, 'p'], [13, 10, 'c'], [14, undefined, undefined]]);
+    });
+
+    it('Python keeps nonlocal rebinding, comprehension scope and later writes separate', () => {
+        assert.deepStrictEqual(audit('py', [
+            'async def load(): return [1,2]',
+            'async def run():',
+            '    p=load(); await p',
+            '    p=load(); p=await p; print(p[0])',
+            '    p=load()',
+            '    print(p[0])',
+            '    x=load()',
+            '    def reset():',
+            '        nonlocal x',
+            '        x=[1]',
+            '    reset(); print(x[0])',
+            '    y=load()',
+            '    print([y[0] for y in [[1]]]); await y',
+            '    z=load()',
+            '    print([i for i in z])',
+        ]), [[6, 5, 'p'], [15, 14, 'z']]);
+    });
+
+    it('C# checks reads after each assignment, including captures in nested lambdas', () => {
+        assert.deepStrictEqual(audit('cs', [
+            'using System.Threading.Tasks;',
+            'class Jobs {',
+            '  static async Task<int> Load(){ await Task.Yield(); return 1; }',
+            '  static async Task Run(){',
+            '    var one=Load(); await one;',
+            '    var two=Load(); System.Func<Task<int>> read = () => two;',
+            '    one=Load();',
+            '  }',
+            '}',
+        ]), [[7, undefined, undefined]]);
+    });
+});
+
 describe('fix #854: protocol members and unpacked async results', () => {
     const audit = (ext, lines) => {
         if (ext === 'html') {

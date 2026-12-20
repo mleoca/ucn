@@ -3498,7 +3498,7 @@ const _AUDIT_ASYNC_LANGS = new Set([
 // operations that require its resolved value. Passing/returning/awaiting the
 // promise and its own methods are valid. Reassignment stops the inference;
 // nested functions and shadowing blocks cannot borrow the outer binding.
-function storedPromiseMisuse(call, functionNodes, producers, language) {
+function storedPromiseMisuse(call, functionNodes, producers, language, stored) {
     const { sameNode } = require('../languages/utils');
     const { JS_VALUE_WRAPPERS } = require('../languages/static-js');
     let value = call;
@@ -3511,6 +3511,8 @@ function storedPromiseMisuse(call, functionNodes, producers, language) {
     while (scope && scope.type !== 'statement_block' && !functionNodes.has(scope.type)) scope = scope.parent;
     if (!scope) return null;
     const name = binding.text;
+    const root = scope.type === 'statement_block' ? scope : scope.childForFieldName('body') || scope;
+    const visitChildren = producers.storedChildren(root, name, stored, call.endIndex);
     let stopped = false;
     let misuse = null;
     const namesBinding = node => !!node && ((['identifier', 'shorthand_property_identifier_pattern'].includes(node.type) && node.text === name) ||
@@ -3519,7 +3521,8 @@ function storedPromiseMisuse(call, functionNodes, producers, language) {
         ['lexical_declaration', 'variable_declaration'].includes(statement.type) &&
         statement.namedChildren.some(decl => namesBinding(decl.childForFieldName('name'))));
     const visit = node => {
-        if (stopped || misuse || node.endIndex <= call.endIndex) return;
+        if (stopped || misuse) return false;
+        if (node.endIndex <= call.endIndex) return;
         if (functionNodes.has(node.type)) return;
         if (!sameNode(node, scope) && node.type === 'statement_block' && shadows(node)) return;
         if (node.type === 'catch_clause' && namesBinding(node.childForFieldName('parameter'))) return;
@@ -3558,10 +3561,10 @@ function storedPromiseMisuse(call, functionNodes, producers, language) {
                 misuse = node;
             }
         }
-        for (const child of node.namedChildren || []) visit(child);
+        visitChildren(node, visit);
     };
     // A function root's body is the scan scope, never its parameters.
-    visit(scope.type === 'statement_block' ? scope : scope.childForFieldName('body') || scope);
+    visit(root);
     return misuse ? { line: misuse.startPosition.row + 1, variable: name,
         originLine: call.startPosition.row + 1, reason: 'stored-promise-used-as-value' } : null;
 }
@@ -3917,6 +3920,7 @@ function auditAsync(index, options = {}) {
                 }
             } catch (_) { return; }
             if (!tree) return;
+            const stored = new Map(); // per-tree facts about stored awaitables
             const resolveLexical = producers.createLexicalResolver(fileEntry, language);
             // Runtime globals that return promises (`fetch`), bare calls only.
             const knownAsyncGlobals = new Set(langTraits(language)?.knownAsyncGlobals || []);
@@ -4201,18 +4205,18 @@ function auditAsync(index, options = {}) {
                                         // one used as if resolved is.
                                         let finding = null;
                                         const flow = role === 'configured-discard' ? { kind: 'discarded' } :
-                                            role ? { kind: 'used-as-value' } : producers.valueFlow(node, language);
+                                            role ? { kind: 'used-as-value' } : producers.valueFlow(node, language, stored);
                                         if (flow.kind === 'discarded') {
                                             finding = {};
                                         } else if (flow.kind === 'used-as-value') {
                                             finding = { reason: 'async-result-used-as-value' };
                                         } else if (flow.kind === 'stored') {
                                             finding = (langTraits(language)?.storedPromises
-                                                ? storedPromiseMisuse(node, FN_NODE_TYPES, producers, language) : null) ||
+                                                ? storedPromiseMisuse(node, FN_NODE_TYPES, producers, language, stored) : null) ||
                                                 (langTraits(language)?.storedCoroutines
                                                     ? producers.storedCoroutineMisuse(node, flow.holder, flow.binding,
-                                                        FN_NODE_TYPES, language) : null) ||
-                                                (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES)
+                                                        FN_NODE_TYPES, language, stored) : null) ||
+                                                (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES, stored)
                                                     ? null : {});
                                         }
                                         if (finding) {

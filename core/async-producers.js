@@ -950,7 +950,7 @@ function conditionOf(parent) {
  *   { kind: 'used-as-value' }                 treated as the resolved value
  *   { kind: 'intentional' }                   explicit discard (`void`, C# `_ =`)
  */
-function valueFlow(callNode, language) {
+function valueFlow(callNode, language, stored) {
     let expr = callNode;
     for (let depth = 0; depth < 32; depth++) {
         const parent = expr.parent;
@@ -1067,7 +1067,7 @@ function valueFlow(callNode, language) {
                 // a field/property (implicit this) or an outer variable:
                 // the value outlives the function and flows on.
                 if ((holder.type === 'assignment_expression' || holder.type === 'assignment') &&
-                    !assignmentTargetIsLocal(holder, target.text, language)) return { kind: 'flow' };
+                    !assignmentTargetIsLocal(holder, target.text, language, stored)) return { kind: 'flow' };
                 return { kind: 'stored', binding: target.text, holder };
             }
             default:
@@ -1102,7 +1102,7 @@ const LOCAL_DECLARATION_PARENTS = new Set([
  * others (JS/TS: outer variables, C#: implicit-this fields and properties)
  * need a declaration or parameter of that name inside the function.
  */
-function assignmentTargetIsLocal(holder, name, language) {
+function assignmentTargetIsLocal(holder, name, language, stored = new Map()) {
     const declaresLocal = !!langTraits(language)?.assignmentDeclaresLocal;
     let scope = holder.parent;
     while (scope && !LOCAL_SCOPE_TYPES.has(scope.type)) {
@@ -1111,18 +1111,18 @@ function assignmentTargetIsLocal(holder, name, language) {
         scope = scope.parent;
     }
     if (!scope) return false;
-    let declared = false;
-    let escapes = false;
+    const facts = storedScope(scope, stored);
+    if (facts.declared) return declaresLocal ? !facts.declared.has(name) : facts.declared.has(name);
+    const declared = facts.declared = new Set();
     const visit = node => {
-        if (declared || escapes) return;
         if (!sameNode(node, scope) && LOCAL_SCOPE_TYPES.has(node.type)) return;
         if (declaresLocal) {
             if (node.type === 'global_statement' || node.type === 'nonlocal_statement') {
                 for (let i = 0; i < node.namedChildCount; i++) {
-                    if (node.namedChild(i).text === name) { escapes = true; return; }
+                    declared.add(node.namedChild(i).text);
                 }
             }
-        } else if (node.type === 'identifier' && node.text === name) {
+        } else if (node.type === 'identifier') {
             const parent = node.parent;
             if (parent && LOCAL_DECLARATION_PARENTS.has(parent.type) &&
                 !(parent.type === 'foreach_statement' && !fieldIs(parent, 'left', node)) &&
@@ -1130,7 +1130,7 @@ function assignmentTargetIsLocal(holder, name, language) {
                 const value = parent.childForFieldName('value');
                 const init = parent.childForFieldName('default_value') || parent.childForFieldName('right');
                 if (!(value && sameNode(value, node)) && !(init && sameNode(init, node))) {
-                    declared = true;
+                    declared.add(node.text);
                     return;
                 }
             }
@@ -1138,7 +1138,80 @@ function assignmentTargetIsLocal(holder, name, language) {
         for (let i = 0; i < node.namedChildCount; i++) visit(node.namedChild(i));
     };
     visit(scope);
-    return declaresLocal ? !escapes : declared;
+    return declaresLocal ? !declared.has(name) : declared.has(name);
+}
+
+// A generated dispatcher can store hundreds of independent awaitables.
+// Collect the identifier tokens once per body and project just the paths
+// that can bind or use each name. The existing visitors still decide where
+// shadowing, assignments, comprehensions and nested scopes stop the walk.
+function storedScope(root, stored) {
+    if (!stored.has(root.id)) stored.set(root.id, {});
+    return stored.get(root.id);
+}
+
+function storedTokens(root, name, stored) {
+    const facts = storedScope(root, stored);
+    if (!facts.tokens) {
+        facts.tokens = new Map();
+        for (const token of root.descendantsOfType(['identifier', 'shorthand_property_identifier_pattern'])) {
+            const text = token.text;
+            if (!facts.tokens.has(text)) facts.tokens.set(text, []);
+            facts.tokens.get(text).push(token);
+        }
+    }
+    return facts.tokens.get(name) || [];
+}
+
+function storedPaths(root, name, stored) {
+    const facts = storedScope(root, stored);
+    facts.paths ||= new Map();
+    if (facts.paths.has(name)) return facts.paths.get(name);
+    const children = new Map();
+    facts.paths.set(name, children);
+    for (const token of storedTokens(root, name, stored)) {
+        let node = token;
+        while (!sameNode(node, root)) {
+            const parent = node.parent;
+            if (!parent) break;
+            let list = children.get(parent.id);
+            if (!list) children.set(parent.id, list = []);
+            // Tokens are in source order. A shared path was added by
+            // the preceding token and its ancestors are already present.
+            if (sameNode(list.at(-1), node)) break;
+            list.push(node);
+            node = parent;
+        }
+    }
+    return children;
+}
+
+function visitAllChildren(node, visit) {
+    for (const child of node.namedChildren) if (visit(child) === false) break;
+}
+
+function storedChildren(root, name, stored, after) {
+    // The common case stores only one awaitable. Keep that visit direct,
+    // preparing the scope index only when another store needs it.
+    const facts = storedScope(root, stored);
+    if (!facts.visited) {
+        facts.visited = true;
+        return visitAllChildren;
+    }
+    // Reassignments can store many results under the same name. Start
+    // at the first branch after the assignment and stop when rebound.
+    const paths = storedPaths(root, name, stored);
+    return (node, visit) => {
+        const list = paths.get(node.id);
+        if (!list) return;
+        let lo = 0, hi = list.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (list[mid].endIndex <= after) lo = mid + 1;
+            else hi = mid;
+        }
+        for (let i = lo; i < list.length; i++) if (visit(list[i]) === false) break;
+    };
 }
 
 /**
@@ -1146,7 +1219,7 @@ function assignmentTargetIsLocal(holder, name, language) {
  * anywhere in its function (nested closures included) - a stored value that
  * is never read is as lost as a discarded one.
  */
-function storedValueRead(holder, name, functionTypes) {
+function storedValueRead(holder, name, functionTypes, stored = new Map()) {
     let scope = holder.parent;
     while (scope && !functionTypes.has(scope.type)) scope = scope.parent;
     const root = scope ? (scope.childForFieldName('body') || scope) : null;
@@ -1154,20 +1227,22 @@ function storedValueRead(holder, name, functionTypes) {
     while (!root && top.parent) top = top.parent;
     const searchRoot = root || top;
     const after = holder.endIndex;
-    let found = false;
-    const visit = node => {
-        if (found || node.endIndex <= after) return;
-        if (node.type === 'identifier' && node.text === name && node.startIndex >= after) {
-            const parent = node.parent;
-            const isWriteTarget = parent &&
-                ['assignment', 'assignment_expression', 'variable_declarator'].includes(parent.type) &&
-                (fieldIs(parent, 'left', node) || fieldIs(parent, 'name', node));
-            if (!isWriteTarget) { found = true; return; }
-        }
-        for (let i = 0; i < node.namedChildCount; i++) visit(node.namedChild(i));
+    const read = node => {
+        if (node.type !== 'identifier' || node.startIndex < after) return false;
+        const parent = node.parent;
+        return !parent || !['assignment', 'assignment_expression', 'variable_declarator'].includes(parent.type) ||
+            !(fieldIs(parent, 'left', node) || fieldIs(parent, 'name', node));
     };
-    visit(searchRoot);
-    return found;
+    const facts = storedScope(searchRoot, stored);
+    if (facts.read || facts.tokens) return !!storedTokens(searchRoot, name, stored).findLast(read);
+    facts.read = true;
+    const visit = node => {
+        if (node.endIndex <= after) return false;
+        if (node.type === 'identifier' && node.text === name && read(node)) return true;
+        for (let i = 0; i < node.namedChildCount; i++) if (visit(node.namedChild(i))) return true;
+        return false;
+    };
+    return visit(searchRoot);
 }
 
 /**
@@ -1182,7 +1257,7 @@ function storedValueRead(holder, name, functionTypes) {
  * tests, comparison with None, membership of the coroutine in a container
  * and formatting the object into a string are not uses of its result.
  */
-function storedCoroutineMisuse(callNode, holder, name, functionTypes, language) {
+function storedCoroutineMisuse(callNode, holder, name, functionTypes, language, stored = new Map()) {
     if (holder.type !== 'assignment') return null;
     let value = holder.childForFieldName('right');
     while (value?.type === 'parenthesized_expression' && value.namedChildCount === 1) value = value.namedChild(0);
@@ -1192,12 +1267,23 @@ function storedCoroutineMisuse(callNode, holder, name, functionTypes, language) 
     let block = holder.parent;
     while (block && block.type !== 'block') block = block.parent;
     if (!scope || !block || scope.type === 'lambda') return null;
+    const facts = storedScope(scope, stored);
     // A nested function declaring the name nonlocal can rebind it unseen.
-    if (scope.text.includes('nonlocal') && containsNode(scope, node => node.type === 'nonlocal_statement' &&
-        node.namedChildren.some(child => child.text === name))) return null;
-    const { pythonBindingSites } = require('../languages/lexical-scope');
-    const sites = pythonBindingSites(scope, name);
-    const writes = new Set(sites.filter(site => site.startIndex > holder.endIndex).map(site => site.startIndex));
+    if (facts.nonlocals === undefined) {
+        facts.nonlocals = scope.text.includes('nonlocal') && new Set(scope.descendantsOfType('nonlocal_statement')
+            .flatMap(statement => statement.namedChildren.map(child => child.text)));
+    }
+    if (facts.nonlocals && facts.nonlocals.has(name)) return null;
+    facts.bindings ||= require('../languages/lexical-scope').pythonScopeBindingTable(scope);
+    facts.writes ||= new Map();
+    if (!facts.writes.has(name)) {
+        const sites = (facts.bindings.get(name) || []).map(site => site.node);
+        facts.writes.set(name, { sites, starts: new Set(sites.map(site => site.startIndex)) });
+    }
+    const { sites, starts } = facts.writes.get(name);
+    const writes = at => at > holder.endIndex && starts.has(at);
+    const root = scope.childForFieldName('body') || scope;
+    const visitChildren = storedChildren(root, name, stored, holder.endIndex);
     const inside = (node, outer) => node.startIndex >= outer.startIndex && node.endIndex <= outer.endIndex;
     // Parameters, imports and every other binding of the name are sites.
     const onlyBinding = sites.length === 1;
@@ -1215,9 +1301,10 @@ function storedCoroutineMisuse(callNode, holder, name, functionTypes, language) 
     let stopped = false;
     let misuse = null;
     const visit = node => {
-        if (stopped || misuse || node.endIndex <= holder.endIndex) return;
+        if (stopped || misuse) return false;
+        if (node.endIndex <= holder.endIndex) return;
         if (functionTypes.has(node.type) || node.type === 'class_definition') {
-            if (writes.has(node.childForFieldName('name')?.startIndex)) stopped = true;
+            if (writes(node.childForFieldName('name')?.startIndex)) stopped = true;
             return;
         }
         if (COMPREHENSION_TYPES.has(node.type)) {
@@ -1241,13 +1328,13 @@ function storedCoroutineMisuse(callNode, holder, name, functionTypes, language) 
         if (node.type === 'identifier' && node.text === name) {
             // `v += 1` reads the coroutine before rebinding it.
             const augmented = node.parent?.type === 'augmented_assignment' && fieldIs(node.parent, 'left', node);
-            if (!augmented && writes.has(node.startIndex)) { stopped = true; return; }
+            if (!augmented && writes(node.startIndex)) { stopped = true; return; }
             if (holds(node) && storedValueUsedAsResult(node, language)) misuse = node;
             if (augmented) { stopped = true; return; }
         }
-        for (const child of node.namedChildren) visit(child);
+        visitChildren(node, visit);
     };
-    visit(scope.childForFieldName('body') || scope);
+    visit(root);
     return misuse ? { line: misuse.startPosition.row + 1, variable: name,
         originLine: callNode.startPosition.row + 1, reason: 'stored-coroutine-used-as-value' } : null;
 }
@@ -1275,16 +1362,6 @@ function storedValueUsedAsResult(node, language) {
         parent.childForFieldName('operator')?.text === '%' &&
         ['string', 'concatenated_string'].includes(parent.childForFieldName('left')?.type)) return false;
     return valueFlow(node, language).kind === 'used-as-value';
-}
-
-function containsNode(root, test) {
-    const stack = [root];
-    while (stack.length > 0) {
-        const node = stack.pop();
-        if (test(node)) return true;
-        for (let i = 0; i < node.namedChildCount; i++) stack.push(node.namedChild(i));
-    }
-    return false;
 }
 
 // ── Rust futures (fix #370) ──
@@ -1932,6 +2009,7 @@ module.exports = {
     rustDefFuture,
     valueFlow,
     storedValueRead,
+    storedChildren,
     storedCoroutineMisuse,
     isCallableDef,
     isDefAsync,
