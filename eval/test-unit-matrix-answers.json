@@ -1807,6 +1807,17 @@
     "  T real => node --test --test-name-pattern='^real$' test/r.test.js",
     "all: node --test test/block.test.js test/once.test.js test/r.test.js"
   ],
+  "node-test-native-quoted-import": [
+    "test/a.test.js [tests] node-test  run: node --test --import './setup file.mjs' test/a.test.js",
+    "  T ready => node --test --import './setup file.mjs' --test-name-pattern='^ready$' test/a.test.js",
+    "all: node --test --import './setup file.mjs' test/a.test.js"
+  ],
+  "node-test-native-typed-scripts": [
+    "test/common.cts [tests] node-test  run: node --test --experimental-strip-types test/common.cts  [holds more tests]",
+    "test/imports.mts [tests] node-test  run: node --test --experimental-strip-types test/imports.mts  [holds more tests]",
+    "test/plain.ts [tests] node-test  run: node --test --experimental-strip-types test/plain.ts  [holds more tests]",
+    "all: node --test --experimental-strip-types test/common.cts test/imports.mts test/plain.ts"
+  ],
   "node-test-only-is-inert-without-its-flag": [
     "test/focus.test.js [tests] node-test  run: node --test test/focus.test.js",
     "  T focused => node --test --test-name-pattern='^focused$' test/focus.test.js",

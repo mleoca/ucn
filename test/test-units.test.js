@@ -25,7 +25,7 @@ const { execute } = require('../core/execute');
 const output = require('../core/output');
 const {
     createTestModel, selectorText, unitLabel, linkFile, linkFiles, commandsFor,
-    scriptRunners, nodeTestOptions, configWords, tableText, namesRequirement, focusedOut,
+    scriptRunners, nodeTestOptions, nodeTestPaths, configWords, tableText, namesRequirement, focusedOut,
     shellSplit, configArguments, pytestOptions, markSelects, nodeRunsFile,
 } = require('../core/test-units');
 const { CASES } = require('../eval/test-unit-matrix-cases');
@@ -161,6 +161,11 @@ describe('test units: manifests are read as their own tools read them', () => {
         assert.deepStrictEqual(nodeTestOptions('node --test'), []);
         assert.strictEqual(nodeTestOptions('node --test && eslint .'), null);
         assert.strictEqual(nodeTestOptions('jest'), null);
+        assert.deepStrictEqual(nodeTestOptions('node --test --import "./setup file.mjs" "test/a b.js"'),
+            ['--import', './setup file.mjs']);
+        assert.deepStrictEqual(nodeTestPaths('node --test --import "./setup file.mjs" "test/a b.js"'), ['test/a b.js']);
+        assert.strictEqual(nodeTestOptions('node --test --import'), null);
+        assert.strictEqual(nodeTestOptions('node --title --test'), null);
     });
 
     it('reads a pytest table and its name lists from INI and TOML', () => {
@@ -1825,6 +1830,30 @@ describe('test units: a command follows the runner\'s own configuration, or is w
             'jest.config.js': "module.exports = { projects: ['packages/*'] };\n", 'package.json': '{ "name": "root" }\n',
             'packages/a/package.json': '{ "name": "a", "scripts": { "test": "jest" } }\n', 'packages/a/x.test.js': "test('a', () => {});\n",
         }, 'packages/a/x.test.js'), 'runner-config-not-read');
+    });
+
+    it('fix #821: Node test discovery and commands agree about native type stripping', () => {
+        const script = flags => 'node --test ' + flags;
+        const files = (flags, file, source) => ({
+            'package.json': JSON.stringify({ scripts: { test: script(flags) } }),
+            [file]: source,
+        });
+        for (const ext of ['ts', 'mts', 'cts']) {
+            const file = 'test/compute.' + ext;
+            const options = '--experimental-strip-types';
+            const project = files(options, file, 'const element: number = 1;');
+            assert.strictEqual(answerFor(project, file).facts.role, 'tests');
+            assert.strictEqual(run(project, file), 'node --test ' + options + ' ' + file);
+            assert.ok(nodeRunsFile({ script: script('--experimental-transform-types') }, 'a.test.' + ext));
+            assert.ok(!nodeRunsFile({ script: script(options) }, 'src/compute.' + ext));
+            for (const flags of ['--no-experimental-strip-types', '--no-warnings', '--enable-source-maps',
+                '--conditions=debug', '--env-file .env', '--test-reporter spec']) {
+                assert.strictEqual(run(files(flags, file, NODE_HEAD + "test('a', () => {});"), file), 'loader-unknown', flags);
+            }
+        }
+        const jsx = 'test/view.test.tsx';
+        assert.strictEqual(run(files('--experimental-strip-types', jsx, NODE_HEAD + "test('a', () => {});"), jsx), 'loader-unknown');
+        assert.ok(!nodeRunsFile({ script: script('--experimental-strip-types') }, jsx));
     });
 
     it('node: a file the script names, or node looks for, is a test file though it declares none', () => {

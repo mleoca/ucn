@@ -864,6 +864,28 @@ it('and the other name', () => { mark('test/scopes.test.js::and the other name')
         },
     },
     {
+        id: 'node-test-native-typed-scripts', runner: 'node-test', full: 'npm test',
+        atLeast: ['test/plain.ts', 'test/imports.mts', 'test/common.cts'],
+        undeclared: ['test/plain.ts::script', 'test/imports.mts::script', 'test/common.cts::script'],
+        files: {
+            'package.json': JSON.stringify({ scripts: { test: 'node --experimental-strip-types --test' } }),
+            'test/plain.ts': `${ESM}const value: number = 1; mark('test/plain.ts::script');\n`,
+            'test/imports.mts': `${ESM}const value: number = 1; mark('test/imports.mts::script');\n`,
+            'test/common.cts': `${CJS}const value: number = 1; mark('test/common.cts::script');\n`,
+            'lib/common.cts': `${CJS}mark('lib/common.cts::never');\n`,
+        },
+    },
+    {
+        id: 'node-test-native-quoted-import', runner: 'node-test', full: 'npm test',
+        files: {
+            'package.json': JSON.stringify({ scripts: { test: 'node --import "./setup file.mjs" --test' } }),
+            'setup file.mjs': 'globalThis.READY = true;\n',
+            'test/a.test.js': `${CJS}const { test } = require('node:test');
+test('ready', () => { if (!globalThis.READY) throw new Error('setup'); mark('test/a.test.js::ready'); });
+`,
+        },
+    },
+    {
         id: 'node-test-typescript-by-script-option', runner: 'node-test', full: 'npm test',
         files: {
             'package.json': '{ "name": "x", "scripts": { "test": "node --experimental-strip-types --test --test-reporter spec" } }\n',

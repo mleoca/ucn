@@ -304,27 +304,37 @@ function scriptRunners(script) {
     return runners;
 }
 
-/**
- * The `node` options of a script that is one `node ... --test ...` command,
- * kept when they decide how a file loads. Null when the script is anything
- * else: then nothing says how the project's tests are loaded.
- */
-function nodeTestOptions(script) {
-    if (typeof script !== 'string' || /[&|;$`<>(){}*]/.test(script.replace(/\*/g, '')) && /[&|;$`<>(){}]/.test(script)) return null;
-    const words = script.trim().split(/\s+/).filter(Boolean);
-    if (words[0] !== 'node' || !words.includes('--test')) return null;
-    const kept = [];
+// Keep the options and paths together. An option's value is neither
+// another option nor a test path. Preserve quoted loader arguments.
+function nodeTestScript(script) {
+    if (typeof script !== 'string' || /[&|;$`<>(){}\r\n]/.test(script)) return null;
+    const words = shellSplit(script);
+    if (words[0] !== 'node') return null;
+    const options = [], paths = [];
+    let test = false, nativeTypes = false, hook = false;
     for (let i = 1; i < words.length; i++) {
         const word = words[i];
-        if (!word.startsWith('-')) continue;
+        if (word === '--test') { test = true; continue; }
+        if (!word.startsWith('-')) {
+            paths.push(word.replace(/^\.\//, ''));
+            continue;
+        }
         const takesValue = NODE_VALUE_OPTIONS.has(word);
+        if (takesValue && i + 1 >= words.length) return null;
         if (NODE_LOADING_OPTIONS.test(word)) {
-            kept.push(word);
-            if (takesValue && i + 1 < words.length) kept.push(words[i + 1]);
+            options.push(word);
+            if (takesValue) options.push(words[i + 1]);
+            if (word === '--experimental-strip-types' || word === '--experimental-transform-types') nativeTypes = true;
+            if (word === '--no-experimental-strip-types') nativeTypes = false;
+            if (/^(?:--import|--require|-r|--loader|--experimental-loader)(?:=|$)/.test(word)) hook = true;
         }
         if (takesValue) i++;
     }
-    return kept;
+    return test ? { options, paths, nativeTypes, hook } : null;
+}
+
+function nodeTestOptions(script) {
+    return nodeTestScript(script)?.options || null;
 }
 
 function jsRunner(model, fileEntry) {
@@ -727,18 +737,7 @@ const NODE_DEFAULT_TEST_FILES = [/(^|\/)[^/]*[._-]test\.[cm]?js$/, /(^|\/)test-[
  * written (a glob stays a glob). Null when the script is anything else.
  */
 function nodeTestPaths(script) {
-    if (nodeTestOptions(script) == null) return null;
-    const words = script.trim().split(/\s+/).filter(Boolean);
-    const paths = [];
-    for (let i = 1; i < words.length; i++) {
-        const word = words[i];
-        if (word.startsWith('-')) {
-            if (NODE_VALUE_OPTIONS.has(word)) i++;
-            continue;
-        }
-        paths.push(word.replace(/^(['"])(.*)\1$/, '$2'));
-    }
-    return paths;
+    return nodeTestScript(script)?.paths || null;
 }
 
 /**
@@ -748,9 +747,15 @@ function nodeTestPaths(script) {
  * file that declares no test as one test. Null: the script does not say.
  */
 function nodeRunsFile(runner, file) {
-    const paths = nodeTestPaths(runner.script);
-    if (paths == null || file == null) return null;
-    if (paths.length === 0) return !/(^|\/)node_modules\//.test(file) && NODE_DEFAULT_TEST_FILES.some(pattern => pattern.test(file));
+    const script = nodeTestScript(runner.script);
+    if (!script || file == null) return null;
+    const { paths, nativeTypes } = script;
+    if (paths.length === 0) {
+        // With type stripping Node applies its JS defaults to .ts, .cts
+        // and .mts too. Never infer the project's Node version from UCN's.
+        const candidate = nativeTypes ? file.replace(/\.([cm]?)ts$/, '.$1js') : file;
+        return !/(^|\/)node_modules\//.test(file) && NODE_DEFAULT_TEST_FILES.some(pattern => pattern.test(candidate));
+    }
     return paths.some(written => {
         const target = written.replace(/^\.\//, '');
         if (target === file) return true;
@@ -1475,13 +1480,12 @@ const SELECTORS = {
     'node-test'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
         if (file == null) return withheld('outside-runner-root');
-        const options = runner.evidence === 'package-script' || runner.script
-            ? nodeTestOptions(runner.script) : [];
-        const typed = langTraits(fileEntry.language)?.typeSystem === 'structural' &&
-            /\.[cm]?tsx?$/.test(fileEntry.relativePath);
-        // A typed file runs only with what the project's own command loads.
-        if (typed && (!options || options.length === 0)) return withheld('loader-unknown');
-        const words = ['node', '--test', ...(options || []).map(shellWord)];
+        const script = nodeTestScript(runner.script);
+        // Reporting options, source maps and warning flags are not loaders.
+        // Native stripping covers .[cm]ts but cannot execute JSX.
+        if (/\.[cm]?tsx?$/.test(file) && !script?.hook &&
+            (!script?.nativeTypes || file.endsWith('x'))) return withheld('loader-unknown');
+        const words = ['node', '--test', ...(script?.options || []).map(shellWord)];
         if (unit) words.push(`--test-name-pattern=${shellWord(titlePattern(unit, runner.id))}`);
         words.push(shellWord(file));
         return command(runner, words);
