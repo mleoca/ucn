@@ -196,7 +196,97 @@ function separateOverloads(traits, def, other) {
         outside(other.paramsStructured, def.paramsStructured);
 }
 
+// A macro can capture the *new* spelling even when the edited file never
+// mentioned it. Check the prefix preceding each edit, including caller
+// prefixes for an edited header. An unconditional #undef cuts off earlier
+// definitions. A conditional one does not prove the name is free.
+function macroCapture(index, file, changes, name, renameTo) {
+    if (langTraits(index.files.get(file)?.language)?.macroInvocationSyntax !== 'call') return null;
+    const definitions = index.symbols.get(renameTo)?.filter(d => d.type === 'macro' &&
+        langTraits(index.files.get(d.file)?.language)?.macroInvocationSyntax === 'call');
+    if (!definitions?.length) return null;
+    const { includeClosure } = require('./cpp-scope');
+    const { lexPP } = require('../languages/c-preprocessor');
+    const files = new Map();
+    const context = pathName => {
+        if (files.has(pathName)) return files.get(pathName);
+        const entry = index.files.get(pathName);
+        const includes = [];
+        for (const imp of entry?.importDetails || []) {
+            const target = entry.moduleResolved?.[imp.module];
+            if (imp.type === 'include' && typeof target === 'string') {
+                includes.push({ file: path.resolve(index.root, target), line: imp.line });
+            }
+        }
+        const root = syntaxFor(index, pathName, renameTo)?.tree.rootNode;
+        const undefs = [];
+        for (const node of root?.descendantsOfType('preproc_call') || []) {
+            if (node.parent.type !== 'translation_unit' || node.hasError) continue;
+            const tokens = lexPP(node.text);
+            if (tokens.length === 3 && tokens[0].v === '#' && tokens[1].v === 'undef' &&
+                tokens[2].v === renameTo) undefs.push(node.startPosition.row + 1);
+        }
+        const inactive = [];
+        for (const branch of root?.descendantsOfType(['preproc_if', 'preproc_elif']) || []) {
+            const condition = branch.childForFieldName('condition');
+            if (branch.hasError || condition?.type !== 'number_literal' || condition.text !== '0') continue;
+            const alternate = branch.childForFieldName('alternative');
+            inactive.push([branch.startPosition.row, alternate?.startPosition.row ?? branch.endPosition.row]);
+        }
+        const result = { includes, undefs, inactive };
+        files.set(pathName, result);
+        return result;
+    };
+    const macros = definitions.filter(m => !m.ppConditional || !context(m.file).inactive.some(
+        ([start, end]) => m.startLine - 1 > start && m.startLine - 1 < end));
+    if (!macros.length) return null;
+    const tree = macros.some(m => m.functionLike) && syntaxFor(index, file, name)?.tree;
+    const invoked = edit => {
+        if (!edit._edit?.columns?.length) return true;
+        if (!tree) return true;
+        return edit._edit.columns.some(column => {
+            let token = tree.rootNode.descendantForPosition({ row: edit.line - 1, column });
+            if (token?.text !== name) return true;
+            while (token) {
+                const next = token.nextSibling;
+                if (!next) token = token.parent;
+                else if (next.type === 'comment') token = next;
+                else return next.text.startsWith('(');
+            }
+            return false;
+        });
+    };
+    for (const change of changes) {
+        const candidates = macros.some(m => m.functionLike) && !invoked(change)
+            ? macros.filter(m => !m.functionLike) : macros;
+        if (!candidates.length) continue;
+        const queue = [{ file, line: change.line }];
+        const seen = new Set();
+        for (const site of queue) {
+            const key = site.file + '\0' + site.line;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const { includes, undefs } = context(site.file);
+            const start = undefs.findLast(line => line < site.line) || 0;
+            const before = line => line > start && line < site.line;
+            const captured = candidates.some(m => m.file === site.file && before(m.startLine)) ||
+                includes.some(i => before(i.line) && candidates.some(m => includeClosure(index, i.file).has(m.file)));
+            if (captured) return { reason: CAPTURE, location: change.file + ':' + change.line,
+                message: 'may expand as a preprocessor macro' };
+            if (start) continue;
+            for (const parent of index.exportGraph?.get(site.file) || []) {
+                for (const edge of context(parent).includes) {
+                    if (edge.file === site.file) queue.push({ file: parent, line: edge.line });
+                }
+            }
+        }
+    }
+    return null;
+}
+
 function fileConflict(index, file, changes, def, name, renameTo) {
+    const macro = macroCapture(index, file, changes, name, renameTo);
+    if (macro) return macro;
     const syntax = syntaxFor(index, file, renameTo);
     if (!syntax) return null;
     const { tree, content } = syntax;

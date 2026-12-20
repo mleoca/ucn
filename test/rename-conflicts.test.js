@@ -38,6 +38,41 @@ function editable(plan) {
     assert.ok(!plan.changes.some(change => change.reviewReason?.startsWith('rename-target-')), text);
 }
 
+describe('fix #986: a C or C++ macro can capture a proposed name at an edited token', () => {
+    const fn = 'int compute(int x){return x+1;}\nint other(int x){return x+4;}\n';
+    const call = 'int use(void){return compute /* value */ (3);}\n';
+    const define = '#define run(x) other(x)\n';
+    for (const ext of ['c', 'cpp']) {
+        const file = 'app.' + ext;
+        it(ext + ' checks the macro at the caller even when the declaration is unaffected', () => {
+            for (const [prefix, line] of [
+                [define, 4], ['#define run other\n', 4],
+                [define + '#if 0\n#undef run\n#endif\n', 7],
+                ['#if 0\n#else\n' + define + '#endif\n', 7],
+                ['#if OPTION\n' + define + '#endif\n', 6],
+            ]) withheld(rename({ [file]: fn + prefix + call }), 'rename-target-capture', file + ':' + line);
+        });
+
+        it(ext + ' follows earlier includes in either direction', () => {
+            const include = '#include "macro.h"\n';
+            const config = { 'macro.h': define, 'bridge.h': include };
+            withheld(rename({ [file]: fn + '#include "bridge.h"\n' + call, ...config }),
+                'rename-target-capture', file + ':4');
+            withheld(rename({ [file]: fn + include + '#include "call.h"\n', 'call.h': call, ...config }),
+                'rename-target-capture', 'call.h:1');
+            editable(rename({ [file]: fn + call + include, ...config }));
+        });
+
+        it(ext + ' permits inactive, unrelated and non-invoked function-like macros', () => {
+            for (const source of [
+                fn + call + define, fn + define + '#undef run\n' + call,
+                fn + '#if 0\n' + define + '#endif\n' + call, fn + '/*\n' + define + '*/\n' + call,
+                fn + define + call.replace('compute', '(compute)'),
+            ]) editable(rename({ [file]: source, 'unused.h': define }));
+        });
+    }
+});
+
 describe('fix #877: computed member candidates follow the current inheritance graph', () => {
     it('rechecks a changed class and its bases after a cache load or incremental build', () => {
         const { clearProjectCache } = require('../core/cache');
