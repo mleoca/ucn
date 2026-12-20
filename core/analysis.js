@@ -3806,7 +3806,7 @@ function auditAsync(index, options = {}) {
                 // function it declares (fix #402): `export { default } from`,
                 // `export { f as g } from`, `export * from`.
                 const exportedAsync = binding => {
-                    if (language === 'python') return moduleImports.forwardedAsync(binding);
+                    if (language === 'python') return moduleImports.forwardedAsync(binding, asyncCandidateNames);
                     if (!JS_AUDIT_FAMILY.has(language)) return false;
                     const relative = fileEntry.moduleResolved?.[binding.module];
                     if (!relative) return false;
@@ -3874,7 +3874,7 @@ function auditAsync(index, options = {}) {
                     call.passedAsArgument) return false;
                 if (language === 'python' && call.receiverIsModule) {
                     const module = moduleImports.namespace(call.receiver);
-                    if (module && moduleImports.forwardedAsync({ module, name: call.name })) return true;
+                    if (module && moduleImports.forwardedAsync({ module, name: call.name }, asyncCandidateNames)) return true;
                 }
                 if (!asyncCandidateNames.has(call.name)) return false;
                 const owners = asyncOwnersOf(call.name, auditFamily(language));

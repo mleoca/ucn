@@ -25,7 +25,7 @@ function pythonRuntimeBindings(root) {
         for (const { node, kind } of sites) {
             const item = node.parent;
             if (spelling !== name || kind === 'binding') {
-                add(name, { kind: 'binding' });
+                add(name, { kind: 'binding', normalized: spelling !== name });
             } else if (kind === 'def') {
                 if (item.type !== 'function_definition') add(name, { kind: 'binding' });
                 else add(name, { kind: 'def', node: item, start: item.startIndex, topLevel: item.parent?.type === 'module' });
@@ -61,7 +61,19 @@ function pythonRuntimeBindings(root) {
         }
         return names;
     }
-    for (const token of root.descendantsOfType(['wildcard_import', 'call'])) {
+    for (const token of root.descendantsOfType(['wildcard_import', 'global_statement', 'call'])) {
+        if (token.type === 'global_statement') {
+            let scope = token.parent;
+            while (scope && !['module', 'function_definition', 'class_definition'].includes(scope.type)) scope = scope.parent;
+            if (scope?.type !== 'module') {
+                for (const part of token.namedChildren) {
+                    if (part.type !== 'identifier') continue;
+                    if (scope?.type === 'function_definition' && !pythonScopeBindings(scope).has(part.text)) continue;
+                    add(pythonSourceName(part.text), { kind: 'binding', namespaceWrite: true });
+                }
+            }
+            continue;
+        }
         if (token.type === 'wildcard_import') {
             const statement = token.parent;
             add('*', { kind: 'external', module: statement.childForFieldName('module_name')?.text,
@@ -75,6 +87,7 @@ function pythonRuntimeBindings(root) {
         // code. Without a closed key set the affected spelling is unknown.
         if (!['exec', 'globals', 'vars', 'locals'].includes(name)) continue;
         if (name === 'vars' && token.childForFieldName('arguments')?.namedChildCount) continue;
+        if (name !== 'exec' && namespaceReadOnly(root, token, names)) continue;
         if (name === 'locals' || name === 'vars') {
             let scope = token.parent;
             while (scope && !['module', 'function_definition', 'class_definition', 'lambda'].includes(scope.type)) {
@@ -87,11 +100,35 @@ function pythonRuntimeBindings(root) {
     return names;
 }
 
+// Reading namespace keys or getting a value is not a write. In the
+// alias form require every reference to be a direct subscript read.
+function namespaceReadOnly(root, token, names) {
+    const { sameNode } = require('../languages/utils');
+    const parent = token.parent;
+    if (parent?.type === 'attribute' &&
+        ['get', 'keys', '__contains__'].includes(parent.childForFieldName('attribute')?.text)) return true;
+    if (parent?.type === 'argument_list') {
+        const owner = parent.parent?.childForFieldName('function');
+        return owner?.type === 'identifier' && ['list', 'set', 'tuple', 'sorted'].includes(owner.text) &&
+            !names.has(owner.text) && require('../languages/lexical-scope').referenceScopeNode(owner, owner.text)?.type === 'module';
+    }
+    const target = parent?.type === 'assignment' && parent.childForFieldName('left');
+    if (target?.type !== 'identifier' || parent.parent?.parent?.type !== 'module') return false;
+    return root.descendantsOfType('identifier').every(site => {
+        if (site.text !== target.text || sameNode(site, target)) return true;
+        const sub = site.parent;
+        if (sub?.type !== 'subscript' || !sameNode(sub.childForFieldName('value'), site)) return false;
+        // A call argument reads the stored value. Assignment, deletion,
+        // iteration targets and destructuring may mutate this slot.
+        return sub.parent?.type === 'argument_list';
+    });
+}
+
 // The public spelling in __all__ is independent of the binding supplying
 // it. Check the same scope as audit-async, retaining only names across
 // operations, never nodes of the borrowed tree.
 const stableImports = new WeakMap();
-function pythonStableImport(index, entry, name) {
+function pythonStableImport(index, entry, name, { ordered = false } = {}) {
     if (entry.parseRecovery) return false;
     let summary = stableImports.get(entry);
     if (!summary || summary.hash !== entry.hash) {
@@ -103,19 +140,23 @@ function pythonStableImport(index, entry, name) {
                 (owned = safeParse(getParser(entry.language), source));
             if (!tree) return false;
             const bindings = pythonRuntimeBindings(tree.rootNode);
-            const imports = new Set();
-            if (!bindings.has('<dynamic>')) {
+            const imports = new Set(), unresolved = new Set();
+            const dynamic = bindings.has('<dynamic>');
+            if (!dynamic) {
                 for (const [local, sites] of bindings) {
                     const [site] = sites;
+                    if (sites.some(s => s.normalized || s.namespaceWrite)) unresolved.add(local);
                     if (sites.length === 1 && site.kind === 'external' && site.topLevel) imports.add(local);
                 }
             }
-            summary = { hash: entry.hash, imports };
+            summary = { hash: entry.hash, imports, unresolved, dynamic };
             stableImports.set(entry, summary);
         } catch { return false; }
         finally { owned?.delete?.(); }
     }
-    if (!summary.imports.has(name)) return false;
+    // API has already resolved declaration order and TYPE_CHECKING
+    // alternatives. Hidden namespace writes can still invalidate its source.
+    if (ordered ? summary.dynamic || summary.unresolved.has(name) : !summary.imports.has(name)) return false;
     // A module may import itself and write through that alias. Writes
     // elsewhere require reader-specific evidence at the consumer.
     const selfWrite = entry.pythonNamespaceSites?.some(site => site.write &&

@@ -13147,3 +13147,32 @@ describe('fix #1010: Python __all__ publishes a spelling without proving its own
         });
     }
 });
+
+describe('fix #1015: dynamic Python namespace writes withhold the imported API signature', () => {
+    for (const [label, mutation, stable] of [
+        ['namespace assignment', 'globals()["read"] = fast'],
+        ['namespace escape', 'ns = locals()\nns.update(read=fast)'],
+        ['normalized name', 'ｒead = fast'],
+        ['global write', 'def f():\n    global read\n    read = fast\nf()'],
+        ['global read', 'def f():\n    global read\n    return read', true],
+        ['self import', 'import pkg\npkg.read = fast'],
+        ['locals lookup', 'debug = locals().get("debug")', true],
+        ['namespace enumeration', 'def keys(): return sorted(set(globals()))', true],
+        ['namespace value read', 'ns = locals()\nprint(ns["read"])', true],
+        ['namespace value write', 'ns = locals()\nns["read"] = fast'],
+        ['nested locals', 'def unrelated(): return locals()', true],
+    ]) {
+        it(label, () => {
+            const dir = tmp({
+                'pkg/lib.py': 'async def slow(n): return n\ndef fast(n): return n',
+                'pkg/__init__.py': ['from .lib import slow as read, fast', mutation, '__all__ = ["read"]'].join('\n'),
+            });
+            try {
+                const result = execute(idx(dir), 'api', { file: 'pkg/__init__.py' });
+                assert.ok(result.ok, result.error);
+                assert.deepStrictEqual(result.result.map(r => [r.name, r.sourceName, r.reExportedFrom]),
+                    [['read', stable ? 'slow' : undefined, stable ? 'pkg/lib.py' : undefined]]);
+            } finally { rm(dir); }
+        });
+    }
+});

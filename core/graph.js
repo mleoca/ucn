@@ -397,6 +397,13 @@ function pythonPublicImports(index, entry, api) {
     for (const imp of imports) {
         const { local: name, names: [original], line, module } = imp;
         if (api.names ? !api.names.has(name) : !imp.explicit) continue;
+        if (!require('./python-modules').pythonStableImport(index, entry, name, { ordered: true })) {
+            if (api.names) {
+                results.set(name, { name, type: 'variable', file: entry.relativePath,
+                    startLine: line, endLine: line, signature: name + ' (binding unresolved)' });
+            }
+            continue;
+        }
         const from = imp.type === 'from';
         const source = sourceOf(module);
         const symbol = from && lookup(source, original);

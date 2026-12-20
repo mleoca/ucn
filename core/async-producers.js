@@ -725,12 +725,20 @@ function createModuleImportResolver(index, fileEntry, memo = new Map()) {
                 referenceScopeNode(receiver, receiver.text, referenceScopes)?.type !== 'module') return [];
             return definitions(source, name);
         },
-        forwardedAsync(binding) {
-            const relative = fileEntry.moduleResolved?.[binding.module];
-            const entry = relative && index.files.get(path.resolve(index.root, relative));
-            if (!entry?.importBindings?.some(b => (b.alias || b.name) === binding.name)) return false;
-            const scope = moduleOf(binding.module);
-            return !!scope && !!definitions(scope, binding.name)?.some(isDefAsync);
+        // Name-only prefilter over the cached import graph. The AST must
+        // still prove every import and the final producer at the actual site.
+        forwardedAsync(binding, candidates) {
+            let from = fileEntry;
+            for (let depth = 0; depth < 8; depth++) {
+                const relative = from.moduleResolved?.[binding.module];
+                const entry = relative && index.files.get(path.resolve(index.root, relative));
+                const matches = entry?.importBindings?.filter(b => (b.alias || b.name) === binding.name);
+                if (!matches?.length) return false;
+                if (matches.length > 1 || candidates.has(matches[0].name)) return true;
+                from = entry;
+                binding = matches[0];
+            }
+            return false;
         },
         fromImports(entries) {
             const defs = [];
