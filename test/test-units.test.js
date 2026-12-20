@@ -1173,6 +1173,74 @@ describe('test units: one declaration is one test', () => {
     });
 });
 
+describe('fix #1026: pytest collects Python identifier spellings as normalized by the interpreter', () => {
+    it('keeps the path and source labels but uses collected names in node IDs and deselection', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\naddopts = --deselect=test_ﬃ.py::test_IV\n',
+            'test_ﬃ.py': [
+                'def test_Ⅳ(): pass',
+                'def ｔｅｓｔ_wide(): pass',
+                'class TestⅣ:',
+                '    def test_K(self): pass',
+                '    def test_ﬃ(self): pass',
+            ].join('\n'),
+        });
+        try {
+            const rows = rowsOf(idx(dir), 'test_ﬃ.py').units.filter(row => row.kind === 'test');
+            assert.deepStrictEqual(rows.map(row => [row.name, row.selector?.command || row.selectorWithheld]), [
+                ['test_Ⅳ', 'deselected-by-options'],
+                ['ｔｅｓｔ_wide', "pytest 'test_ﬃ.py::test_wide'"],
+                ['test_K', "pytest 'test_ﬃ.py::TestIV::test_K'"],
+                ['test_ﬃ', "pytest 'test_ﬃ.py::TestIV::test_ffi'"],
+            ]);
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('uses the last binding for declarations, imports, switches and inherited members', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\n',
+            'base.py': 'def first(): pass\ndef last(): pass\n',
+            'test_cost.py': [
+                'from base import first as test_K, last as test_K',
+                'def test_Ⅳ(): pass',
+                'test_IV = None',
+                'def test_ﬃ(): pass',
+                'test_ffi.__test__ = False',
+                'class Base:',
+                '    def test_K(self): pass',
+                'class TestB(Base):',
+                '    def test_K(self): pass',
+            ].join('\n'),
+        });
+        try {
+            const rows = rowsOf(idx(dir), 'test_cost.py').units.filter(row => row.kind === 'test');
+            assert.deepStrictEqual(rows.map(row => [row.name, row.line, row.inheritedFrom]), [
+                ['test_K', 1, 'base.py:2'], ['test_K', 9, undefined],
+            ]);
+            assert.ok(rows.every(row => row.selector));
+        } finally {
+            rm(dir);
+        }
+    });
+
+    it('does not give a colliding star import or local declaration the shared selector', () => {
+        const dir = tmp({
+            'pytest.ini': '[pytest]\n',
+            'base.py': 'def test_K(): pass\ndef test_ﬃ(): pass\n',
+            'test_cost.py': 'def test_K(): pass\nfrom base import *\ntest_ffi = None\ndef test_other(): pass\n',
+        });
+        try {
+            const rows = rowsOf(idx(dir), 'test_cost.py').units;
+            assert.deepStrictEqual(rows.map(row => row.selectorWithheld || row.name),
+                ['name-not-unique', 'name-not-unique', 'name-not-unique', 'test_other']);
+        } finally {
+            rm(dir);
+        }
+    });
+});
+
 describe('test units: what pytest does not collect is not a test', () => {
     for (const [form, source, units] of [
         ['a module switched off', 'from app import target\n__test__ = False\n\ndef test_hidden():\n    target()\n', 0],

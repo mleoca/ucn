@@ -5838,10 +5838,13 @@ const PY_PLAIN_VALUES = new Set(['none', 'true', 'false', 'integer', 'float', 's
  */
 function testUnits(fileEntry, helpers) {
     const collection = helpers.collection || {};
+    // CPython binds identifiers under NFKC, including class members.
+    // Keep source spellings on the rows, and leave literal strings alone.
+    const { pythonSourceName } = require('../core/python-binding-identity');
     const matches = (patterns, fallback, name) => (patterns && patterns.length > 0 ? patterns : fallback)
         .some(pattern => /[*?[]/.test(pattern) ? helpers.glob(pattern, name) : name.startsWith(pattern));
-    const functionNamed = name => matches(collection.functions, ['test'], name);
-    const classNamed = name => matches(collection.classes, ['Test'], name);
+    const functionNamed = name => matches(collection.functions, ['test'], pythonSourceName(name));
+    const classNamed = name => matches(collection.classes, ['Test'], pythonSourceName(name));
     const symbols = fileEntry.symbols || [];
     const tree = helpers.tree();
     if (!tree) return null;
@@ -5886,8 +5889,9 @@ function testUnits(fileEntry, helpers) {
     const note = (scope, name, write) => {
         if (!scopeWrites.has(scope)) scopeWrites.set(scope, new Map());
         const names = scopeWrites.get(scope);
-        if (!names.has(name)) names.set(name, []);
-        names.get(name).push(write);
+        const key = pythonSourceName(name);
+        if (!names.has(key)) names.set(key, []);
+        names.get(key).push(key === name ? write : { ...write, writtenName: name });
     };
     const targetsOf = (node, out = []) => {
         if (!node) return out;
@@ -5921,12 +5925,12 @@ function testUnits(fileEntry, helpers) {
                 const object = left.childForFieldName('object');
                 const attribute = left.childForFieldName('attribute');
                 if (object && object.type === 'identifier' && attribute && attribute.text === '__test__') {
-                    const key = `${scope}\0${object.text}`;
+                    const key = `${scope}\0${pythonSourceName(object.text)}`;
                     if (!attributeWrites.has(key)) attributeWrites.set(key, []);
                     attributeWrites.get(key).push(write);
                     accounted.add(attribute.startIndex);
                 } else if (object && object.type === 'identifier' && attribute && PYTHON_CONSTRUCTORS.includes(attribute.text)) {
-                    constructorWrites.add(object.text);
+                    constructorWrites.add(pythonSourceName(object.text));
                 }
             } else {
                 for (const target of targetsOf(left)) note(scope, target.text, { ...write, kind: 'other', value: null });
@@ -6006,7 +6010,7 @@ function testUnits(fileEntry, helpers) {
         }
     };
     for (const statement of root.namedChildren) visitStatement(statement, 'module', true);
-    const writesOf = (scope, name) => (scopeWrites.get(scope) || new Map()).get(name) || [];
+    const writesOf = (scope, name) => scopeWrites.get(scope)?.get(pythonSourceName(name)) || [];
     /** The writes that may be the last: the last one that always runs, and every later one. */
     const candidatesOf = writes => {
         if (!writes || writes.length === 0) return [];
@@ -6118,7 +6122,7 @@ function testUnits(fileEntry, helpers) {
         if (starBound(scopeKey, name)) continue;
         if (writes.length !== 1 || !['def', 'class', 'import'].includes(writes[0].kind)) switchUnsettled = true;
     }
-    const attributeSwitch = (scope, name) => switchValue(attributeWrites.get(`${scope}\0${name}`));
+    const attributeSwitch = (scope, name) => switchValue(attributeWrites.get(`${scope}\0${pythonSourceName(name)}`));
 
     // ---- rows of parameters ----
     const functionsNamed = new Map(); // names of the module's top -> their definition nodes
@@ -6758,7 +6762,7 @@ function testUnits(fileEntry, helpers) {
     // ---- what a definition is once its scope has run ----
     const infoOf = symbol => definitions.get((symbol.nameLine || symbol.startLine) - 1) ||
         definitions.get(symbol.startLine - 1) || null;
-    const mentions = (node, name) => !!node && ((node.type === 'identifier' && node.text === name) ||
+    const mentions = (node, name) => !!node && ((node.type === 'identifier' && pythonSourceName(node.text) === pythonSourceName(name)) ||
         node.namedChildren.some(child => mentions(child, name)));
     // 'definite': the name holds this definition. 'maybe': it may (a
     // branch, a later write that wraps it). 'gone': it does not.
@@ -6787,7 +6791,7 @@ function testUnits(fileEntry, helpers) {
         return {
             name: symbol.name, line: symbol.nameLine || symbol.startLine, startLine: symbol.startLine,
             endLine: symbol.endLine ?? symbol.startLine, sourceSpan: symbol.sourceSpan,
-            named: functionNamed(symbol.name), prefixed: symbol.name.startsWith('test'),
+            named: functionNamed(symbol.name), prefixed: pythonSourceName(symbol.name).startsWith('test'),
             // (Where a switch of the file is not read, off is not settled either.)
             ...(written && written.on === false && !switchUnsettled && { off: true }),
             ...(written && written.forced && { forced: written.forced }),
@@ -6824,14 +6828,14 @@ function testUnits(fileEntry, helpers) {
     for (const [name, writes] of scopeWrites.get('module') || []) {
         const write = settled('module', name);
         const value = write && write.kind === 'assign' ? unwrapped(write.value) : null;
-        if (value && value.type === 'identifier' && value.text !== name) {
+        if (value && value.type === 'identifier' && pythonSourceName(value.text) !== name) {
             // Another name for something the module holds.
-            imports.push({ name, original: value.text, module: null, line: write.line });
+            imports.push({ name: write.writtenName || name, original: value.text, module: null, line: write.line });
             continue;
         }
         if (value && value.type === 'lambda' && !functions.some(other => other.name === name)) {
             const row = {
-                name, line: write.line, startLine: write.line, endLine: write.endLine,
+                name: write.writtenName || name, line: write.line, startLine: write.line, endLine: write.endLine,
                 named: functionNamed(name), prefixed: name.startsWith('test'), marks: [], marksOpen: false,
                 requests: parameterNames(value),
             };
@@ -6848,6 +6852,8 @@ function testUnits(fileEntry, helpers) {
         const bound = binding.alias || binding.name;
         const write = settled('module', bound);
         if (!write || write.kind !== 'import' || write.line !== binding.line) continue;
+        // A single import can write the same Python identifier twice.
+        if ((write.writtenName || pythonSourceName(bound)) !== bound) continue;
         imports.push({ name: bound, original: binding.name, module: binding.module, line: binding.line });
     }
 
@@ -6880,7 +6886,7 @@ function testUnits(fileEntry, helpers) {
             (from.bound ? !inProject(from.module) : !declaredHere(base.split('.')[0]));
         const ownMarks = combine([decoratedOf(info), marksOf(scope)]);
         const ownSwitch = switchUnsettled ? OPEN_SWITCH
-            : switchValue([...writesOf(scope, '__test__'), ...(attributeWrites.get(`${info.scope}\0${cls.name}`) || [])]);
+            : switchValue([...writesOf(scope, '__test__'), ...(attributeWrites.get(`${info.scope}\0${pythonSourceName(cls.name)}`) || [])]);
         const superclasses = info.node.childForFieldName('superclasses');
         const metaclass = (superclasses ? superclasses.namedChildren : [])
             .find(argument => argument.type === 'keyword_argument' && argument.childForFieldName('name')?.text === 'metaclass');
@@ -6898,7 +6904,7 @@ function testUnits(fileEntry, helpers) {
         // builtin's, written back), 'unknown'. Undefined: the body binds
         // none and the next class in the lookup order decides.
         const constructorOf = name => {
-            if (info.scope === 'module' && constructorWrites.has(cls.name)) return 'unknown';
+            if (info.scope === 'module' && constructorWrites.has(pythonSourceName(cls.name))) return 'unknown';
             const kinds = candidatesOf(writesOf(scope, name)).map(write => {
                 if (write === null || write.kind === 'del') return 'absent';
                 if (write.kind === 'def') return 'custom';
@@ -6954,11 +6960,11 @@ function testUnits(fileEntry, helpers) {
         for (const [name, writes] of scopeWrites.get(scope) || []) {
             const write = settled(scope, name);
             const value = write && write.kind === 'assign' ? unwrapped(write.value) : null;
-            const target = value && value.type === 'identifier' && value.text !== name
-                ? tests.find(row => row.name === value.text && !row.alias && !row.off) : null;
+            const target = value && value.type === 'identifier' && pythonSourceName(value.text) !== name
+                ? tests.find(row => pythonSourceName(row.name) === pythonSourceName(value.text) && !row.alias && !row.off) : null;
             if (target && settled(scope, value.text) && settled(scope, value.text).kind === 'def') {
                 tests.push({
-                    ...target, name, line: write.line, of: target.line, alias: true,
+                    ...target, name: write.writtenName || name, line: write.line, of: target.line, alias: true,
                     named: functionNamed(name), prefixed: name.startsWith('test'),
                 });
             } else if ((functionNamed(name) || name.startsWith('test') || classNamed(name)) && boundToMore(writes)) {
@@ -7123,6 +7129,7 @@ function testUnits(fileEntry, helpers) {
         ...(switchUnsettled && { switchesOpen: true }),
         units: collected ? units : [],
         classes, functions, imports, stars, exportsAll, linearization: 'c3',
+        ...(stars.length && { moduleWrites: [...(scopeWrites.get('module')?.keys() || [])] }),
         // The members whose lookup decides whether pytest takes a class.
         constructors: PYTHON_CONSTRUCTORS,
         module: {

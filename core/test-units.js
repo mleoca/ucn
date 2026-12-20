@@ -43,6 +43,7 @@ const { langTraits, getParser, safeParse, getLanguageAdapter } = require('../lan
 const { codeUnitCompare, escapeRegExp } = require('./shared');
 const { createSignatures } = require('./member-signatures');
 const { csharpUsings } = require('./type-denotation');
+const { pythonSourceName } = require('./python-binding-identity');
 const { containsCall } = require('./callable-scope');
 
 const CONTAINER_KINDS = new Set(['class', 'struct', 'module', 'namespace', 'interface', 'impl',
@@ -1508,6 +1509,12 @@ function titleClashes(units, runner) {
     return clashes;
 }
 
+// Pytest's node IDs use collected Python names. Only identifiers are
+// normalized: the file path and configured option strings are literal.
+function pytestNodeId(file, unit) {
+    return [file, ...unit.suite.map(pythonSourceName), pythonSourceName(unit.name)].join('::');
+}
+
 const SELECTORS = {
     'pytest'(model, runner, fileEntry, unit) {
         const file = relativeTo(runner.dir, fileEntry.relativePath);
@@ -1521,7 +1528,7 @@ const SELECTORS = {
         // Neither delimiter can be escaped in pytest's path component.
         if (file.includes('::') || file.includes('[')) return withheld('path-not-selectable');
         const arg = positionalPath(file, runner.id);
-        const id = unit ? [arg, ...unit.suite, unit.name].join('::') : arg;
+        const id = unit ? pytestNodeId(arg, unit) : arg;
         return command(runner, ['pytest', shellWord(id)]);
     },
     'node-test'(model, runner, fileEntry, unit) {
@@ -2141,12 +2148,14 @@ function createTestModel(index, options = {}) {
         // What the classes nearer than the one looked at declare, nearest
         // first: every member by name, the methods with what they are
         // compared by, and the tests.
+        const memberKey = langTraits(index.files.get(filePath)?.language)?.testRunnerFamily === 'python'
+            ? pythonSourceName : name => name;
         const names = new Set();
         const testedNames = new Set();
         const members = [];
         const tested = [];
         const declare = (node, each) => {
-            for (const member of each.members || []) names.add(member);
+            for (const member of each.members || []) names.add(memberKey(member));
             // A method that is a test is compared as one: its row among
             // the members is the one that shares its parameter list (two
             // methods can start on one line).
@@ -2179,8 +2188,8 @@ function createTestModel(index, options = {}) {
         const start = { filePath, cls };
         declare(start, cls);
         for (const test of cls.tests || []) {
-            names.add(test.name);
-            testedNames.add(test.name);
+            names.add(memberKey(test.name));
+            testedNames.add(memberKey(test.name));
             tested.push({ row: test, at: start });
         }
         let behindUnknown = false;
@@ -2201,7 +2210,7 @@ function createTestModel(index, options = {}) {
                 let again = false;
                 if (rule === 'name') {
                     // A nearer class declares the same test.
-                    if (testedNames.has(test.name)) {
+                    if (testedNames.has(memberKey(test.name))) {
                         // A runner that takes one method of each name
                         // reports the inherited test too under a test
                         // that hides it without overriding it, and runs
@@ -2214,10 +2223,10 @@ function createTestModel(index, options = {}) {
                         again = true;
                         tested.push({ row: test, at: node, again: true });
                     } else {
-                        testedNames.add(test.name);
+                        testedNames.add(memberKey(test.name));
                         tested.push({ row: test, at: node });
                         // A nearer class declares the same member without the mark.
-                        if (names.has(test.name) && !test.byDeclaration) continue;
+                        if (names.has(memberKey(test.name)) && !test.byDeclaration) continue;
                     }
                 } else {
                     // A runner that takes a method as replaced by one whose
@@ -2249,7 +2258,7 @@ function createTestModel(index, options = {}) {
                         }
                         if (relation === 'unknown') uncertain = true;
                     }
-                    testedNames.add(test.name);
+                    testedNames.add(memberKey(test.name));
                     tested.push({ row: test, at: node });
                     if (hidden) continue;
                     // A nearer class declares the same member without the
@@ -2287,7 +2296,7 @@ function createTestModel(index, options = {}) {
                 }
             }
             declare(node, node.cls);
-            for (const test of node.cls.tests) names.add(test.name);
+            for (const test of node.cls.tests) names.add(memberKey(test.name));
         }
         return { tests: out, open: behindUnknown, withheld: withheldAny };
     };
@@ -2696,8 +2705,11 @@ function createTestModel(index, options = {}) {
         const relativeOf = other => index.files.get(other).relativePath;
         const runner = model.runnerOf(filePath) || {};
         const naming = runner.collection || {};
-        const named = (patterns, fallback, name) => (patterns && patterns.length > 0 ? patterns : fallback)
-            .some(pattern => /[*?[]/.test(pattern) ? globMatches(pattern, name) : name.startsWith(pattern));
+        const named = (patterns, fallback, name) => {
+            const key = pythonSourceName(name);
+            return (patterns && patterns.length > 0 ? patterns : fallback)
+                .some(pattern => /[*?[]/.test(pattern) ? globMatches(pattern, key) : key.startsWith(pattern));
+        };
         const declaredModule = found.module || {};
         // What the module does when it is imported and before its tests,
         // with what the functions it calls in other modules add.
@@ -2717,6 +2729,11 @@ function createTestModel(index, options = {}) {
         const own = new Set([...(found.functions || []).map(fn => fn.name),
             ...(found.classes || []).filter(cls => cls.suite.length === 0).map(cls => cls.name),
             ...entries.map(entry => entry.name)]);
+        // A star import can bind the same name as a local write (even
+        // a non-test assignment) or another star. Those spellings identify
+        // only one Python object. Withhold an ambiguous source's command.
+        const written = new Set(found.moduleWrites);
+        const collisions = new Set();
         for (const star of naming.importedTests === false ? [] : found.stars || []) {
             const from = moduleFile(filePath, star.module);
             const there = from ? model.declared(from) : null;
@@ -2732,6 +2749,9 @@ function createTestModel(index, options = {}) {
                 ...(there.imports || []).map(entry => entry.name),
             ].filter(name => !name.startsWith('_'));
             for (const name of new Set(names)) {
+                const key = pythonSourceName(name);
+                if (written.has(key)) collisions.add(key);
+                written.add(key);
                 if (!own.has(name)) entries.push({ name, original: name, module: star.module, line: star.line });
             }
         }
@@ -3038,6 +3058,12 @@ function createTestModel(index, options = {}) {
             }, row, [], (on === 'unknown' ? 'collection-switch' : null) || byForce(row), target);
         }
 
+        if (collisions.size > 0) for (const unit of units) {
+            if (unit.kind === 'test' && !unit.dynamic && collisions.has(pythonSourceName(unit.suite[0] || unit.name))) {
+                unit.dynamic = 'name-not-unique';
+            }
+        }
+
         // The runner's configured options: a mark expression and tests
         // left out by name apply to a test however it is named on the
         // command line (measured).
@@ -3046,7 +3072,7 @@ function createTestModel(index, options = {}) {
             const file = relativeTo(runner.dir, relativePath);
             units = units.map(unit => {
                 if (unit.kind !== 'test' || unit.skipped) return unit;
-                const id = [file, ...unit.suite, unit.name].join('::');
+                const id = pytestNodeId(file, unit);
                 let selected = !(file != null && options.deselect.some(prefix => id.startsWith(prefix)));
                 if (selected && options.markExpr) {
                     const marks = new Set([...(unit.marks || []), ...(found.marks || [])]);
