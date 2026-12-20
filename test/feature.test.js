@@ -1549,6 +1549,71 @@ describe('fix #542: search disclosures follow the requested file scope', () => {
     });
 });
 
+describe('fix #960: code-only search distinguishes interpolation expressions from format text', () => {
+    const { execute } = require('../core/execute');
+    const js = [
+        'const text = `needle`;',
+        'const value = `${needle}`;',
+        'const nested = `${"needle"}`;',
+        'const mixed = "needle" + needle;',
+    ];
+    const cases = [
+        ['cs', [
+            'class A { string Run(string needle) {',
+            'const int width = 8;',
+            'var a = @"needle";',
+            'var b = $"needle";',
+            'var c = $@"needle {42}";',
+            'var d = @$"{needle}";',
+            'var e = $"""{42:needle}""";',
+            'var f = $$"""{needle}""";',
+            'var g = $$"""{{needle}}""";',
+            'var h = $"{42,width:needle}{needle}";',
+            'var i = $"{"needle"}";',
+            'var j = $"{ /* needle */ 0}";',
+            'return $"😀 {needle}";',
+            '}}',
+        ], [1, 6, 9, 10, 13]],
+        ['py', [
+            'def run(needle):',
+            '    a = f"needle {42}"',
+            '    b = f"{42:needle}"',
+            '    c = f"{42:{needle}}"',
+            '    d = f"{42:{42:needle}}"',
+            '    e = f"{42:{\'needle\'}}"',
+            '    f = f"{{needle}}"',
+            '    return f"{42:needle}{needle!r}"',
+        ], [1, 4, 8]],
+        ['java', [
+            'class A { String run(String needle) {',
+            'String text = STR."needle";',
+            'String nested = STR."\\{"needle"}";',
+            'String block = STR."""',
+            'needle',
+            '\\{needle}',
+            '""";',
+            'return STR."\\{needle}";',
+            '}}',
+        ], [1, 6, 8]],
+        ...['js', 'ts', 'tsx'].map(ext => [ext, js, [2, 4]]),
+    ];
+    for (const [ext, rows, expected] of cases) it(ext + ' checks every hit on a matching line', () => {
+        const dir = tmp({ ['input.' + ext]: rows.join('\n') });
+        try {
+            const index = idx(dir);
+            for (const regex of [false, true]) {
+                const params = { term: regex ? 'n[e]+dle' : 'needle', regex, codeOnly: true };
+                const result = execute(index, 'search', params).result;
+                assert.deepStrictEqual(result[0].matches.map(m => m.line), expected);
+                const limited = execute(index, 'search', { ...params, limit: 1 }).result;
+                assert.strictEqual(limited.meta.totalMatches, expected.length);
+                assert.strictEqual(limited.meta.truncatedMatches, expected.length - 1);
+                assert.strictEqual(limited[0].matches[0].line, expected[0]);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #769: text search retains only the requested rows and their context', () => {
     const { execute } = require('../core/execute');
     const files = {

@@ -677,9 +677,10 @@ function buildTypeAnnotations(paramsStructured, nativeReturnType, codeOrLines, s
  * @param {object} rootNode - Tree-sitter root node
  * @param {number} line - 1-indexed line number
  * @param {number} column - 0-indexed column number
+ * @param {boolean} textSearch - distinguish literal and expression regions of format strings
  * @returns {string} Token type: 'comment', 'string', or 'code'
  */
-function getTokenTypeAtPosition(rootNode, line, column) {
+function getTokenTypeAtPosition(rootNode, line, column, textSearch = false) {
     // Convert to 0-indexed row for tree-sitter
     const row = line - 1;
 
@@ -703,6 +704,23 @@ function getTokenTypeAtPosition(rootNode, line, column) {
             type === 'doc_comment' ||
             type === 'documentation_comment') {
             return 'comment';
+        }
+
+        // Search classifies the exact text at the hit. The nearest region
+        // wins, including a Python expression nested in a format specifier
+        // and a string or comment inside an interpolation. Keep semantic
+        // usage and caller checks on their existing token rules.
+        if (textSearch) {
+            switch (type) {
+                case 'verbatim_string_literal':
+                case 'interpolated_string_expression':
+                case 'interpolation_format_clause':
+                case 'format_specifier':
+                    return 'string';
+                case 'format_expression':
+                case 'string_interpolation':
+                    return 'code';
+            }
         }
 
         // String types across languages
@@ -763,6 +781,7 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
     const { safeParse } = require('./index');
     const tree = safeParse(parser, content);
     const lines = options.lines || content.split('\n');
+    const isCode = (line, column) => getTokenTypeAtPosition(tree.rootNode, line, column, true) === 'code';
     const matches = [];
     const emit = options.onMatch || ((line, column) => {
         matches.push({ line, content: lines[line - 1], column });
@@ -786,10 +805,7 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
             const matcher = compiledRegex.matcher(line);
             while (matcher.find()) {
                 const column = matcher.start();
-                if (options.codeOnly) {
-                    const tokenType = getTokenTypeAtPosition(tree.rootNode, lineNum, column);
-                    if (tokenType !== 'code') continue;
-                }
+                if (options.codeOnly && !isCode(lineNum, column)) continue;
                 emit(lineNum, column);
                 break; // Result contract is one record per matching line.
             }
@@ -806,12 +822,7 @@ function findMatchesWithASTFilter(content, term, parser, options = {}) {
             // as `.*`, `x*`, `^`, and `\b` cannot wedge CLI or MCP searches.
             if (match[0].length === 0) regex.lastIndex = match.index + 1;
 
-            if (options.codeOnly) {
-                const tokenType = getTokenTypeAtPosition(tree.rootNode, lineNum, column);
-                if (tokenType !== 'code') {
-                    continue; // Skip comments and strings
-                }
-            }
+            if (options.codeOnly && !isCode(lineNum, column)) continue;
 
             // Lines are visited once, so stop at the first eligible match.
             // Checking all preceding results here is quadratic on dense files.
