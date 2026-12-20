@@ -7971,6 +7971,7 @@ function findCallers(index, name, options = {}) {
                     // on an owned receiver is the owned impl, never `&T`'s).
                     const probed = _rustMethodProbeVerdict(index, filePath, call.line, call,
                         options.targetDefinitions[0], callerSymbol);
+                    if (probed?.inherent) call = _withArgumentSource(index, call, fileEntry.relativePath);
                     if (probed?.exclude) {
                         recordExcluded(filePath, call.line, probed.exclude);
                         continue;
@@ -8044,7 +8045,7 @@ function findCallers(index, name, options = {}) {
                         // `Vec<T>` vs `&Vec<T>` impls of one trait are told
                         // apart by the receiver's declared reference layer.
                         const probed = sibling && fileEntry.language === 'rust'
-                            ? _rustProbeReferenceSiblings(call, definitions.filter(d =>
+                            ? _rustProbeReferenceSiblings(index, call, definitions.filter(d =>
                                 !NON_CALLABLE_TYPES.has(d.type) &&
                                 pinnedClasses.has(d.className || (d.receiver || '').replace(/^\*/, '')) &&
                                 pinnedFiles.has(d.file) && sameOwner(d) &&
@@ -10583,6 +10584,10 @@ function findCallees(index, definition, options = {}) {
                             rustTypedProbe = _rustMethodProbeSelect(index, def.file, call.line,
                                 { key, layers: ref === 'owned' ? [] : [ref] }, call.name, call.callStart);
                         }
+                        if (rustTypedProbe?.inherent && rustTypedProbe.mixed && collectAccount) {
+                            const record = siteEvidence.get(siteId);
+                            record.call = _withArgumentSource(index, record.call, index.files.get(def.file)?.relativePath);
+                        }
                         if (rustTypedProbe?.ambiguous) {
                             noteUnverified(siteId, call, 'overload-ambiguous');
                             continue;
@@ -13053,11 +13058,11 @@ function _rustOwnedMethodDefinitions(index, owner, name) {
  * `impl T for &Vec<X> { fn m(self) }`. The receiver's declared layer
  * ('owned' / '&' / '&mut') is probed by value, then by `&`, then by `&mut`,
  * dereferencing one reference layer at a time, and the first step with a
- * matching method receiver type wins. Returns the one resolved definition,
- * or null when the layer is unknown, a candidate's shape is not modelled,
- * or a step matches several definitions (generic instantiations).
+ * matching method receiver type wins. At a tie, an inherent method
+ * precedes trait methods if visibility and applicability are established.
+ * Unknown layers and competing instantiations have no single answer.
  */
-function _rustProbeReferenceSiblings(call, candidates) {
+function _rustProbeReferenceSiblings(index, call, candidates) {
     const layer = call.receiverTypeRef ||
         call.receiverTypeEvidence?.valueRef ||
         (call.receiverTypeEvidence?.stdLiteral ? 'owned' : null);
@@ -13077,7 +13082,25 @@ function _rustProbeReferenceSiblings(call, candidates) {
             const key = step.join(' ');
             const hits = shapes.filter(shape => shape.key === key);
             if (hits.length === 1) return hits[0].candidate;
-            if (hits.length > 1) return null;
+            if (hits.length > 1) {
+                if (!call.argumentFile || !call.isMethod || call.isPathCall) return null;
+                const inherent = hits.filter(hit => !hit.candidate.traitImpl);
+                if (inherent.length !== 1) return null;
+                const member = inherent[0].candidate;
+                if (!_rustImplUnconditional(member)) return null;
+                // The caller and callee attach the argument file after
+                // probing the complete candidate set. The overload
+                // witness replays precedence with the same site facts.
+                const proof = lazyProvenanceOverloadModule().projectFact(index,
+                    'rust-visibility:' + JSON.stringify([member.file, member.startLine, member.sourceSpan?.start,
+                        member.modifiers, call.argumentFile, call.line, call.callStart]), live => {
+                        const { rustMethodUngated, rustItemAccessible } = require('./rust-modules');
+                        return rustMethodUngated(live, member) && rustItemAccessible(live,
+                            member.modifiers, member.file, member.startLine, path.resolve(live.root, call.argumentFile),
+                            call.line, member.sourceSpan?.start, call.callStart);
+                    });
+                return proof ? member : null;
+            }
         }
         current = current.slice(1);
     }
@@ -20226,7 +20249,7 @@ function _calleeOverloadSelect(index, call, matches, language) {
     // Rust impls of one type that differ in their self reference layer
     // (fix #401): the receiver's known layer selects by probe step.
     if (language === 'rust') {
-        const probed = _rustProbeReferenceSiblings(call, applicable);
+        const probed = _rustProbeReferenceSiblings(index, call, applicable);
         if (probed) return { match: probed };
     }
     // The overloads still applicable: a caller that needs only what they
@@ -23071,10 +23094,23 @@ function _rustMemberTraitInScope(index, member, siteFile) {
     return _rustTraitInScope(index, index.files.get(siteFile), siteFile, traits[0]);
 }
 
+// A type and trait in one file can be in separate modules. Before
+// preferring the trait at an earlier probe step, resolve it at the
+// call itself. Renamed or anonymous imports may remain undecided.
+function _rustVisibleProbeTrait(index, siteFile, siteLine, siteStart, member) {
+    const traits = require('./contract-membership').rustProjectTraits(
+        index, member.traitName, member.file, member.startLine);
+    if (traits.length !== 1) return false;
+    const binding = require('./rust-names').resolveRustName(index, siteFile, siteLine,
+        traits[0].name, 'type', null, { startIndex: siteStart });
+    return binding?.defs?.length === 1 && binding.defs[0] === traits[0];
+}
+
 /**
  * Caller side: does the probe prove that `target` is not what this call
  * selects? { exclude } when an applicable visible member sits at an earlier
  * step, or an applicable inherent method at the trait target's own step;
+ * { inherent } if the visible inherent member wins a mixed probe;
  * 'unverified' when a member at those steps may apply (conditional impl,
  * trait scope unknown, two traits at one step); null when nothing earlier
  * can intervene among the project's members.
@@ -23083,12 +23119,18 @@ function _rustMethodProbeVerdict(index, siteFile, siteLine, call, target, caller
     if (!target?.className || !target.selfParamKind || _definitionHasGenericOwner(target)) return null;
     const receiver = _rustCallReceiver(index, call, callerSymbol, target);
     if (!receiver || receiver.key !== ownerRefOf(index, target)?.key) return null;
+    const peers = _rustProbeMembers(index, target.name, receiver.key);
+    if (peers.some(m => !!m.traitImpl !== !!target.traitImpl)) {
+        const picked = _rustMethodProbeSelect(index, siteFile, siteLine, receiver, target.name, call.callStart);
+        if (!picked?.match) return 'unverified';
+        if (picked.match === target && picked.inherent) return { inherent: true };
+    }
     const targetLayers = _rustMemberReceiverLayers(target);
     const targetStep = targetLayers ? _rustProbeStep(targetLayers, receiver.layers) : -1;
     if (targetStep < 0) return null;
     const { rustItemAccessible } = require('./rust-modules');
     let unverified = false;
-    for (const member of _rustProbeMembers(index, target.name, receiver.key)) {
+    for (const member of peers) {
         if (member === target || _isConfigurationAlternative(index, member, target)) continue;
         const layers = _rustMemberReceiverLayers(member);
         const step = layers ? _rustProbeStep(layers, receiver.layers) : -1;
@@ -23131,6 +23173,13 @@ function _rustMethodProbeVerdict(index, siteFile, siteLine, call, target, caller
 function _rustMethodProbeSelect(index, siteFile, siteLine, receiver, name, siteStart) {
     const members = _rustProbeMembers(index, name, receiver.key);
     if (members.length === 0) return null;
+    const mixed = members.some(m => m.traitImpl) && members.some(m => !m.traitImpl);
+    if (mixed) {
+        const { rustMethodUngated } = require('./rust-modules');
+        if (!members.every(m => _rustImplUnconditional(m) && rustMethodUngated(index, m))) {
+            return { ambiguous: true };
+        }
+    }
     const placed = [];
     for (const member of members) {
         const layers = _rustMemberReceiverLayers(member);
@@ -23156,12 +23205,15 @@ function _rustMethodProbeSelect(index, siteFile, siteLine, receiver, name, siteS
             !rustItemAccessible(index, inherent[0].modifiers, inherent[0].file, inherent[0].startLine,
                 siteFile, siteLine, inherent[0].sourceSpan?.start, siteStart)) return null;
         if (first > 0 && unplaced()) return null;
-        return { match: inherent[0], step: first, inherent: true };
+        return { match: inherent[0], step: first, inherent: true, mixed };
     }
     const traits = distinct(atFirst);
     if (traits.length > 1) {
         // One trait's impls at one step are chosen by argument type (#384).
         return new Set(traits.map(member => _rustTraitBase(member.traitName))).size > 1 ? { ambiguous: true } : null;
+    }
+    if (mixed && !_rustVisibleProbeTrait(index, siteFile, siteLine, siteStart, traits[0])) {
+        return { ambiguous: true };
     }
     if (!_rustImplUnconditional(traits[0]) || unplaced()) return null;
     return { match: traits[0], step: first };
@@ -32130,7 +32182,9 @@ function _rustValuePathReceiverType(index, filePath, call) {
             // A static behind a std deref wrapper (fix #401): the wrapper
             // names resolve in the item's file.
             ...(valueType.derefVia && { derefVia: valueType.derefVia, derefFile: valueType.derefFile }) },
-        ...(valueType.derefVia && { receiverTypeRef: 'owned' }),
+        // Struct and variant values are owned. A const or static
+        // of the same type may itself be a reference.
+        ...((!valueType.fromConst || valueType.derefVia) && { receiverTypeRef: 'owned' }),
         // A type declared in this file resolves at the call's own line (a
         // block item shadows the module's namesake).
         ...(valueType.fromFile !== filePath && { receiverTypeFlowFile: valueType.fromFile }),
@@ -32209,7 +32263,7 @@ function _rustConstItemType(index, filePath, segments, line, consts) {
         (d.type === 'struct' || d.type === 'enum' || d.type === 'union') && d.file === origin.fromFile &&
         !_isFunctionLocalType(d));
     if (defs.length !== 1) return null;
-    return { type: typeName, fromFile: defs[0].file, definition: defs[0],
+    return { type: typeName, fromFile: defs[0].file, definition: defs[0], fromConst: true,
         ...(item.valueDerefVia && { derefVia: item.valueDerefVia, derefFile: item.file }) };
 }
 

@@ -43,7 +43,7 @@ function moduleTree(index) {
         rustModDeclarationFiles(file, entry, exists, inline, (detail, child) => {
             const chain = rustInlineChainAt(inline, detail.line, detail.statementStart);
             const declarations = parents.get(child);
-            const placement = { file, chain, name: detail.module };
+            const placement = { file, chain, name: detail.module, start: detail.statementStart };
             if (!declarations) parents.set(child, [placement]);
             else if (!declarations.some(parent => parent.file === file && parent.name === detail.module &&
                 parent.chain.length === chain.length && parent.chain.every((part, i) => part === chain[i]))) {
@@ -107,9 +107,68 @@ function moduleTree(index) {
             }
         }
     }
-    const tree = { moduleOf, placementsOf, entries, inlineByFile };
+    const tree = { moduleOf, placementsOf, entries, inlineByFile, parents };
     memo.set('\x01rustModuleTree', tree);
     return tree;
+}
+
+// A method can be absent even when its immediate impl is unconditional.
+// Check its own attributes, enclosing items, and every out-of-line mod
+// declaration up to the crate root. A cfg_attr can apply another cfg.
+function rustMethodUngated(index, member) {
+    if (member.macroExpansion) return false;
+    const tree = moduleTree(index);
+    const memo = index._opMemo?.('rustProbeDeclaration', () => new Map());
+    const conditional = attr => {
+        const header = attr.firstNamedChild;
+        const name = header?.firstNamedChild?.text;
+        if (name === 'cfg' || name === 'r#cfg') return true;
+        if (name !== 'cfg_attr' && name !== 'r#cfg_attr') return false;
+        // A lint, documentation or crate feature attribute alone
+        // does not remove a declaration. A cfg nested in cfg_attr can.
+        const args = header.childForFieldName('arguments');
+        return !args || args.hasError || args.descendantsOfType('identifier')
+            .some(id => id.text === 'cfg' || id.text === 'r#cfg');
+    };
+    const comments = node => node.type === 'line_comment' || node.type === 'block_comment';
+    const visit = (file, start, kind, depth) => {
+        if (!Number.isInteger(start) || depth > 32) return false;
+        const key = file + ':' + start;
+        if (memo?.has(key)) return memo.get(key);
+        memo?.set(key, false);
+        let ast;
+        try { ast = index._getParsedTree(file, index._readFile(file), 'rust'); }
+        catch { return false; }
+        let item = ast?.rootNode.descendantForIndex(start);
+        while (item && item.type !== kind) item = item.parent;
+        if (!item) return false;
+        if (kind === 'function_item') {
+            const written = item.namedChildren.find(c => c.type === 'visibility_modifier')?.text;
+            const recorded = member.modifiers?.find(m => m === 'pub' || m.startsWith('pub('));
+            if (written !== recorded) return false;
+        }
+        for (let node = item; node; node = node.parent) {
+            for (let prev = node.previousNamedSibling; prev; prev = prev.previousNamedSibling) {
+                if (comments(prev)) continue;
+                if (prev.type !== 'attribute_item') break;
+                if (conditional(prev)) return false;
+            }
+            // An inner attribute in the body applies to its function.
+            const body = node.type === 'function_item' ? node.childForFieldName('body') : node;
+            for (let child = body?.firstNamedChild; child; child = child.nextNamedSibling) {
+                if (comments(child)) continue;
+                if (child.type !== 'inner_attribute_item') break;
+                if (conditional(child)) return false;
+            }
+        }
+        const parents = tree.parents.get(file) || [];
+        if (parents.length > 1 || parents.length && !visit(parents[0].file, parents[0].start, 'mod_item', depth + 1)) {
+            return false;
+        }
+        memo?.set(key, true);
+        return true;
+    };
+    return visit(member.file, member.sourceSpan?.start, 'function_item', 0);
 }
 
 /**
@@ -260,4 +319,5 @@ function rustItemAccessible(index, modifiers, file, line, siteFile, siteLine, st
     return scope.length <= site.segs.length && scope.every((seg, i) => site.segs[i] === seg);
 }
 
-module.exports = { rustPathModule, rustModuleItems, rustModulePathAt, rustItemAccessible, rustItemEncloses, moduleTree };
+module.exports = { rustPathModule, rustModuleItems, rustModulePathAt, rustItemAccessible, rustItemEncloses,
+    rustMethodUngated, moduleTree };

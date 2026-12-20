@@ -12097,3 +12097,145 @@ describe('fix #863: Rust method renames cannot silently switch implementations',
         });
     });
 });
+
+describe('fix #916: Rust method probes agree on typed values and constructors', () => {
+    const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
+    const file = 'src/lib.rs';
+    function fixture(source, fn, others) {
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: source, ...others });
+        try { fn(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function plan(index, line) {
+        const q = execute(index, 'plan', { name: file + ':' + line + ':choose', renameTo: 'select' });
+        assert.ok(q.ok, q.error);
+        assert.ok(q.result.account.conserved);
+        return q.result;
+    }
+    const token = 'struct Token;\n';
+    const inherent = 'impl Token{fn choose(&self)->u8{1}}\n';
+    const trait = 'pub trait Select{fn choose(&self)->u8;}\n';
+    const override = 'impl Select for Token{fn choose(&self)->u8{2}}\n';
+    const call = 'pub fn run()->u8{Token.choose()}';
+    function selected(index, line, site) {
+        const member = index.symbols.get('choose').find(d => d.startLine === line);
+        const callers = index.findCallers('choose', { targetDefinitions: [member],
+            collectAccount: true, includeMethods: true });
+        assert.deepStrictEqual(callers.map(c => c.line), [site]);
+        const callees = index.findCallees(index.symbols.get('run')[0], { collectAccount: true, includeMethods: true });
+        assert.ok(callees.calleeAccount.conserved);
+        assert.deepStrictEqual(callees.filter(c => c.name === 'choose').map(c => c.startLine), [line]);
+        const { validateConfirmation } = require('../core/provenance');
+        for (const proof of [callers[0].provenance, callees.find(c => c.name === 'choose').siteProvenance[0].provenance]) {
+            const copy = JSON.parse(JSON.stringify(proof));
+            assert.strictEqual(validateConfirmation(copy, copy.facts.targets).verdict, 'establishes-target');
+        }
+        return callers[0].provenance;
+    }
+    for (const [label, declaration, run] of [
+        ['unit struct', token, call],
+        ['qualified unit struct', token, call.replace('Token.', 'self::Token.')],
+        ['enum variant', 'enum Token{Item}\n', call.replace('Token.', 'Token::Item.')],
+        ['struct initializer', 'struct Token{x:u8}\n', call.replace('Token.', 'Token{x:1}.')],
+        ['local constructor', token, 'pub fn run()->u8{let value=Token;value.choose()}'],
+        ['annotated local', token, 'pub fn run()->u8{let value:Token=Token;value.choose()}'],
+        ['typed argument', token, 'fn run(value:&Token)->u8{value.choose()}'],
+    ]) it('prefers the visible inherent method at the same probe step for a ' + label, () => {
+        fixture(declaration + inherent + trait + override + run, index => {
+            const proof = selected(index, 2, 5);
+            const copy = JSON.parse(JSON.stringify(proof));
+            const overload = copy.facts.lookup.steps.at(-1).overload;
+            const key = Object.keys(overload.reads).find(k => k.startsWith('fact:rust-visibility:'));
+            assert.ok(key);
+            delete overload.reads[key];
+            assert.notStrictEqual(require('../core/provenance').validateConfirmation(copy, copy.facts.targets).verdict,
+                'establishes-target');
+            const main = plan(index, 2), other = plan(index, 4);
+            assert.deepStrictEqual(main.changes.filter(c => c.newExpression).map(c => c.line), [2, 5]);
+            assert.deepStrictEqual(other.changes.filter(c => c.newExpression).map(c => c.line), [3, 4]);
+            assert.deepStrictEqual(other.account.excluded.byReason['inherent-method-first'].sample, [{ file, line: 5 }]);
+        });
+    });
+
+    it('preserves the rename closure of configuration alternatives with no competing trait', () => {
+        const alternatives = '#[cfg(unix)]' + inherent + '#[cfg(not(unix))]' + inherent;
+        fixture(token + alternatives + call, index => {
+            for (const pin of [2, 3]) {
+                assert.deepStrictEqual(plan(index, pin).changes.filter(c => c.newExpression).map(c => c.line), [2, 3, 4]);
+            }
+        });
+    });
+
+    it('does not confuse lint-only attributes with conditional compilation', () => {
+        const lint = '#[cfg_attr(unix,allow(dead_code),warn(unused_variables))]';
+        fixture('#![cfg_attr(any(),feature(test))] ' + token + inherent + trait + lint + override + call,
+            index => selected(index, 2, 5));
+    });
+
+    it('chooses a visible trait by value before an inherent shared borrow', () => {
+        fixture(token + inherent + (trait + override).replaceAll('&self', 'self') + call, index => {
+            selected(index, 4, 5);
+            assert.deepStrictEqual(plan(index, 4).changes.filter(c => c.newExpression).map(c => c.line), [3, 4, 5]);
+            assert.deepStrictEqual(plan(index, 2).account.excluded.byReason['reference-impl-other'].sample,
+                [{ file, line: 5 }]);
+        });
+    });
+
+    function held(index, line, reason = 'autoref-dispatch') {
+        const p = plan(index, line);
+        assert.ok(p.changes.length && p.changes.every(c => c.needsReview && !c.newExpression));
+        assert.deepStrictEqual(p.unverifiedSites.map(c => c.reason), [reason]);
+        const callees = index.findCallees(index.symbols.get('run')[0], { collectAccount: true, includeMethods: true });
+        assert.ok(callees.calleeAccount.conserved);
+        assert.ok(!callees.some(c => c.name === 'choose'));
+        assert.ok(callees.unverifiedCallees.some(c => c.name === 'choose'));
+    }
+    for (const [label, implementation] of [
+        ['disabled impl', '#[cfg(any())]' + inherent],
+        ['disabled method', inherent.replace('fn ', '#[cfg(any())]fn ')],
+        ['conditional attribute', inherent.replace('fn ', '#[cfg_attr(all(),cfg(any()))]fn ')],
+        ['nested conditional', inherent.replace('fn ', '#[cfg_attr(all(),cfg_attr(all(),cfg(any())))]fn ')],
+        ['inner function attribute', inherent.replace('{1}', '{#![cfg(any())]1}')],
+        ['inner attribute', inherent.replace('fn ', '#![cfg(any())]fn ')],
+        ['private method', 'mod scoped{use super::Token;' + inherent.trim() + '}\n'],
+        ['private method with misleading literal', 'mod scoped{use super::Token;' +
+            inherent.trim().replace('{1}', '{let _="pub ";1}') + '}\n'],
+        ['conditional module', '#[cfg(any())]mod scoped{use super::Token;' +
+            inherent.trim().replace('fn ', 'pub fn ') + '}\n'],
+    ]) it('withholds both choices for a ' + label, () => {
+        fixture(token + implementation + trait + override + call, index => {
+            held(index, 2);
+            held(index, 4);
+        });
+    });
+
+    it('does not assume a trait in a nested module is in scope for the earlier step', () => {
+        const scoped = 'mod side{pub trait Select{fn choose(self)->u8;}}\n' +
+            'impl side::Select for Token{fn choose(self)->u8{2}}\n';
+        fixture(token + inherent + scoped + call, index => held(index, 2));
+    });
+
+    it('does not turn a const reference into an owned unit value', () => {
+        const src = token + inherent + trait + override + 'const V:&Token=&Token;\n' + call.replace('Token.', 'V.');
+        fixture(src, index => held(index, 2, 'overload-ambiguous'));
+    });
+
+    it('tracks out-of-line module gates through cached and incremental queries', () => {
+        const implementation = 'use super::Token;\n' + inherent.replace('fn ', 'pub fn ');
+        const src = 'mod side;\n' + token + trait + override + call;
+        fixture(src, (index, dir) => {
+            selected(index, 2, 5);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            selected(cached, 2, 5);
+            for (const [prefix, inner] of [['#[cfg(any())]', ''], ['', '#![cfg(any())]\n'], ['', '']]) {
+                fs.writeFileSync(path.join(dir, file), prefix + src);
+                fs.writeFileSync(path.join(dir, 'src/side.rs'), inner + implementation);
+                cached.build(null, { quiet: true, workers: 0 });
+                if (prefix || inner) held(cached, 4);
+                else selected(cached, 2, 5);
+            }
+        }, { 'src/side.rs': implementation });
+    });
+});
