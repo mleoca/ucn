@@ -2834,20 +2834,22 @@ function jsIntrinsicMutation(node, scopes, escaped) {
 
 // Associate writes with the lexical declaration they reach. A module
 // alias can still hold the original object after a member was replaced.
-function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt, mutations) {
+function moduleReceiverWrites(writes, writeAliases, receiverBindingAt, mutations, onRequiredWrites) {
     const reassigned = new Set();
     const memberWrites = new Map();
-    if (!requireAliases.size || !writes.length && !mutations.length) return { reassigned, memberWrites };
+    if (!writes.length && !mutations.length) return { reassigned, memberWrites };
+    const requiredWrites = [];
 
     // Follow simple const copies for property writes only. Assigning a
     // variable changes that variable alone. Cache by declaration, with
     // a null during the walk to stop cycles in malformed programs.
     const sources = new Map();
     const sourceOf = (ref, write, member) => {
+        if (member && ref?.type === 'call_expression') return ref;
         if (ref?.type !== 'identifier' && ref?.type !== 'shorthand_property_identifier_pattern') return null;
         let name = decodeJsSpelling(ref.text, false);
-        if (!requireAliases.has(name) && !(member && constAliases.has(name))) return null;
-        let binding = receiverBindingAt(ref, name, write);
+        if (!writeAliases.has(name)) return null;
+        let binding = receiverBindingAt(ref, name, write, true);
         if (!member) return binding?.declarator;
         const via = [];
         while (binding?.declarator?.parent?.firstChild?.type === 'const') {
@@ -2861,13 +2863,24 @@ function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBind
             sources.set(declarator.id, null);
             via.push(declarator.id);
             name = decodeJsSpelling(from.text, false);
-            binding = receiverBindingAt(from, name);
+            binding = receiverBindingAt(from, name, from, true);
         }
         for (const id of via) sources.set(id, binding);
-        return binding?.declarator;
+        // A destructured member is not the whole required object.
+        return binding?.kind === 'declarator' ? binding.declarator : null;
     };
     const recordMember = (declaration, key) => {
-        if (!memberWrites.has(declaration.id)) memberWrites.set(declaration.id, new Set());
+        if (!memberWrites.has(declaration.id)) {
+            const members = new Set();
+            memberWrites.set(declaration.id, members);
+            // A second require can return the very same object. Preserve
+            // the written specifier for the graph to place, never compare
+            // paths by spelling. This includes require('./a').field = v.
+            const source = declaration.type === 'call_expression' ? declaration
+                : unwrapValueExpression(declaration.childForFieldName('value'), true);
+            const specifier = jsLiteralRequireModule(source);
+            if (specifier) requiredWrites.push({ module: specifier, members });
+        }
         memberWrites.get(declaration.id).add(key ?? null);
     };
     // A write to a property of the module invalidates that property
@@ -2918,6 +2931,9 @@ function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBind
             }
         }
     }
+    if (requiredWrites.length) {
+        onRequiredWrites?.(requiredWrites.map(({ module, members }) => ({ module, members: [...members] })));
+    }
     return { reassigned, memberWrites };
 }
 
@@ -2955,7 +2971,7 @@ function jsOwnClassConstruction(newNode, ctorNode) {
         spelling: binding === 'class' ? 'this' : 'constructor' };
 }
 
-function findCallsInCode(code, parser) {
+function findCallsInCode(code, parser, options = {}) {
     const tree = parseTree(parser, code);
     const calls = [];
     const assignedMembers = new Set();
@@ -2969,7 +2985,8 @@ function findCallsInCode(code, parser) {
     const escaped = code.includes('\\u') ? new Map() : null;
     const writes = [];
     const intrinsics = [];
-    const constAliases = new Set();
+    let hasRequire = false;
+    const writeAliases = new Set();
     const arrayAnnotationNames = new Set();
     const accessRoot = (node) => {
         let current = node;
@@ -3081,12 +3098,16 @@ function findCallsInCode(code, parser) {
             const declaration = node.parent;
             const nameNode = node.childForFieldName('name');
             const valueNode = node.childForFieldName('value');
-            const loader = valueNode?.type === 'call_expression' && valueNode.childForFieldName('function');
-            if (nameNode?.type === 'identifier' && loader?.type === 'identifier' && loader.text === 'require') {
-                requireAliases.add(nameNode.text);
-            } else if (nameNode?.type === 'identifier' && declaration?.type === 'lexical_declaration' &&
-                declaration.firstChild?.type === 'const' && unwrapValueExpression(valueNode, true)?.type === 'identifier') {
-                constAliases.add(nameNode.text);
+            if (nameNode?.type === 'identifier') {
+                const value = unwrapValueExpression(valueNode, true);
+                const loader = value?.type === 'call_expression' && value.childForFieldName('function');
+                if (loader?.type === 'identifier' && loader.text === 'require') {
+                    if (valueNode.type === 'call_expression') requireAliases.add(nameNode.text);
+                    writeAliases.add(decodeJsSpelling(nameNode.text, false));
+                } else if (value?.type === 'identifier' && declaration?.type === 'lexical_declaration' &&
+                    declaration.firstChild?.type === 'const') {
+                    writeAliases.add(decodeJsSpelling(nameNode.text, false));
+                }
             }
             if (nameNode?.type === 'identifier' && valueNode?.type === 'object' &&
                 declaration?.type === 'lexical_declaration' &&
@@ -3145,6 +3166,7 @@ function findCallsInCode(code, parser) {
             writes.push(node);
         }
         const identifier = node.type === 'identifier' && node.text;
+        if (identifier === 'require') hasRequire = true;
         const intrinsic = identifier && escaped ? decodeJsSpelling(identifier, false) : identifier;
         if (intrinsic === 'Object' || intrinsic === 'Reflect') intrinsics.push(node);
         if (escaped && (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') &&
@@ -3198,8 +3220,16 @@ function findCallsInCode(code, parser) {
     // Require a path from this use back to the declaration's own scope.
     // The statement lookup identifies an import, and the lexical walk
     // rules out intervening var hoists, switch bindings and dynamic scopes.
-    const receiverBindingAt = (ref, name, from = ref) => {
-        const binding = declarationVisibleAt(from, name);
+    const receiverBindingAt = (ref, name, from = ref, writing = false) => {
+        let binding = declarationVisibleAt(from, name);
+        // An escaped declaration can supply a write. A positive module
+        // read still needs its own spelling in the import table.
+        if (writing && !binding && escaped?.has(name)) {
+            for (const raw of escaped.get(name)) {
+                binding = declarationVisibleAt(from, raw);
+                if (binding) break;
+            }
+        }
         const statement = binding?.statement || binding?.declarator?.parent;
         const scope = statement?.parent?.type === 'export_statement' ? statement.parent.parent : statement?.parent;
         if (!scope || !jsReachesScope(ref, scope, moduleScopes, name)) return null;
@@ -3216,9 +3246,10 @@ function findCallsInCode(code, parser) {
         return binding;
     };
 
-    const mutations = requireAliases.size && intrinsics.length
+    const mutations = hasRequire && intrinsics.length
         ? intrinsics.map(node => jsIntrinsicMutation(node, moduleScopes, escaped)).filter(Boolean) : [];
-    const { reassigned, memberWrites } = moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt, mutations);
+    const { reassigned, memberWrites } = moduleReceiverWrites(hasRequire ? writes : [],
+        writeAliases, receiverBindingAt, mutations, options?.onRequiredWrites);
 
     const receiverAliasAt = (ref, key) => {
         if (!ref || (!requireAliases.has(ref.text) && !importAliases.has(ref.text))) return null;

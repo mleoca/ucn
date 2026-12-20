@@ -18,6 +18,111 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #850: shared CommonJS objects across loads', () => {
+    const source = 'function probe(){}\nmodule.exports={probe};';
+    const defs = { 'api.js': source, 'real.js': source, 'nested/api.js': source + '\nmodule.exports.child={};' };
+    const check = (index, fn, line, file, changed) => {
+        const c = index.context('probe', { file });
+        assert.ok(c.meta.account.conserved);
+        assert.strictEqual(c.callers.some(r => r.line === line), !changed, fn);
+        assert.strictEqual(c.unverifiedCallers.some(r => r.line === line &&
+            r.reason === 'possible-dispatch'), changed, fn);
+        const calls = index.findCallees(index.symbols.get(fn)[0], { collectAccount: true, includeMethods: true });
+        assert.deepStrictEqual(calls.filter(r => r.name === 'probe' && r.tier === 'confirmed')
+            .map(r => r.relativePath), changed ? [] : [file], fn);
+        assert.deepStrictEqual(calls.unverifiedCallees.filter(r => r.name === 'probe')
+            .map(r => r.reason), changed ? ['possible-dispatch'] : [], fn);
+    };
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks the graph target of each require', () => {
+        const code = [
+            "const plug = require('./api');",
+            "const other = require('./nested/api');",
+            "require('./install');",
+            'function viaBinding(){ return plug.probe(); }',
+            "function viaInline(){ return require('./api.js').probe(); }",
+            'function unrelated(){ return other.probe(); }',
+        ].join('\n');
+        const dir = tmp({ ...defs, ['app.' + ext]: ext === 'html' ? '<script>' + code + '</script>' : code,
+            'install.js': [
+                "const oth\\u0065r = (require('./api.js'));",
+                'const copy = other;',
+                "copy.probe = require('./real').probe;",
+                "require('./nested/api').other = copy.probe;",
+            ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const file of ['api.js', 'real.js']) {
+                check(index, 'viaBinding', 4, file, true);
+                check(index, 'viaInline', 5, file, true);
+            }
+            check(index, 'unrelated', 6, 'nested/api.js', false);
+        } finally { rm(dir); }
+    });
+
+    it('does not restore written ownership from a dynamic or competing module binding', () => {
+        const dir = tmp({ ...defs, 'app.js': [
+            "const path = './api'; const first = require(path);",
+            "const second = require('./api');",
+            "function sibling(){ const second=require('./nested/api'); return second.probe(); }",
+            "Object.assign(require('./api.js'), {probe: require('./real').probe});",
+            'function dynamic(){ return first.probe(); }',
+            'function shared(){ return second.probe(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            check(index, 'dynamic', 5, 'api.js', true);
+            check(index, 'shared', 6, 'api.js', true);
+            check(index, 'sibling', 3, 'nested/api.js', false);
+        } finally { rm(dir); }
+    });
+
+    it('keeps destructured members, parameter shadows and namespace snapshots separate', () => {
+        const dir = tmp({ ...defs, 'app.mjs': [
+            "import { createRequire } from 'node:module'; const require=createRequire(import.meta.url);",
+            "import * as plug from './api.js';",
+            "const live = require('./nested/api'); const fn = require('./real').probe;",
+            "const {child} = require('./nested/api'); const alias=child; alias.probe=fn;",
+            "function mutate(plug){ plug.probe=fn; } mutate({});",
+            "function install(){ const plug=require('./api.js'); plug.probe=fn; } install();",
+            'function snapshot(){ return plug.probe(); }',
+            'function untouched(){ return live.probe(); }',
+            "async function later(){ const late=await import('./api.js'); return late.probe(); }",
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            check(index, 'snapshot', 7, 'api.js', false);
+            check(index, 'untouched', 8, 'nested/api.js', false);
+            check(index, 'later', 9, 'api.js', true);
+        } finally { rm(dir); }
+    });
+
+    it('does not assume a namespace snapshot predates a write in another file', () => {
+        const dir = tmp({ ...defs, 'consumer.mjs': [
+            "import './relay.mjs'; import * as plug from './api.js';",
+            'export function read(){ return plug.probe(); }',
+        ].join('\n'),
+            'relay.mjs': "export { read } from './consumer.mjs';",
+            'install.js': "require('./api').probe=require('./real').probe;\nimport('./relay.mjs');" });
+        try { check(idx(dir), 'read', 2, 'api.js', true); }
+        finally { rm(dir); }
+    });
+
+    it('withdraws a stale producer return type on an assigned value', () => {
+        const provider = name => 'export class ' + name + ' { probe() {} }\n' +
+            'export function make(): ' + name + ' { return new ' + name + '(); }';
+        const dir = tmp({ 'api.ts': provider('A'), 'real.ts': provider('B'), 'app.ts': [
+            "const plug=require('./api');",
+            "const other=(require('./api') as typeof plug);",
+            "other.make=require('./real').make;",
+            'function run(){ const h=plug.make(); return h.probe(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const file of ['api.ts', 'real.ts']) check(index, 'run', 4, file, true);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #906: grouped and computed Object and Reflect writes', () => {
     const changed = [
         "Object['assign'](plug, { probe: replacement })",

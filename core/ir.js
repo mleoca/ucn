@@ -346,6 +346,9 @@ function createFileIR({
         }),
         // Module-level names bound once to another name (fix #389): class
         // aliases when the target resolves to a class.
+        ...(parsed.requiredWrites?.length > 0 && {
+            requiredWrites: parsed.requiredWrites.map(write => ({ ...write, members: [...write.members] })),
+        }),
         ...(parsed.moduleValueAliases?.length > 0 && {
             moduleValueAliases: parsed.moduleValueAliases.map(item => ({ ...item })),
         }),

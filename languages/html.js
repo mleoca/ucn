@@ -268,11 +268,11 @@ function findStateObjects(code, parser) {
     return result.jsModule.findStateObjects(result.virtualJS, result.jsParser);
 }
 
-function findCallsInCode(code, parser) {
+function findCallsInCode(code, parser, options = {}) {
     const scriptCalls = (() => {
         const result = extractJS(code, parser);
         if (!result) return [];
-        return result.jsModule.findCallsInCode(result.virtualJS, result.jsParser);
+        return result.jsModule.findCallsInCode(result.virtualJS, result.jsParser, options);
     })();
     const handlerCalls = extractEventHandlerCalls(code, parser);
     if (handlerCalls.length === 0) return scriptCalls;

@@ -179,6 +179,7 @@ function createFileEntryFromIR({
         ...(ir.packageName && { packageName: ir.packageName }),
         ...(ir.packageVars?.length > 0 && { packageVars: ir.packageVars }),
         ...(ir.buildConstraint && { buildConstraint: ir.buildConstraint }),
+        ...(ir.requiredWrites?.length > 0 && { requiredWrites: ir.requiredWrites }),
         ...(ir.moduleValueAliases?.length > 0 && { moduleValueAliases: ir.moduleValueAliases }),
         ...(ir.moduleConstructedValues?.length > 0 && { moduleConstructedValues: ir.moduleConstructedValues }),
         ...(ir.configurationItems?.length > 0 && { configurationItems: ir.configurationItems }),

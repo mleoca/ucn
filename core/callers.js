@@ -5775,6 +5775,10 @@ function findCallers(index, name, options = {}) {
                 const recvLoaded = ((!bindingId || recvExportedNamespace) && !resolvedBySameClass &&
                     !recvSubmoduleRel && !recvExportedNamespace)
                     ? _moduleAtReceiver(index, fileEntry, call) : null;
+                if (recvLoaded?.kind === 'written') {
+                    routeUnverified(filePath, fileEntry, call, 'possible-dispatch', calledAs);
+                    continue;
+                }
                 // A named/default import can itself be an exported namespace
                 // object: `import { z } from './index'; z.string()`, where
                 // index does `import * as z from './api'; export { z }`.
@@ -9777,9 +9781,13 @@ function findCallees(index, definition, options = {}) {
             // not read keeps the site visible with its reason. A module
             // receiver is read only when its import is such a load (fix
             // #513, `loadedModuleOfReceiver`).
-            if (call.isMethod && (call.receiver || call.receiverRoot) &&
-                langTraits(language)?.loadedModule) {
+            if (call.isMethod && (call.receiver || call.receiverRoot || call.receiverModuleSpecifier) &&
+                (langTraits(language)?.loadedModule || call.receiverIsModule && langTraits(language)?.embeddedSyntax)) {
                 const loaded = _moduleAtReceiver(index, fileEntry, call);
+                if (loaded?.kind === 'written') {
+                    noteUnverified(siteId, call, 'possible-dispatch');
+                    continue;
+                }
                 if (loaded) {
                     const meta = { dispatchVia: loaded.via };
                     if (loaded.kind === 'file') {
@@ -13255,6 +13263,10 @@ function _populateReturnTypeFlowScope(index, filePath, calls, scopeCalls, scoped
         // (a nested request may already have taken it).
         if (scoped._processed.has(call)) continue;
         scoped._processed.add(call);
+        if (_writtenModuleProducer(index, fileEntry, call)) {
+            invalidateAssignment(call);
+            continue;
+        }
         call = _withoutShadowedStdLiteral(index, call);
         // A std deref wrapper built around a producer (fix #401):
         // `let v = ManuallyDrop::new(rebuild_vec(..))` holds what the
@@ -16442,6 +16454,13 @@ function _defaultBindingReaches(index, startAbs, targetFiles, maxDepth = 4, visi
         }
     }
     return unknown ? 'unknown' : 'no';
+}
+
+// A replaced producer cannot supply the receiver's type, even if the
+// original export had an exact return annotation or class declaration.
+function _writtenModuleProducer(index, entry, record) {
+    return record?.receiverIsModule && langTraits(entry.language)?.nameReferenceFamily === 'js' &&
+        _moduleAtReceiver(index, entry, record)?.kind === 'written';
 }
 
 // A plain package import also exposes submodules its initializer
@@ -33166,11 +33185,12 @@ function _classAncestry(index, definition) {
 function _constructedReceiverClass(index, fileEntry, filePath, call) {
     const constructedClasses = lazyConstructedClassModule();
     const record = constructedClasses.constructionRecordOf(index, filePath, call);
-    if (record?.isMethod && record.receiver &&
+    if (_writtenModuleProducer(index, fileEntry, record) ||
+        record?.isMethod && record.receiver &&
         constructedClasses.qualifiedBindingChanged(index, filePath, record, record.receiver)) {
         return { ...call, receiverType: undefined, receiverTypeSource: undefined,
             receiverTypeEvidence: undefined, receiverTypeQualifier: undefined, receiverTypeFlowFile: undefined,
-            receiverQualifiedFlow: `${record.receiver}.${record.name} — written namespace binding` };
+            receiverQualifiedFlow: `${record.receiver || record.receiverModuleSpecifier}.${record.name} — written namespace binding` };
     }
     const constructed = record ? constructedClasses.constructedClass(index, filePath, record) : undefined;
     if (constructed?.definition) {
@@ -33268,6 +33288,7 @@ function _typeOfCallResultFoldInner(index, fileEntry, filePath, record, ctx, con
     const nominal = traits?.typeSystem === 'nominal';
     const name = record.name;
 
+    if (_writtenModuleProducer(index, fileEntry, record)) return null;
     if (record.isMacro) {
         return _rustMacroCallResultType(index, fileEntry, filePath, record);
     }

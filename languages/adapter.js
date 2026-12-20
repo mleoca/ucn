@@ -147,7 +147,9 @@ function createLanguageAdapter(config) {
                 parsed.imports = imports;
                 parsed.exports = exports;
             }
-            const callOptions = {};
+            const callOptions = {
+                onRequiredWrites(writes) { parsed.requiredWrites = writes; },
+            };
             if (config.traits?.hasReceiverPackageCalls) {
                 callOptions.imports = imports.flatMap(item => item.names || []);
             }

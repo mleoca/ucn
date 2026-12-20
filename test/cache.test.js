@@ -266,6 +266,36 @@ describe('fix #529: discovery changes between cached requests', () => {
     });
 });
 
+describe('fix #850: CommonJS writes across index generations', () => {
+    it('updates ownership when only a different importer changes', () => {
+        const writer = key => "require('../api.js')." + key + '=()=>{};';
+        const dir = tmp({ 'api.js': 'function probe(){}\nmodule.exports={probe};',
+            'nested/patch.js': writer('probe'),
+            'app.js': "const plug=require('./api');\nfunction use(){ return plug.probe(); }" });
+        const check = (index, changed) => {
+            const c = index.context('probe', { file: 'api.js' });
+            assert.ok(c.meta.account.conserved);
+            assert.deepStrictEqual(c.callers.map(r => r.line), changed ? [] : [2]);
+            assert.deepStrictEqual(c.unverifiedCallers.map(r => r.line), changed ? [2] : []);
+        };
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(parallel.lastBuildWorkerCount, 2);
+            check(parallel, true);
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, true);
+            for (const key of ['other', 'probe']) {
+                fs.writeFileSync(path.join(dir, 'nested/patch.js'), writer(key));
+                cached.build(null, { quiet: true, workers: 1 });
+                check(cached, key === 'probe');
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #800: indirect invocation spans survive all index build paths', () => {
     it('round-trips function and method records through IR, workers and calls shards', () => {
         const files = {

@@ -17,6 +17,7 @@
  *   { kind: 'file', file }       the module at that indexed file
  *   { kind: 'files', files }     one of these indexed files: the path has a
  *                                runtime part and these are the files it matches
+ *   { kind: 'written' }          another require may have replaced this member
  *   { kind: 'unread' }           a loader is proven, its path is not readable
  *   { kind: 'unresolved' }       a readable path that names no indexed file
  *   { kind: 'ambiguous', files } a relative path that names a different file
@@ -57,18 +58,65 @@ const NAMESPACE_WRITERS = new Set(['exec', 'eval', 'globals', 'vars', 'locals', 
 
 const WILD = null;
 
+// A CommonJS module is shared by its resolved file, even when two
+// importers use different local names or spellings. Read only the direct
+// importers, and retain no answer across edits to the graph or writers.
+function requiredMemberWritten(index, rel, name, namespace = false, staticReader = null) {
+    if (typeof rel !== 'string' || !rel) return false;
+    const memo = index._opMemo?.('requiredMemberWrites');
+    let members = memo?.get(rel);
+    if (!members) {
+        members = new Map();
+        const grouped = index._opMemo?.('writesByRequiredFile');
+        for (const file of index.exportGraph?.get(path.join(index.root, rel)) || []) {
+            const entry = index.files.get(file);
+            if (!entry?.requiredWrites) continue;
+            // Group a writer touching N modules once, not once per module.
+            let byFile = grouped?.get(entry);
+            if (!byFile) {
+                byFile = new Map();
+                for (const write of entry.requiredWrites) {
+                    const target = entry.moduleResolved?.[write.module];
+                    if (!target) continue;
+                    if (!byFile.has(target)) byFile.set(target, new Set());
+                    for (const key of write.members) byFile.get(target).add(key);
+                }
+                grouped?.set(entry, byFile);
+            }
+            for (const key of byFile.get(rel) || []) {
+                members.set(key, members.has(key) ? null : file);
+            }
+        }
+        memo?.set(rel, members);
+    }
+    if (!members.size) return false;
+    // A static namespace snapshots CommonJS properties before the body of
+    // its own file runs. A dynamic import or a writer elsewhere has no such
+    // order guarantee. Keep a real ESM namespace independent of require.
+    const changed = key => members.has(key) && (!staticReader || members.get(key) !== staticReader);
+    if (!changed(null) && !changed(name)) return false;
+    return !namespace || !!index.files.get(path.join(index.root, rel))?.exportDetails?.some(
+        item => item.type === 'exports' || item.type === 'module.exports');
+}
+
 /** The module a call's receiver holds, or null (see the header). */
 function loadedModuleOfReceiver(index, filePath, call) {
-    if (!call || !call.isMethod || !call.receiver || call.receiverField || call.receiverModuleSpecifier) return null;
+    if (!call?.isMethod || call.receiverField || (!call.receiver && !call.receiverModuleSpecifier)) return null;
     const entry = index.files.get(filePath);
+    if (call.receiverModuleSpecifier) {
+        if (langTraits(entry?.language)?.nameReferenceFamily !== 'js') return null;
+        return requiredMemberWritten(index, entry?.moduleResolved?.[call.receiverModuleSpecifier], call.name)
+            ? { kind: 'written', via: 'require()' } : null;
+    }
     // A graph-placed receiver normally stays on the import path. Distinct
     // require bindings of its name need the scope of this particular site.
-    const mode = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver);
+    const mode = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver, call.name);
+    if (mode === 'written') return { kind: mode, via: 'require()' };
     if (call.receiverIsModule && !mode) return null;
     const reader = entry && langTraits(entry.language)?.loadedModule;
     if (!reader && mode !== 'mixed') return null;
     const memo = index._opMemo?.('loadedModuleOfReceiver') || null;
-    const key = `${filePath}\0${call.callSite?.start ?? call.callStart ?? ''}\0${call.line}\0${call.receiver}`;
+    const key = `${filePath}\0${call.callSite?.start ?? call.callStart ?? ''}\0${call.line}\0${call.receiver}\0${call.name}`;
     if (memo?.has(key)) return memo.get(key);
     let answer;
     try {
@@ -84,7 +132,7 @@ function loadedModuleOfReceiver(index, filePath, call) {
 }
 
 /** When a module name needs a read of the value at the call site. */
-function receiverLoadMode(index, entry, name) {
+function receiverLoadMode(index, entry, name, member) {
     const memo = index._opMemo?.('receiverLoadMode');
     let modes = memo?.get(entry);
     if (!modes) {
@@ -101,12 +149,21 @@ function receiverLoadMode(index, entry, name) {
             if (!binding.dynamic || entry.moduleResolved?.[binding.module]) info.unplaced = false;
             if (binding.module !== info.first) info.competing = true;
             if (binding.kind === 'require' && binding.defaultLike) info.require = true;
+            if (binding.kind === 'namespace') info.namespace = true;
         }
         memo?.set(entry, modes);
     }
     const info = modes.get(name);
     if (info?.unplaced) return 'dynamic';
-    return info?.competing && info.require ? 'mixed' : null;
+    if (!info?.require) {
+        return info?.namespace && requiredMemberWritten(index, entry.moduleResolved?.[info.first],
+            member, true, entry.path) ? 'written' : null;
+    }
+    if (info.competing) return 'mixed';
+    if (!requiredMemberWritten(index, entry.moduleResolved?.[info.first], member)) return null;
+    // A sibling namespace import can hold an independent snapshot of
+    // this same CommonJS file. Ask the lexical reader which one is here.
+    return info.namespace ? 'mixed' : 'written';
 }
 
 // ---------------------------------------------------------------------------
@@ -943,7 +1000,7 @@ function javascriptLoadedModule(index, filePath, call, loadArgument) {
         };
         named?.set(filePath, loads);
     }
-    const mixed = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver) === 'mixed';
+    const mixed = call.receiverIsModule && receiverLoadMode(index, entry, call.receiver, call.name) === 'mixed';
     if (!mixed && !loads.importCall && !loads.names.has(call.receiver)) return null;
     return withTree(index, filePath, content, entry.language, tree => {
         const receiver = jsReceiverNode(tree, call);
@@ -952,19 +1009,20 @@ function javascriptLoadedModule(index, filePath, call, loadArgument) {
         if (!sites) { sites = new Map(); JS_SCOPE_SITES.set(tree, sites); }
         const ctx = { index, filePath, entry, tree, sites, loadArgument };
         const value = jsBoundValue(receiver, ctx);
-        if (!value && mixed) {
-            // An unshadowed namespace import can share this name with
-            // a require local to a different function.
-            const imported = jsImportBinding(receiver, ctx, true);
-            if (imported) {
-                return jsPlace({ kind: 'module', module: imported.module, via: 'import *' }, ctx);
-            }
-        }
         // A path cannot restore a require member the local binding
         // replaced. An awaited import in a sibling scope is independent.
         if (value?.type === 'call_expression' && call.receiverLocalBinding && call.receiverMemberAssigned) return null;
-        const loaded = value && jsModuleOf(value, ctx, 0);
-        return loaded ? jsPlace(loaded, ctx) : null;
+        // An unshadowed namespace import can share this name with
+        // a require local to a different function.
+        const imported = !value && mixed && jsImportBinding(receiver, ctx, true);
+        const loaded = imported ? { kind: 'module', module: imported.module, via: 'import *' }
+            : value && jsModuleOf(value, ctx, 0);
+        const placed = loaded && jsPlace(loaded, ctx);
+        if (placed?.kind === 'file' && requiredMemberWritten(index, path.relative(index.root, placed.file),
+            call.name, loaded.via !== 'require()', imported ? filePath : null)) {
+            return { kind: 'written', via: placed.via };
+        }
+        return placed || null;
     });
 }
 
