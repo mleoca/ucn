@@ -20454,8 +20454,8 @@ describe('fix #524: a function handed over as a value stays an edge of the trees
             assert.match(output.formatReverseTrace(reverse), /main \(work\.mjs:7\) \[callable reference: callback position to map\]/);
 
             const down = run(index, 'trace', { name: 'main', direction: 'callees' });
-            assert.deepStrictEqual(down.tree.children.map(edge), [['wire', 1, 0], ['onTick', 1, 1]]);
-            assert.deepStrictEqual(down.tree.children[0].children.map(edge), [['onTick', 1, 1], ['startTimer', 1, 0]]);
+            assert.deepStrictEqual(down.tree.children.map(edge), [['onTick', 1, 1], ['wire', 1, 0]]);
+            assert.deepStrictEqual(down.tree.children[1].children.map(edge), [['onTick', 1, 1], ['startTimer', 1, 0]]);
             assert.strictEqual(down.tree.calleeAccount.referenceSites, 1);
             assert.strictEqual(down.treeAccount.callSites.references, 3);
             const downText = output.formatTrace(down);
@@ -20465,6 +20465,7 @@ describe('fix #524: a function handed over as a value stays an edge of the trees
             // The callee list of `show` keeps the handed-over function; the
             // caller list still separates invocations from references.
             const callee = run(index, 'show', { name: 'main', sections: ['callees'] }).context;
+            assert.deepStrictEqual(callee.callees.map(c => c.name), down.tree.children.map(c => c.name));
             assert.deepStrictEqual(callee.callees.map(c => [c.name, c.callCount, c.referenceSites || 0]),
                 [['onTick', 1, 1], ['wire', 1, 0]]);
             assert.strictEqual(callee.meta.calleeAccount.referenceSites, 1);

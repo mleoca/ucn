@@ -3129,7 +3129,11 @@ describe('C# language support', () => {
                     includeMethods: true,
                     collectAccount: true,
                 });
-                assert.equal(callees[0]?.bindingId, ordinary.bindingId,
+                // Child also constructs its base class. The class declaration
+                // precedes the Add method when the call counts tie.
+                assert.deepEqual(callees.map(c => [c.name, c.startLine]), methodName === 'Child'
+                    ? [['Container', 4], ['Add', 5]] : [['Add', 5]]);
+                assert.equal(callees.find(c => c.name === 'Add')?.bindingId, ordinary.bindingId,
                     `${methodName} should select Add(object), not the interface-only Add(Token)`);
                 assert.equal(callees.calleeAccount.conserved, true);
             }
