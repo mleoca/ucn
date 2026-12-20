@@ -9059,3 +9059,61 @@ describe('fix #861: caller traces preserve short paths to shared callers', () =>
         } finally { rm(dir); }
     });
 });
+
+describe('fix #862: caller evidence follows its own depth budget', () => {
+    it('preserves longer confirmed paths and separates purely possible entry points', () => {
+        const dir = tmp({ 'walk.js': [
+            'function target(){}',
+            'function bridge(){ target(); }',
+            'function both(x){ bridge(); x.target(); }',
+            'function main(x){ both(x); }',
+            'function possible(x){ x.target(); }',
+            'function indirect(x){ possible(x); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const depth of [2, 3]) {
+                const p = { name: 'target', direction: 'callers', depth, expandUnverified: true };
+                const result = execute(index, 'trace', p).result;
+                const strict = execute(index, 'trace', { ...p, expandUnverified: false }).result;
+                assert.strictEqual(result.summary.totalAffected, depth);
+                assert.strictEqual(strict.summary.totalAffected, depth);
+                assert.strictEqual(result.summary.possiblyAffected, 5 - depth);
+                const both = result.tree.children.find(c => c.name === 'both');
+                assert.strictEqual(both.confirmedAtHop, 2);
+                assert.strictEqual(both.children[0].confirmedAtHop, depth === 2 ? undefined : 3);
+                const options = { ...p, to: 'entrypoints' };
+                const response = execute(index, 'trace', options);
+                const r = response.result;
+                assert.strictEqual(r.summary.totalFunctions, 5);
+                assert.strictEqual(r.summary.possibleFunctions, 5 - depth);
+                assert.strictEqual(r.summary.possibleEntryPoints, 4 - depth);
+                assert.deepStrictEqual(r.entryPoints.map(e => e.name), depth === 2 ? [] : ['main']);
+                assert.deepStrictEqual(r.possibleEntryPoints.map(e => e.name),
+                    depth === 2 ? ['main', 'indirect'] : ['indirect']);
+                const text = output.formatPublicText('trace', r, options, response);
+                assert.match(text, /both .*also confirmed at hop 2/);
+                assert.match(text, /indirect .*possible entry point/);
+                assert.doesNotMatch(text, /★ indirect/);
+                if (depth === 3) assert.match(text, /1 entry point reaches target through 2 intermediate functions/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not shorten a proven invocation by passing a callback', () => {
+        const dir = tmp({ 'walk.js': [
+            'function target(){}',
+            'function bridge(){ target(); }',
+            'function both(){ bridge(); setTimeout(target, 10); }',
+            'function main(){ both(); }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const depth of [1, 2, 3]) {
+                const { summary } = index.blast('target', { depth });
+                assert.strictEqual(summary.totalAffected, depth);
+                assert.strictEqual(summary.referenceReached || 0, depth < 3 ? 1 : 0);
+            }
+        } finally { rm(dir); }
+    });
+});

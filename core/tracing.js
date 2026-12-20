@@ -417,6 +417,36 @@ function trace(index, name, options = {}) {
     } finally { index._endOp(); }
 }
 
+// The shortest display path might pass through an unverified edge. A
+// separate all-confirmed route to the same caller is still evidence, but
+// it must fit within the requested depth on its own. Likewise an invocation
+// cannot borrow a shorter path that only passes the function as a value.
+function callerReach(root, edges, maxDepth, maxChildren, invocationsOnly = false) {
+    const reached = new Map(), pending = new Map([[root, 0]]);
+    for (const [from, depth] of pending) {
+        if (depth >= maxDepth) continue;
+        const callers = edges.get(from);
+        if (!callers) continue;
+        for (const [i, caller] of callers.entries()) {
+            if (invocationsOnly && caller.referenceSites >= caller.callSites) continue;
+            const key = declarationKey(caller.def);
+            if (key === root) continue;
+            const hop = depth + 1;
+            if (!reached.has(key)) reached.set(key, { hop, file: caller.def.file });
+            // A truncated branch contributes its direct caller to totals
+            // but never funds further traversal.
+            if (i < maxChildren && !pending.has(key)) pending.set(key, hop);
+        }
+    }
+    return reached;
+}
+
+function markConfirmedRoutes(owners, confirmed) {
+    for (const [key, node] of owners) {
+        if (node.chainUnverified && confirmed.has(key)) node.confirmedAtHop = confirmed.get(key).hop;
+    }
+}
+
 /**
  * Blast radius — transitive caller tree.
  * Answers: "What breaks transitively if I change this function?"
@@ -448,17 +478,8 @@ function blast(index, name, options = {}) {
         // A caller's answer about one definition is the same whichever
         // root the walk started from: a selection over many roots shares it.
         const callerCache = options._callerCache || new Map();
-        const affectedFunctions = new Set();
+        const confirmedEdges = new Map();
         const possiblyAffectedSet = new Set();
-        const affectedFiles = new Set();
-        // Caller nodes an invocation reaches from each node: an edge whose
-        // every site hands the target over as a value is not among them.
-        const invocationEdges = new Map();
-        const noteInvocationEdge = (fromKey, entry) => {
-            if (entry.referenceSites >= entry.callSites) return;
-            if (!invocationEdges.has(fromKey)) invocationEdges.set(fromKey, new Set());
-            invocationEdges.get(fromKey).add(declarationKey(entry.def));
-        };
         const frontier = [];
         let maxDepthReached = 0;
         let rootRaw = null;
@@ -491,15 +512,7 @@ function blast(index, name, options = {}) {
             if (!visits.first(key, node)) return node;
 
             if (currentDepth > maxDepthReached) maxDepthReached = currentDepth;
-            if (currentDepth > 0) {
-                if (chainUnverified) {
-                    possiblyAffectedSet.add(key);
-                } else {
-                    affectedFunctions.add(key);
-                    affectedFiles.add(funcDef.file);
-                }
-            }
-
+            if (chainUnverified) possiblyAffectedSet.add(key);
             if (collect && !chainUnverified) collect.onNode?.(funcDef);
 
             expansions.push({ node, key, funcDef, currentDepth, chainUnverified });
@@ -569,9 +582,7 @@ function blast(index, name, options = {}) {
                 }
 
                 const callerEntries = _resolveCallerEntries(index, callers, []);
-                if (!chainUnverified) {
-                    for (const entry of callerEntries) noteInvocationEdge(key, entry);
-                }
+                if (!options._testSitesOnly) confirmedEdges.set(key, callerEntries);
 
                 for (const { def: cDef, callSites, referenceSites, referenceUses, sites } of callerEntries.slice(0, maxChildren)) {
                     collect?.onEdge?.(funcDef, cDef);
@@ -590,14 +601,7 @@ function blast(index, name, options = {}) {
                     // Count truncated callers in summary
                     for (const { def: cDef } of callerEntries.slice(maxChildren)) {
                         const tKey = declarationKey(cDef);
-                        if (!visits.owners.has(tKey)) {
-                            if (chainUnverified) {
-                                possiblyAffectedSet.add(tKey);
-                            } else {
-                                affectedFunctions.add(tKey);
-                                affectedFiles.add(cDef.file);
-                            }
-                        }
+                        if (chainUnverified && !visits.owners.has(tKey)) possiblyAffectedSet.add(tKey);
                     }
                 }
 
@@ -638,21 +642,16 @@ function blast(index, name, options = {}) {
         const account = rootCallerAccount(index, name, def, rootRaw, rootFiltered, options, treeAccount, frontier);
         _sortFrontier(frontier);
 
-        // A caller node counts as affected when a chain of invocations
-        // reaches it. The rest of the confirmed tree hangs on a reference.
-        const invoked = new Set();
-        const pending = [declarationKey(def)];
-        while (pending.length) {
-            for (const caller of invocationEdges.get(pending.pop()) || []) {
-                if (invoked.has(caller)) continue;
-                invoked.add(caller);
-                pending.push(caller);
-            }
+        const root = declarationKey(def);
+        const confirmed = callerReach(root, confirmedEdges, maxDepth, maxChildren);
+        const invoked = callerReach(root, confirmedEdges, maxDepth, maxChildren, true);
+        const affectedFiles = new Set();
+        for (const [key, caller] of confirmed) {
+            affectedFiles.add(caller.file);
+            possiblyAffectedSet.delete(key);
         }
-        let referenceReached = 0;
-        for (const key of affectedFunctions) {
-            if (!invoked.has(key)) referenceReached++;
-        }
+        if (expandUnverified) markConfirmedRoutes(visits.owners, confirmed);
+        const referenceReached = confirmed.size - invoked.size;
 
         if (treeAccount.filteredEdges) treeAccount.filteredByReason = { exclude: treeAccount.filteredEdges };
         // Smart hints
@@ -679,7 +678,7 @@ function blast(index, name, options = {}) {
             treeAccount,
             ...(account && { account }),
             summary: {
-                totalAffected: affectedFunctions.size - referenceReached,
+                totalAffected: invoked.size,
                 ...(referenceReached > 0 && { referenceReached }),
                 totalFiles: affectedFiles.size,
                 maxDepthReached,
@@ -723,6 +722,7 @@ function reverseTrace(index, name, options = {}) {
         const visits = traceVisits();
         const expansions = [];
         const callerCache = new Map();
+        const confirmedEdges = expandUnverified ? new Map() : null;
         const entries = new Map();
         const truncated = new Set();
         const noteEntry = fn => entries.set(declarationKey(fn), {
@@ -816,6 +816,7 @@ function reverseTrace(index, name, options = {}) {
                 }
 
                 const callerEntries = _resolveCallerEntries(index, confirmed, []);
+                if (confirmedEdges) confirmedEdges.set(declarationKey(funcDef), callerEntries);
 
                 for (const { def: cDef, callSites, referenceSites, referenceUses } of callerEntries.slice(0, maxChildren)) {
                     const childTree = buildCallerTree(cDef, currentDepth + 1, chainUnverified);
@@ -900,8 +901,27 @@ function reverseTrace(index, name, options = {}) {
         for (const key of truncated) {
             if (visits.owners.has(key)) truncated.delete(key);
         }
-        const entryPoints = [...entries.values()].sort((a, b) => codeUnitCompare(a.file, b.file) ||
-            a.line - b.line || codeUnitCompare(a.name, b.name));
+        const root = declarationKey(def);
+        const confirmed = confirmedEdges && callerReach(root, confirmedEdges, maxDepth, maxChildren);
+        if (confirmed) markConfirmedRoutes(visits.owners, confirmed);
+        const entryPoints = [], possibleEntryPoints = [];
+        for (const [key, entry] of entries) {
+            if (!confirmed || key === root || confirmed.has(key)) {
+                entryPoints.push(entry);
+            } else {
+                possibleEntryPoints.push(entry);
+                const node = visits.owners.get(key);
+                if (node) {
+                    delete node.entryPoint;
+                    node.possibleEntryPoint = true;
+                }
+            }
+        }
+        const byLocation = (a, b) => codeUnitCompare(a.file, b.file) ||
+            a.line - b.line || codeUnitCompare(a.name, b.name);
+        entryPoints.sort(byLocation);
+        possibleEntryPoints.sort(byLocation);
+        const totalFunctions = visits.owners.size - 1 + truncated.size;
 
         if (treeAccount.filteredEdges) treeAccount.filteredByReason = { exclude: treeAccount.filteredEdges };
         // Smart hints
@@ -924,12 +944,15 @@ function reverseTrace(index, name, options = {}) {
             expandUnverified: expandUnverified || undefined,
             tree,
             entryPoints,
+            ...(possibleEntryPoints.length && { possibleEntryPoints }),
             unverifiedFrontier: frontier,
             treeAccount,
             ...(account && { account }),
             summary: {
                 totalEntryPoints: entryPoints.length,
-                totalFunctions: visits.owners.size - 1 + truncated.size, // exclude root
+                totalFunctions,
+                ...(confirmed && { possibleFunctions: totalFunctions - confirmed.size,
+                    possibleEntryPoints: possibleEntryPoints.length }),
                 maxDepthReached,
                 unverifiedEdges: treeAccount.unverifiedEdges,
                 ...(tree?.selfRecursive && { selfRecursive: true }),

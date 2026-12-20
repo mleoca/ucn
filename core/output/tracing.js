@@ -322,6 +322,7 @@ function formatBlast(blast, options = {}) {
         } else if (node.chainUnverified) {
             label += ' [⚠ unverified chain]';
         }
+        if (node.confirmedAtHop) label += ` [also confirmed at hop ${node.confirmedAtHop}]`;
         if (node.alreadyShown) label += ' (see above)';
         if (node.shownLater) label += ' (see below)';
 
@@ -468,7 +469,10 @@ function formatReverseTrace(result, options = {}) {
         } else if (node.chainUnverified) {
             label += ' [⚠ unverified chain]';
         }
-        if (node.entryPoint) {
+        if (node.confirmedAtHop) label += ` [also confirmed at hop ${node.confirmedAtHop}]`;
+        if (node.possibleEntryPoint) {
+            label += ' ⚠ possible entry point';
+        } else if (node.entryPoint) {
             label += ' ★ entry point';
         } else if (node.filteredCallerCount && !node.children?.length) {
             label += ` (${node.filteredCallerCount} caller site${node.filteredCallerCount === 1 ? '' : 's'} hidden by path)`;
@@ -530,6 +534,11 @@ function formatReverseTrace(result, options = {}) {
             lines.push(`  ★ ${ep.name} (${ep.file}:${ep.line})`);
         }
     }
+    if (result.possibleEntryPoints?.length) {
+        lines.push('');
+        lines.push(`Possible entry points reached via unverified edges (${result.possibleEntryPoints.length}):`);
+        for (const ep of result.possibleEntryPoints) lines.push(`  ⚠ ${ep.name} (${ep.file}:${ep.line})`);
+    }
 
     // Summary
     if (result.summary) {
@@ -539,7 +548,7 @@ function formatReverseTrace(result, options = {}) {
         // themselves — "intermediate" excludes them (fix #237: '4 entry
         // points reach X through 6 intermediate functions' counted the 4
         // entry points among the 6).
-        const intermediates = Math.max(0, totalFunctions - (totalEntryPoints || 0));
+        const intermediates = Math.max(0, totalFunctions - (totalEntryPoints || 0) - (result.summary.possibleFunctions || 0));
         const limited = limitedCallerSummary(result);
         let s;
         if (totalFunctions > 0 && !totalEntryPoints) {
