@@ -18,6 +18,43 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #995: a merged TypeScript name exposes only its value at runtime', () => {
+    for (const ext of ['ts', 'tsx']) it(ext + ' checks each merged declaration and forwards its kind', () => {
+        const files = {
+            ['types.' + ext]: 'interface Readable {}\ntype Handle = () => void;\nexport {Readable as default, Handle};',
+            ['barrel.' + ext]: 'export type * from "./source";',
+            ['source.' + ext]: 'export class Value {}',
+            ['named.' + ext]: 'import { Value } from "./barrel"; export { Value as Item };',
+            ['default.' + ext]: 'import { Value } from "./barrel"; export default Value;',
+        };
+        const cases = [
+            ['export type Data=string;', 'export const Data=1;'],
+            ['export interface Data {}', 'export function Data(x:number) { return x }'],
+            ['export interface Data {}', 'export class Data {}'],
+        ];
+        const entries = cases.flatMap(([a, b]) => [a + '\n' + b, b + '\n' + a]);
+        entries.forEach((value, i) => {
+            files['merged' + i + '.' + ext] = value;
+            files['star' + i + '.' + ext] = 'export * from "./merged' + i + '"';
+        });
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const rows = name => index.fileExports(name + '.' + ext);
+            assert.deepStrictEqual(rows('types').map(r => [r.isTypeExport, !!r.isDefault]), [[true, false], [true, true]]);
+            for (const name of ['named', 'default']) {
+                assert.deepStrictEqual(rows(name).map(r => [r.isTypeExport, r.type]), [[true, 'class']]);
+            }
+            for (const i of entries.keys()) for (const prefix of ['merged', 'star']) {
+                const exports = rows(prefix + i);
+                assert.strictEqual(exports.length, 2);
+                assert.deepStrictEqual(exports.filter(e => !e.isTypeExport).map(e => e.name), ['Data']);
+                assert.ok(exports.find(e => e.type === 'interface' || e.type === 'type').isTypeExport);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #968: declarations following a line break after export', () => {
     for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' keeps the original declaration and token positions', () => {
         const files = {

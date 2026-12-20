@@ -87,6 +87,10 @@ function esmDeclarationFilter(entry) {
             names.has(spelling(symbol.name)) || (entry.parseRecovery && symbol.modifiers?.includes('export')));
 }
 
+function erasedType(symbol) {
+    return symbol.type === 'interface' || symbol.type === 'type';
+}
+
 function collect(index, entry, eligible) {
     const declarations = new Map(), imports = new Map();
     for (const sym of entry.symbols) {
@@ -129,14 +133,20 @@ function collect(index, entry, eligible) {
         const spec = exp.source || binding?.module;
         const rel = spec && entry.moduleResolved?.[spec];
         const source = typeof rel === 'string' && index.files.get(path.resolve(index.root, rel));
-        const edge = { exp, source, spec, order, typeOnly: !!(exp.isTypeExport || binding?.typeOnly) };
+        const edge = { exp, source, spec, order, typeOnly: !!(exp.isTypeExport || binding?.typeOnly ||
+            (symbols?.length && symbols.every(erasedType))) };
         if (exp.type === 're-export-all' && !exp.alias) {
             if (source && eligible(source)) stars.push(edge);
             else open = true;
             continue;
         }
-        // Overload signatures belong to the same local declaration.
-        if (explicit.has(key)) continue;
+        // A type declaration can merge with an exported value. Keep
+        // both signatures but let the value establish runtime visibility
+        // regardless of the declaration order (fix #995).
+        if (explicit.has(key)) {
+            if (!explicit.get(key).typeOnly || edge.typeOnly) continue;
+            members.delete(key);
+        }
         const namespace = exp.type === 're-export-all' || binding?.kind === 'namespace';
         const imported = namespace ? '*' : binding?.kind === 'default' ? 'default' : binding ? spelling(binding.name) : local;
         const route = { ...edge, imported, local, key };
@@ -145,7 +155,7 @@ function collect(index, entry, eligible) {
             // Severe parser recovery can erase an export clause while
             // preserving declarations. Keep the barrel's explicit public
             // name without guessing the missing provider's signature.
-            if (!source.parseRecovery || source.exportDetails.some(d =>
+            if (!source.parseRecovery || source.importDetails?.some(i => i.typeStar) || source.exportDetails.some(d =>
                 (d.type === 'default' ? 'default' : spelling(d.alias || d.name)) === imported)) continue;
         }
         // A reference to an external module can still name an explicit
@@ -218,6 +228,7 @@ function rows(index, table) {
             }
             result.push({
                 ...common, type,
+                ...(sym && erasedType(sym) && { isTypeExport: true }),
                 startLine: local ? sym.startLine : exp.line,
                 endLine: local ? sym.endLine : exp.line,
                 params: sym?.params,
