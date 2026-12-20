@@ -7221,7 +7221,12 @@ function plan(index, name, options = {}) {
     const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
         def.className && changes.some(change => change.newExpression) &&
         rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
-    const ambiguousAlias = options.renameTo && planUnverified.find(site => site.dispatchVia === 'ambiguous-receiver-alias');
+    // A cfg variant may dereference to a project type, even through
+    // an external alias. Hold partial edits unless every variant is
+    // external and the call cannot target this declaration (fix #933).
+    const ambiguousAlias = options.renameTo && planUnverified.find(site =>
+        site.dispatchVia === 'ambiguous-receiver-alias' ||
+        planTraits?.itemScopeResolution && site.reason === 'alias-variants' && !site.externalContract);
     const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
     if (ambiguousPath) unresolvedUse ||= ambiguousPath.file + ':' + ambiguousPath.line;
     const conditionalPath = rustUseFiles && planUnverified.find(site =>

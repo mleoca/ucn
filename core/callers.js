@@ -6220,7 +6220,10 @@ function findCallers(index, name, options = {}) {
                         // different types per build; the receiver is neither
                         // variant for exclusion purposes.
                         if (collectAccount && knownType && _isConfigurationVariantAlias(index, knownType)) {
-                            routeUnverified(filePath, fileEntry, call, 'alias-variants', calledAs);
+                            const external = fieldHopType === knownType && langTraits(fileEntry.language)?.itemScopeResolution &&
+                                _rustVariantFieldContract(index, filePath, call, fieldHopRootType, knownType, targetDefs);
+                            routeUnverified(filePath, fileEntry, call, 'alias-variants', calledAs,
+                                external ? { dispatchVia: external, externalContract: true } : undefined);
                             continue;
                         }
                         if (knownType) {
@@ -21707,10 +21710,49 @@ function _rustProjectionImpls(index, type) {
     return impls;
 }
 
+// Every cfg alternative can have an external owner even when the owner
+// changes between builds. An open argument can still project to a project
+// type through Deref. Only mark an external boundary on direct fields when
+// every supplied argument is disjoint from the pinned inherent method's
+// owner. The site remains unverified under alias-variants (fix #933).
+function _rustVariantFieldContract(index, file, call, root, head, targets) {
+    if (targets.length !== 1 || call.receiverRoot !== 'self' || !call.receiverField ||
+        call.receiverFields?.length > 1 || call.isPathCall || call.inMacro || call.macroExpansion ||
+        !Number.isInteger(call.callStart) || !Number.isInteger(call.callEnd)) return null;
+    const { rustItemEncloses } = require('./rust-modules');
+    const def = targets[0];
+    if (!def.selfParamKind || def.traitImpl || _definitionHasGenericOwner(def) ||
+        !['struct', 'enum', 'union'].includes(ownerRefOf(index, def)?.def?.type)) return null;
+    const fields = _typedFieldDefinitions(index, index.symbols.get(call.receiverField) || []).byClass.get(root);
+    const caller = index.findEnclosingFunction(file, call.line, true, call);
+    const owner = caller?.className === root && ownerRefOf(index, caller);
+    if (!owner || fields?.length !== 1 || owner.key !== ownerRefOf(index, fields[0])?.key) return null;
+    const binding = require('./rust-names').resolveRustName(index, file, caller.startLine, root,
+        'type', null, { startIndex: caller.sourceSpan?.start });
+    if (binding?.defs?.length !== 1 || binding.defs[0].file !== fields[0].file ||
+        !rustItemEncloses(binding.defs[0], fields[0])) return null;
+    // A project trait (including a blanket or alias impl) could supply
+    // this name on one of the external owners or a deref target.
+    const impls = [];
+    for (const d of index.symbols.get(def.name) || []) {
+        if (!d.className || d.type !== 'method') continue;
+        if (_definitionHasGenericOwner(d) || ownerRefOf(index, d)?.def?.type === 'trait') return null;
+        if (d.traitImpl) impls.push(d);
+        if (impls.length > 32) return null;
+    }
+    const contract = _rustFieldAliasDenotation(index, fields, head, { base: def.className, variantCaller: caller });
+    if (!contract) return null;
+    const members = [def, ...impls];
+    return contract.owners.every(externalType => _fieldReceiverVerdict(index, 'rust', members, {
+        externalType, externalAlias: true, projected: contract.projected,
+    }) === 'exclude') ? contract.via : null;
+}
+
 // An alias can preserve a project's type *spelling* while changing its
 // owner. Resolve each hop in its declaration's scope, including every cfg
 // alternative, before stripping the qualifiers (fix #882).
-function _rustFieldAliasDenotation(index, fields, head, base) {
+function _rustFieldAliasDenotation(index, fields, head, { base, variantCaller }) {
+    const variants = !!variantCaller;
     if (!(index.symbols.get(base) || []).some(d =>
         ['struct', 'enum', 'union'].includes(d.type) && index.files.get(d.file)?.language === 'rust')) return null;
     const { resolveRustName, resolveRustPathQualifier, rustExternalUses } = require('./rust-names');
@@ -21721,15 +21763,34 @@ function _rustFieldAliasDenotation(index, fields, head, base) {
     const parser = getParser('rust');
     const checked = new Set();
     const projected = new Set();
+    const owners = new Set();
+    // Parse only plain type-parameter lists as argument lists. Lifetimes
+    // are not type bindings. Bounds, consts, defaults and other shapes
+    // keep the proof open instead of guessing at a parameter's spelling.
+    function simpleParameters(text) {
+        if (!text) return new Set();
+        const args = adapter.getAliasTypeArguments(head + text, parser);
+        return args && !args.some(arg => arg.name.startsWith('r#')) ? new Set(args.map(arg => arg.name)) : null;
+    }
     function disjoint(site, name, primitive = false) {
-        if (name === base) return false;
+        if (!name || name === base || name.startsWith('r#')) return false;
+        // An impl parameter in `type Target = T` is never an unrelated
+        // module item named T, even when the owner defaults T (fix #933).
+        const generics = site.type === 'impl' ? site.generics : site.ownerGenerics;
+        if (generics && simpleParameters(generics)?.has(name) !== false) return false;
         const { file, startLine } = site;
         const startIndex = site.sourceSpan?.start;
         const value = resolveRustName(index, file, startLine, name, 'type', null, { startIndex });
         if (value?.unbound) return primitive;
         if (value?.external) {
             const imports = rustExternalUses(index, file, startLine, name, startIndex);
-            return imports.length && imports.every(use => use.path.split('::').at(-1) !== base);
+            return imports.length && imports.every(use => {
+                const parts = use.path.split('::');
+                const original = parts.pop();
+                if (original === base || !parts.length) return false;
+                const external = externalTypeDenotation(index, use.file, original, parts.join('::'), use.line);
+                return external && external.certain !== false;
+            });
         }
         if (!value?.defs?.length) return false;
         for (const d of value.defs) {
@@ -21758,8 +21819,26 @@ function _rustFieldAliasDenotation(index, fields, head, base) {
         const named = qualifier
             ? resolveRustPathQualifier(index, file, startLine, qualifier + '::' + name, null, startIndex)
             : local(name);
+        let supplied;
+        if (variantCaller) {
+            // Trace every simple argument through each alias. A generic
+            // parameter is already checked at its supplying site, never a
+            // module-level type with the same spelling. Missing defaults,
+            // opaque arguments and open impl generics keep the site open.
+            const parameters = depth ? new Set(site.aliasTypeParameters) : simpleParameters(site.ownerGenerics);
+            if (!parameters || parameters.has(qualifier?.split('::')[0] || name)) return false;
+            if (!depth && parameters.size) {
+                if (variantCaller.ownerSelfArgs?.length !== parameters.size) return false;
+                const actual = adapter.getAliasTypeArguments(head + '<' + variantCaller.ownerSelfArgs.join(',') + '>', parser);
+                if (actual?.length !== parameters.size ||
+                    !actual.every(arg => disjoint(variantCaller, arg.name, arg.primitive))) return false;
+            }
+            supplied = adapter.getAliasTypeArguments(text, parser);
+            if (!supplied || !supplied.every(arg =>
+                parameters.has(arg.name) || disjoint(site, arg.name, arg.primitive))) return false;
+        }
         if (!named?.defs?.length) {
-            if (!depth || name !== base) return false;
+            if (!depth || (variants ? !named?.external || named.unbound : name !== base)) return false;
             const segments = qualifier ? qualifier.split('::').concat(name) : [name];
             const uses = rustExternalUses(index, file, startLine, segments[0], startIndex);
             if (!uses.length && (!qualifier || !named?.external || local(segments[0]))) return false;
@@ -21767,25 +21846,32 @@ function _rustFieldAliasDenotation(index, fields, head, base) {
                 file: use.file, line: use.line, parts: use.path.split('::').concat(segments.slice(1)),
             })) : [{ file, line: startLine, parts: segments }];
             for (const item of spelled) {
-                if (item.parts.pop() !== base || !item.parts.length) return false;
-                const external = externalTypeDenotation(index, item.file, base, item.parts.join('::'), item.line);
+                const original = item.parts.pop();
+                if ((!variants && original !== base) || !item.parts.length) return false;
+                const external = externalTypeDenotation(index, item.file, original, item.parts.join('::'), item.line);
                 if (!external || external.certain === false) return false;
                 paths.add(external.via);
+                if (variants) owners.add(original);
             }
+            if (variants) return true; // Arguments were checked at every supplying site.
             // Even a qualified external::Container<Local> may dereference
             // to Local. A different spelling can be an alias or import.
             const args = adapter.getAliasTypeArguments(text, parser);
             return !!args && args.every(arg => disjoint(site, arg.name, arg.primitive));
         }
+        if (variants && !depth && (named.defs.length < 2 || named.defs.length > 16 ||
+            named.defs.some(alias => !alias.conditions?.length))) return false;
         let complete = true;
         for (const alias of named.defs) {
+            if (variantCaller && (alias.aliasTypeParameters?.length || 0) !== supplied.length) return false;
             if (!seen.has(alias)) {
+                if (variants && seen.size >= 16) return false;
                 seen.set(alias, false);
                 if (alias.type === 'type' && alias.aliasOf) {
                     const external = follow(alias, alias.aliasTypeText, alias.aliasOf, depth + 1);
                     // An open argument can itself supply a project type
                     // through deref. Keep that possibility unverified.
-                    seen.set(alias, external && !alias.aliasTypeParameters?.some(Boolean));
+                    seen.set(alias, external && (variants || !alias.aliasTypeParameters?.some(Boolean)));
                 }
             }
             if (!seen.get(alias)) complete = false;
@@ -21801,7 +21887,11 @@ function _rustFieldAliasDenotation(index, fields, head, base) {
         if (!owner?.defs?.some(d => d.file === field.file && rustItemEncloses(d, field)) ||
             _rustGenericNames(field.ownerGenerics).has(head) || !follow(field, field.fieldType, head, 0)) complete = false;
     }
-    return paths.size ? { via: [...paths].sort(codeUnitCompare).join(' | '), complete, projected: [...projected] } : null;
+    if (variants && (!complete || paths.size < 2)) return null;
+    return paths.size ? {
+        via: [...paths].sort(codeUnitCompare).join(' | '), complete: !variants && complete, projected: [...projected],
+        ...(variants && { owners: [...owners] }),
+    } : null;
 }
 
 function _declaredFieldTypeUncached(index, rootType, fieldName, language, info, rootNamespace, rootArity, useFile) {
@@ -22001,7 +22091,7 @@ function _declaredFieldTypeUncached(index, rootType, fieldName, language, info, 
     // disagreeing alias names stay as-is and fail the trust gate downstream.
     const aliasBase = completedForward ? null : _pureAliasBase(index, typeName);
     if (aliasBase && langTraits(language)?.itemScopeResolution) {
-        const denotation = _rustFieldAliasDenotation(index, onType, typeName, aliasBase);
+        const denotation = _rustFieldAliasDenotation(index, onType, typeName, { base: aliasBase });
         if (denotation) {
             if (info) {
                 info.externalVia = denotation.via;

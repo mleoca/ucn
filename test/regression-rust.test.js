@@ -12239,3 +12239,155 @@ describe('fix #916: Rust method probes agree on typed values and constructors', 
         }, { 'src/side.rs': implementation });
     });
 });
+
+describe('fix #933: Rust configuration variants distinguish external fields from project dispatch', () => {
+    const file = 'src/lib.rs';
+    const cargo = '[package]\nname="alias_variants"\nversion="1.0.0"\nedition="2021"\n';
+    const code = [
+        'use std::collections::{BTreeMap,HashMap};',
+        '#[cfg(not(feature="other"))]type Storage<K,V>=BTreeMap<K,V>;',
+        '#[cfg(feature="other")]type Storage<K,V>=HashMap<K,V>;',
+        'struct Bag{data:Storage<i32,usize>}',
+        'impl Bag{fn run(&mut self){let _=self.data.get_mut(&1);}}',
+        'struct Entry;',
+        'impl Entry{fn get_mut(&self){}}',
+        'fn actual(e:&Entry){e.get_mut();}',
+    ].join('\n');
+    const localVariant = code.replace('=HashMap<K,V>;', '=Local<K,V>;struct Local<K,V>(HashMap<K,V>);' +
+        'impl Local<i32,usize>{fn get_mut(&self,_:&i32){}}');
+    const paths = 'std::collections::BTreeMap | std::collections::HashMap';
+
+    function fixture(source, run, dependencies = '') {
+        const dir = tmp({ 'Cargo.toml': cargo + dependencies, [file]: source });
+        try { run(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function query(index, command = 'plan') {
+        const response = execute(index, command, { name: file + ':7:get_mut',
+            ...(command === 'plan' && { renameTo: 'replacement' }) });
+        assert.ok(response.ok, response.error);
+        const result = response.result;
+        const account = result.account || result.meta?.account;
+        assert.ok(account.conserved);
+        assert.strictEqual(account.unverified, 1);
+        return result;
+    }
+
+    function external(index) {
+        const plan = query(index);
+        assert.deepStrictEqual(plan.changes.filter(c => c.newExpression).map(c => c.line), [7, 8]);
+        assert.deepStrictEqual(plan.unverifiedSites.map(s => [s.line, s.reason, s.dispatchVia, s.externalContract]),
+            [[5, 'alias-variants', paths, true]]);
+    }
+
+    function held(index) {
+        const plan = query(index);
+        assert.deepStrictEqual(plan.unverifiedSites.map(s => [s.line, s.reason, !!s.externalContract]),
+            [[5, 'alias-variants', false]]);
+        assert.ok(plan.changes.length);
+        assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+        assert.match(plan.changes[0].suggestion, /src\/lib.rs:5/);
+    }
+
+    it('shows both external paths and keeps the unverified caller across commands', () => {
+        fixture(code, index => {
+            external(index);
+            for (const sites of [
+                query(index, 'about').callers.unverified.top,
+                query(index, 'context').unverifiedCallers,
+                query(index, 'impact').unverifiedSites,
+                query(index, 'verify').unverifiedSites,
+            ]) {
+                assert.deepStrictEqual(sites.map(s => [s.line, s.reason, s.dispatchVia]), [[5, 'alias-variants', paths]]);
+            }
+        });
+    });
+
+    it('follows renamed imports, qualified paths and intermediate aliases', () => {
+        const renamed = code.replace(',HashMap}', ',HashMap as Table}')
+            .replace('=BTreeMap', '=std::collections::BTreeMap')
+            .replace('=HashMap<K,V>;', '=Next<K,V>;type Next<K,V>=Table<K,V>;');
+        fixture(renamed, external);
+    });
+
+    it('follows concrete impl arguments, ignoring unrelated generics and lifetimes', () => {
+        const source = code.replace('Bag{data:Storage<i32,usize>}', "Bag<'a,K,V>{data:Storage<K,V>,other:&'a ()}")
+            .replace('impl Bag', "impl<'a> Bag<'a,i32,usize>");
+        fixture(source, external);
+    });
+
+    for (const [label, source] of [
+        ['matching arity', code.replace('get_mut(&self)', 'get_mut(&self,_:&i32)').replace('e.get_mut()', 'e.get_mut(&1)')],
+        ['an active argument', code.replace('get_mut(&1)', 'get_mut(#[cfg(all())] &1)')],
+        ['a conditional argument', code.replace('get_mut(&1)', 'get_mut(#[cfg_attr(all(),cfg(all()))] &1)')],
+        ['a conditional parameter', code.replace('get_mut(&self)', 'get_mut(&self,#[cfg(any())] _:i32)')],
+        ['a conditional impl', code.replace('impl Entry', '#[cfg(all())]impl Entry')],
+    ]) it('uses the owner evidence independently of ' + label, () => fixture(source, external));
+
+    for (const [label, source] of [
+        ['open impl generics', code.replace('Bag{data:Storage<i32,usize>}', 'Bag<V>{data:Storage<i32,V>}')
+            .replace('impl Bag', 'impl<V> Bag<V>')],
+        ['const generics', code.replace('struct Bag', 'struct Bag<const N:usize>').replace('impl Bag', 'impl Bag<3>')],
+        ['unresolved variant', code.replace('=HashMap', '=missing::Table')],
+        ['project variant', localVariant],
+        ['project trait', code + '\ntrait Access{fn get_mut(&self,x:&i32);}'],
+        ['blanket implementation', code + '\ntrait Access{fn get_mut(&self,x:&i32);}impl<T> Access for T{fn get_mut(&self,x:&i32){}}'],
+    ]) it('withholds partial edits for ' + label, () => fixture(source, held));
+
+    for (const args of ['', '#[cfg(any())] 1']) {
+        it('holds a possible associated type projection with ' + (args ? 'a removed argument' : 'matching arity'), () => {
+            const source = [
+                'struct Inner(Entry);type Alias=Inner;impl outside::Select for Alias{type Target=Entry;}',
+                '#[cfg(not(feature="other"))]type Storage<T>=outside::Left<T>;',
+                '#[cfg(feature="other")]type Storage<T>=outside::Right<T>;',
+                'struct Bag{data:Storage<Inner>}',
+                'impl Bag{fn run(&self){self.data.get_mut(' + args + ');}}',
+                'struct Entry;',
+                'impl Entry{fn get_mut(&self){}}',
+            ].join('\n');
+            fixture(source, held, '[dependencies]\noutside="1"\n');
+        });
+    }
+
+    for (const [label, declaration, binder, owner] of [
+        ['ordinary', 'struct Inner<T=Entry>(T);', '<T>', 'Inner<T>'],
+        ['bounded', 'struct Inner<T=Entry>(T);', '<T:Sized>', 'Inner<T>'],
+        ['raw identifier', 'struct Inner<T=Entry>(T);', '<r#T>', 'Inner<T>'],
+        ['const', 'struct Inner<T=Entry,const N:usize=4>(T);', '<T,const N:usize>', 'Inner<T,N>'],
+        ['lifetime', 'struct Inner<T=Entry>(T);', "<'a,T>", 'Inner<T>'],
+    ]) it('keeps projected type parameters separate from module names in ' + label + ' impls', () => {
+        const source = [
+            'struct T; ' + declaration,
+            'impl' + binder + ' outside::Select for ' + owner + '{type Target=T;}',
+            'type Storage=outside::Entry<Inner>;',
+            'struct Bag{data:Storage}',
+            'impl Bag{fn run(&self){self.data.get_mut();}}',
+            'struct Entry;',
+            'impl Entry{fn get_mut(&self){}}',
+        ].join('\n');
+        fixture(source, index => {
+            const plan = query(index);
+            assert.strictEqual(plan.account.excluded.total, 0);
+            assert.deepStrictEqual(plan.unverifiedSites.map(s => [s.line, s.reason]), [[5, 'ambiguous-binding']]);
+            assert.ok(plan.changes.length);
+            assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+        }, '[dependencies]\noutside="1"\n');
+    });
+
+    it('invalidates cached external evidence when a variant changes to a project type', () => {
+        fixture(code, (index, dir) => {
+            external(index);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            external(cached);
+            for (const local of [true, false]) {
+                fs.writeFileSync(path.join(dir, file), local ? localVariant : code);
+                cached.build(null, { quiet: true, workers: 0 });
+                const check = local ? held : external;
+                check(cached);
+                check(idx(dir));
+            }
+        });
+    });
+});
