@@ -1062,7 +1062,8 @@ function clearAllCaches() {
 // v398 (fix #928): Persist Rust trait self parameter layers and explicit self types.
 // v399 (fix #935): Store possible imported class methods alongside Function adapter calls.
 // v400 (fix #931): Record property writes through module.exports on the forwarded object.
-const CACHE_FORMAT_VERSION = 400;
+// v401 (fix #917): Rust standard macro arguments carry unit paths and empty-argument evidence.
+const CACHE_FORMAT_VERSION = 401;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

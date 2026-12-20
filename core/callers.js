@@ -32547,10 +32547,67 @@ function _rustConstructorCallType(index, filePath, record) {
     return constructed ? { type: constructed.type, fromFile: constructed.fromFile } : null;
 }
 
+// The token tree alone cannot distinguish a standard macro from a local
+// replacement. Deny macro, glob and alias collisions before accepting any
+// of its argument paths as receiver evidence (fix #917).
+function _rustExpressionMacro(index, filePath, name) {
+    const memo = index._rustScopeMemo || (index._rustScopeMemo = new Map());
+    const key = 'expressionMacro\0' + filePath + '\0' + name;
+    if (memo.has(key)) return memo.get(key);
+    const safe = () => {
+        if ([name, 'r#' + name].some(n => index.symbols.get(n)?.some(d => d.type === 'macro'))) return false;
+        const names = ['std', 'core', 'alloc', 'r#std', 'r#core', 'r#alloc'];
+        const entry = index.files.get(filePath);
+        if (!entry || entry.itemMacros?.length || entry.rustMacroExpansion?.blind?.length ||
+            entry.importDetails?.some(u => u.type === 'use-glob' || u.type === 'include' ||
+                u.names?.some(n => n === name || n === 'r#' + name || names.includes(n)))) return false;
+        if (names.some(n => index.symbols.get(n)?.some(d => d.type === 'module'))) return false;
+        const placements = require('./rust-modules').moduleTree(index).placementsOf(filePath);
+        if (placements.length !== 1) return false;
+        const root = placements[0].root;
+        try {
+            const source = index._readFile(root);
+            if (!source.includes('macro_use')) return true;
+            const tree = index._getParsedTree(root, source, 'rust');
+            return !!tree && !tree.rootNode.descendantsOfType('attribute_item')
+                .some(attr => attr.descendantsOfType('identifier').some(id => id.text === 'macro_use'));
+        } catch { return false; }
+    };
+    const accepted = safe();
+    memo.set(key, accepted);
+    return accepted;
+}
+
+function _rustReceiverValue(index, filePath, call) {
+    if (!call.inMacro) return _rustValuePathType(index, filePath, call.receiverValuePath,
+        call.receiverValueKind || 'value', call.line);
+    if (!call.macroContainer || call.inMacroDefinition ||
+        !_rustExpressionMacro(index, filePath, call.macroContainer)) return null;
+    // A unit struct or enum variant is an owned value. Require one
+    // resolution in the value namespace at this precise call, including
+    // inline modules which share their physical line.
+    const { resolveRustName, resolveRustUsePath } = require('./rust-names');
+    const path = call.receiverValuePath;
+    const head = path.split('::')[0];
+    const binding = head === path
+        ? resolveRustName(index, filePath, call.line, path, 'value', null, { startIndex: call.callStart })
+        : resolveRustUsePath(index, filePath, call.line, ['crate', 'self', 'super'].includes(head)
+            ? path : 'self::' + path, 'value', call.callStart);
+    if (binding?.defs?.length !== 1) return null;
+    const value = binding.defs[0];
+    if (value.valueShape !== 'unit') return null;
+    const type = value.type === 'struct' ? value.name : value.type === 'variant' ? value.className : null;
+    if (!type) return null;
+    // The downstream method probe receives the type spelling and file.
+    // Two same-named types may even share the file (inline modules).
+    const owners = (index.symbols.get(type) || []).filter(d => IDENTITY_TYPE_KINDS.has(d.type) || d.type === 'type');
+    if (owners.length !== 1 || owners[0].file !== value.file) return null;
+    return { type, fromFile: value.file };
+}
+
 /** Receiver-type fields of a call whose receiver is a Rust value path. */
 function _rustValuePathReceiverType(index, filePath, call) {
-    const valueType = _rustValuePathType(index, filePath, call.receiverValuePath,
-        call.receiverValueKind || 'value', call.line);
+    const valueType = _rustReceiverValue(index, filePath, call);
     if (!valueType) return null;
     return {
         receiverType: valueType.type,
@@ -34049,8 +34106,7 @@ function _typeOfCallResultFoldInner(index, fileEntry, filePath, record, ctx, con
             if (!rt && !nominal) return { suppressFallback: true };
         }
         if (!rt && language === 'rust' && record.receiverValuePath) {
-            const valueType = _rustValuePathType(index, filePath, record.receiverValuePath,
-                record.receiverValueKind || 'value', record.line);
+            const valueType = _rustReceiverValue(index, filePath, record);
             if (valueType) rt = { type: valueType.type, fromFile: valueType.fromFile };
         }
         if (!rt && record.receiverCall && (!record.receiver || record.receiverIsChainRoot)) {

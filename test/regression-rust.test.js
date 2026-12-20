@@ -12521,3 +12521,115 @@ describe('fix #928: Rust method probes keep unplaced earlier choices visible', (
         }, { [other]: declaration });
     });
 });
+
+describe('fix #917: Rust unit values in standard expression macro arguments', () => {
+    const file = 'src/lib.rs';
+    const cargo = '[package]\nname="probe_macro"\nversion="1.0.0"\nedition="2021"\n';
+    const item = '#[derive(Clone,Copy)]pub struct Token;';
+    const inherent = 'impl Token{pub fn choose(&self)->u8{1}}';
+    const trait = 'trait Select{fn choose(&self)->u8;}impl Select for Token{fn choose(&self)->u8{2}}';
+    const other = 'struct Other;impl Other{fn choose(self)->u8{4}}';
+    const shadow = 'macro_rules! shadow {($receiver:ident.$method:ident())=>{ Other.$method() }}';
+    const source = (expr, setup = '', first = item) =>
+        [first, inherent, trait, setup, 'pub fn run()->u8{' + expr + '}'].join('\n');
+
+    function fixture(code, run, extra = {}) {
+        const dir = tmp({ 'Cargo.toml': cargo, [file]: code, ...extra });
+        try { run(idx(dir), dir); } finally { rm(dir); }
+    }
+
+    function query(index, command, name = '2:choose') {
+        const response = execute(index, command, { name: file + ':' + name,
+            ...(command === 'plan' && { renameTo: 'replacement' }) });
+        assert.ok(response.ok, response.error);
+        const result = response.result;
+        assert.ok((result.account || result.meta?.account).conserved);
+        return result;
+    }
+
+    function check(index, exact) {
+        const callers = query(index, 'context');
+        const callees = query(index, 'context', '5:run');
+        assert.ok(callees.meta.calleeAccount.conserved);
+        assert.deepStrictEqual(callers.callers.map(c => c.line), exact ? [5] : []);
+        assert.deepStrictEqual(callees.callees.filter(c => c.name === 'choose').map(c => c.startLine),
+            exact ? [2] : []);
+        const plan = query(index, 'plan');
+        assert.deepStrictEqual(plan.changes.filter(c => c.newExpression).map(c => c.line), exact ? [2, 5] : []);
+        assert.strictEqual(plan.changeSummary.reviewRequired > 0, !exact);
+        if (exact) {
+            assert.strictEqual(callers.callers[0].provenance.validation, 'establishes-target');
+            assert.deepStrictEqual(plan.unverifiedSites, []);
+            assert.match(plan.changes.find(c => c.line === 5).newExpression, /\.replacement\(/);
+        }
+    }
+
+    const asEnum = '#[derive(Clone,Copy)]enum Token{Unit}';
+    for (const [label, body, setup, first] of [
+        ['a unit value', 'dbg!(Token.choose())'],
+        ['an explicit path', 'std::dbg!(crate::Token.choose())'],
+        ['a relative path', 'vec![self::Token.choose()][0]'],
+        ['an imported alias', 'format!("{}",Chosen.choose()).parse().unwrap()', 'use self::Token as Chosen;'],
+        ['a variant', 'dbg!(Token::Unit.choose())', '', asEnum],
+        ['a variant import', 'dbg!(Unit.choose())', 'use self::Token::Unit;', asEnum],
+        ['a comment and Unicode', 'let text="😃"; dbg!(Token.choose(/*here*/))'],
+        ['a generic-bound call to the trait on another line', 'let value=Token;println!("{}",consume(value)+Token.choose());1',
+            'fn consume<T:Select>(value:T)->u8{value.choose()}'],
+    ]) it('pins ' + label, () => fixture(source(body, setup, first), index => check(index, true)));
+
+    it('updates both the ordinary call and a distinct macro call on the same line', () => {
+        fixture(source('let x=||{ Token.choose() };dbg!(Token.choose())'), index => {
+            const plan = query(index, 'plan');
+            assert.strictEqual(plan.changeSummary.reviewRequired, 0);
+            assert.match(plan.changes.find(c => c.line === 5).newExpression,
+                /Token\.replacement\(\).*dbg!\(Token\.replacement\(\)\)/);
+        });
+    });
+
+    const direct = 'dbg!(Token.choose())';
+    for (const [label, body, setup, first] of [
+        ['a macro-use import', direct, '#[macro_use] extern crate external;'],
+        ['a raw macro', direct, other + shadow.replace('shadow', 'r#dbg')],
+        ['a raw import', direct, other + shadow + 'use shadow as r#dbg;'],
+        ['a block import', 'use shadow as r#dbg;' + direct, other + shadow],
+        ['a local value', 'const r#Token:Other=Other;' + direct, other],
+        ['a local import', 'use self::Other as Token;' + direct, other],
+        ['a generated alias', 'bind!();' + direct, other + 'macro_rules! bind {()=>{use self::Other as Token;}}'],
+        ['a later generated alias', 'let x=dbg!(Token.choose());bind!();x',
+            other + 'macro_rules! bind {()=>{use self::Other as Token;}}'],
+        ['a second owner', direct, 'mod m{pub struct Token;impl Token{pub fn choose(self)->u8{4}}}'],
+        ['a nested macro', 'dbg!(dbg!(Token.choose()))'],
+        ['a closure', 'dbg!((||Token.choose())())'],
+        ['a glob', direct, 'use self::aux::*;mod aux{}'],
+        ['a custom macro', 'opaque!(Token.choose())', 'macro_rules! opaque {($($tt:tt)*)=>{ 5 }}'],
+    ]) it('withholds ambiguous edits for ' + label, () =>
+        fixture(source(body, setup, first), index => check(index, false)));
+
+    it('does not confuse a generic associated constant with a variant', () => {
+        const setup = 'enum Kind{Val} impl Kind{fn choose(self)->u8{4}}' +
+            'trait Provider{const Unit:Kind;}impl Provider for Kind{const Unit:Kind=Kind::Val;}';
+        const code = source('dbg!(Token::Unit.choose())', setup, asEnum).replace('fn run()', 'fn run<Token:Provider>()');
+        fixture(code, index => check(index, false));
+    });
+
+    it('rechecks the macro binding after a worker build and cached source changes', () => {
+        const code = source(direct, 'mod extra;');
+        const extra = 'src/extra.rs';
+        fixture(code, (index, dir) => {
+            check(index, true);
+            const workers = new ProjectIndex(dir);
+            workers.build(null, { quiet: true, workers: 2 });
+            check(workers, true);
+            workers.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, true);
+            for (const exact of [false, true]) {
+                fs.writeFileSync(path.join(dir, extra), exact ? '' : shadow.replace('shadow', 'dbg'));
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, exact);
+                check(idx(dir), exact);
+            }
+        }, { [extra]: '' });
+    });
+});

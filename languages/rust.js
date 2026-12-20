@@ -2780,6 +2780,52 @@ function findEnclosingImplType(node) {
     return undefined;
 }
 
+// In these std macros a direct argument is an expression in the caller's
+// scope. Never assume that for a custom macro, a nested token tree or a
+// closure. Query time rechecks crate and module imports before trusting it.
+const RUST_EXPRESSION_MACROS = new Set([
+    'assert', 'assert_eq', 'assert_ne', 'debug_assert', 'debug_assert_eq', 'debug_assert_ne',
+    'format', 'format_args', 'print', 'println', 'eprint', 'eprintln', 'write', 'writeln', 'vec', 'dbg',
+]);
+
+function rustMacroValuePath(children, at, invocation) {
+    if (!RUST_EXPRESSION_MACROS.has(invocation?.name) ||
+        invocation.receiver && !['std', 'core', 'alloc'].includes(invocation.receiver)) return null;
+    const receiver = children[at];
+    if (receiver?.type !== 'identifier') return null;
+    const parts = [receiver.text];
+    while (children[at - 1]?.type === '::') {
+        at -= 2;
+        if (!['identifier', 'crate', 'self', 'super'].includes(children[at]?.type)) return null;
+        parts.unshift(children[at].text);
+    }
+    if (!['(', '[', '{', ',', '+', '-', '*', '/', '%', '==', '!=', '=', '&', '!']
+        .includes(children[at - 1]?.type)) return null;
+    if (children.some(tok => tok.type === '|') || rustTokenTreeMayBind(receiver, parts[0])) return null;
+    // Generic type and const names can shadow items. Raw identifiers and
+    // ordinary spellings share a namespace.
+    if (rustTypeParamInScope(receiver, parts[0]) || rustTypeParamInScope(receiver, 'r#' + parts[0])) return null;
+    const tree = receiver.parent.parent;
+    if (tree.type !== 'macro_invocation' || tree.hasError) return null;
+    const tables = rustBlockTables(tree);
+    const names = [invocation.receiver || invocation.name, parts[0]];
+    for (let p = tree.parent; p && p.type !== 'mod_item'; p = p.parent) {
+        if (p.type === 'function_item' && parts.length === 1) {
+            const facts = rustBindingFacts(p);
+            if (facts.declared.has(parts[0]) || facts.declared.has('r#' + parts[0])) return null;
+        }
+        if (p.type !== 'block') continue;
+        const table = rustBlockTable(p, tables);
+        // Macro output can add a block item before or after this expression.
+        if (table.globs || table.macroStart != null && table.macroStart !== tree.startIndex) return null;
+        for (const name of names) {
+            if (table.type?.has(name) || table.value?.has(name) ||
+                table.type?.has('r#' + name) || table.value?.has('r#' + name)) return null;
+        }
+    }
+    return parts.join('::');
+}
+
 function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverType,
     isPatternShadow, isFlowInvalidated, context = 'invocation') {
     const contextKind = typeof context === 'string' ? context : context.kind;
@@ -3006,6 +3052,9 @@ function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverTy
             const producer = !receiver && lastProducer &&
                 lastProducer.callEnd === recvTok?.endIndex ? lastProducer : null;
             const tokenArgTypes = rustArgTypesOfTokens(callArgs, argTypeOfName);
+            const valuePath = context.expressionMacro && !receiverType && !receiverField &&
+                !receiverPatternShadow && !receiverFlowInvalidated && !iterationSource && !patternSource &&
+                rustMacroValuePath(children, i - 2, context.expressionMacro);
             const record = {
                 name: tok.text,
                 line: tok.startPosition.row + 1,
@@ -3014,6 +3063,11 @@ function extractCallsFromTokenTree(tree, enclosingFunction, calls, getReceiverTy
                 isMethod: true,
                 ...(tokenArgTypes && { argTypes: tokenArgTypes }),
                 receiver: receiverField ? undefined : receiver,
+                ...(valuePath && { receiverValuePath: valuePath,
+                    // Replaying a sole impl still requires exact arity.
+                    // A nonempty token list may contain conditional args.
+                    ...(callArgs.children.every(t => t.type === '(' || t.type === ')' ||
+                        t.type === 'line_comment' || t.type === 'block_comment') && { argCount: 0 }) }),
                 ...(receiverField && { receiverRoot, receiverField }),
                 ...(receiverRootType && { receiverRootType }),
                 ...(receiverType && { receiverType, ...((rangeType && receiverType === rangeType && !receiver)
@@ -3730,6 +3784,7 @@ const RUST_BLOCK_TYPE_ITEMS = new Set(['struct_item', 'enum_item', 'union_item',
  * innermost block that binds it, its explicit names before its globs.
  */
 function rustBlockBindingTable(block) {
+    let macroStart = null;
     let value = null;
     let type = null;
     let globs = null;
@@ -3773,6 +3828,8 @@ function rustBlockBindingTable(block) {
             }
             continue;
         }
+        const stmt = item.type === 'expression_statement' ? item.namedChild(0) : item;
+        if (stmt?.type === 'macro_invocation') macroStart = macroStart == null ? stmt.startIndex : -1;
         const nameNode = (RUST_BLOCK_VALUE_ITEMS.has(item.type) || RUST_BLOCK_TYPE_ITEMS.has(item.type))
             ? item.childForFieldName('name') : null;
         if (!nameNode) continue;
@@ -3785,7 +3842,7 @@ function rustBlockBindingTable(block) {
         type = bind(type, nameNode.text, binding());
         if (item.type === 'struct_item' && rustStructValueShape(item)) value = bind(value, nameNode.text, binding());
     }
-    return value || type || globs ? { value, type, globs } : EMPTY_BLOCK_TABLE;
+    return value || type || globs || macroStart != null ? { value, type, globs, macroStart } : EMPTY_BLOCK_TABLE;
 }
 
 const EMPTY_BLOCK_TABLE = Object.freeze({ value: null, type: null, globs: null });
@@ -5603,6 +5660,7 @@ function findCallsInCode(code, parser, options = {}) {
                         patternShadowsAt, flowInvalidatedAt, {
                             kind: 'invocation',
                             containerMacro: macro?.name,
+                            expressionMacro: macro,
                             scopeTypesName,
                         });
                 }
