@@ -16,7 +16,9 @@ const fs = require('fs');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const path = require('path');
 const { getCachedCalls } = require('./callers');
-const { AstSession, findDecl, pythonRouteBindings, registrationReader, registrationHandler, aspNetMethods } = require('./route-graph');
+const {
+    AstSession, findDecl, pythonRouteBindings, registrationReader, registrationHandler, importedRegistrationHandler, aspNetMethods,
+} = require('./route-graph');
 const { getLanguageAdapter } = require('../languages');
 
 // ============================================================================
@@ -689,14 +691,20 @@ function buildCallbackEntrypointMap(index) {
     const resolveHandlerDef = (name, registrationFile, arg = null) => {
         const defs = (index.symbols.get(name) || []).filter(definition =>
             !NON_CALLABLE_TYPES.has(definition.type));
-        if (!defs || defs.length === 0) return null;
+
         if (arg?.type === 'identifier') {
             const local = findDecl(session, registrationFile, name, arg);
             if (local) {
                 if (local.kind === 'param') return null;
                 const line = local.nameNode.startPosition.row + 1;
-                return defs.find(d => d.file === registrationFile && d.startLine === line) || null;
+                const def = defs.find(d => d.file === registrationFile && d.startLine === line);
+                if (def || !JS_LANGS.has(session.lang(registrationFile))) return def || null;
+                return importedRegistrationHandler(session, registrationFile, arg) || null;
             }
+        }
+        if (arg && JS_LANGS.has(session.lang(registrationFile))) {
+            const imported = importedRegistrationHandler(session, registrationFile, arg);
+            if (imported !== undefined) return imported;
         }
         // Prefer a def in the registration file; defs are canonical-sorted,
         // so falling back to the first is deterministic.
@@ -757,13 +765,14 @@ function buildCallbackEntrypointMap(index) {
                 };
                 let attributed = false;
                 for (let i = 0; i < names.length; i++) {
-                    const name = names[i];
-                    if (!name || name === '<anonymous>') continue;
+                    const spelling = names[i];
+                    if (!spelling || spelling === '<anonymous>') continue;
                     const arg = args?.[i + first];
                     const inline = arg?.type === 'function_expression' || arg?.type === 'generator_function';
                     const def = inline ? { file: filePath, startLine: arg.startPosition.row + 1 }
-                        : resolveHandlerDef(name, filePath, arg);
+                        : resolveHandlerDef(spelling, filePath, arg);
                     if (!def) continue;
+                    const name = def.name || spelling;
                     attributed = true;
                     // Keep the first name key for the conservative
                     // isFrameworkEntrypoint check. Independent definitions

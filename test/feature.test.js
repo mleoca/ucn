@@ -2939,6 +2939,118 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #907: HTTP entrypoints follow imported handler declarations', () => {
+    const { execute } = require('../core/execute');
+    function list(index) {
+        const response = execute(index, 'entrypoints', { type: 'http' });
+        assert.ok(response.ok, response.error);
+        return response.result;
+    }
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'mts', 'cts']) {
+        it(`seeds the actual aliased and re-exported definitions in .${ext}`, () => {
+            const file = 'routes.' + ext;
+            const dir = tmp({
+                'a.js': 'function serve(){} function list(){} function send(){} function put(){}',
+                [file]: [
+                    'import { read as serve } from "./users.js";',
+                    'import * as fx from "./posts.js";',
+                    'import send from "./send.js";',
+                    'import { update as put } from "./barrel.js";',
+                    'function configure() { app.get("/users", serve);',
+                    'app.get("/posts", fx.list);',
+                    'fastify.post("/send", {}, send);',
+                    'app.route("/change").put(put); }',
+                ].join('\n'),
+                'users.js': 'export function read() {}',
+                'posts.js': 'export function list() {}',
+                'send.js': 'function create() {}\nexport default create;',
+                'barrel.js': 'export { change as update } from "./handler.js";',
+                'handler.js': 'export const change = () => {};',
+            });
+            try {
+                const index = idx(dir);
+                const entries = list(index);
+                assert.deepStrictEqual(entries.map(e => [e.file, e.line, e.name, e.registeredAt.line]), [
+                    ['handler.js', 1, 'change', 8], ['posts.js', 1, 'list', 6],
+                    ['send.js', 1, 'create', 7], ['users.js', 1, 'read', 5],
+                ]);
+                const reachable = require('../core/entrypoints').computeReachability(index);
+                for (const e of entries) {
+                    assert.strictEqual(e.registeredAt.file, file);
+                    assert.ok(reachable.has(`${e.absoluteFile}:${e.line}`));
+                }
+                assert.ok(!reachable.has(path.join(dir, 'a.js') + ':1'));
+                if (ext === 'ts') {
+                    index.saveCache();
+                    const loaded = new ProjectIndex(dir);
+                    assert.ok(loaded.loadCache());
+                    assert.deepStrictEqual(list(loaded), entries);
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('keeps same-named CommonJS handlers distinct through object, property and direct imports', () => {
+        const dir = tmp({
+            'a.js': 'function list(){} function remove(){} function update(){}',
+            'routes.cjs': [
+                'const users = require("./users.cjs");',
+                'const { list: posts } = require("./posts.cjs");',
+                'const remove = require("./delete.cjs");',
+                'const update = require("./edit.cjs").save;',
+                'app.get("/users", users.list); app.get("/posts", posts);',
+                'app.delete("/user", remove); app.put("/user", update);',
+            ].join('\n'),
+            'users.cjs': 'exports.list = function show() {};',
+            'posts.cjs': 'function list() {}\nmodule.exports = { list };',
+            'delete.cjs': 'module.exports = function erase() {};',
+            'edit.cjs': 'function change() {}\nmodule.exports.save = change;',
+        });
+        try {
+            const entries = list(idx(dir));
+            assert.deepStrictEqual(entries.map(e => [e.file, e.line, e.name]), [
+                ['delete.cjs', 1, 'erase'], ['edit.cjs', 1, 'change'], ['posts.cjs', 1, 'list'], ['users.cjs', 1, 'list'],
+            ]);
+        } finally { rm(dir); }
+    });
+
+    it('does not seed unrelated names for shadows, mutations, ambiguous barrels or unknown modules', () => {
+        const dir = tmp({
+            'a.js': 'function serve(){} function list(){} function show(){} function read(){} function load(){}',
+            'routes.js': [
+                'import { read as serve } from "./handlers.js";',
+                'import * as users from "./handlers.js";',
+                'import { list } from "./ambiguous.js";',
+                'import { show } from "./external.js";',
+                'import { load } from "./mutable.js";',
+                'function configure(serve, users) { app.get("/one", serve); app.get("/two", users.read); }',
+                'app.get("/three", list); app.get("/four", show); app.get("/five", load);',
+                'const tasks = require("./tasks.cjs"); tasks.read = other; app.get("/six", tasks.read);',
+                'const jobs = require("./jobs.cjs"); app.get("/seven", jobs.list);',
+                'const api = require("./api.cjs"); app.get("/eight", api.read);',
+                'app.get("/nine", users.nested.read);',
+            ].join('\n'),
+            'handlers.js': 'export function read() {}\nexport function list() {}',
+            'ambiguous.js': 'export * from "./handlers.js"; export * from "./other.js";',
+            'other.js': 'export function list() {}',
+            'mutable.js': 'export let load = () => {}; load = other;',
+            'tasks.cjs': 'exports.read = function() {};',
+            'jobs.cjs': 'exports.list = function() {}; module.exports = {};',
+            'api.cjs': 'exports.read = function() {}; Object.assign(exports, other);',
+        });
+        try {
+            const entries = list(idx(dir));
+            assert.strictEqual(entries.length, 9);
+            for (const e of entries) {
+                assert.strictEqual(e.name, '<anonymous>');
+                assert.strictEqual(e.file, 'routes.js');
+                assert.match(e.evidence[0], /handler unresolved/);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #860: Express chained route registrations', () => {
     const { execute } = require('../core/execute');
     for (const ext of ['js', 'jsx', 'ts', 'tsx']) {

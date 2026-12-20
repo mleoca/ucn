@@ -33,8 +33,11 @@
 
 const fs = require('fs');
 const path = require('path');
-const { getParser, safeParse } = require('../languages');
-const { codeUnitCompare } = require('./shared');
+const { getParser, safeParse, langTraits } = require('../languages');
+const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
+const {
+    jsImportBinding, jsBoundValue, jsRequiredMember, jsRequiredSpecifier, jsObjectMembersWritten, jsWrittenNames,
+} = require('./loaded-modules');
 
 const MAX_DEPTH = 8;
 
@@ -80,7 +83,7 @@ class AstSession {
         if (!this.texts) this.texts = new Map();
         if (this.texts.has(file)) return this.texts.get(file);
         let text;
-        try { text = fs.readFileSync(file, 'utf8'); } catch (e) { text = ''; }
+        try { text = this.index._readFile?.(file) ?? fs.readFileSync(file, 'utf8'); } catch (e) { text = ''; }
         this.texts.set(file, text);
         return text;
     }
@@ -2001,6 +2004,117 @@ function aspNetMethods(value) {
     return methods.size ? [...methods] : null;
 }
 
+// A second module assignment invalidates earlier exports. A computed
+// fill or spread can replace any handler after its apparent definition.
+function stableCommonJsExports(sess, file, tree) {
+    if (!tree) return false;
+    return sess.once(`http-commonjs\0${file}`, false, () => {
+        const objects = langTraits(sess.lang(file)).moduleObjectNames(tree);
+        const written = jsWrittenNames(tree);
+        if (objects.filledByCall || written.has('module') || written.has('exports')) return false;
+        let replacements = 0, memberWrite = false;
+        const isModule = n => n?.type === 'member_expression' &&
+            field(n, 'object')?.text === 'module' && field(n, 'property')?.text === 'exports';
+        for (const n of tree.rootNode.descendantsOfType(['assignment_expression', 'augmented_assignment_expression',
+            'unary_expression', 'update_expression'])) {
+            if (n.type === 'unary_expression' && n.child(0)?.type !== 'delete') continue;
+            const target = unwrap(field(n, 'left') || field(n, 'argument'));
+            const object = unwrap(field(target, 'object'));
+            if (isModule(target)) {
+                if (n.type !== 'assignment_expression' || ++replacements > 1) return false;
+                const value = unwrap(field(n, 'right'));
+                if (value?.type === 'object' && namedChildren(value).some(p => p.type === 'spread_element' ||
+                    field(p, 'key')?.type === 'computed_property_name')) return false;
+            } else if (isModule(object) || objects.has(object?.text)) {
+                if (n.type !== 'assignment_expression' || target?.type !== 'member_expression') return false;
+                memberWrite = true;
+            }
+        }
+        return !replacements || !memberWrite;
+    });
+}
+
+// Follow one unambiguous export chain. The registration argument may
+// have a different name at every step. An unresolved import must never
+// turn into a same-spelled function elsewhere in the project.
+function exportedHandler(sess, file, name, depth) {
+    if (depth > MAX_DEPTH || !JS_LANGS.has(sess.lang(file))) return null;
+    return sess.once(`http-handler\0${file}\0${name}`, null, () => {
+        const exports = sess.entry(file).exportDetails || [];
+        let matches = exports.filter(e => (e.defaultLike || e.type === 'default'
+            ? 'default' : e.alias || e.name) === name);
+        if (!matches.length && name !== 'default') matches = exports.filter(e => e.type === 're-export-all');
+        if (matches.length !== 1) return null;
+        const exp = matches[0];
+        if ((exp.type === 'module.exports' || exp.type === 'exports') &&
+            !stableCommonJsExports(sess, file, sess.root(file)?.tree)) return null;
+        if (exp.source) {
+            const target = resolveJsSpecifier(sess, file, exp.source);
+            return target ? exportedHandler(sess, target, exp.name === '*' ? name : exp.name, depth + 1) : null;
+        }
+
+        const record = name === 'default' ? resolveJsDefaultExport(sess, file, depth)
+            : resolveJsExport(sess, file, name, depth);
+        if (!record || record.file !== file || record.decl?.count > 1 ||
+            !['function_declaration', 'function_expression', 'arrow_function', 'generator_function',
+                'generator_function_declaration'].includes(unwrap(record.valueNode)?.type)) return null;
+        // A CommonJS object export may contain inline functions. For
+        // exports.save = function inner() {}, the indexed name is save.
+        const token = record.declNode || record.valueNode;
+        const local = record.declNode?.text || (exp.defaultLike && exp.localName) || name;
+        if (record.declNode && jsWrittenNames(token.tree).has(local)) return null;
+        const line = token.startPosition.row + 1;
+        const defs = (sess.index.symbols.get(local) || []).filter(d =>
+            d.file === file && d.startLine === line && !d.className && !d.lexicalScopeStartLine &&
+            !NON_CALLABLE_TYPES.has(d.type));
+        return defs.length === 1 ? defs[0] : null;
+    });
+}
+
+// undefined: no applicable import. null: a matching import exists but
+// its binding, module or exported handler could not be established.
+function importedRegistrationHandler(sess, file, arg) {
+    const member = arg.type === 'member_expression';
+    let id = member ? unwrap(field(arg, 'object')) : arg;
+    let nested = false;
+    while (id?.type === 'member_expression' || id?.type === 'subscript_expression') {
+        id = unwrap(field(id, 'object'));
+        nested = true;
+    }
+    const entry = sess.entry(file);
+    if (id?.type !== 'identifier' || !entry.importBindings?.length) return undefined;
+    const ctx = sess.once(`http-imports\0${file}`, null, () => ({
+        tree: id.tree, entry, sites: new Map(), names: new Set(entry.importBindings.map(b => b.alias || b.name)),
+    }));
+    if (!ctx.names.has(id.text)) return undefined;
+    if (nested) return null;
+    const binding = jsImportBinding(id, ctx);
+    let source, name;
+    if (binding) {
+        if (jsObjectMembersWritten(id, ctx)) return null;
+        source = binding.module;
+        if (member && binding.kind === 'default') {
+            // A default import of CommonJS is its module.exports object.
+            const target = resolveJsSpecifier(sess, file, source);
+            if (!sess.entry(target)?.exportDetails?.some(e => e.type === 'module.exports' || e.type === 'exports')) return null;
+        } else if (member !== (binding.kind === 'namespace')) return null;
+        name = member ? field(arg, 'property')?.text : binding.kind === 'default' ? 'default' : binding.name;
+    } else {
+        const destructured = !member && jsRequiredMember(id, ctx);
+        if (destructured) {
+            source = destructured.module;
+            name = destructured.name;
+        } else {
+            const value = jsBoundValue(id, ctx);
+            const selected = !member && value?.type === 'member_expression';
+            source = jsRequiredSpecifier(selected ? field(value, 'object') : value, ctx);
+            name = member ? field(arg, 'property')?.text : selected ? field(value, 'property')?.text : 'default';
+        }
+    }
+    const target = source && resolveJsSpecifier(sess, file, source);
+    return target && name ? exportedHandler(sess, target, name, 0) : null;
+}
+
 function registrationHandler(node) {
     if (!node) return null;
     if (node.type === 'identifier') return node.text;
@@ -2055,6 +2169,7 @@ module.exports = {
     PY_ROUTE_FACTORIES,
     registrationReader,
     registrationHandler,
+    importedRegistrationHandler,
     aspNetMethods,
     evalString,
     hasUnresolved,
