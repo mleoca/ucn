@@ -443,6 +443,108 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #838: exact arguments for stable computed member calls', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const { ProjectIndex } = require('../core/project');
+    const args = impact => impact.byFile.flatMap(group => group.sites.map(s => s.args));
+    const methods = [
+        'class Handler { send(a, b) { return a + b; } }',
+        'class Other { send(a, b) { return a * b; } }',
+    ];
+    const pin = { className: 'Handler' };
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it('recovers written arguments through computed keys and Function.prototype in .' + ext, () => {
+            const script = [...methods,
+                'function run() {',
+                '  const h = new Handler(), other = new Other(), act = "apply";',
+                '  const key = "send"' + (ext.startsWith('ts') ? ' as const;' : ';'),
+                '  const label = "💳"; h["send"](1, 2); other.send(8, 9); h[key](3, 4);',
+                '  h[`send`].call(h, 5, 6); h[("send")][act](h, [7, 8]);',
+                '  h["send"]["call"](h, 9, 10); h[/*key*/ "send"](11, 12);',
+                '  h["send"](other["send"](1, 2), 3);',
+                '  return h[key].bind(h, 13);',
+                '}',
+            ].join('\r\n');
+            const file = 'rates.' + ext;
+            const source = ext === 'html' ? '<header>💳</header>\n<script type="module">' + script + '</script>' : script;
+            const dir = tmp({ [file]: source });
+            try {
+                const fresh = idx(dir);
+                fresh.saveCache();
+                const loaded = new ProjectIndex(dir);
+                assert.ok(loaded.loadCache());
+                for (const index of [fresh, loaded]) {
+                    const impact = index.impact('send', pin);
+                    assert.deepStrictEqual(args(impact), [
+                        ['1', '2'], ['3', '4'], ['5', '6'], ['7', '8'], ['9', '10'], ['11', '12'],
+                        ['other["send"](1, 2)', '3'],
+                    ]);
+                    assert.strictEqual(impact.callableReferences.length, 1);
+                    assert.deepStrictEqual(impact.unverifiedSites, []);
+                    assert.ok(impact.account.conserved);
+                    assert.strictEqual(index.verify('send', pin).valid, 7);
+                    const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+                    assert.strictEqual(trace.result.treeAccount.callSites.references, 1);
+                }
+            } finally { clearProjectCache(dir); rm(dir); }
+        });
+    }
+
+    it('preserves ordinary arguments when a project method and an adapter have the same key', () => {
+        for (const name of ['call', 'apply', 'bind', 'bound']) {
+            const dir = tmp({ 'rates.js': [
+                'class Handler { ' + name + '(a, b) { return a + b; } }',
+                'function run() {',
+                '  const h = new Handler(), key = "' + name + '";',
+                '  h[key](1, 2); h[key]["call"](h, 3, 4); h[key].apply(h, [5, 6]);',
+                '}',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                assert.deepStrictEqual(args(index.impact(name, pin)), [['1', '2'], ['3', '4'], ['5', '6']], name);
+                assert.strictEqual(index.verify(name, pin).valid, 3, name);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('does not use a neighboring spelling when the computed key needs manual review', () => {
+        const dir = tmp({ 'rates.js': [...methods,
+            'function run() {',
+            '  const h = new Handler(), other = new Other(), key = "send";',
+            '  h[key](1, 2); other.send(3, 4);',
+            '  h[key].call(h, 5, 6); other.send(7, 8);',
+            '  h[key].bind(h, 9); other.send(10, 11);',
+            '}',
+        ].join('\n') });
+        try {
+            const plan = execute(idx(dir), 'plan', { ...pin, name: 'send', renameTo: 'deliver' }).result;
+            const sites = plan.changes.filter(c => !c.isDefinition);
+            assert.deepStrictEqual(sites.map(s => s.line), [5, 6, 7]);
+            assert.ok(sites.every(s => s.needsReview && s.newExpression === undefined));
+        } finally { rm(dir); }
+    });
+
+    it('keeps value reads, sparse arrays and mutable keys out of exact invocation arguments', () => {
+        const dir = tmp({ 'rates.js': [...methods,
+            'function run(name) {',
+            '  const h = new Handler(); let key = "send";',
+            '  h[key](1, 2); h[name].apply(h, [3, 4]);',
+            '  h["send"].apply(h, [, 5]);',
+            '  return h["send"];',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('send', pin);
+            assert.deepStrictEqual(args(impact), [null]);
+            assert.ok(impact.unverifiedSites.some(s => s.line === 7 && s.reason === 'reflection-pattern'));
+            assert.strictEqual(index.verify('send', pin).uncertain, 1);
+            assert.ok(impact.account.conserved);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #867: computed keys respect lexical scope at each use', () => {
     const { getParser } = require('../languages');
     const { jsStaticKey, jsConstValue } = require('../languages/static-js');

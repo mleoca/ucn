@@ -214,7 +214,23 @@ function jsConstValue(node, constructedMutable = false) {
 }
 
 function jsStaticKey(node) {
-    return jsString(node) ?? jsString(jsConstValue(node));
+    const key = unwrapValueExpression(node, true);
+    return jsString(key) ?? jsString(unwrapValueExpression(jsConstValue(key), true));
 }
 
-module.exports = { decodeJsSpelling, jsString, jsConstValue, jsStaticKey, JS_VALUE_WRAPPERS, unwrapValueExpression };
+// The parser, reflection and argument extraction must agree on which
+// computed tokens are stable. Do not share answers between occurrences.
+const memberKeys = new WeakMap();
+function jsMemberName(member) {
+    if (member?.type === 'member_expression') return member.childForFieldName('property')?.text;
+    if (member?.type !== 'subscript_expression' || !member.childForFieldName('object')) return null;
+    const tree = member.tree;
+    let keys = memberKeys.get(tree);
+    if (!keys) memberKeys.set(tree, keys = new Map());
+    if (!keys.has(member.id)) keys.set(member.id, jsStaticKey(member.childForFieldName('index')));
+    return keys.get(member.id);
+}
+
+module.exports = {
+    decodeJsSpelling, jsString, jsConstValue, jsStaticKey, jsMemberName, JS_VALUE_WRAPPERS, unwrapValueExpression,
+};

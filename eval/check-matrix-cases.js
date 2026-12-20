@@ -2397,4 +2397,19 @@ CASES.push(
             'export function run() { const quote = price; return quote.apply(null, [1]); }') } },
 );
 
+CASES.push(
+    { id: 'ts-computed-key-apply', lang: 'ts', expect: 'break', answer: 'BLOCKED',
+        detail: 'send:modified=blocked(signature-mismatch,header)',
+        base: { 'handler.ts': L('export class Handler { send(x: number) { return x; } }',
+            'export function run() { const h = new Handler(); return h["send"]["apply"](h, [1]); }') },
+        after: { 'handler.ts': L('export class Handler { send(x: number, y: number) { return x; } }',
+            'export function run() { const h = new Handler(); return h["send"]["apply"](h, [1]); }') } },
+    { id: 'ts-computed-key-shadowed', lang: 'ts', expect: 'clean', answer: 'REVIEW_REQUIRED',
+        detail: 'send:modified=review(header)',
+        base: { 'handler.ts': L('export class Handler { send(x: number) { return x; } other(x: number) { return x * 2; } }',
+            'const key = "send";', 'export function run(key: "other") { return new Handler()[key](1); }') },
+        after: { 'handler.ts': L('export class Handler { send(x: number, y: number) { return x; } other(x: number) { return x * 2; } }',
+            'const key = "send";', 'export function run(key: "other") { return new Handler()[key](1); }') } },
+);
+
 module.exports = { CASES };

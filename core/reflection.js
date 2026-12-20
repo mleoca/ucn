@@ -1549,12 +1549,18 @@ function reflectionFactsInTree(tree, language, code = null, options = {}) {
             // counts; opaque keys stay the computed-dispatch disclosure.
             const index = node.childForFieldName('index');
             const inner = _unwrap(index);
-            const { jsStaticKey, jsConstValue } = require('../languages/static-js');
+            const { jsStaticKey, jsConstValue, jsMemberName } = require('../languages/static-js');
             const staticName = jsStaticKey(inner);
             if (staticName != null) {
                 // This is normal member syntax. The call extractor carries
                 // the exact receiver; reflection keeps value-position access live.
-                if (node.parent?.type !== 'call_expression' || !sameNode(node.parent.childForFieldName('function'), node)) {
+                const parent = node.parent;
+                const direct = parent?.type === 'call_expression' && sameNode(parent.childForFieldName('function'), node);
+                const bound = parent?.parent?.type === 'call_expression' &&
+                    sameNode(parent.parent.childForFieldName('function'), parent) &&
+                    sameNode(parent.childForFieldName('object'), node) &&
+                    ['call', 'apply', 'bind'].includes(jsMemberName(parent));
+                if (!direct && !bound) {
                     sites.push({ kind: 'computed', name: staticName, patterns: [staticName], dynamic: false,
                         line: node.startPosition.row + 1, expression: node.text.slice(0, EXPRESSION_CAP),
                         receiver: classifyReceiver(node.childForFieldName('object'), language), membersOnly: true });

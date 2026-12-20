@@ -7,7 +7,7 @@
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
-const { jsStaticKey, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
+const { jsMemberName, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
 
 
 const {
@@ -4827,13 +4827,13 @@ function findCallsInCode(code, parser) {
                     enclosingFunction,
                 });
             } else if (funcNode.type === 'member_expression' ||
-                (funcNode.type === 'subscript_expression' && jsStaticKey(funcNode.childForFieldName('index')) != null)) {
+                (funcNode.type === 'subscript_expression' && jsMemberName(funcNode) != null)) {
                 // Method call: obj.foo() or foo.call/apply/bind()
                 const propNode = funcNode.childForFieldName('property') || funcNode.childForFieldName('index');
                 let objNode = funcNode.childForFieldName('object');
 
                 if (propNode) {
-                    const propName = funcNode.type === 'subscript_expression' ? jsStaticKey(propNode) : propNode.text;
+                    const propName = funcNode.type === 'subscript_expression' ? jsMemberName(funcNode) : propNode.text;
 
                     // Handle .call(), .apply(), .bind() - these are calls TO the object.
                     // boundCall marks the indirection (fix #221, family B): the line
@@ -4862,11 +4862,13 @@ function findCallsInCode(code, parser) {
                                 ...callAliasFields(objNode),
                                 enclosingFunction
                             });
-                        } else if (objNode.type === 'member_expression') {
-                            // obj.foo.call() -> method call to foo
-                            const innerProp = objNode.childForFieldName('property');
+                        } else if (objNode.type === 'member_expression' || objNode.type === 'subscript_expression') {
+                            // obj.foo.call() and obj["foo"].call() read the
+                            // same member. A dynamic key supplies no name.
+                            const innerProp = objNode.childForFieldName('property') || objNode.childForFieldName('index');
                             const innerObj = objNode.childForFieldName('object');
-                            if (innerProp) {
+                            const innerName = jsMemberName(objNode);
+                            if (innerProp && innerName != null) {
                                 const prototypeOwner = innerObj?.type === 'member_expression' &&
                                     innerObj.childForFieldName('property')?.text === 'prototype' &&
                                     innerObj.childForFieldName('object')?.type === 'identifier'
@@ -4879,7 +4881,7 @@ function findCallsInCode(code, parser) {
                                     (innerObj?.type === 'identifier'
                                         ? localVarTypes.get(innerObj.text) : undefined);
                                 calls.push({
-                                    name: innerProp.text,
+                                    name: innerName,
                                     line: innerProp.startPosition.row + 1,
                                     callStart: node.startIndex,
                                     callEnd: node.endIndex,
@@ -6222,10 +6224,13 @@ function findUsagesInCode(code, name, parser, tree, options = {}) {
     visitNameNodes(tree, code, name, (node) => {
         // A literal bracket key is the member token of an ordinary call.
         // Keep it in the same ground-set bucket as the dotted spelling.
-        const literal = node.type === 'string' ? node : node.parent?.type === 'string' ? node.parent : null;
-        const computed = literal?.parent;
-        if (computed?.type === 'subscript_expression' &&
-            sameNode(computed.childForFieldName('index'), literal) && jsStaticKey(literal) === name) {
+        const literal = node.type === 'string' || node.type === 'template_string' ? node
+            : node.parent?.type === 'string' || node.parent?.type === 'template_string' ? node.parent : null;
+        let key = literal;
+        while (key && JS_VALUE_WRAPPERS.has(key.parent?.type)) key = key.parent;
+        const computed = key?.parent;
+        if (computed?.type === 'subscript_expression' && sameNode(computed.childForFieldName('index'), key) &&
+            sameNode(unwrapValueExpression(key, true), literal) && jsMemberName(computed) === name) {
             const call = computed.parent;
             const receiver = computed.childForFieldName('object');
             usages.push({ line: node.startPosition.row + 1, column: node.startPosition.column,

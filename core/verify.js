@@ -7,6 +7,7 @@
 
 const { detectLanguage, getParser, getLanguageAdapter, safeParse, langTraits } = require('../languages');
 const { sameNode } = require('../languages/utils');
+const { jsMemberName } = require('../languages/static-js');
 const { escapeRegExp, codeUnitCompare, NON_CALLABLE_TYPES, isOverrideMarked, isMacroNamespaceDefinition,
     isValueDefinition } = require('./shared');
 const { classDefsNamed, ownerDefinitionOf, ownerRefOf, descendsFromTargets } = require('./class-identity');
@@ -345,7 +346,7 @@ function renameIdentifierTokens(index, filePath, lineNumber, oldName, newName,
  * record of each call spans its own call node. Returns null when the range
  * does not resolve to one name token on the line.
  */
-function callTokenColumn(index, filePath, range, name, line) {
+function callTokenColumn(index, filePath, range, name, line, site = null) {
     if (!range || !filePath) return null;
     const absolute = require('path').isAbsolute(filePath)
         ? filePath : require('path').join(index.root, filePath);
@@ -363,11 +364,11 @@ function callTokenColumn(index, filePath, range, name, line) {
             const ownerView = tree && langTraits(language)?.queryBodyViews?.(tree)
                 ?.find(view => view.owns?.has(line - 1));
             if (ownerView?.tree) tree = ownerView.tree;
-            return tree ? callTokenColumnInTree(tree, content, range, name, line) : null;
+            return tree ? callTokenColumnInTree(tree, content, range, name, line, site) : null;
         });
 }
 
-function callTokenColumnInTree(tree, content, range, name, line) {
+function callTokenColumnInTree(tree, content, range, name, line, site) {
     let node = tree.rootNode.descendantForIndex(range.start, Math.max(range.start, range.end - 1));
     while (node && !(node.startIndex <= range.start && node.endIndex >= range.end)) node = node.parent;
     if (!node) return null;
@@ -394,8 +395,16 @@ function callTokenColumnInTree(tree, content, range, name, line) {
     if (!callee) return null;
     // On Function.prototype indirection the receiver names the
     // declaration. In h.call.call(h, x) the terminal call is the adapter.
-    if (range.boundCall && indirectCallKind(callee)) {
-        const receiver = callee.childForFieldName('object');
+    const adapter = range.boundCall && indirectCallKind(callee);
+    const member = adapter ? callee.childForFieldName('object') : callee;
+    // A computed call need not spell its member as an identifier at
+    // all. Never let a whole-line fallback edit an unrelated token.
+    if (member?.type === 'subscript_expression' && jsMemberName(member) === name) {
+        if (site) site.computedMember = true;
+        return null;
+    }
+    if (adapter) {
+        const receiver = member;
         const target = receiver?.type === 'member_expression' ? receiver.childForFieldName('property') : receiver;
         return isName(target) ? nameColumn(target) : null;
     }
@@ -604,21 +613,8 @@ const RECEIVER_NAME_NODES = new Set(['identifier', 'type_identifier', 'scoped_id
 
 // The JavaScript-family parser emits both p.call(...) and p["call"](...)
 // when the computed member is a static key. Use the same key resolver here.
-const INDIRECT_KEYS = new WeakMap(); // tree -> map of computed member node ids
 function indirectCallKind(fn) {
-    let key;
-    if (fn?.type === 'member_expression') {
-        key = fn.childForFieldName('property')?.text;
-    } else if (fn?.type === 'subscript_expression' && fn.childForFieldName('object')) {
-        // The resolver and argument extraction visit this same node. A
-        // computed identifier can require a walk of every enclosing scope.
-        // Do not share across different occurrences or syntax revisions.
-        const tree = fn.tree;
-        let keys = INDIRECT_KEYS.get(tree);
-        if (!keys) INDIRECT_KEYS.set(tree, keys = new Map());
-        if (!keys.has(fn.id)) keys.set(fn.id, require('../languages/static-js').jsStaticKey(fn.childForFieldName('index')));
-        key = keys.get(fn.id);
-    }
+    const key = jsMemberName(fn);
     return key === 'call' || key === 'apply' || key === 'bind' ? key : null;
 }
 
@@ -674,10 +670,13 @@ function matchingCallName(node, funcName) {
         token = fn.childForFieldName('name') || fn.namedChild(fn.namedChildCount - 1);
     }
     if (token?.text === funcName) return token;
+    if (fn.type === 'subscript_expression' && jsMemberName(fn) === funcName) return fn.childForFieldName('index');
     const indirect = indirectCallKind(fn);
-    if (indirect && indirect === funcName) return fn.childForFieldName('index') || token;
     if (indirect) {
         const object = fn.childForFieldName('object');
+        if (object?.type === 'subscript_expression' && jsMemberName(object) === funcName) {
+            return object.childForFieldName('index');
+        }
         const target = object?.type === 'member_expression' ? object.childForFieldName('property') : object;
         if (target?.text === funcName) return target;
     }
@@ -2038,7 +2037,7 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         // argument. Aliases and Function.prototype edges carry a spelling.
         const method = langTraits(language)?.nameReferenceFamily === 'js' ? indirectCallKind(funcNode) : null;
         const indirectKind = method === funcName && !call.calledAs && !call.destructured ? null : method;
-        let isMethodCall = !!method;
+        let isMethodCall = !!method || (funcNode?.type === 'subscript_expression' && jsMemberName(funcNode) != null);
         if (funcNode) {
             // member_expression (JS), attribute (Python), selector_expression (Go), field_expression (Rust)
             if (['member_expression', 'attribute', 'selector_expression', 'field_expression'].includes(funcNode.type)) {
@@ -4391,7 +4390,7 @@ function plan(index, name, options = {}) {
             if (!incoming.referenceUse) site.onlyReferences = false;
             const column = Number.isInteger(incoming.column) ? incoming.column
                 : callTokenColumn(index, incoming.absoluteFile || incoming.file, incoming.siteRange,
-                    name, incoming.line);
+                    name, incoming.line, site);
             if (Number.isInteger(column)) site.columns.push(column);
             else site.missingColumn = true;
             emittedRenameCalls.set(lineKey, site);
@@ -4406,7 +4405,7 @@ function plan(index, name, options = {}) {
             // `calledAs: 'bound'` labels a bind/call/apply site
             // (`obj.m.bind(obj)`), which spells the name (fix #397).
             if (site.calledAs && site.calledAs !== name && site.calledAs !== 'bound') continue;
-            let edit = renameIdentifierTokens(index,
+            let edit = site.computedMember ? { source: site.expression, renamed: site.expression } : renameIdentifierTokens(index,
                 site.absoluteFile || site.file, site.line, name,
                 options.renameTo, site.missingColumn ? [] : site.columns,
                 site.callCount);
@@ -4417,7 +4416,7 @@ function plan(index, name, options = {}) {
             // mode: still AST tokens only, still refused unless the row's
             // token count equals the engine's record count, so a line mixing
             // the target with an unrelated same-name token stays manual.
-            if (edit.renamed === edit.source && site.missingColumn) {
+            if (edit.renamed === edit.source && site.missingColumn && !site.computedMember) {
                 edit = renameIdentifierTokens(index,
                     site.absoluteFile || site.file, site.line, name,
                     options.renameTo, null, site.callCount);
@@ -4431,7 +4430,7 @@ function plan(index, name, options = {}) {
                 // Missing parser columns mean UCN can prove the edit is
                 // required but cannot safely synthesize it. Never fall back
                 // to whole-line regex replacement.
-                if (site.missingColumn && site.calledAs !== 'bound') {
+                if (site.missingColumn && (site.computedMember || site.calledAs !== 'bound')) {
                     const manual = {
                         file: site.file,
                         line: site.line,
