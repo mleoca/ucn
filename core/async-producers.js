@@ -249,8 +249,8 @@ function pythonScopeBindings(scope) {
     return map;
 }
 
-function jsScopeBindings(scope) {
-    const { unwrapValueExpression } = require('../languages/static-js');
+function jsScopeBindings(scope, exactImports = false) {
+    const { unwrapValueExpression, hasTypeKeyword } = require('../languages/static-js');
     const map = new Map();
     if (JS_FUNCTIONS.has(scope.type)) {
         const params = scope.childForFieldName('parameters') || scope.childForFieldName('parameter');
@@ -308,18 +308,20 @@ function jsScopeBindings(scope) {
                 // there (a default import reads `default`; a namespace
                 // import binds the module object itself).
                 const source = statement.childForFieldName('source');
-                const module = source?.namedChildren.find(part => part.type === 'string_fragment')?.text || null;
+                const module = exactImports && (source?.namedChildCount !== 1 || hasTypeKeyword(statement))
+                    ? null : source?.namedChildren.find(part => part.type === 'string_fragment')?.text || null;
                 for (const clause of statement.namedChildren) {
                     if (clause.type !== 'import_clause') continue;
                     const bind = (local, imported) => addBinding(map, local.text,
                         module && imported ? { kind: 'external', module, imported } : { kind: 'external' });
                     for (const part of clause.namedChildren) {
-                        if (part.type === 'identifier') bind(part, 'default');
+                        if (part.type === 'identifier') bind(part, exactImports ? null : 'default');
                         else if (part.type === 'named_imports') {
                             for (const specifier of part.namedChildren) {
                                 if (specifier.type !== 'import_specifier') continue;
                                 const name = specifier.childForFieldName('name');
-                                bind(specifier.childForFieldName('alias') || name, name?.text);
+                                bind(specifier.childForFieldName('alias') || name,
+                                    exactImports && hasTypeKeyword(specifier) ? null : name?.text);
                             }
                         } else if (part.type === 'namespace_import') {
                             const local = part.namedChildren.find(child => child.type === 'identifier');
@@ -434,7 +436,7 @@ function jsProgramScope(index, file, entry, memo) {
         let names = null;
         try {
             const tree = index._getParsedTree(file, index._readFile(file), entry.language);
-            if (tree) names = jsScopeBindings(tree.rootNode);
+            if (tree) names = jsScopeBindings(tree.rootNode, true);
         } catch (_) { names = null; }
         memo.set(key, names);
     }
@@ -446,13 +448,14 @@ function jsProgramScope(index, file, entry, memo) {
 // `export * from`) to the module that declares the function (fix #402).
 // With `want`, only whether some definition satisfies it is kept: a module
 // with no wanted callable of the exported name answers null unread.
-function jsModuleExportDefinitions(index, file, name, memo = new Map(), depth = 0, seen = new Set(), want = null) {
+function jsModuleExportDefinitions(index, file, name, memo = new Map(), depth = 0, seen = new Set(),
+    want = null, explicit = false) {
     const key = `${file}\0${name}`;
     if (depth > 8 || seen.has(key)) return null;
-    const memoKey = (want ? 'jswant\0' : 'jsexport\0') + key;
+    const memoKey = (explicit ? 'jsexplicit\0' : want ? 'jswant\0' : 'jsexport\0') + key;
     if (depth === 0 && memo.has(memoKey)) return memo.get(memoKey);
     seen.add(key);
-    let result = jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen, want);
+    let result = jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen, want, explicit);
     // 'absent' (the module exports no such name) only steers `export *`
     // lookups; callers get null, as for an undecided export.
     if (depth === 0) {
@@ -463,27 +466,53 @@ function jsModuleExportDefinitions(index, file, name, memo = new Map(), depth = 
 }
 const ABSENT = Object.freeze([]);
 
-function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen, want) {
+// A single module can supply many queried names. Partition its static
+// exports once per operation, including the source names of re-exports.
+function jsExportSurface(entry, memo) {
+    if (memo.has(entry)) return memo.get(entry);
+    const locals = new Map(), forwards = new Map(), stars = [];
+    let mixed = false;
+    for (const detail of entry.exportDetails || []) {
+        if (detail.isTypeExport) continue;
+        if (detail.type === 'exports' || detail.type === 'module.exports') mixed = true;
+        if (detail.source && detail.type === 're-export-all' && !detail.alias) stars.push(detail);
+        const key = detail.type === 'default' ? 'default' : detail.alias || detail.name;
+        if (detail.source) {
+            if (detail.type !== 're-export') continue;
+        } else if (detail.type !== 'default' && (detail.type !== 'named' || key === 'default')) continue;
+        const table = detail.source ? forwards : locals;
+        let definitions = table.get(key);
+        if (!definitions) table.set(key, definitions = []);
+        definitions.push(detail);
+    }
+    const surface = { locals, forwards, stars, mixed };
+    memo.set(entry, surface);
+    return surface;
+}
+
+function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen, want, explicit) {
     const entry = file ? index.files.get(file) : null;
     if (!entry || LEXICAL_FAMILY[entry.language] !== 'js' || entry.language === 'html') return null;
-    const details = (entry.exportDetails || []).filter(detail => !detail.isTypeExport);
-    const isDefault = name === 'default';
-    const local = details.filter(detail => !detail.source &&
-        (isDefault ? detail.type === 'default' : detail.type === 'named' && (detail.alias || detail.name) === name));
-    const forwarded = details.filter(detail => detail.source && detail.type === 're-export' &&
-        (detail.alias || detail.name) === name);
-    const stars = isDefault ? [] : details.filter(detail => detail.source && detail.type === 're-export-all' && !detail.alias);
+    const surface = jsExportSurface(entry, memo);
+    if (explicit && (entry.parseRecovery || surface.mixed)) return null;
+    const local = surface.locals.get(name) || [];
+    const forwarded = surface.forwards.get(name) || [];
+    const stars = name === 'default' ? [] : surface.stars;
     if (forwarded.length > 1 || (forwarded.length === 1 && local.length > 0)) return null;
     const resolveSource = specifier => {
         const relative = entry.moduleResolved?.[specifier];
         return relative ? path.resolve(index.root, relative) : null;
     };
-    if (forwarded.length === 1) {
-        const source = resolveSource(forwarded[0].source);
-        const defs = source ? jsModuleExportDefinitions(index, source, forwarded[0].name, memo, depth + 1, seen, want) : null;
+    const forward = (specifier, imported) => {
+        if (explicit && specifier.includes('\\')) return null;
+        const source = resolveSource(specifier);
+        const defs = source ? jsModuleExportDefinitions(index, source, imported,
+            memo, depth + 1, seen, want, explicit) : null;
         return defs === ABSENT ? null : defs;
-    }
+    };
+    if (forwarded.length === 1) return forward(forwarded[0].source, forwarded[0].name);
     if (local.length === 0) {
+        if (explicit) return null;
         // `export * from` re-exports every named export: exactly one
         // star source may supply the name.
         let found = null;
@@ -497,23 +526,48 @@ function jsModuleExportDefinitionsUncached(index, file, name, memo, depth, seen,
         }
         return found || ABSENT;
     }
-    const symbols = callableSymbolsByName(entry);
+    surface.symbols ||= callableSymbolsByName(entry);
+    const symbols = surface.symbols;
     if (want && !local.some(detail => (symbols.get(detail.name) || []).some(want))) return null;
     const defs = [];
     for (const detail of local) {
         const declared = (symbols.get(detail.name) || []).filter(symbol =>
             !symbol.className && (symbol.startLine === detail.line || symbol.nameLine === detail.line));
-        if (declared.length === 1) {
+        if (!explicit && declared.length === 1) {
             defs.push(declared[0]);
             continue;
         }
-        // No callable of that name in the module: no binding can map to one.
-        if (declared.length > 1 || !symbols.has(detail.name)) return null;
+        if (!explicit && (declared.length > 1 || !symbols.has(detail.name))) return null;
         const bound = jsProgramScope(index, file, entry, memo)?.get(detail.name);
+        // An explicit export can name a top-level named value import.
+        if (explicit && local.length === 1 && bound?.length === 1 && bound[0].kind === 'external') {
+            const { module, imported } = bound[0];
+            return module && imported ? forward(module, imported) : null;
+        }
         if (!bound || bound.some(binding => binding.kind !== 'def')) return null;
         for (const def of bound) {
+            // Overriding a star in the caller graph excludes competitors.
+            // Require an exact module binding, not merely a line match, and
+            // reject a live binding that may be assigned another function.
+            if (explicit && require('../languages/static-js').jsMayWriteModuleName(def.node, detail.name)) return null;
             const symbol = jsSymbolAt(symbols, detail.name, def.node);
             if (!symbol || symbol.className) return null;
+            // Keep the overload signatures attached to this implementation.
+            // A same-named signature in a nested scope is not a sibling.
+            if (explicit && def.node.type === 'function_declaration' &&
+                symbols.get(detail.name).some(s => s.isSignature)) {
+                let statement = def.node.parent?.type === 'export_statement' ? def.node.parent : def.node;
+                while ((statement = statement.previousNamedSibling)) {
+                    if (statement.type === 'comment') continue;
+                    const decl = statement.type === 'export_statement'
+                        ? statement.childForFieldName('declaration') : statement;
+                    if (decl?.type !== 'function_signature' ||
+                        decl.childForFieldName('name')?.text !== detail.name) break;
+                    const signature = jsSymbolAt(symbols, detail.name, decl);
+                    if (!signature?.isSignature) return null;
+                    defs.push(signature);
+                }
+            }
             defs.push(symbol);
         }
     }
@@ -1818,6 +1872,12 @@ module.exports = {
     createImportedProducerResolver,
     createModuleImportResolver,
     jsModuleExportDefinitions,
+    jsExplicitModuleCallables(index, file, name, memo) {
+        const surface = jsExportSurface(index.files.get(file), memo);
+        if (!surface.stars.length || (!surface.locals.has(name) && !surface.forwards.has(name))) return null;
+        const defs = jsModuleExportDefinitions(index, file, name, memo, 0, new Set(), null, true);
+        return defs?.filter(def => !def.isSignature).length === 1 ? defs : null;
+    },
     jsModuleExportReaches: (index, file, name, want, memo) =>
         !!jsModuleExportDefinitions(index, file, name, memo, 0, new Set(), want)?.some(want),
     asyncConsumerRole,

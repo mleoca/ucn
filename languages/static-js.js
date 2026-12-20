@@ -164,15 +164,65 @@ function varScope(node) {
     return null;
 }
 
-/** One stable const binding, with block and parameter shadowing. */
-function jsConstValue(node, constructedMutable = false) {
-    if (node?.type !== 'identifier') return null;
-    const tree = node.tree;
+function hasTypeKeyword(node) {
+    for (let i = 0; i < node.childCount; i++) {
+        if (node.child(i).type === 'type') return true;
+    }
+    return false;
+}
+
+function scopeState(tree) {
     let state = scopeIndexes.get(tree);
     if (!state) {
         state = { scopes: new Map(), dynamic: new Set() };
         scopeIndexes.set(tree, state);
     }
+    return state;
+}
+
+function recordWrites(tree, state) {
+    if (state.writes) return;
+    state.writes = new Map();
+    state.vars = new Map();
+    for (const write of tree.rootNode.descendantsOfType([
+        'assignment_expression', 'augmented_assignment_expression', 'update_expression',
+        'for_in_statement', 'variable_declarator',
+    ])) {
+        const kind = write.type === 'for_in_statement' && write.childForFieldName('kind');
+        if (write.type === 'variable_declarator' || kind) {
+            if (kind?.text === 'var' || write.parent?.type === 'variable_declaration') {
+                const scope = varScope(write);
+                if (!state.vars.has(scope)) state.vars.set(scope, new Map());
+                notePattern(state.vars.get(scope), write.childForFieldName('left') ||
+                    write.childForFieldName('name'), write);
+            }
+            continue;
+        }
+        notePattern(state.writes, write.childForFieldName('left') || write.childForFieldName('argument'));
+    }
+}
+
+// Conservative across nested scopes. A possible assignment anywhere, or
+// direct eval able to reach a module binding, withholds exclusivity.
+function jsMayWriteModuleName(node, name) {
+    const tree = node.tree;
+    const state = scopeState(tree);
+    recordWrites(tree, state);
+    if (state.writes.has(name) || state.vars.get(tree.rootNode.id)?.has(name)) return true;
+    if (state.eval === undefined) {
+        state.eval = tree.rootNode.descendantsOfType('call_expression').some(call => {
+            const fn = unwrapValueExpression(call.childForFieldName('function'), true);
+            return fn?.type === 'identifier' && decodeJsSpelling(fn.text, false) === 'eval';
+        });
+    }
+    return state.eval;
+}
+
+/** One stable const binding, with block and parameter shadowing. */
+function jsConstValue(node, constructedMutable = false) {
+    if (node?.type !== 'identifier') return null;
+    const tree = node.tree;
+    const state = scopeState(tree);
     const name = decodeJsSpelling(node.text, false);
     for (let scope = node.parent; scope; scope = scope.parent) {
         if (scope.type === 'with_statement') return null;
@@ -186,26 +236,7 @@ function jsConstValue(node, constructedMutable = false) {
         const value = binding.childForFieldName('value');
         if (binding.parent?.type === 'lexical_declaration' && binding.parent.child(0)?.type === 'const') return value;
         if (!constructedMutable || value?.type !== 'new_expression') return null;
-        if (!state.writes) {
-            state.writes = new Map();
-            state.vars = new Map();
-            for (const write of tree.rootNode.descendantsOfType([
-                'assignment_expression', 'augmented_assignment_expression', 'update_expression',
-                'for_in_statement', 'variable_declarator',
-            ])) {
-                const kind = write.type === 'for_in_statement' && write.childForFieldName('kind');
-                if (write.type === 'variable_declarator' || kind) {
-                    if (kind?.text === 'var' || write.parent?.type === 'variable_declaration') {
-                        const scope = varScope(write);
-                        if (!state.vars.has(scope)) state.vars.set(scope, new Map());
-                        notePattern(state.vars.get(scope), write.childForFieldName('left') ||
-                            write.childForFieldName('name'), write);
-                    }
-                    continue;
-                }
-                notePattern(state.writes, write.childForFieldName('left') || write.childForFieldName('argument'));
-            }
-        }
+        recordWrites(tree, state);
         if (binding.parent?.type === 'variable_declaration' &&
             !sameNode(state.vars.get(varScope(binding))?.get(name), binding)) return null;
         return state.writes.has(name) ? null : value;
@@ -232,5 +263,6 @@ function jsMemberName(member) {
 }
 
 module.exports = {
-    decodeJsSpelling, jsString, jsConstValue, jsStaticKey, jsMemberName, JS_VALUE_WRAPPERS, unwrapValueExpression,
+    decodeJsSpelling, jsString, jsConstValue, jsMayWriteModuleName, jsStaticKey, jsMemberName,
+    JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword,
 };

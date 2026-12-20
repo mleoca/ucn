@@ -7,7 +7,8 @@
 
 const { ReceiverTypeMap, typeOrigin } = require('./type-evidence');
 const { referenceScope, scopeFields, jsReachesScope } = require('./lexical-scope');
-const { jsMemberName, jsConstValue, decodeJsSpelling, JS_VALUE_WRAPPERS, unwrapValueExpression } = require('./static-js');
+const { jsMemberName, jsConstValue, decodeJsSpelling, JS_VALUE_WRAPPERS,
+    unwrapValueExpression, hasTypeKeyword } = require('./static-js');
 
 
 const {
@@ -2718,13 +2719,6 @@ function loadArgument(args, callee, single = false) {
     }
     const shadowed = callee.type === 'identifier' && !isNodeRequire(callee);
     return { arg: first, spec: shadowed ? null : literalLoadSpecifier(first), shadowed };
-}
-
-function hasTypeKeyword(node) {
-    for (let i = 0; i < node.childCount; i++) {
-        if (node.child(i).type === 'type') return true;
-    }
-    return false;
 }
 
 // The star is a direct token or part of a namespace export. Comments,

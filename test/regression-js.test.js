@@ -18,6 +18,97 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #921: explicit ESM function exports take precedence over stars', () => {
+    const fixtures = (body, ext = 'js') => ({
+        ['star.' + ext]: 'export function probe(){}',
+        ['named.' + ext]: 'export function probe(){}\nexport function own(){}',
+        ['forward.' + ext]: body,
+        ['reader.' + ext]: [
+            "import * as p from './forward';",
+            "import {probe} from './forward';",
+            'export function viaNamespace(){return p.probe()}',
+            'export function viaName(){return probe()}',
+        ].join('\n'),
+    });
+    const check = (files, winner, ext = 'js', incomplete = false) => {
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const name of ['probe', 'own']) {
+                for (const def of index.symbols.get(name) || []) {
+                    const c = index.context(name, { file: def.relativePath, line: def.startLine });
+                    assert.ok(c.meta.account.conserved);
+                    const id = def.relativePath + ':' + name;
+                    const sites = c.callers.filter(r => r.relativePath === 'reader.' + ext);
+                    const possible = c.unverifiedCallers.filter(r => r.relativePath === 'reader.' + ext);
+                    if (winner) {
+                        // The independent provenance check can withhold the
+                        // winning binding when a private homonym is present.
+                        assert.deepStrictEqual(sites.map(r => r.line), id === winner && !incomplete ? [3, 4] : [], id);
+                        assert.deepStrictEqual(possible.map(r => [r.line, r.reason]), id === winner && incomplete ?
+                            [[3, 'provenance-incomplete'], [4, 'provenance-incomplete']] : [], id);
+                    } else if (def.relativePath === 'star.' + ext) {
+                        // A reassignment may make the star's implementation
+                        // the live export. Never exclude the actual target.
+                        assert.deepStrictEqual([...sites, ...possible].map(r => r.line).sort(), [3, 4]);
+                    }
+                }
+            }
+            if (!winner) return;
+            for (const name of ['viaNamespace', 'viaName']) {
+                const calls = index.findCallees(index.symbols.get(name)[0], { includeMethods: true, collectAccount: true });
+                assert.deepStrictEqual(calls.filter(r => r.tier === 'confirmed')
+                    .map(r => r.relativePath + ':' + r.name), [winner], name);
+            }
+        } finally { rm(dir); }
+    };
+
+    for (const [label, body, winner, incomplete] of [
+        ['local', 'export function probe(){}', 'forward.js:probe'],
+        ['local alias', 'function probe(){}\nfunction own(){}\nexport {own as probe};', 'forward.js:own', true],
+        ['const arrow', 'export const probe=()=>{};', 'forward.js:probe'],
+        ['named', "export {probe} from './named';", 'named.js:probe'],
+        ['renamed', "export {own as probe} from './named';", 'named.js:own'],
+        ['module binding', "import {probe} from './named'; function other(){function probe(){}} export {probe};", 'named.js:probe', true],
+    ]) it('resolves ' + label + ' in both declaration orders', () => {
+        const star = "export * from './star';";
+        check(fixtures(star + '\n' + body), winner, 'js', incomplete);
+        check(fixtures(body + '\n' + star), winner, 'js', incomplete);
+    });
+
+    it('keeps the explicit TypeScript implementation and its overloads', () => {
+        const files = fixtures("export * from './star'; export {probe} from './named';", 'ts');
+        files['named.ts'] = [
+            'export function probe(a:string):string;',
+            '// second signature',
+            'export function probe(a:number):number;',
+            'export function probe(a:any):any{return a}',
+        ].join('\n');
+        files['reader.ts'] = "import * as p from './forward';\nexport function run(){return p.probe(1)}";
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const calls = index.findCallees(index.symbols.get('run')[0], { includeMethods: true, collectAccount: true });
+            assert.deepStrictEqual(calls.map(r => [r.relativePath, r.startLine, !!r.isSignature]),
+                [['named.ts', 1, true], ['named.ts', 3, true], ['named.ts', 4, false]]);
+        } finally { rm(dir); }
+    });
+
+    it('follows a named value import next to a type import', () => {
+        const files = fixtures("export * from './star';\nimport {probe, type T} from './named'; export {probe, type T};", 'ts');
+        files['named.ts'] += '\nexport type T=number;';
+        check(files, 'named.ts:probe', 'ts');
+    });
+
+    for (const write of ['probe=swap', '(probe)=swap', 'pr\\u006fbe=swap', "eval('probe=swap')",
+        '({probe}={probe:swap})', 'function install(){probe=swap} install()']) {
+        it('retains the live target after ' + write, () => {
+            check(fixtures("export * from './star';\nimport {probe as swap} from './star';\n" +
+                'export function probe(){}\n' + write + ';'), null);
+        });
+    }
+});
+
 describe('fix #926: structural wildcard and type re-exports', () => {
     for (const ext of ['js', 'ts']) it('uses the star token and namespace alias in .' + ext, () => {
         const dir = tmp({

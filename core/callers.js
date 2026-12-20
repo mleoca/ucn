@@ -15746,6 +15746,15 @@ function _esmDefaultImportIsAnonymous(index, file, name) {
 const _ANONYMOUS_DEFAULT_VALUES = new Set(['arrow_function', 'function_expression', 'function',
     'generator_function', 'class']);
 
+// Explicit ESM exports take precedence over wildcard re-exports regardless
+// of source order. Only suppress a wildcard for one proven runtime binding.
+function _explicitEsmCallables(index, file, name) {
+    const entry = index.files.get(file);
+    if (!(entry?.exportDetails?.length > 1) || langTraits(entry.language)?.nameReferenceFamily !== 'js') return null;
+    const memo = index._opMemo?.('explicitEsmCallable') || new Map();
+    return require('./async-producers').jsExplicitModuleCallables(index, file, name, memo);
+}
+
 function _nameBindingReaches(index, startAbs, name, targetFiles, maxDepth = 4, options = {}) {
     // The same export path is asked once per competing definition and again
     // by caller/callee projections in a composed command. The graph and file
@@ -15791,6 +15800,11 @@ function _nameBindingReaches(index, startAbs, name, targetFiles, maxDepth = 4, o
     for (let d = 0; d <= maxDepth && frontier.length > 0; d++) {
         const next = [];
         for (const [abs, attr, viaAlternative] of frontier) {
+            const owned = !exactName && targetName && _explicitEsmCallables(index, abs, attr);
+            if (owned) {
+                if (owned[0].name === targetName && targetFiles.has(owned[0].file)) return finish('yes');
+                continue;
+            }
             // A target file is reached under a name the file itself
             // exposes. One whose only definitions of the name are members
             // assigned to some other value is walked like any other file.
@@ -19941,6 +19955,11 @@ function _calleeExportDefinitions(index, startAbs, exposedName, language, call, 
             if (!fe) { unknown = true; continue; }
             const hopAlternative = viaAlternative ||
                 (!!fe.configurationItems && !!moduleItemNamed(index, abs, attr));
+            const owned = _explicitEsmCallables(index, abs, attr);
+            if (owned && owned.every(shapeMatches)) {
+                for (const def of owned) matches.set(`${def.file}:${def.startLine}`, def);
+                continue;
+            }
             if (maxDepth === Infinity && !hopAlternative) {
                 const imports = _moduleImportBindings(fe).filter(b => (b.alias || b.name) === attr);
                 // Preserve normal same-name routing (including a self-import
