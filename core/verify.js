@@ -7404,7 +7404,9 @@ function plan(index, name, options = {}) {
             change.newExpression = renamed;
             tagTokenEdit(change, { ...edit, columns, renamed, count: columns.length });
         });
-    if (esmPin && !esmRisk && !valueReferenceRename && !typePass) {
+    // Classes have runtime namespace keys as well as type references.
+    // The type pass alone does not see a destructured constructor.
+    if (esmPin && !esmRisk && !valueReferenceRename && (!typePass || def.type === 'class')) {
         const { sites, risk } = require('./esm-rename').namespaceSites(index, def, readPlanUsages(), changes);
         esmRisk = risk;
         const lines = new Map();

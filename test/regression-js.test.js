@@ -17399,6 +17399,53 @@ describe('fix #969: a fixed ESM public alias keeps its name when the source chan
     });
 });
 
+describe('fix #1033: destructured ESM constructors retain their runtime keys', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const imports = 'import * as api from "./index.js";';
+    for (const [file, binding, expected, local] of [
+        ['use.js', 'const {Read: Run}=api;', 'const {Load: Run}=api;'],
+        ['use.jsx', 'const {Read=null}=api;', 'const {Load: Read=null}=api;', 'Read'],
+        ['use.ts', 'const {Read: Run}=api as typeof api;', 'const {Load: Run}=api as typeof api;'],
+        ['use.tsx', 'const Run=(({Read:x})=>x)(api);', 'const Run=(({Load:x})=>x)(api);'],
+        ['use.js', 'let Run;({Read: Run}=api);', 'let Run;({Load: Run}=api);'],
+        ['use.ts', 'const hold=api;const {Read:Run}=hold;', 'const hold=api;const {Load:Run}=hold;'],
+        ['use.js', 'const {Read:Run}={...api};', 'const {Load:Run}={...api};'],
+    ]) it(file + ' ' + binding, () => {
+        const run = 'export function run(){return new ' + (local || 'Run') + '()}';
+        const dir = tmp({
+            'first.js': 'export class Read{}',
+            'second.js': 'export class Read{}',
+            'index.js': 'export * from "./first.js"; export {Read} from "./second.js";',
+            [file]: [imports, binding, run].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            for (const provider of ['first.js', 'second.js']) {
+                const plan = execute(index, 'plan', { name: provider + ':1:Read', renameTo: 'Load' }).result;
+                const { contents } = applyRenamePlan(dir, plan);
+                assert.strictEqual(contents[provider], 'export class Load{}');
+                if (provider === 'first.js') assert.strictEqual(contents[file], undefined);
+                else assert.strictEqual(contents[file], [imports, expected, run].join('\n'));
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not follow a rebound receiver, distinct local parameter or overridden spread', () => {
+        const source = [
+            'import * as api from "./source.js";',
+            'let box=api;box=other;const {Read:x}=box;',
+            'function fn(api){const {Read:y}=api; return y}',
+            'const {Read:z}={...api,Read:Other};',
+        ].join('\n');
+        const dir = tmp({ 'source.js': 'export class Read{}', 'consumer.js': source });
+        try {
+            const plan = execute(idx(dir), 'plan', { name: 'source.js:1:Read', renameTo: 'Load' }).result;
+            const { contents } = applyRenamePlan(dir, plan);
+            assert.strictEqual(contents['consumer.js'] ?? source, source);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #971: a namespace rename checks the exact receiver and token', () => {
     const { applyRenamePlan } = require('./helpers');
     const source = 'export function load(s) {return s+1}\nexport function other(s) {return s+7}';

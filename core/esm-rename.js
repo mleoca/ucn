@@ -178,8 +178,12 @@ function protectPublicAliases(index, def, changes, retain) {
 // argument of a call to that very function expression. An earlier spread
 // erases its position. Comments do not count as arguments or parameters.
 function patternInput(pattern) {
+    if (pattern?.parent?.type === 'required_parameter') pattern = pattern.parent;
     const parent = pattern?.parent;
     if (parent?.type === 'variable_declarator') return parent.childForFieldName('value');
+    if (parent?.type === 'assignment_expression' && sameNode(parent.childForFieldName('left'), pattern)) {
+        return parent.childForFieldName('right');
+    }
     if (parent?.type !== 'formal_parameters') return null;
     let fn = parent.parent;
     if (fn?.type !== 'arrow_function' && fn?.type !== 'function_expression') return null;
@@ -241,11 +245,18 @@ function namespaceSites(index, def, usages, changes) {
             safeParse(getParser(entry.language), content);
         if (!tree) continue;
         const memo = new Map();
+        const { jsConstValue, unwrapValueExpression } = require('../languages/static-js');
         function receiver(node, depth = 0) {
+            node = unwrapValueExpression(node, true);
             if (!node || depth > 12) return null;
             if (node.type === 'identifier') {
                 const binding = bindings.get(node.text);
-                if (!binding || referenceScope(node, entry.language, memo) !== 'module') return null;
+                if (!binding || referenceScope(node, entry.language, memo) !== 'module') {
+                    // A const alias of a namespace retains its identity.
+                    // Do not follow a copied object that could be mutated.
+                    const value = unwrapValueExpression(jsConstValue(node), true);
+                    return value?.type === 'identifier' ? receiver(value, depth + 1) : null;
+                }
                 const { b, source } = binding;
                 return b.kind === 'namespace' ? source : namespace(source, publicName(b.name), 0);
             }
@@ -253,7 +264,6 @@ function namespaceSites(index, def, usages, changes) {
                 return namespace(receiver(node.childForFieldName('object'), depth + 1),
                     node.childForFieldName('property')?.text, 0);
             }
-            if (node.type === 'parenthesized_expression') return receiver(node.firstNamedChild, depth + 1);
             if (node.type === 'await_expression') {
                 const call = node.firstNamedChild;
                 if (call?.childForFieldName('function')?.type === 'import') {
@@ -288,8 +298,14 @@ function namespaceSites(index, def, usages, changes) {
             } else if (parent.type === 'pair_pattern' && sameNode(parent.childForFieldName('key'),
                 token.parent.type === 'computed_property_name' ? token.parent : token) ||
                 token.type === 'shorthand_property_identifier_pattern') {
-                const pattern = parent.type === 'pair_pattern' ? parent.parent : parent;
-                source = receiver(patternInput(pattern));
+                const pattern = parent.type === 'pair_pattern' || parent.type === 'object_assignment_pattern'
+                    ? parent.parent : parent;
+                let input = unwrapValueExpression(patternInput(pattern), true);
+                // Only an immediate single spread has no competing keys
+                // and no time for another statement to replace a property.
+                if (input?.type === 'object' && input.namedChildCount === 1 &&
+                    input.firstNamedChild.type === 'spread_element') input = input.firstNamedChild.firstNamedChild;
+                source = receiver(input);
                 if (parent.type !== 'pair_pattern') shorthand = 'binding';
             } else if (token.type === 'shorthand_property_identifier' && bare &&
                 referenceScope(token, entry.language, memo) === 'module') {
