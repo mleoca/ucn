@@ -73,7 +73,7 @@ function fixture(t) {
                         rows: require('../eval/' + step + '-cases').CASES.map(({ id }) => ({ id })),
                     totals: { judged: 1, notJudged: 0 }, allowMissing: false, missing: [],
                     runners: tools('cargo-test dotnet-test go-test jest maven mocha node-test pytest vitest'),
-                    toolchains: tools('ts py go rs java cs cpp'),
+                    toolchains: tools(step === 'check-matrix' ? 'ts py go rs java cs cpp js' : 'ts py go rs java cs cpp'),
                 });
             } else write(path.join(reports, 'result.json'), { passed: true });
             return 0;
@@ -109,7 +109,7 @@ describe('local release verification', () => {
         assert.equal(receipt.sha, state.sha);
         assert.equal(receipt.version, require('../package.json').version);
         assert.equal(receipt.digest, createHash('sha256').update(fs.readFileSync(receipt.path)).digest('hex'));
-        assert.equal(receipt.steps.replay.commits, 320);
+        assert.equal(receipt.steps.replay.commits, 360);
         assert.equal(receipt.steps.test.pass, 324);
         assert.equal(receipt.steps['check-matrix'].tools.py, '1.2');
         assert.ok(Object.values(receipt.steps).every(step => step.ms >= 0));
@@ -202,6 +202,24 @@ describe('local release verification', () => {
             await assert.rejects(verify(root, ops), /Incomplete toolchain|incomplete history|Incomplete case list|zero skips/);
             assert.throws(approval, /No current/);
         }
+    });
+
+    it('fix #1049: rejects a check matrix without the Node runtime witness', async t => {
+        const { root, ops, approval } = fixture(t);
+        const run = ops.run;
+        ops.run = async (args, context) => {
+            const result = await run(args, context);
+            const dir = context.env.UCN_EVAL_REPORTS_DIR;
+            if (path.basename(dir) === 'check-matrix') {
+                const file = path.join(dir, 'check-matrix-today.json');
+                const report = read(file);
+                delete report.toolchains.js;
+                write(file, report);
+            }
+            return result;
+        };
+        await assert.rejects(verify(root, ops), /Incomplete toolchain coverage for check-matrix/);
+        assert.throws(approval, /No current/);
     });
 
     it('rejects new gate sequences until the local plan includes them', t => {

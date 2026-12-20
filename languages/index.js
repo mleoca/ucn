@@ -444,6 +444,9 @@ const STRUCTURAL_TRAITS = {
     // which one callable runs. TypeScript reports the mismatch at compile time
     // and Python raises at run time, so there it stays evidence (fix #421).
     lenientCallArity: false,
+    // A guarded trailing parameter merits review on omission. This never
+    // changes binding, overload selection or the declaration's arity.
+    guardedTrailingParameters: null,
     // Whether a decorator REPLACES the callable it decorates with its own
     // return value (Python/JS decorators, fix #364). What a decorated async
     // function's call returns is then decided by the decorator, not by the
@@ -1240,6 +1243,7 @@ const LANGUAGES = {
             storedPromises: true,
             knownAsyncGlobals: ['fetch'],
             lenientCallArity: true,
+            guardedTrailingParameters: (node, params) => require('./javascript').guardedTrailingParameters(node, params),
             testFileCandidates: (base, ext) => [`${base}.test${ext}`, `${base}.spec${ext}`, `${base}.test.ts`, `${base}.test.js`, `${base}.spec.ts`, `${base}.spec.js`],
             testDirs: ['__tests__'],
         },
@@ -2053,6 +2057,7 @@ const LANGUAGES = {
             checkDirectiveTarget: 'next-line',
             checkDirectiveBarrier: text => text.startsWith('/*'),
             lenientCallArity: true,
+            guardedTrailingParameters: (node, params) => require('./javascript').guardedTrailingParameters(node, params),
             // Embedded scripts supply their own parse trees.
             physicalCallTokenSyntax: false,
             // The script source with its rows and columns kept, parsed in its

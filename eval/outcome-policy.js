@@ -1066,8 +1066,8 @@ const OUTCOME_GATE_THRESHOLDS = Object.freeze({
     // check began to answer by change kind.
     knownCheckFalseReady: Object.freeze({}),
     requireCheckCoverage: true,
-    // BLOCKED means a break was observed. A BLOCKED verdict on a change the
-    // toolchain accepts outside the changed lines is a wrong observation.
+    // BLOCKED reports a static conflict. Score a false block when the
+    // toolchain accepts the change outside the changed lines.
     maxCheckBlockedOnClean: 0,
     // Kinds that are inert by construction: a new file under new names, a
     // statement that binds nothing. Every one the toolchain accepts must be

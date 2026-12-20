@@ -87,7 +87,7 @@ function resultExitCode(command, result) {
     }
     // Symbol-mode check (verify): a mismatch or unresolved call-site tier is
     // review-required and must fail a CI gate.
-    return (Number(result.mismatches || 0) > 0 ||
+    return (Number(result.mismatches || 0) > 0 || result.uncertainDetails?.some(site => site.omittedParameters) ||
         Number(result.unverifiedCount || 0) > 0) ? 1 : 0;
 }
 

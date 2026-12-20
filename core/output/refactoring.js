@@ -556,6 +556,9 @@ function formatVerifyJson(result) {
                 patterns: m.patterns,
             })),
             uncertainDetails: result.uncertainDetails.map(u => ({
+                ...(u.omittedParameters && { omittedParameters: u.omittedParameters }),
+                ...(u.guardedParameters && { guardedParameters: u.guardedParameters }),
+                ...(u.unusedParameters && { unusedParameters: u.unusedParameters }),
                 file: u.file,
                 line: u.line,
                 expression: u.expression,

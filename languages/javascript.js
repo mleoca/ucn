@@ -8826,6 +8826,117 @@ function guardedNames(test, truthy, names = new Set()) {
     return names;
 }
 
+// Only a standalone statement in the callable's own block can protect
+// later reads. A nested return or assignment need not run, and a hoisted
+// function can read its closure before the statement executes.
+function omissionGuard(stmt) {
+    if (stmt.type === 'if_statement') {
+        const condition = withoutParens(stmt.childForFieldName('condition'));
+        const test = condition?.childForFieldName('operator')?.text;
+        if (!['!', '==', '==='].includes(test)) return null;
+        const subject = test === '!' ? withoutParens(condition.childForFieldName('argument')) :
+            withoutParens(condition.childForFieldName('left'));
+        if (subject?.type !== 'identifier' || !guardedNames(condition, false).has(subject.text)) return null;
+        let exit = stmt.childForFieldName('consequence');
+        if (exit?.type === 'statement_block') exit = exit.namedChildren.find(n => n.type !== 'comment');
+        if (exit?.type === 'return_statement') return { token: subject, end: stmt.endIndex };
+    }
+    if (stmt.type !== 'expression_statement') return null;
+    const write = withoutParens(stmt.firstNamedChild);
+    if (!TS_ASSIGNMENTS.includes(write?.type)) return null;
+    const token = write.childForFieldName('left');
+    if (token?.type !== 'identifier') return null;
+    let value = withoutParens(write.childForFieldName('right'));
+    if (write.type === 'assignment_expression') {
+        if (value?.type !== 'binary_expression' || !['||', '??'].includes(value.childForFieldName('operator')?.text) ||
+            value.childForFieldName('left')?.type !== 'identifier' || value.childForFieldName('left').text !== token.text) return null;
+        value = withoutParens(value.childForFieldName('right'));
+    } else if (!['||=', '??='].includes(write.childForFieldName('operator')?.text)) return null;
+    if (value?.type !== 'object' || value.namedChildren.some(n => n.type !== 'comment')) return null;
+    return { token, end: stmt.endIndex };
+}
+
+// A fallback object makes a direct property read possible. Do not extend
+// that evidence to calls, chained reads, rebinding or nested functions.
+function readsAfterGuard(ref, guard, fn) {
+    if (sameNode(ref, guard.token)) return true;
+    if (ref.startIndex < guard.end) return false;
+    const read = ref.parent;
+    if (read.type !== 'member_expression' || !sameNode(read.childForFieldName('object'), ref)) return false;
+    let value = read;
+    while (value.parent?.type === 'parenthesized_expression') value = value.parent;
+    if (['member_expression', 'subscript_expression', 'call_expression', 'new_expression',
+        'assignment_expression', 'augmented_assignment_expression', 'update_expression'].includes(value.parent?.type)) return false;
+    for (let at = value.parent; at && !sameNode(at, fn); at = at.parent) {
+        if (FUNCTION_NODE_TYPES.has(at.type)) return false;
+    }
+    return true;
+}
+
+// Evidence for review, never a proof that omission preserves behavior.
+// Check each occurrence, including in closures. A single unguarded read
+// or another binding of the same spelling defeats the inference.
+function guardedTrailingParameters(fn, params) {
+    const body = fn?.childForFieldName('body');
+    const list = fn?.childForFieldName('parameters')?.namedChildren.filter(n => n.type !== 'comment');
+    if (!body || fn.hasError || !list || list.length !== params.length ||
+        list.some((p, i) => p.type !== 'identifier' || p.text !== params[i].name || p.text.includes('\\')) ||
+        new Set(list.map(p => p.text)).size !== list.length) return null;
+    const seen = new Set(), unsafe = new Set();
+    const names = new Set(list.map(p => p.text));
+    const guards = new Map();
+    if (body.type === 'statement_block') {
+        for (const stmt of body.namedChildren) {
+            const guard = omissionGuard(stmt);
+            if (guard && names.has(guard.token.text) && !guards.has(guard.token.text)) guards.set(guard.token.text, guard);
+        }
+    }
+    const guarded = ref => {
+        const name = ref.text;
+        const parent = ref.parent;
+        if (guards.has(name) && readsAfterGuard(ref, guards.get(name), fn)) return true;
+        if (parent.childForFieldName('optional_chain') &&
+            (sameNode(ref, parent.childForFieldName('object')) ||
+             sameNode(ref, parent.childForFieldName('function')))) {
+            // Grouping ends a chain. A following ordinary access may throw.
+            let top = parent;
+            while (top.parent?.type === 'parenthesized_expression') top = top.parent;
+            if (sameNode(top, parent) || !['member_expression', 'subscript_expression', 'call_expression']
+                .includes(top.parent?.type)) return true;
+        }
+        if (parent.type === 'binary_expression' && sameNode(ref, parent.childForFieldName('left')) &&
+            ['&&', '??', '||'].includes(parent.childForFieldName('operator')?.text)) return true;
+        for (let child = ref, up = parent; up && !sameNode(up, fn); child = up, up = up.parent) {
+            if (FUNCTION_NODE_TYPES.has(up.type)) break;
+            if (up.type === 'binary_expression' && up.childForFieldName('operator')?.text === '&&' &&
+                sameNode(child, up.childForFieldName('right')) &&
+                guardedNames(up.childForFieldName('left'), true).has(name)) return true;
+            if (up.type !== 'if_statement' && up.type !== 'ternary_expression') continue;
+            const test = up.childForFieldName('condition');
+            if (sameNode(child, test) && presentOnBranch(test, true) === name) {
+                if (up.childForFieldName('alternative')?.descendantsOfType('throw_statement').length) return false;
+                return true;
+            }
+            if (sameNode(child, up.childForFieldName('consequence')) &&
+                guardedNames(test, true).has(name)) return true;
+        }
+        return false;
+    };
+    for (const ref of body.descendantsOfType(['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern'])) {
+        if (ref.text.includes('\\') || ref.text === 'arguments' || ref.text === 'eval') return null;
+        if (!names.has(ref.text) || unsafe.has(ref.text)) continue;
+        if (ref.type === 'identifier' && guarded(ref)) seen.add(ref.text);
+        else unsafe.add(ref.text);
+    }
+    // No occurrence anywhere in a fully parsed body is distinct evidence.
+    // Preserve that distinction so the user can see which names are unused.
+    const evidence = new Map();
+    for (const name of names) {
+        if (!unsafe.has(name)) evidence.set(name, seen.has(name) ? 'guarded' : 'unused');
+    }
+    return evidence;
+}
+
 // A switch has one lexical scope across its clauses. A constant within
 // this clause wins over an outer parameter. Another clause's binding can
 // hide that parameter too, but we do not know that it was initialized.
@@ -9275,6 +9386,7 @@ module.exports = {
     classMemberRole,
     typedLiteralMembers,
     checkSuppressedAt,
+    guardedTrailingParameters,
     checkDirectiveComment,
     checkFileDirectiveComment,
     checkedImportAt,

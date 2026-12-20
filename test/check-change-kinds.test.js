@@ -7,8 +7,8 @@
  * return) before and after a change; core/capture.js asks whether an added
  * declaration can be reached by anything that existed; core/deletion.js
  * assesses a deleted declaration from its base record. core/check.js turns
- * those into one verdict per changed symbol: blocked (a break was
- * observed), review (can reach existing code, not settled) or ready
+ * those into one verdict per changed symbol: blocked (a static conflict
+ * was found), review (can reach existing code, not settled) or ready
  * (nothing that existed depends on the change).
  */
 
@@ -344,6 +344,62 @@ describe('change kinds: what a change did to a callable\'s contract', () => {
     });
 });
 
+describe('fix #1049: omitted arguments guarded in JavaScript', () => {
+    it('keeps the affected calls and the stricter exit when the declaration did not gain a parameter', () => {
+        const dir = repo({ 'app.js': 'function cost(x, tax) { return x; }\ncost(1);\n' });
+        try {
+            write(dir, 'app.js', 'function cost(x, tax) { if (tax) return x + tax; return x; }\ncost(1);\ncost(2);\n');
+            const result = checked(dir);
+            const item = result.changed.find(it => it.name === 'cost');
+            assert.strictEqual(result.trust.status, 'REVIEW_REQUIRED');
+            assert.strictEqual(result.trust.passes, true);
+            assert.strictEqual(checked(dir, { strict: true }).trust.passes, false);
+            assert.strictEqual(item.signatureMismatches, 0);
+            assert.deepStrictEqual(item.guardedOmissions.map(site => [site.file, site.line, site.guardedParameters]),
+                [['app.js', 2, ['tax']], ['app.js', 3, ['tax']]]);
+            assert.strictEqual(item.reviewGuide.reason, 'guarded-omission');
+            assert.strictEqual(item.reviewGuide.line, 2);
+            assert.match(output.formatCheck(result), /app\.js:3 .*omitted tax/);
+            const { spawnSync } = require('node:child_process');
+            const answer = spawnSync(process.execPath, [require('./helpers').CLI_PATH, dir, 'check', 'cost', '--json'],
+                { encoding: 'utf8' });
+            assert.strictEqual(answer.status, 1, answer.stderr);
+            const json = JSON.parse(answer.stdout).data;
+            assert.strictEqual(json.mismatches, 0);
+            assert.deepStrictEqual(json.uncertainDetails.map(row => row.guardedParameters), [['tax'], ['tax']]);
+        } finally { rm(dir); }
+    });
+
+    it('fix #1050: displays unused and guarded names separately on one short call', () => {
+        const dir = repo({ 'app.js': 'function cost(x) { return x; }\ncost(1);\n' });
+        try {
+            edit(dir, 'app.js', 'cost(x) { return x;', 'cost(x, tax, memo) { if (!tax) return x; return tax.value;');
+            const result = checked(dir);
+            assert.strictEqual(result.trust.status, 'REVIEW_REQUIRED');
+            assert.strictEqual(result.trust.ready, 0);
+            const [site] = result.changed.find(it => it.name === 'cost').guardedOmissions;
+            assert.deepStrictEqual(site.omittedParameters, ['tax', 'memo']);
+            assert.deepStrictEqual(site.guardedParameters, ['tax']);
+            assert.deepStrictEqual(site.unusedParameters, ['memo']);
+            assert.match(output.formatCheck(result), /app\.js:2 .*omitted tax, memo .*guarded tax, unused memo/);
+            assert.strictEqual(checked(dir, { strict: true }).trust.passes, false);
+        } finally { rm(dir); }
+    });
+
+    it('keeps a genuine mismatch when a second caller only omits a guarded tail', () => {
+        const dir = repo({ 'app.js': 'function cost(x) { return x; }\ncost(1);\ncost(1, {});\n' });
+        try {
+            edit(dir, 'app.js', 'cost(x) { return x;', 'cost(x, tax, opts) { return x + tax.rate + (opts?.extra ?? 0);');
+            const result = checked(dir);
+            const item = result.changed.find(it => it.name === 'cost');
+            assert.strictEqual(result.trust.status, 'BLOCKED');
+            assert.strictEqual(item.signatureMismatches, 1);
+            assert.strictEqual(item.mismatches[0].line, 2);
+            assert.deepStrictEqual(item.guardedOmissions.map(site => site.line), [3]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('check: a verdict per changed symbol, by what the change did', () => {
     const APP = [
         'def helper(x):',
@@ -466,7 +522,7 @@ describe('check: a verdict per changed symbol, by what the change did', () => {
             assert.strictEqual(result.changed[0].mismatches.length, 13);
             const text = output.formatCheck(result);
             assert.strictEqual((text.match(/↳ use\.py:\d+ {2}total \+= widened\(\d+\) {2}expected 2 arg\(s\), got 1/g) || []).length, 13);
-            assert.match(text, /BLOCKED \(1\) — a break was observed:/);
+            assert.match(text, /BLOCKED \(1\) — static checks found a conflict:/);
         } finally { rm(dir); }
     });
 
@@ -590,7 +646,7 @@ describe('check: the answer survives a character budget', () => {
             assert.ok(cut.length <= 1200);
             assert.match(cut, /^TRUST: BLOCKED — /m);
             // Forty breaks do not push what is ready out of the answer.
-            assert.match(cut, /BLOCKED \(1\) — a break was observed:\n {2}widened \(lib\.py:1\)/);
+            assert.match(cut, /BLOCKED \(1\) — static checks found a conflict:\n {2}widened \(lib\.py:1\)/);
             assert.match(cut, /\.\.\. \+\d+ more/);
             assert.match(cut, /READY \(2\) — no unresolved exposure in the modeled checks:\n {2}tidy \(lib\.py:5\) \[MODIFIED, contract unchanged\]/);
             // A budget too small for any section still states the verdict.

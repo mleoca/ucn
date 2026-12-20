@@ -536,7 +536,7 @@ describe('command trust matrix: fail-closed proof coverage', () => {
 
     it('the matrices run with every toolchain they judge by, and a missing one fails them', () => {
         const { evaluationMatrix } = require('../eval/run-ci-plan');
-        const { TOOLCHAINS } = require('../eval/run-deletion-matrix');
+        const { TOOLCHAINS } = require('../eval/run-check-matrix');
         const { RUNNERS } = require('../eval/run-test-unit-matrix');
         const pkg = require('../package.json');
         const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/eval.yml'), 'utf8');
@@ -576,6 +576,7 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         // by the action's version step).
         const setup = `${workflow}\n${action}`;
         const provided = {
+            js: () => /uses: actions\/setup-node@/.test(workflow),
             ts: () => lock.packages['node_modules/typescript'],
             py: () => lock.packages['node_modules/pyright'],
             go: () => /uses: actions\/setup-go@/.test(workflow),

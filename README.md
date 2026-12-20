@@ -261,10 +261,15 @@ Ordinary text-mode command errors also exit 2. JSON keeps exit 0 for successful
 empty results and exit 1 for command errors (`meta.ok: false` plus `error`).
 An exception inside UCN is reported as `Internal error: ...` (JSON adds
 `meta.internalError: true`), never as an answer about the code.
-Target-less `check` exits 1 when `TRUST` is `BLOCKED` (a break was observed),
+Target-less `check` exits 1 when `TRUST` is `BLOCKED` (static checks found a conflict),
 0 for other completed checks, and 2 if it could not run. `--strict` also exits
 1 for `REVIEW_REQUIRED`. `check <symbol>` exits 1 for a signature
-mismatch or an unverified call site.
+mismatch, an unverified call site or a short JavaScript call flagged for
+review. In plain JavaScript, the body may guard a trailing parameter, give
+it a fallback value or leave it unused. An unused name alone does not
+relax a constructor check. Diff mode sends omissions to review when every
+missing argument qualifies. Test the old call’s result and side effects
+with the arguments absent.
 
 Outside `--lines`, `find`, text `search`, `deadcode`, `api`, and
 `repo --sections=files` default to a maximum of 500 results. `find` text shows

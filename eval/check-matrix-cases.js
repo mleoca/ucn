@@ -2441,4 +2441,41 @@ CASES.push(
         after: { 'lib.ts': L('const parts: string = ["a", "b", "c"].join(1);', 'export const source = parts;') } },
 );
 
+// Exercise the old call on both trees. The witness stays outside the edit.
+// Check the return value AND a side effect so a silent change fails too.
+for (const [id, params, body, expect, answer, detail] of [
+    ['short-circuit', 'log, options', 'if (options && options.upper) return 2;', 'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    ['optional-read', 'log, source, options', 'if ((options?.size ?? 0) || (source ?? "").length) return 2;',
+        'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    ['branch', 'log, mode', 'if (mode) { log.push(mode); return 2; }', 'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,inferred-return-contract)'],
+    ['undefined', 'log, mode', 'if (mode !== undefined) log.push(mode);', 'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    // #1050: a runtime default, a terminating guard and an unused tail.
+    // The last two controls still throw when the old call omits options.
+    ['fallback', 'log, options', 'options = options || {}; if (options.upper) return 2;',
+        'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    ['early-return', 'log, options', 'if (!options) return 1; if (options.upper) return 2;',
+        'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    ['unused', 'log, options', '', 'clean', 'REVIEW_REQUIRED', 'review(guarded-omission,header)'],
+    ['default', 'log, options = {}', 'if (options.upper) return 2;',
+        'clean', 'REVIEW_REQUIRED', 'review(header,inferred-return-contract)'],
+    ['throws', 'log, options', 'if (!options) throw Error();',
+        'break', 'BLOCKED', 'blocked(signature-mismatch,header,inferred-return-contract)'],
+    ['fallback-nested', 'log, options', 'options = options || {}; if (options.style.upper) return 2;',
+        'break', 'BLOCKED', 'blocked(signature-mismatch,header,inferred-return-contract)'],
+    ['silent-change', 'log, mode', 'if (mode) return 2; else log.push(3);', 'break', 'REVIEW_REQUIRED', 'review(guarded-omission,header,inferred-return-contract)'],
+    ['required', 'log, options', 'if (options.upper) return 2;', 'break', 'BLOCKED', 'blocked(signature-mismatch,header,inferred-return-contract)'],
+    ['mixed', 'log, options', 'if (options && options.upper) return 2; log.push(options.value);',
+        'break', 'BLOCKED', 'blocked(signature-mismatch,header,inferred-return-contract)'],
+    ['inert', 'log', 'const spare = 2;', 'clean', 'READY_FOR_TOOLCHAIN', 'ready'],
+]) {
+    const source = (args, extra) => L(`function save(${args}) {`, '  log.push(1);', extra, '  return 1;', '}', 'module.exports = save;');
+    CASES.push({ id: 'js-guard-' + id, lang: 'js', expect, answer, detail: 'save:modified=' + detail,
+        // A body change can trigger verification even on an unchanged
+        // signature. Exercise an existing short call in the branch case.
+        base: { 'lib.js': id === 'branch' ? source(params, '  if (mode) return 2;') : source('log', ''),
+            'witness.js': L("const assert = require('node:assert/strict');",
+            "const save = require('./lib');", 'const log = [];', 'assert.equal(save(log), 1);', 'assert.deepEqual(log, [1]);') },
+        after: { 'lib.js': source(params, '  ' + body) } });
+}
+
 module.exports = { CASES };

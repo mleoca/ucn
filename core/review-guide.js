@@ -39,6 +39,11 @@ function guideFor(item, call, advice, bodyText) {
         `a type check for the call to ${suppressed.target || item.name}`,
         'a suppressed argument mismatch may reach runtime',
         'compare the arguments with the declaration and verify the call without suppressing diagnostics');
+    const omitted = item.guardedOmissions?.[0];
+    if (omitted) return at(omitted, 'guarded-omission',
+        `the call to ${item.name} without ${omitted.omittedParameters.join(', ')}`,
+        'the result or side effects may change when arguments are omitted',
+        'test the existing call with the arguments omitted');
     const repeated = item.implementations?.[0];
     if (repeated) return at(repeated[1], 'duplicate-implementation',
         'a single implementation for this member', 'the compiler may reject duplicate bodies',

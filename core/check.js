@@ -21,9 +21,9 @@
  *
  * The three verdicts:
  *
- *   blocked    a break was observed: a confirmed call site that no longer
- *              fits the signature, an import of a name its module no
- *              longer has, a bare call nothing is left to answer.
+ *   blocked    static checks found a conflict, such as a confirmed call
+ *              that no longer fits the signature, an import of a missing
+ *              name, or a call to a deleted function.
  *   review     change exposure or call requirements are not settled:
  *              the reason is named and the sites are listed.
  *   ready      no unresolved exposure remains in the modeled checks.
@@ -34,9 +34,9 @@
  * (core/call-fit.js), and otherwise counts among the item's unverified
  * outgoing calls, each with the one reason it is not settled.
  *
- * TRUST is the worst verdict among the items. BLOCKED means a definite
- * break, or that the check itself could not run. It never means "there is
- * something to look at": that is REVIEW_REQUIRED.
+ * TRUST is the worst verdict among the items. BLOCKED means a static
+ * check found a conflict or the check itself could not run. A conflict
+ * can still be valid at runtime, e.g. an omitted argument in JavaScript.
  */
 
 'use strict';
@@ -94,6 +94,7 @@ const BODY_TEXT = Object.freeze({
 // What moved in a callable's contract, in words.
 const CHANGE_TEXT = Object.freeze({
     'header': 'its declaration changed (parameters, return type, modifiers or decorators)',
+    'guarded-omission': 'check the effects of omitted arguments',
     'callable-kind': 'its body now makes it a different kind of callable',
     'inferred-return-contract': 'its return contract is taken from its body, and what it returns changed',
     'inferred-member-type': 'it assigns to a member of its receiver, and a member\'s type is what the class assigns to it',
@@ -1315,6 +1316,8 @@ function checkTarget(index, options, repoRoot, inventory) {
             const mismatches = verifyResult && Array.isArray(verifyResult.mismatchDetails)
                 ? verifyResult.mismatchDetails
                 : [];
+            const guarded = verifyResult?.uncertainDetails?.filter(site => site.omittedParameters) || [];
+            if (guarded.length) item.guardedOmissions = guarded;
             // A call site the checker was told to skip is listed and does
             // not block (a deliberately wrong call under `@ts-expect-error`
             // is still one after the signature moves).
@@ -1334,9 +1337,9 @@ function checkTarget(index, options, repoRoot, inventory) {
             if (item.signatureMismatches > 0) {
                 item.verdict = 'blocked';
                 item.reasons = ['signature-mismatch', ...change.reasons];
-            } else if (marked.length > 0) {
+            } else if (marked.length > 0 || guarded.length > 0) {
                 item.verdict = 'review';
-                item.reasons = ['site-not-checked', ...change.reasons];
+                item.reasons = [...(marked.length ? ['site-not-checked'] : []), ...change.reasons];
             } else {
                 // A changed contract matters only to what depends on it.
                 // What a method assigns to a member is the CLASS's
@@ -1365,6 +1368,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                     if (dependents && dependents.verdict === 'review') item.shield = dependents.reason;
                 }
             }
+            if (guarded.length) item.reasons.splice(item.signatureMismatches > 0 ? 1 : 0, 0, 'guarded-omission');
             item.reviewItems = reviewItemsOf(unverifiedCallers);
             if (item.verdict !== 'ready') {
                 const { reviewSite, candidateSite } = contractSites(fn, addedLinesByFile);
@@ -1670,7 +1674,7 @@ function checkTarget(index, options, repoRoot, inventory) {
                 code === 'header' && it.signatureChange ? 'signature changed' : CHANGE_TEXT[code]);
             if (moved.length > 0) {
                 const mismatch = blocking.find(row => !row.target) || it.mismatches?.find(row => !row.target);
-                const site = it.reviewSite || it.candidateSite;
+                const site = it.guardedOmissions?.[0] || it.reviewSite || it.candidateSite;
                 let next;
                 if (mismatch?.file) next = `inspect the mismatched call at ${siteLocation(mismatch)}`;
                 else if (it.typeSite) next = `check against the enclosing type at ${siteLocation(it.typeSite)}`;

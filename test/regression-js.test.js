@@ -18,6 +18,72 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #1049: guarded trailing parameters require positive evidence on every use', () => {
+    for (const [label, source, guarded, file = 'lib.js'] of [
+        ['closure', 'function cost(x, o) { return () => { if (o) return x; }; }', true],
+        ['short circuit', 'function cost(x, o) { return o && x && o.price; }', true],
+        ['arrow', 'const cost = (x, o) => o?.price ?? x;', true],
+        ['embedded script', 'function cost(x, o) { return o && o.price; }', true, 'lib.html'],
+        ['unguarded after guard', 'function cost(x, o) { if (o) return x; return o.price; }', false],
+        ['different parameter', 'function cost(x, o) { return x && o.price; }', false],
+        ['ungrouped fallback', 'function cost(x, o) { return o || o.price; }', false],
+        ['broken optional chain', 'function cost(x, o) { return (o?.item).price; }', false],
+        ['explicit throw', 'function cost(x, o) { if (o) return x; else throw Error(); }', false],
+        ['fallback', 'function cost(x, o) { o = o || {}; return o.price; }', true],
+        ['nullish fallback', 'function cost(x, o) { o = o ?? {}; return o.price; }', true],
+        ['logical assignment', 'function cost(x, o) { o ||= {}; return o.price; }', true],
+        ['nullish assignment', 'function cost(x, o) { o ??= {}; return o.price; }', true, 'lib.html'],
+        ['early return', 'function cost(x, o) { if (!o) return x; return o.price; }', true],
+        ['early block return', 'function cost(x, o) { if (o == null) { return x; } return o.price; }', true],
+        ['misplaced return', 'function cost(x, o) { if (!o) return o.price; return x; }', false],
+        ['negative guard throws', 'function cost(x, o) { if (!o) throw Error(); return x; }', false],
+        ['read too early', 'function cost(x, o) { x += o.price; o = o || {}; return x; }', false],
+        ['conditional fallback', 'function cost(x, o) { if (!x) o = o || {}; return o.price; }', false],
+        ['conditional return', 'function cost(x, o) { if (!x) { if (!o) return x; } return o.price; }', false],
+        ['partial return', 'function cost(x, o) { if (!o && !x) return x; return o.price; }', false],
+        ['different fallback', 'function cost(x, o) { o = x || {}; return o.price; }', false],
+        ['overwritten', 'function cost(x, o) { o ||= {}; o = null; return o.price; }', false],
+        ['member call', 'function cost(x, o) { o ||= {}; return o.price(); }', false],
+        ['deep fallback read', 'function cost(x, o) { o ||= {}; return (o.item).price; }', false],
+        ['hoisted closure', 'function cost(x, o) { grab(); o ||= {}; function grab(){ return o.price; } }', false],
+        ['shorthand property', 'function cost(x, o) { return {o}; }', false],
+        ['argument list only', 'function cost(x, o) { return arguments[1].price; }', false],
+        ['indirect read', 'function cost(x, o) { return eval("o.price"); }', false],
+        ['expression body', 'const cost = (x, o) => o;', false],
+        ['typed arrow', 'const cost = (x: number, o: string) => o && x;', false, 'lib.ts'],
+        ['checked file', '// @ts-check\nfunction cost(x, o) { return o && x; }', false],
+        ['documented type', '/** @param {string} o */\nfunction cost(x, o) { return o && x; }', false],
+        ['parameter destructuring', 'function cost(x, { o }) { return o && x; }', false],
+        ['argument list read', 'function cost(x, o) { return o && x || arguments[1].price; }', false],
+    ]) it(label, () => {
+        const code = source + '\ncost(1);\n';
+        const dir = tmp({ [file]: file.endsWith('.html') ? '<script>' + code + '</script>' : code });
+        try {
+            const result = idx(dir).verify('cost');
+            assert.strictEqual(result.totalCalls, 1);
+            assert.strictEqual(result.mismatches, guarded ? 0 : 1);
+            if (guarded) assert.deepStrictEqual(result.uncertainDetails[0].guardedParameters, ['o']);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #1050: plain JavaScript omissions keep the evidence for each name', () => {
+    it('distinguishes an unused name from a protected read and keeps the declared minimum', () => {
+        const dir = tmp({ 'cost.js': 'function cost(x, o, spare) { if (!o) return x; return o.price; }\n' +
+            'cost(1);\ncost(1, {});\ncost();\n' });
+        try {
+            const result = idx(dir).verify('cost');
+            assert.strictEqual(result.expectedArgs.min, 3);
+            assert.deepStrictEqual(result.mismatchDetails.map(m => m.line), [4]);
+            const sites = JSON.parse(output.formatVerifyJson(result)).data.uncertainDetails;
+            assert.deepStrictEqual(sites.map(s => [s.line, s.omittedParameters, s.guardedParameters, s.unusedParameters]),
+                [[2, ['o', 'spare'], ['o'], ['spare']], [3, ['spare'], undefined, ['spare']]]);
+            assert.match(sites[1].reason, /does not use spare/);
+            assert.doesNotMatch(sites[1].reason, /guards/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #996: wildcard runtime exports alongside explicit TypeScript types', () => {
     const { esmApi } = require('../core/esm-api');
     for (const ext of ['ts', 'tsx']) it(ext + ' keeps named and wildcard forwards distinct in either query order', () => {

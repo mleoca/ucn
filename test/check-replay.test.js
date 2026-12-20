@@ -89,10 +89,10 @@ function cliRun(data, exitCode) {
 }
 
 describe('fix #510: check replay pinned list', () => {
-    it('pins 40 commits of each of the eight repositories under the URL the eval board uses', () => {
+    it('pins 40 commits of each of the nine repositories under the URL the eval board uses', () => {
         assert.deepStrictEqual(policy.validateReplayList(REPLAY_REPOS), []);
         assert.deepStrictEqual(REPLAY_REPOS.map(entry => entry.name),
-            ['chi', 'click', 'cobra', 'hono', 'httpx', 'itertools', 'ripgrep', 'zod']);
+            ['chi', 'click', 'cobra', 'express', 'hono', 'httpx', 'itertools', 'ripgrep', 'zod']);
         for (const entry of REPLAY_REPOS) {
             assert.strictEqual(entry.commits.length, 40, entry.name);
             assert.match(entry.tip, /^[0-9a-f]{40}$/, entry.name);

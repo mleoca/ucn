@@ -9,7 +9,7 @@
 'use strict';
 
 const SECTIONS = [
-    ['blocked', 'BLOCKED', 'a break was observed'],
+    ['blocked', 'BLOCKED', 'static checks found a conflict'],
     ['review', 'REVIEW', 'change exposure or call requirements not settled'],
     ['ready', 'READY', 'no unresolved exposure in the modeled checks'],
 ];
@@ -174,6 +174,12 @@ function itemLines(it, options = {}) {
         const site = it.testSite;
         const link = site.direct ? 'direct' : site.via ? `via ${site.via}` : 'linked';
         lines.push(`    Test (${link}): ${siteLocation(site)}  ${site.name}`.replace(/[\r\n]/g, ' '));
+    }
+    for (const site of it.guardedOmissions || []) {
+        const evidence = [];
+        if (site.guardedParameters) evidence.push('guarded ' + site.guardedParameters.join(', '));
+        if (site.unusedParameters) evidence.push('unused ' + site.unusedParameters.join(', '));
+        lines.push(`    ↳ ${siteLocation(site)}  omitted ${site.omittedParameters.join(', ')} (${evidence.join(', ')}, review behavior)`);
     }
     for (const m of it.mismatches || []) {
         const problem = m.expected ? `expected ${m.expected}, got ${m.actual}` : (m.reason || 'arity mismatch');

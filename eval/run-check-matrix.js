@@ -16,8 +16,8 @@
  * FALSE-READY is READY_FOR_TOOLCHAIN (or "no changes to analyze") while the
  * toolchain reports a new error on a line the change did not write (or one
  * with no location); the outcome gate scores `check` by the same rule.
- * FALSE-BLOCKED is BLOCKED for a change the toolchain accepts: BLOCKED claims
- * a break was observed. The run fails on either (a false-ready an exact pin
+ * FALSE-BLOCKED means UCN flagged a static conflict on a change the
+ * toolchain accepts. The run fails on either (a false-ready an exact pin
  * names is printed as a known gap), on a stale pin, on a toolchain verdict
  * that is not the one the case records, on a baseline the toolchain
  * rejects, on a staged answer that differs from the worktree's, and on any
@@ -44,11 +44,18 @@ const { execFileSync } = require('child_process');
 const { ProjectIndex } = require('../core/project');
 const { check } = require('../core/check');
 const { CASES } = require('./check-matrix-cases');
-const { TOOLCHAINS, toolchainVersions } = require('./run-deletion-matrix');
+const { TOOLCHAINS: compilers, toolchainVersions } = require('./run-deletion-matrix');
 const { KNOWN_FALSE_READY, writtenLinesOf, locate, placeNewErrors, columnOf, scoreRun } = require('./check-scoring');
 
 const TIMEOUT_MS = 180000;
 const BUILD_OUTPUTS = ['out', 'obj', 'bin', 'a.out', 'out.rmeta'];
+// Plain JS has no enforced argument count. Execute the matrix's own
+// unchanged assertions on both trees. A runtime failure with no compiler
+// location is scored as outside the edit, never a local-error exemption.
+const TOOLCHAINS = {
+    ...compilers,
+    js: { label: 'Node.js assertions', judge: () => [process.execPath, ['witness.js']] },
+};
 
 /** Exit status and everything the command printed. */
 function run(command, cwd) {
@@ -203,7 +210,7 @@ function main() {
     const args = process.argv.slice(2);
     const allowMissing = args.includes('--allow-missing');
     const only = args.includes('--only') ? args[args.indexOf('--only') + 1] : null;
-    const toolchains = toolchainVersions();
+    const toolchains = { ...toolchainVersions(), js: process.version };
     const usable = {};
     for (const lang of Object.keys(TOOLCHAINS)) usable[lang] = toolchains[lang] !== null;
 
@@ -294,4 +301,4 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { materialize, answersFor, answerOf, detailOf, writeFiles, locatingCommand, runCase };
+module.exports = { materialize, answersFor, answerOf, detailOf, writeFiles, locatingCommand, runCase, TOOLCHAINS };

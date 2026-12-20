@@ -2488,6 +2488,37 @@ function positionalFieldCount(index, def, rule) {
     return count;
 }
 
+// An omitted argument is supplied as undefined in plain JavaScript. Keep
+// the declared count, but distinguish visible guards from required reads.
+// Only inspect a body on a short call, once per verification.
+function guardedTail(index, def, lang, params) {
+    const traits = langTraits(lang);
+    if (!traits?.guardedTrailingParameters || !def.sourceSpan || def.decorators?.length) return null;
+    const parser = getParser(lang);
+    let content;
+    try { content = index._readFile(def.file); } catch { return null; }
+    const tree = traits.embeddedSyntax ? embeddedTree(traits.embeddedSyntax, parser, content)
+        : sharedParsedTree(index, def.file, content, lang) || safeParse(parser, content);
+    if (!tree) return null;
+    const { callableNodeOf, rangeOf } = require('./change-kinds');
+    const node = callableNodeOf(tree.rootNode, rangeOf(def));
+    if (!node || (node.childForFieldName('name') && node.childForFieldName('name').text !== def.name)) return null;
+    // Keep an explicit checked-file directive or a local JSDoc type contract.
+    for (const child of tree.rootNode.namedChildren) {
+        if (child.type === 'hash_bang_line') continue;
+        if (child.type !== 'comment') break;
+        if (traits.checkFileDirectiveComment?.(child.text)) return null;
+    }
+    for (let at = node; at; at = at.parent) {
+        for (let prev = at.previousNamedSibling; prev?.type === 'comment'; prev = prev.previousNamedSibling) {
+            if (traits.checkTypedComment?.(prev.text)) return null;
+        }
+        if (!['export_statement', 'variable_declarator', 'lexical_declaration', 'variable_declaration',
+            'assignment_expression', 'expression_statement'].includes(at.parent?.type)) break;
+    }
+    return traits.guardedTrailingParameters(node, params);
+}
+
 function verify(index, name, options = {}, direct = null) {
     index._beginOp();
     try {
@@ -2729,6 +2760,7 @@ function verify(index, name, options = {}, direct = null) {
     // other codes reads this one.
     const coded = (record, code) => Object.defineProperty(record, 'code', { value: code, enumerable: false });
     const verifyLineSeen = new Map(); // 'file:line' -> per-line ordinal (fix #231)
+    let omissionEvidence;
     for (const call of calls) {
         const siteKey = `${call.file}:${call.line}:${call.calledAs || name}`;
         const occurrence = verifyLineSeen.get(siteKey) || 0;
@@ -2879,6 +2911,35 @@ function verify(index, name, options = {}, direct = null) {
                 ...carry,
             });
             continue;
+        }
+        // The separate outgoing-call check already reviews flexible
+        // arity. Do not weaken typed callers, overloads or base rebinds.
+        if (!direct && !call.invalidOverload && !call.rebind && argCount < siteMin &&
+            !ctorParamLists && !hasRest && rawParamLists.length === 1 && !analysis.indirectKind &&
+            langTraits(lang)?.guardedTrailingParameters && langTraits(index.files.get(call.file)?.language)?.lenientCallArity) {
+            omissionEvidence ??= guardedTail(index, def, lang, params) || new Map();
+            const omitted = params.slice(argCount).map(p => p.name);
+            // Construction can forward an argument through a class or
+            // inherited initializer (#417). An unused local name alone
+            // cannot relax that declaration's count.
+            const construction = def.type === 'constructor' || call.constructorSyntax;
+            if (omitted.length && omitted.every(name => omissionEvidence.has(name) &&
+                !(construction && omissionEvidence.get(name) === 'unused'))) {
+                const guarded = omitted.filter(name => omissionEvidence.get(name) === 'guarded');
+                const unused = omitted.filter(name => omissionEvidence.get(name) === 'unused');
+                const reasons = [];
+                if (guarded.length) reasons.push(`The body guards ${guarded.join(', ')}.`);
+                if (unused.length) reasons.push(`The body does not use ${unused.join(', ')}.`);
+                uncertain.push(coded({
+                    file: call.relativePath, line: call.line, expression: call.content.trim(),
+                    omittedParameters: omitted,
+                    ...(guarded.length && { guardedParameters: guarded }),
+                    ...(unused.length && { unusedParameters: unused }),
+                    reason: reasons.join(' ') + ' Check behavior with the arguments omitted.',
+                    patterns: patternFlagsFrom(analysis), ...carry,
+                }, 'guarded-omission'));
+                continue;
+            }
         }
         if (!countOk || call.invalidOverload) {
             mismatches.push(located({

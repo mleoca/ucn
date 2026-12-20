@@ -13,6 +13,7 @@ const { REPLAY_REPOS } = require('../eval/check-replay-commits');
 const { releaseVersion } = require('./release-rehearsal');
 
 const ROOT = path.resolve(__dirname, '..');
+const REPLAY_COUNT = 360;
 const GATES = ['performance', 'semantic', 'deadcode', 'consistency', 'agent', 'matrices', 'outcome'];
 const MATRICES = ['deletion-matrix', 'check-matrix', 'test-unit-matrix'];
 const FIRST = ['audit', 'install', 'performance'];
@@ -192,7 +193,7 @@ function replayCount(reports) {
         }
         total += commits.length;
     }
-    if (total !== 320) throw Error(`Expected 320 replayed commits, got ${total}.`);
+    if (total !== REPLAY_COUNT) throw Error(`Expected ${REPLAY_COUNT} replayed commits, got ${total}.`);
     return total;
 }
 
@@ -222,6 +223,7 @@ function evidence(step, reports) {
     const tools = unit ? report.runners : report.toolchains;
     const required = unit ? ['cargo-test', 'dotnet-test', 'go-test', 'jest', 'maven', 'mocha', 'node-test', 'pytest', 'vitest']
         : ['ts', 'py', 'go', 'rs', 'java', 'cs', 'cpp'];
+    if (step === 'check-matrix') required.push('js');
     if (!report.totals.judged || required.some(key => !tools[key]) ||
         (unit ? report.missing.length : report.allowMissing !== false || report.totals.notJudged !== 0)) {
         throw Error(`Incomplete toolchain coverage for ${step}.`);
@@ -241,7 +243,7 @@ function readApproval(root = ROOT, git = gitCommand) {
     const receipt = JSON.parse(bytes);
     if (digest(bytes) !== expected || receipt.sha !== tree.sha || receipt.version !== version ||
         !receipt.passed || !receipt.versions || Object.keys(receipt.steps).length !== STEPS.length ||
-        STEPS.some(step => receipt.steps[step]?.code !== 0) || receipt.steps.replay.commits !== 320) {
+        STEPS.some(step => receipt.steps[step]?.code !== 0) || receipt.steps.replay.commits !== REPLAY_COUNT) {
         throw Error('Invalid or incomplete release receipt.');
     }
     if (tree.validate() !== version || fs.existsSync(tree.lock) || readJson(tree.approval).digest !== expected) {
