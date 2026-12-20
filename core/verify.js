@@ -3857,6 +3857,76 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
     return first.def;
 }
 
+// A file-wide import match cannot authorize rewriting a different module's
+// attribute (fix #967). Check the binding visible at each edited occurrence,
+// including bare method values. Several imports of one local name are safe
+// only if the possible origins at this occurrence all name our provider.
+function pythonReceiverRenameRisk(index, def, changes) {
+    const { referenceScopeNode } = require('../languages/lexical-scope');
+    const { pythonScopeBindings, pythonResolvedOrigins, pythonSourceName } = require('./python-binding-identity');
+    const { pythonNameEscapes } = require('./loaded-modules');
+    const grouped = new Map();
+    for (const change of changes) {
+        if (!change.newExpression || !change._edit?.columns?.length) continue;
+        if (!grouped.has(change.file)) grouped.set(change.file, []);
+        grouped.get(change.file).push(change);
+    }
+    for (const [file, edits] of grouped) {
+        const abs = path.resolve(index.root, file);
+        const entry = index.files.get(abs);
+        if (!langTraits(entry?.language)?.assignmentDeclaresLocal) continue;
+        const modules = Object.keys(entry.moduleResolved || {}).filter(spec => entry.moduleResolved[spec] === def.relativePath);
+        const names = new Map();
+        for (const binding of entry.importBindings || []) {
+            if (!binding.module) continue;
+            const spec = binding.kind === 'import' ? binding.module :
+                binding.module + (binding.module.endsWith('.') ? '' : '.') + binding.name;
+            for (const provider of modules) {
+                if (spec !== provider && !provider.startsWith(spec + '.')) continue;
+                const name = pythonSourceName((binding.alias || binding.name) + provider.slice(spec.length));
+                if (!names.has(name)) names.set(name, new Set());
+                // A relative 'from . import child' has one more separator in
+                // the source identity than in the resolved module key.
+                names.get(name).add(pythonSourceName(binding.kind === 'import'
+                    ? spec : binding.module + '.' + binding.name));
+            }
+        }
+        if (!names.size) continue;
+        let content;
+        try { content = index._readFile(abs); } catch { return edits[0]; }
+        const tree = index._getParsedTree?.(abs, content, entry.language) || safeParse(getParser(entry.language), content);
+        if (!tree) return edits[0];
+        const memo = new Map();
+        for (const change of edits) {
+            for (const column of change._edit.columns) {
+                const token = tree.rootNode.descendantForPosition({ row: change.line - 1, column });
+                if (token?.parent?.type !== 'attribute' ||
+                    !sameNode(token.parent.childForFieldName('attribute'), token)) continue;
+                let root = token.parent.childForFieldName('object');
+                let tail = '';
+                while (root?.type === 'parenthesized_expression' || root?.type === 'attribute') {
+                    if (root.type === 'attribute') {
+                        tail = '.' + root.childForFieldName('attribute')?.text + tail;
+                        root = root.childForFieldName('object');
+                    } else root = root.namedChild(0);
+                }
+                if (root?.type !== 'identifier') continue;
+                const expected = names.get(pythonSourceName(root.text + tail));
+                if (!expected) continue;
+                const scope = referenceScopeNode(root, root.text, memo);
+                if (!scope || !['module', 'function_definition'].includes(scope.type) ||
+                    pythonNameEscapes(tree, root.text) ||
+                    (scope.type === 'module' && entry.importNames?.includes('*'))) return change;
+                const sites = pythonScopeBindings(scope).get(root.text);
+                if (!sites?.length || sites.some(site => site.kind !== 'import')) return change;
+                const origins = pythonResolvedOrigins(root, memo);
+                if (origins.length !== 1 || !expected.has(origins[0])) return change;
+            }
+        }
+    }
+    return null;
+}
+
 // __all__ entries refer to the module binding, not to any string that
 // happens to share a line with an entry. Use the same ordered list reader
 // as api. A dynamic list can hide the spelling entirely (escapes, calls,
@@ -7270,6 +7340,8 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
+        pythonReceiverRenameRisk(index, def, changes);
     const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
         def.className && changes.some(change => change.newExpression) &&
         rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
@@ -7297,6 +7369,10 @@ function plan(index, name, options = {}) {
     } else if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
+    } else if (receiverRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check which module the receiver names at ' + receiverRisk.file + ':' + receiverRisk.line +
+            ' before renaming "' + name + '".');
     } else if (unresolvedPythonExports) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check __all__ in ' + unresolvedPythonExports + ' before renaming "' + name +

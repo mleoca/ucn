@@ -16,6 +16,72 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #967: a Python module alias can change owners before a call or reference', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const provider = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4',
+    };
+    const plan = dir => execute(idx(dir), 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+
+    it('holds competing aliases, assignments, shadows and deferred writes as a unit', () => {
+        for (const text of [
+            'import other as svc\ndef run(): return svc.choose(1)',
+            'import other as svc\ndef run(): return svc.choose',
+            'import other\nsvc = other\ndef run(): return svc.choose(1)',
+            'import other\ndef run():\n    svc = other\n    return svc.choose(1)',
+            'def run(): return svc.choose(1)\nimport other as svc',
+            'import other\ndef run(): return svc.choose(1)\ndef patch():\n    global svc\n    svc = other',
+        ]) {
+            const dir = tmp({ ...provider, 'app.py': 'import api as svc\n' + text });
+            try {
+                const result = plan(dir);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding' &&
+                    c.suggestion.includes('app.py:')), text);
+                assert.ok(result.changes.every(c => !c.newExpression), text);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('checks individual package segments, wildcard imports and normalized spellings', () => {
+        for (const [prefix, expression] of [
+            ['from parcel import svc\nimport other as svc', 'svc.choose'],
+            ['import parcel.svc\nimport other as parcel', 'parcel.svc.choose(1)'],
+            ['import parcel.svc as svc\nfrom relay import *', 'svc.choose(1)'],
+            ['import parcel.svc as svc\nimport other as svｃ', 'svc.choose(1)'],
+        ]) {
+            const dir = tmp({
+                'parcel/__init__.py': '',
+                'parcel/svc.py': provider['api.py'], 'other.py': provider['other.py'] + '\nimport relay as svc',
+                'relay.py': 'import other as svc\ndef choose(x): return x + 5',
+                'app.py': prefix + '\ndef run(): return ' + expression + '\n',
+            });
+            try {
+                const result = execute(idx(dir), 'plan', {
+                    file: 'parcel/svc.py', line: 1, name: 'choose', renameTo: 'deliver',
+                }).result;
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), prefix);
+                assert.ok(result.changes.every(c => !c.newExpression), prefix);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('keeps unconditional replacements before function creation and unrelated shadows editable', () => {
+        const dir = tmp({ ...provider, 'app.py': [
+            'import other as svc', 'import api as svc',
+            'def unrelated(svc): return svc',
+            'def run(): return svc.choose(1), svc.choose',
+        ].join('\n') });
+        try {
+            const { contents } = applyRenamePlan(dir, plan(dir));
+            assert.ok(contents['api.py'].includes('def deliver'));
+            assert.ok(contents['app.py'].includes('return svc.deliver(1), svc.deliver'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #911: Python re-exports belong to the module binding, at the local alias line', () => {
     const { clearProjectCache } = require('../core/cache');
     const provider = [
