@@ -843,6 +843,12 @@ function _sortPendingSites(pending) {
     return pending;
 }
 
+// A declaration can identify an alias candidate without proving its
+// runtime value. Opting into uncertain edges changes visibility only.
+function ambiguousAliasTarget(call) {
+    return !!(call?.uncertain && !call.isMethod && (call.resolvedName || call.resolvedNames?.length));
+}
+
 /** What a callable value is used for at this site. JSX component construction
  * has its own runtime invocation semantics. Go method values can carry just
  * isPotentialCallback; both parser markers describe a reference. */
@@ -4811,7 +4817,8 @@ function findCallers(index, name, options = {}) {
                 // record gets plain-call physics (validated match confirms,
                 // trusted mismatch excludes). Bare `foo?.()` has no receiver
                 // evidence and keeps routing here.
-                if (isUncertain && !resolvedBySameClass && !options.includeUncertain &&
+                if (isUncertain && !resolvedBySameClass &&
+                    (!options.includeUncertain || (collectAccount && ambiguousAliasTarget(call))) &&
                     !fieldHopType && !fieldDispatchType && !call.receiverType) {
                     if (stats) stats.uncertain = (stats.uncertain || 0) + 1;
                     routeUnverified(filePath, fileEntry, call,
@@ -8557,7 +8564,8 @@ function findCallers(index, name, options = {}) {
                         sameClass: _evidence?.resolvedBySameClass,
                     }),
             };
-            let scored = scoreEdge(evidence);
+            let scored = scoreEdge(!collectAccount && ambiguousAliasTarget(call)
+                ? { isUncertain: true, reason: 'ambiguous-binding', facts: evidence.facts } : evidence);
             let routedTier = configurationUncertain ? TIER.UNVERIFIED : _tier;
             let routedReason = configurationUncertain ? 'configuration-alternative' : _reason;
             // Expansions under several configuration-dependent definitions
@@ -8943,7 +8951,7 @@ function findCallees(index, definition, options = {}) {
         // An out-of-class constructor definition also runs the default
         // constructors of the bases its class declares elsewhere and it
         // does not initialize (fix #421): unverified candidate records.
-        const calls = [...(rangeRecords !== undefined ? rangeRecords : _callsInDefinitionRange(index, def.file, allCalls,
+        let calls = [...(rangeRecords !== undefined ? rangeRecords : _callsInDefinitionRange(index, def.file, allCalls,
             def.startLine, def.endLine)).filter(call =>
             !(options.separateReferences && callableReferenceUse(call)) &&
             !call.annotationElement && !isDataMemberReference(
@@ -8955,6 +8963,15 @@ function findCallees(index, definition, options = {}) {
         // callers still run below so they receive the explicit zero-site
         // callee account object.
         if (calls.length === 0 && !options.collectAccount) return [];
+        // Contract callers account for one written site. The legacy opt-in
+        // list has no uncertainty band: resolve every possible spelling,
+        // never just the first branch of a conditional.
+        if (options.includeUncertain && !options.collectAccount &&
+            calls.some(c => ambiguousAliasTarget(c) && c.resolvedNames?.length > 1)) {
+            calls = calls.flatMap(c => ambiguousAliasTarget(c) && c.resolvedNames?.length > 1
+                ? [...new Set(c.resolvedNames)].map(resolvedName => ({ ...c, resolvedName, resolvedNames: undefined }))
+                : c);
+        }
 
         // Get file language for smart method call handling
         const fileEntry = index.files.get(def.file);
@@ -11098,7 +11115,7 @@ function findCallees(index, definition, options = {}) {
             let calleeKey = call.bindingId || effectiveName;
             let bindingResolved = call.bindingId;
             let isUncertain = call.uncertain;
-            let uncertainReason = null; // account-mode reason for the unverified bucket
+            let uncertainReason = ambiguousAliasTarget(call) ? 'ambiguous-binding' : null;
             let compilerResolvedBare = false;
             // A bare call can never bind a METHOD def in languages without
             // implicit-this (fix #300, #220(4) on the callee side) — drives
@@ -12465,11 +12482,12 @@ function findCallees(index, definition, options = {}) {
                     }
                 }
 
-                let calleeScored = scoreEdge({
+                const ambiguousAlias = !collectAccount && options.includeUncertain &&
+                    siteIds.some(id => ambiguousAliasTarget(siteEvidence.get(id)?.call));
+                let calleeScored = scoreEdge(ambiguousAlias ? { isUncertain: true, reason: 'ambiguous-binding' } : {
                     hasBindingId: !!bindingId,
                     hasImportEvidence: !!bindingId || resolutionSymbols.length === 1 ||
                         (callee.file === def.file) || callerImportSet.has(callee.file),
-                    isUncertain: false, // uncertain callees already filtered above
                 });
                 const siteProvenance = collectAccount ? siteIds.map(siteId => ({
                     ...provenanceForSite(siteId, callee), tier: TIER.CONFIRMED,

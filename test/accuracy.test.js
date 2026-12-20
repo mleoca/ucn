@@ -624,13 +624,29 @@ module.exports = { parseCSV, parseJSON, process };
 `});
         try {
             const index = idx(d);
-            // Both branches of ternary tracked as aliases
-            const callersCSV = index.findCallers('parseCSV');
-            const callersJSON = index.findCallers('parseJSON');
-            assert.ok(callersCSV.some(c => c.callerName === 'process'),
-                'Ternary alias: parseCSV branch detected');
-            assert.ok(callersJSON.some(c => c.callerName === 'process'),
-                'Ternary alias: parseJSON branch detected');
+            // Both targets are possible, neither one is known to run.
+            const def = index.symbols.get('process')[0];
+            const targets = ['parseCSV', 'parseJSON'];
+            for (const name of targets) {
+                assert.strictEqual(index.findCallers(name).length, 0, name);
+                const callers = index.findCallers(name, { includeUncertain: true });
+                assert.deepStrictEqual(callers.map(c => [c.callerName, c.calledAs, c.resolution]),
+                    [['process', 'parser', 'uncertain']], name);
+                for (const includeUncertain of [false, true]) {
+                    const account = index.findCallers(name, { includeUncertain, collectAccount: true });
+                    assert.strictEqual(account.length, 0, name);
+                    assert.deepStrictEqual(account.unverifiedEntries.map(c => [c.callerName, c.tier, c.reason]),
+                        [['process', 'unverified', 'ambiguous-binding']], name);
+                }
+            }
+            const candidates = index.findCallees(def, { includeUncertain: true });
+            assert.deepStrictEqual(candidates.map(c => [c.name, c.resolution]),
+                targets.map(name => [name, 'uncertain']));
+            const counted = index.findCallees(def, { collectAccount: true, includeUncertain: true });
+            assert.strictEqual(counted.length, 0);
+            assert.deepStrictEqual(counted.unverifiedCallees.map(c => [c.name, c.reason, c.callCount]),
+                [['parser', 'ambiguous-binding', 1]]);
+            assert.ok(counted.calleeAccount.conserved);
         } finally { rm(d); }
     });
 
@@ -1729,12 +1745,20 @@ module.exports = { parseCSV, parseJSON, process };
         try {
             const index = idx(d);
             const def = index.symbols.get('process')?.[0];
-            const callees = index.findCallees(def);
-            // Only first assignment tracked (let parser = parseCSV), reassignment ignored
-            const hasCSV = callees.some(c => c.name === 'parseCSV');
-            const hasJSON = callees.some(c => c.name === 'parseJSON');
-            assert.ok(hasCSV, 'First assignment (parseCSV) IS tracked');
-            assert.ok(!hasJSON, 'Reassignment to parseJSON is NOT tracked');
+            // The initializer remains visible as a candidate, but it
+            // cannot be the proven target of the call after reassignment.
+            const callees = index.findCallees(def, { includeUncertain: true });
+            assert.deepStrictEqual(callees.map(c => [c.name, c.resolution]), [['parseCSV', 'uncertain']]);
+            assert.strictEqual(index.findCallees(def).length, 0);
+            const counted = index.findCallees(def, { collectAccount: true });
+            assert.deepStrictEqual(counted.unverifiedCallees.map(c => [c.name, c.reason, c.callCount]),
+                [['parser', 'ambiguous-binding', 1]]);
+            assert.ok(counted.calleeAccount.conserved);
+            const impact = index.impact('parseCSV');
+            assert.strictEqual(impact.byFile.length, 0);
+            assert.deepStrictEqual(impact.unverifiedSites.map(c => [c.callerName, c.reason]),
+                [['process', 'ambiguous-binding']]);
+            assert.ok(impact.account.conserved);
         } finally { rm(d); }
     });
 
