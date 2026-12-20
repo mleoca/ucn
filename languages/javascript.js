@@ -157,7 +157,7 @@ function collectPatternNames(pattern, out, withNodes = false) {
         collectPatternNames(pattern.childForFieldName('value'), out, withNodes);
         return;
     }
-    if (pattern.type === 'assignment_pattern') {
+    if (pattern.type === 'assignment_pattern' || pattern.type === 'object_assignment_pattern') {
         collectPatternNames(pattern.childForFieldName('left') || pattern.childForFieldName('pattern'), out, withNodes);
         return;
     }
@@ -4596,6 +4596,20 @@ function findCallsInCode(code, parser) {
             declaredTypeVarsStack.push(new Set(declaredTypeVars));
         }
 
+        // A parameter introduces a new binding even without an annotation.
+        // Begin at the parameter list so computed method keys can still
+        // refer to the enclosing scope. A bare arrow has no list node.
+        if (localVarTypes.size && (node.type === 'formal_parameters' && isFunctionNode(node.parent) ||
+            node.type === 'arrow_function' && node.childForFieldName('parameter'))) {
+            const names = [];
+            collectBoundPatternNames(node.type === 'arrow_function' ? node.childForFieldName('parameter') : node, names);
+            for (const name of names) {
+                localVarTypes.delete(name);
+                localVarTypeQualifiers.delete(name);
+                declaredTypeVars.delete(name);
+            }
+        }
+
         // Track local aliases: const myParse = parse, const { parse: csvParse } = ...
         if (node.type === 'variable_declarator') {
             const nameNode = node.childForFieldName('name');
@@ -4711,7 +4725,8 @@ function findCallsInCode(code, parser) {
         }
 
         // Track TS parameter type annotations: function f(client: Client) → client is Client
-        if (node.type === 'required_parameter' || node.type === 'optional_parameter') {
+        if ((node.type === 'required_parameter' || node.type === 'optional_parameter') &&
+            node.parent?.type === 'formal_parameters' && isFunctionNode(node.parent.parent)) {
             const pat = node.childForFieldName('pattern') || node.namedChild(0);
             const typeNode = node.childForFieldName('type');
             if (pat?.type === 'identifier' && typeNode) {

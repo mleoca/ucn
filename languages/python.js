@@ -2534,16 +2534,14 @@ function ownClassFields(callNode) {
 }
 
 /** Whether a parameter list binds `name`. */
+function pythonParameterName(param) {
+    let name = param.type === 'identifier' ? param : (param.childForFieldName('name') || param.namedChild(0));
+    if (name?.type === 'dictionary_splat_pattern' || name?.type === 'list_splat_pattern') name = name.namedChild(0);
+    return name?.type === 'identifier' ? name.text : null;
+}
+
 function pythonParametersBindName(params, name) {
-    for (const param of params.namedChildren) {
-        let paramName = param.type === 'identifier' ? param
-            : (param.childForFieldName('name') || param.namedChild(0));
-        if (paramName && ['dictionary_splat_pattern', 'list_splat_pattern'].includes(paramName.type)) {
-            paramName = paramName.namedChild(0);
-        }
-        if (paramName?.type === 'identifier' && paramName.text === name) return true;
-    }
-    return false;
+    return params.namedChildren.some(param => pythonParameterName(param) === name);
 }
 
 /** Shadow fields of a bare reference: `localShadow`, and the enclosing
@@ -3092,24 +3090,6 @@ function findCallsInTree(code, tree, parser, sink = null) {
         return ['function_definition', 'async_function_definition']
             .includes(parent.parent?.type);
     };
-    const functionParameterBindsName = (functionNode, name) => {
-        const params = functionNode?.childForFieldName('parameters');
-        if (!params) return false;
-        for (let i = 0; i < params.namedChildCount; i++) {
-            const param = params.namedChild(i);
-            let paramName = param.type === 'identifier'
-                ? param
-                : (param.childForFieldName('name') || param.namedChild(0));
-            if (paramName && ['dictionary_splat_pattern', 'list_splat_pattern']
-                .includes(paramName.type)) {
-                paramName = paramName.namedChild(0);
-            }
-            if (paramName?.type === 'identifier' && paramName.text === name) {
-                return true;
-            }
-        }
-        return false;
-    };
     const exactConstructorInfo = funcNode => {
         const ctor = constructorTypeInfo(funcNode);
         if (!ctor) return undefined;
@@ -3315,7 +3295,93 @@ function findCallsInTree(code, tree, parser, sink = null) {
         [...forwardModuleConstructorCandidates].filter(([name]) =>
             !hasModuleWildcardImport && moduleBindingCounts.get(name) === 1));
 
+    // Track parameter type annotations: def foo(x: Foo) → x is Foo
+    const applyParameter = node => {
+        // typed_default_parameter has 'name' field; typed_parameter does not — use namedChild(0)
+        let nameNode = node.childForFieldName('name') || node.namedChild(0);
+        const parameterPattern = nameNode;
+        if (nameNode && ['dictionary_splat_pattern', 'list_splat_pattern']
+            .includes(nameNode.type)) {
+            nameNode = nameNode.namedChild(0);
+        }
+        const typeNode = node.childForFieldName('type');
+        if (nameNode?.type === 'identifier' && typeNode) {
+            const typeName = typeNameFromAnnotation(typeNode);
+            const unionTypes = typeNamesFromAnnotation(typeNode);
+            const itemTypes = iterableBindingTypes(typeNode);
+            const receiverType = parameterPattern?.type === 'dictionary_splat_pattern'
+                ? 'dict'
+                : (parameterPattern?.type === 'list_splat_pattern' ? 'tuple' : typeName);
+            if (receiverType && !['self', 'cls'].includes(nameNode.text)) {
+                localVarTypes.set(nameNode.text, receiverType, 'annotation', typeNode);
+                declaredVarTypes.set(nameNode.text, receiverType);
+                // The annotation's module qualifier is identity (fix
+                // #286e) — splat params got a builtin type, no qualifier.
+                const annotationQualifier = receiverType === typeName
+                    ? typeQualifierFromAnnotation(typeNode) : undefined;
+                if (annotationQualifier) {
+                    localVarTypeQualifiers.set(nameNode.text, annotationQualifier);
+                } else {
+                    localVarTypeQualifiers.delete(nameNode.text);
+                }
+            }
+            if (unionTypes.length > 1) localVarUnionTypes.set(nameNode.text, unionTypes);
+            else localVarUnionTypes.delete(nameNode.text);
+            if (itemTypes.length > 0) localIterableTypes.set(nameNode.text, itemTypes);
+            else localIterableTypes.delete(nameNode.text);
+            const elementContract = parameterPattern?.type === 'identifier'
+                ? subscriptElementContract(typeNode) : null;
+            if (elementContract) localSubscriptElements.set(nameNode.text, elementContract);
+            else localSubscriptElements.delete(nameNode.text);
+        }
+    };
+
+    // Python evaluates parameter defaults in the enclosing scope. Install
+    // parameter bindings only when entering the body, even for lambdas
+    // nested inside another function's defaults.
+    const pendingBodies = [];
+    const scopeBindings = new Map();
+    const enterBody = body => {
+        const params = body.parent.childForFieldName('parameters')?.namedChildren || [];
+        const parameters = new Set();
+        for (const param of params) {
+            const name = pythonParameterName(param);
+            if (!name) continue;
+            parameters.add(name);
+            localVarTypes.delete(name);
+            declaredVarTypes.delete(name);
+            localVarTypeQualifiers.delete(name);
+            localVarUnionTypes.delete(name);
+            localIterableTypes.delete(name);
+            localIterationSources.delete(name);
+            localDictValueTypes.delete(name);
+            localVarStdlibContracts.delete(name);
+            constructedReceiverVars.delete(name);
+            withBindingVars.delete(name);
+            memberAliases.delete(name);
+        }
+        const shadowed = name => parameters.has(name) || pythonScopeBindsName(body, name);
+        for (const [name, ctor] of stableForwardModuleConstructors) {
+            if (localVarTypes.has(name) || shadowed(name)) continue;
+            // Do not reintroduce a module constructor hidden by an
+            // enclosing parameter when entering a nested function.
+            if (functionStack.length > 1 && referenceScope(body, 'python', scopeBindings, name) !== 'module') continue;
+            localVarTypes.set(name, ctor.type, 'constructor');
+            constructedReceiverVars.add(name);
+        }
+        for (const bindings of [aliases, nonCallableNames, localSubscriptSources, localSubscriptElements, classValueAliases]) {
+            for (const name of bindings.keys()) if (shadowed(name)) bindings.delete(name);
+        }
+        for (const param of params) {
+            if (param.type === 'typed_parameter' || param.type === 'typed_default_parameter') applyParameter(param);
+        }
+    };
+
     traverseTree(tree.rootNode, (node) => {
+        if (pendingBodies.length && sameNode(node, pendingBodies[pendingBodies.length - 1])) {
+            enterBody(pendingBodies.pop());
+        }
+
         // Track module-alias bindings: `import httpx` binds 'httpx' (a module),
         // `import numpy as np` binds 'np'. Method calls through these receivers
         // dispatch to module functions, never to class methods. `from x import y`
@@ -3373,85 +3439,7 @@ function findCallsInTree(code, tree, parser, sink = null) {
             aliasesStack.push(new Map(aliases));
             nonCallableNamesStack.push(new Set(nonCallableNames));
             const body = node.childForFieldName('body');
-            for (const [name, ctor] of stableForwardModuleConstructors) {
-                if (functionParameterBindsName(node, name) ||
-                    (body && pythonScopeBindsName(body, name))) continue;
-                if (!localVarTypes.has(name)) {
-                    localVarTypes.set(name, ctor.type, 'constructor');
-                    constructedReceiverVars.add(name);
-                }
-            }
-            for (const name of aliases.keys()) {
-                if ((body && pythonScopeBindsName(body, name)) ||
-                    functionParameterBindsName(node, name)) {
-                    aliases.delete(name);
-                }
-            }
-            for (const name of nonCallableNames) {
-                if ((body && pythonScopeBindsName(body, name)) ||
-                    functionParameterBindsName(node, name)) {
-                    nonCallableNames.delete(name);
-                }
-            }
-            for (const name of localSubscriptSources.keys()) {
-                if ((body && pythonScopeBindsName(body, name)) ||
-                    functionParameterBindsName(node, name)) {
-                    localSubscriptSources.delete(name);
-                }
-            }
-            for (const name of localSubscriptElements.keys()) {
-                if ((body && pythonScopeBindsName(body, name)) ||
-                    functionParameterBindsName(node, name)) {
-                    localSubscriptElements.delete(name);
-                }
-            }
-            for (const name of classValueAliases.keys()) {
-                if ((body && pythonScopeBindsName(body, name)) ||
-                    functionParameterBindsName(node, name)) {
-                    classValueAliases.delete(name);
-                }
-            }
-        }
-
-        // Track parameter type annotations: def foo(x: Foo) → x is Foo
-        if (node.type === 'typed_parameter' || node.type === 'typed_default_parameter') {
-            // typed_default_parameter has 'name' field; typed_parameter does not — use namedChild(0)
-            let nameNode = node.childForFieldName('name') || node.namedChild(0);
-            const parameterPattern = nameNode;
-            if (nameNode && ['dictionary_splat_pattern', 'list_splat_pattern']
-                .includes(nameNode.type)) {
-                nameNode = nameNode.namedChild(0);
-            }
-            const typeNode = node.childForFieldName('type');
-            if (nameNode?.type === 'identifier' && typeNode) {
-                const typeName = typeNameFromAnnotation(typeNode);
-                const unionTypes = typeNamesFromAnnotation(typeNode);
-                const itemTypes = iterableBindingTypes(typeNode);
-                const receiverType = parameterPattern?.type === 'dictionary_splat_pattern'
-                    ? 'dict'
-                    : (parameterPattern?.type === 'list_splat_pattern' ? 'tuple' : typeName);
-                if (receiverType && !['self', 'cls'].includes(nameNode.text)) {
-                    localVarTypes.set(nameNode.text, receiverType, 'annotation', typeNode);
-                    declaredVarTypes.set(nameNode.text, receiverType);
-                    // The annotation's module qualifier is identity (fix
-                    // #286e) — splat params got a builtin type, no qualifier.
-                    const annotationQualifier = receiverType === typeName
-                        ? typeQualifierFromAnnotation(typeNode) : undefined;
-                    if (annotationQualifier) {
-                        localVarTypeQualifiers.set(nameNode.text, annotationQualifier);
-                    } else {
-                        localVarTypeQualifiers.delete(nameNode.text);
-                    }
-                }
-                if (unionTypes.length > 1) localVarUnionTypes.set(nameNode.text, unionTypes);
-                else localVarUnionTypes.delete(nameNode.text);
-                if (itemTypes.length > 0) localIterableTypes.set(nameNode.text, itemTypes);
-                else localIterableTypes.delete(nameNode.text);
-                const elementContract = parameterPattern?.type === 'identifier'
-                    ? subscriptElementContract(typeNode) : null;
-                if (elementContract) localSubscriptElements.set(nameNode.text, elementContract);
-                else localSubscriptElements.delete(nameNode.text);
-            }
+            if (body) pendingBodies.push(body);
         }
 
         // Compiler-declared iterable element flow for ordinary for-loops.

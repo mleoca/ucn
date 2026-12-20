@@ -84,6 +84,84 @@ describe('fix #885: applied decorator members are visible to callers and rename'
     }
 });
 
+describe('fix #900: parameter scope and receiver types', () => {
+    function inspect(index, file, target, confirmed, possible) {
+        const name = file + ':' + target + ':record';
+        const c = execute(index, 'context', { name }).result;
+        assert.ok(c.meta.account.conserved);
+        assert.deepStrictEqual(c.callers.map(site => site.line), confirmed);
+        assert.deepStrictEqual(c.unverifiedCallers.map(site => site.line), possible);
+        const plan = execute(index, 'plan', { name, renameTo: 'alternate' }).result;
+        assert.ok(plan.account.conserved);
+        assert.deepStrictEqual(plan.changes.filter(s => s.newExpression).map(s => s.line), [target, ...confirmed]);
+        assert.deepStrictEqual(plan.unverifiedSites.map(s => s.line), possible);
+    }
+
+    it('Python defaults use the enclosing binding, bodies and nested lambdas see the parameter', () => {
+        const dir = tmp({ 'app.py': [
+            'class Hooks:', '    def record(self): pass',
+            'class Other:', '    def record(self): pass',
+            'h = Hooks()',
+            'def call(h): h.record()',
+            'def install(h):',
+            '    def nested(): h.record()',
+            '    return lambda: h.record()',
+            'fn = lambda h: h.record()',
+            'def annotated(h: Other, q=h.record()):',
+            '    h.record()',
+            'def typed(h: Hooks): h.record()',
+            'def again(): h.record()',
+            'def both(h=Other()): h.record()',
+            'def changed(h):',
+            '    h = Hooks()',
+            '    h.record()',
+            'def closure(h: Other):',
+            '    def read(): h.record()',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const possible = [6, 8, 9, 10, 15];
+            inspect(index, 'app.py', 2, [11, 13, 14, 18], possible);
+            inspect(index, 'app.py', 4, [12, 20], possible);
+        } finally { rm(dir); }
+    });
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it('limits parameter types to the implementing function in .' + ext, () => {
+        const file = 'app.' + ext;
+        const code = [
+            'class Hooks { record(){} }', 'class Other { record(){} }', 'const h = new Hooks();',
+            'function call(h) { h.record(); }',
+            'function install({key: h}) {',
+            '    function inner() { h.record(); }',
+            '    return () => h.record();',
+            '}',
+            'const cb = h => h.record();',
+            'function def(h = new Other()) { h.record(); }',
+            'class C { [h.record()](h){} }',
+            'function again() { h.record(); }',
+            'function assigned(h) { h = new Hooks(); h.record(); }',
+            'function different({q=h}) { h.record(); }',
+        ];
+        const confirmed = [11, 12, 13, 14];
+        const possible = [4, 6, 7, 9, 10];
+        if (ext === 'ts' || ext === 'tsx') {
+            code.push('function typed(h: Other) { h.record(); }', 'function anyValue(h: any) { h.record(); }',
+                'interface Foo { run(h: Other): void }', 'type Action = (h: Other) => void;', 'h.record();');
+            possible.push(16);
+            confirmed.push(19);
+        }
+        if (ext === 'html') {
+            code.unshift('<script>');
+            code.push('</script>');
+        }
+        const offset = line => ext === 'html' ? line + 1 : line;
+        const dir = tmp({ [file]: code.join('\n') });
+        try {
+            inspect(idx(dir), file, offset(1), confirmed.map(offset), possible.map(offset));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #846: proved references beside unverified calls', () => {
     const { applyRenamePlan } = require('./helpers');
     const { clearProjectCache } = require('../core/cache');
