@@ -16886,6 +16886,29 @@ describe('fix #889: audit-async assigns receiver calls to their enclosing source
     });
 });
 
+describe('fix #959: repeated stores share read candidates without sharing binding decisions', () => {
+    for (const ext of ['js', 'ts']) it(ext + ' checks late reads and block-local replacements', () => {
+        const rows = ['async function load(){return 1}', 'async function run(flag){let p;'];
+        const replaced = [];
+        for (let i = 0; i < 48; i++) {
+            replaced.push(rows.length + 1);
+            rows.push('p=load(); p=other; consume({p});', 'p=load(); consume({p});');
+        }
+        rows.push(
+            'p=load(); if(flag){p=other; consume({p});} return {p};',
+            '}',
+            'async function direct(){let p=load(); await p; p=load(); return p;}',
+        );
+        const dir = tmp({ ['app.' + ext]: rows.join('\n') });
+        try {
+            const index = idx(dir);
+            const first = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), first);
+            assert.deepStrictEqual(first.issues.map(r => r.line), replaced);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #955: JavaScript declarations and replacement targets are not promise reads', () => {
     for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks parameter, loop and pattern roles', () => {
         const text = [

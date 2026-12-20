@@ -1249,16 +1249,16 @@ function jsStoredWrite(token) {
 // A replacement inside a branch or closure may never run. Count a
 // write only on a straight path through a statement list containing the
 // shorthand read, or as the loop target on entry into the loop body.
-function jsReplacedBefore(write, read) {
+function jsReplacementScope(write, read) {
     if (write.type === 'for_in_statement' && !write.childForFieldName('kind')) {
         const body = write.childForFieldName('body');
-        return body && body.startIndex <= read.startIndex && body.endIndex >= read.endIndex;
+        return body && body.startIndex <= read.startIndex && body.endIndex >= read.endIndex ? body : null;
     }
-    if (write.type !== 'assignment_expression' || write.endIndex > read.startIndex) return false;
+    if (write.type !== 'assignment_expression' || write.endIndex > read.startIndex) return null;
     let parent = write.parent;
     while (parent?.type === 'parenthesized_expression') parent = parent.parent;
     const block = parent?.type === 'expression_statement' && parent.parent;
-    return ['statement_block', 'program'].includes(block?.type) && block.endIndex >= read.endIndex;
+    return ['statement_block', 'program'].includes(block?.type) && block.endIndex >= read.endIndex ? block : null;
 }
 
 // Object shorthand reads the local binding. A pattern with the same
@@ -1282,7 +1282,11 @@ function shorthandReadsStore(node, holder, root, name, stored) {
         const token = tokens[i];
         if (token.startIndex >= node.startIndex) break;
         const write = jsStoredWrite(token);
-        if (write && jsReplacedBefore(write, node) && jsReachesScope(token, boundary, scopes, name)) return false;
+        const replaced = write && jsReplacementScope(write, node);
+        if (!replaced || !jsReachesScope(token, boundary, scopes, name)) continue;
+        // A straight-line replacement in the search root covers every
+        // later shorthand in this body. An inner block only covers this use.
+        return sameNode(root, replaced) ? 'replaced' : false;
     }
     return true;
 }
@@ -1300,27 +1304,54 @@ function storedValueRead(holder, name, functionTypes, stored = new Map(), promis
     while (!root && top.parent) top = top.parent;
     const searchRoot = root || top;
     const after = holder.endIndex;
-    const read = node => {
-        if (node.startIndex < after) return false;
-        if (node.type === 'shorthand_property_identifier') {
-            return shorthandReadsStore(node, holder, searchRoot, name, stored);
-        }
+    const ordinary = node => {
         if (node.type !== 'identifier' || (promise && jsStoredWrite(node))) return false;
         const parent = node.parent;
         return !parent || !['assignment', 'assignment_expression', 'variable_declarator'].includes(parent.type) ||
             !(fieldIs(parent, 'left', node) || fieldIs(parent, 'name', node));
     };
+    const shorthand = node => shorthandReadsStore(node, holder, searchRoot, name, stored);
     const facts = storedScope(searchRoot, stored);
     if (facts.read || facts.tokens) {
         const tokens = storedTokens(searchRoot, name, stored);
-        for (let i = firstAfter(tokens, after); i < tokens.length; i++) if (read(tokens[i])) return true;
+        const first = firstAfter(tokens, after);
+        if (first === tokens.length) return false;
+        if (!promise) {
+            for (let i = first; i < tokens.length; i++) if (ordinary(tokens[i])) return true;
+            return false;
+        }
+        let candidates = facts.reads?.get(name);
+        if (!candidates) {
+            // A direct use is the common case. Build the per-name summary
+            // only if the next token left something to search for.
+            const next = tokens[first];
+            if (ordinary(next) || (next.type === 'shorthand_property_identifier' && shorthand(next) === true)) return true;
+            if (first + 1 === tokens.length) return false;
+            // Ordinary read roles depend only on the token, but a shorthand
+            // use depends on which stored value is being traced. Keep the last
+            // ordinary read and a sorted list of only the shorthand candidates.
+            candidates = { last: -1, shorthand: [] };
+            for (const token of tokens) {
+                if (token.type === 'shorthand_property_identifier') candidates.shorthand.push(token);
+                else if (ordinary(token)) candidates.last = token.startIndex;
+            }
+            facts.reads ||= new Map();
+            facts.reads.set(name, candidates);
+        }
+        if (candidates.last >= after) return true;
+        const list = candidates.shorthand;
+        for (let i = firstAfter(list, after); i < list.length; i++) {
+            const state = shorthand(list[i]);
+            if (state === 'replaced') break;
+            if (state) return true;
+        }
         return false;
     }
     facts.read = true;
     const visit = node => {
         if (node.endIndex <= after) return false;
-        if ((node.type === 'identifier' || node.type === 'shorthand_property_identifier') &&
-            node.text === name && read(node)) return true;
+        if (node.startIndex >= after && (node.type === 'identifier' || node.type === 'shorthand_property_identifier') &&
+            node.text === name && (node.type === 'identifier' ? ordinary(node) : shorthand(node) === true)) return true;
         for (let i = 0; i < node.namedChildCount; i++) if (visit(node.namedChild(i))) return true;
         return false;
     };
