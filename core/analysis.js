@@ -3452,7 +3452,7 @@ const _AUDIT_ASYNC_LANGS = new Set([
 // operations that require its resolved value. Passing/returning/awaiting the
 // promise and its own methods are valid. Reassignment stops the inference;
 // nested functions and shadowing blocks cannot borrow the outer binding.
-function storedPromiseMisuse(call, functionNodes) {
+function storedPromiseMisuse(call, functionNodes, asyncConsumerRole) {
     const { sameNode } = require('../languages/utils');
     let value = call;
     while (value.parent?.type === 'parenthesized_expression') value = value.parent;
@@ -3495,7 +3495,9 @@ function storedPromiseMisuse(call, functionNodes) {
             let use = node;
             while (use.parent?.type === 'parenthesized_expression') use = use.parent;
             const parent = use.parent;
-            if (parent?.type === 'member_expression' && sameNode(parent.childForFieldName('object'), use)) {
+            if (asyncConsumerRole(use)) {
+                misuse = node;
+            } else if (parent?.type === 'member_expression' && sameNode(parent.childForFieldName('object'), use)) {
                 const property = parent.childForFieldName('property');
                 if (property && !promiseMembers.has(property.text)) misuse = node;
             } else if (parent?.type === 'subscript_expression' && sameNode(parent.childForFieldName('object'), use)) {
@@ -3606,6 +3608,24 @@ function auditAsync(index, options = {}) {
             const family = ownerFamily(String(owner).replace(/<.*$/s, '').split('.').pop());
             for (const candidate of owners) if (candidate && family.has(candidate)) return true;
             return false;
+        };
+        // A custom C# task-like type can implement the protocol itself.
+        // An extension method can even make Task<T> directly enumerable.
+        const knownTasks = (defs, role) => {
+            if (role === 'async-for' && (index.symbols.get('GetAsyncEnumerator') || [])
+                .some(def => def.isExtensionMethod)) return false;
+            let found = false;
+            for (const def of defs) {
+                if (!producers.isCallableDef(def)) continue;
+                if (typeof def.returnType !== 'string') return false;
+                const name = def.returnType.split('<', 1)[0].trim();
+                if (name !== 'Task' && name !== 'ValueTask' && name !== 'System.Threading.Tasks.Task' &&
+                    name !== 'System.Threading.Tasks.ValueTask') return false;
+                if (index.symbols.has(name) || index.files.get(def.file)?.importBindings
+                    ?.some(binding => binding.kind === 'using' && binding.name === name)) return false;
+                found = true;
+            }
+            return found;
         };
         // Project-wide lookup: a sync definition anywhere keeps the name
         // ambiguous (`Map.get()` vs an async `DataService.get()`).
@@ -3953,7 +3973,7 @@ function auditAsync(index, options = {}) {
             // Which definition a call reaches, and what calling it returns.
             // Lexical scope first, then import identity. Unrelated project
             // definitions cannot turn a builtin or an unbound call async.
-            function calleeProducerKind(callNode, calleeName, isMethodCall, line) {
+            function calleeProducerKind(callNode, calleeName, isMethodCall, line, role) {
                 if (language === 'csharp') {
                     // C# method identity is nominal. Prefer the indexed
                     // receiver type at this call site; fall back only when
@@ -3988,6 +4008,9 @@ function auditAsync(index, options = {}) {
                         ? (index.symbols.get(calleeName) || []).filter(def =>
                             producers.isCallableDef(def) && owners.has(def.className))
                         : [];
+                    if (role && !knownTasks(receiverDefs.length ? receiverDefs : index.symbols.get(calleeName) || [], role)) {
+                        return null;
+                    }
                     if (receiverDefs.length > 0) return producers.collapseKinds(index, receiverDefs, kindMemo, true);
                     return typeName && isMethodCall && indexed?.receiver !== 'this' ? null : globalKind(calleeName);
                 }
@@ -4081,20 +4104,17 @@ function auditAsync(index, options = {}) {
                             // typed receiver (fix #402).
                             const methodBlocked = isMethodCall && language !== 'csharp' &&
                                 typedMethodStart(node) == null;
-                            // An awaited or consumed call reports nothing
-                            // whatever its producer (nor counts as skipped):
-                            // its producer is never resolved.
+                            // A protocol consumer iterates or disposes its operand.
+                            // It does not await a coroutine that produces the operand.
                             const typedMember = isMethodCall && language !== 'csharp';
                             if (calleeName && !methodBlocked &&
                                 (candidateName(calleeName) || typedMember) &&
-                                !isAwaited(node) && !producers.asyncConsumerRole(node) &&
-                                (enclosing = nearestAsyncEnclosing(node))) {
-                                const kind = calleeProducerKind(node, calleeName, isMethodCall, line);
-                                if (kind && kind !== 'void' &&
-                                    !producers.asyncConsumerRole(node)) {
-                                    const awaited = isAwaited(node);
+                                !isAwaited(node) && (enclosing = nearestAsyncEnclosing(node))) {
+                                const role = producers.asyncConsumerRole(node);
+                                const kind = calleeProducerKind(node, calleeName, isMethodCall, line, role);
+                                if (kind && kind !== 'void' && (!role || kind === 'coroutine')) {
                                     if (kind === 'unknown') {
-                                        if (!awaited) skippedUnknown++;
+                                        skippedUnknown++;
                                     } else if (kind === 'iterator' || kind === 'context-manager') {
                                         // Not awaitable: iterated / entered /
                                         // passed on. Only a discarded call
@@ -4116,21 +4136,19 @@ function auditAsync(index, options = {}) {
                                         // is not a missing await; a lost value or
                                         // one used as if resolved is.
                                         let finding = null;
-                                        if (!awaited) {
-                                            const flow = producers.valueFlow(node, language);
-                                            if (flow.kind === 'discarded') {
-                                                finding = {};
-                                            } else if (flow.kind === 'used-as-value') {
-                                                finding = { reason: 'async-result-used-as-value' };
-                                            } else if (flow.kind === 'stored') {
-                                                finding = (langTraits(language)?.storedPromises
-                                                    ? storedPromiseMisuse(node, FN_NODE_TYPES) : null) ||
-                                                    (langTraits(language)?.storedCoroutines
-                                                        ? producers.storedCoroutineMisuse(node, flow.holder, flow.binding,
-                                                            FN_NODE_TYPES, language) : null) ||
-                                                    (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES)
-                                                        ? null : {});
-                                            }
+                                        const flow = role ? { kind: 'used-as-value' } : producers.valueFlow(node, language);
+                                        if (flow.kind === 'discarded') {
+                                            finding = {};
+                                        } else if (flow.kind === 'used-as-value') {
+                                            finding = { reason: 'async-result-used-as-value' };
+                                        } else if (flow.kind === 'stored') {
+                                            finding = (langTraits(language)?.storedPromises
+                                                ? storedPromiseMisuse(node, FN_NODE_TYPES, producers.asyncConsumerRole) : null) ||
+                                                (langTraits(language)?.storedCoroutines
+                                                    ? producers.storedCoroutineMisuse(node, flow.holder, flow.binding,
+                                                        FN_NODE_TYPES, language) : null) ||
+                                                (producers.storedValueRead(flow.holder, flow.binding, FN_NODE_TYPES)
+                                                    ? null : {});
                                         }
                                         if (finding) {
                                             issues.push({

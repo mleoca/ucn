@@ -16532,6 +16532,103 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #851: async protocol consumers need the result of a coroutine', () => {
+    const audit = (file, lines) => {
+        const dir = tmp({ [file]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.calleeName, r.reason, r.originLine]);
+        } finally { rm(dir); }
+    };
+    const used = (line, name) => [line, name, 'async-result-used-as-value', undefined];
+
+    it('Python distinguishes async iterators and context managers from coroutines that return them', () => {
+        assert.deepStrictEqual(audit('app.py', [
+            'from contextlib import asynccontextmanager',
+            'async def items(): yield 1',
+            '@asynccontextmanager',
+            'async def session(): yield 1',
+            'async def load(): return items()',
+            'async def acquire(): return session()',
+            'async def run():',
+            '    async for x in load(): pass',
+            '    values = [x async for x in load()]',
+            '    async with acquire(): pass',
+            '    async with (acquire()) as resource: pass',
+            '    async for x in await load(): pass',
+            '    values = [x async for x in items()]',
+            '    async with await acquire(): pass',
+            '    async with session() as resource: pass',
+        ]), [used(8, 'load'), used(9, 'load'), used(10, 'acquire'), used(11, 'acquire')]);
+    });
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks direct and stored promises in for-await loops', () => {
+        const lines = [
+            'async function* items(){ yield 1; }',
+            'async function load(){ return items(); }',
+            'async function run(){',
+            '  for await (const x of load()) {}',
+            '  const value = load();',
+            '  for await (const x of value) {}',
+            '  for await (const x of await load()) {}',
+            '  for await (const x of items()) {}',
+            '  for await (const x of [load()]) {}',
+            '  const good = load();',
+            '  for await (const x of await good) {}',
+            '}',
+        ];
+        if (ext === 'html') {
+            lines[0] = '<script>' + lines[0];
+            lines.push('</script>');
+        }
+        assert.deepStrictEqual(audit('app.' + ext, lines),
+            [used(4, 'load'), [6, 'load', 'stored-promise-used-as-value', 5]]);
+    });
+
+    it('TypeScript await using awaits disposal while the initializer still needs its own await', () => {
+        assert.deepStrictEqual(audit('app.ts', [
+            'async function openFile(){return {async [Symbol.asyncDispose](){}};}',
+            'async function run(){',
+            '  await using file = openFile();',
+            '  await using other = await openFile();',
+            '}',
+        ]), [used(3, 'openFile')]);
+    });
+
+    const cs = [
+        'using System.Collections.Generic;',
+        'using System.Threading.Tasks;',
+        'using System;',
+        'class Reader {',
+        '  static async IAsyncEnumerable<int> Items(){await Task.Yield();yield return 1;}',
+        '  static async Task<IAsyncEnumerable<int>> Load(){await Task.Yield();return Items();}',
+        '  static async ValueTask<IAsyncDisposable> Open(){await Task.Yield();return null;}',
+        '  static async Task Run(){',
+        '    await foreach (var x in Load()) {}',
+        '    await foreach (var x in await Load()) {}',
+        '    await foreach (var x in Items()) {}',
+        '    await using (Open()) {}',
+        '    await using (await Open()) {}',
+        '    await using var resource = Open();',
+        '    Console.WriteLine(resource);',
+        '  }',
+        '}',
+    ];
+    it('C# checks known tasks feeding await foreach and both await using forms', () => {
+        assert.deepStrictEqual(audit('Reader.cs', cs), [used(9, 'Load'), used(12, 'Open'), used(14, 'Open')]);
+    });
+    it('C# leaves enumeration open when an extension can make a Task directly iterable', () => {
+        assert.deepStrictEqual(audit('Reader.cs', [...cs,
+            'public static class Extensions {',
+            '  public static IAsyncEnumerator<T> GetAsyncEnumerator<T>(this Task<IAsyncEnumerable<T>> source) =>',
+            '    source.Result.GetAsyncEnumerator();',
+            '}',
+        ]), [used(12, 'Open'), used(14, 'Open')]);
+    });
+});
+
 // fix #395: C# name lookup and member identity - using directives resolved
 // from the namespace they sit in (spec 14.5), nested namespace blocks, object
 // initializer members, nested types of other classes, extension methods

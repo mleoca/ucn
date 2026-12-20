@@ -668,7 +668,7 @@ function createImportedProducerResolver(index, filePath, fileEntry, calls) {
     };
 }
 
-// ── Consumer positions: a call there is never a missing await ──
+// ── Async protocol consumers ──
 
 function hasChildToken(node, tokenType) {
     for (let i = 0; i < node.childCount; i++) {
@@ -680,11 +680,11 @@ function hasChildToken(node, tokenType) {
 /**
  * The async consumer a call feeds directly, or null:
  * 'async-for' (Python `async for` / async comprehension, JS `for await`,
- * C# `await foreach`) or 'async-with' (Python `async with`, C# `await using`).
+ * C# `await foreach`) or 'async-with' (Python `async with`, TS/C# `await using`).
  */
 function asyncConsumerRole(callNode) {
     let expr = callNode;
-    while (expr.parent?.type === 'parenthesized_expression') expr = expr.parent;
+    while (VALUE_TRANSPARENT.has(expr.parent?.type)) expr = expr.parent;
     let parent = expr.parent;
     if (!parent) return null;
     switch (parent.type) {
@@ -701,6 +701,19 @@ function asyncConsumerRole(callNode) {
         case 'using_statement':
             return !sameNode(parent.childForFieldName('body'), expr) && hasChildToken(parent, 'await')
                 ? 'async-with' : null;
+        case 'assignment_expression':
+            // TypeScript's await applies to disposal, not initialization.
+            return sameNode(parent.childForFieldName('right'), expr) && hasChildToken(parent, 'using') &&
+                parent.parent?.type === 'await_expression' ? 'async-with' : null;
+        case 'variable_declarator': {
+            // C# await using var x = Open() or await using (var x = Open()).
+            const declaration = parent.parent;
+            if (declaration?.type !== 'variable_declaration' ||
+                sameNode(parent.childForFieldName('name'), expr)) return null;
+            const statement = declaration.parent;
+            return (statement?.type === 'using_statement' || statement?.type === 'local_declaration_statement') &&
+                hasChildToken(statement, 'await') && hasChildToken(statement, 'using') ? 'async-with' : null;
+        }
         case 'as_pattern':
             if (!sameNode(parent.namedChild(0), expr)) return null;
             parent = parent.parent;
@@ -861,8 +874,7 @@ function valueFlow(callNode, language) {
             case 'for_in_statement':
             case 'for_in_clause':
             case 'foreach_statement':
-                // A synchronous loop over the awaitable (async loops were
-                // classified as consumers before this point).
+                // A loop needs the iterable itself, including async loops.
                 return fieldIs(parent, 'right', expr) ? { kind: 'used-as-value' } : { kind: 'flow' };
             case 'with_item':
             case 'as_pattern':
