@@ -3918,6 +3918,44 @@ function findCallsInCode(code, parser) {
         }
         return null;
     };
+    // Multiple calls in a block share its declaration inventory. Index
+    // potential bindings once, then apply the same hoisting and pattern
+    // checks at each reference. Keep declaration order for repeated names.
+    const scopeBindings = new Map();
+    const statementsDeclaring = (scope, name) => {
+        let bindings = scopeBindings.get(scope.id);
+        if (!bindings) {
+            bindings = new Map();
+            const add = (key, declaration) => {
+                let list = bindings.get(key);
+                if (!list) bindings.set(key, list = []);
+                if (!sameNode(list.at(-1), declaration)) list.push(declaration);
+            };
+            for (let stmt of scope.namedChildren) {
+                if (stmt.type === 'export_statement') {
+                    stmt = stmt.childForFieldName('declaration') || stmt.namedChild(0);
+                    if (!stmt) continue;
+                }
+                if (stmt.type === 'function_declaration' || stmt.type === 'generator_function_declaration' ||
+                    stmt.type === 'class_declaration') {
+                    const key = stmt.childForFieldName('name');
+                    if (key) add(key.text, stmt);
+                } else if (stmt.type === 'import_statement' && scope.type === 'program') {
+                    const clause = stmt.namedChildren.find(c => c.type === 'import_clause');
+                    for (const id of clause?.descendantsOfType('identifier') || []) add(id.text, stmt);
+                } else if (stmt.type === 'lexical_declaration' || stmt.type === 'variable_declaration') {
+                    const names = [];
+                    for (const d of stmt.namedChildren) {
+                        if (d.type === 'variable_declarator') collectBoundPatternNames(d.childForFieldName('name'), names);
+                    }
+                    for (const key of names) add(key, stmt);
+                }
+            }
+            scopeBindings.set(scope.id, bindings);
+        }
+        return bindings.get(name) || [];
+    };
+
     // The innermost lexical binding of `name` visible at `refNode`: the
     // declaring identifier / shorthand pattern node, or a marker for a
     // binding that is not a variable pattern (function, class, import,
@@ -3928,24 +3966,8 @@ function findCallsInCode(code, parser) {
         let crossedFunction = false;
         for (let p = refNode.parent; p; p = p.parent) {
             if (p.type === 'statement_block' || p.type === 'program') {
-                for (let i = 0; i < p.namedChildCount; i++) {
-                    let stmt = p.namedChild(i);
-                    if (stmt.type === 'export_statement') {
-                        stmt = stmt.childForFieldName('declaration') || stmt.namedChild(0);
-                        if (!stmt) continue;
-                    }
-                    if ((stmt.type === 'function_declaration' ||
-                        stmt.type === 'generator_function_declaration' ||
-                        stmt.type === 'class_declaration') &&
-                        stmt.childForFieldName('name')?.text === name) return { other: true };
-                    if (stmt.type === 'import_statement' && p.type === 'program') {
-                        const clause = stmt.namedChildren.find(c => c.type === 'import_clause');
-                        if (clause && clause.descendantsOfType(['identifier']).some(id => id.text === name)) {
-                            return { other: true };
-                        }
-                        continue;
-                    }
-                    if (stmt.type !== 'lexical_declaration' && stmt.type !== 'variable_declaration') continue;
+                for (const stmt of statementsDeclaring(p, name)) {
+                    if (stmt.type !== 'lexical_declaration' && stmt.type !== 'variable_declaration') return { other: true };
                     if (!crossedFunction && stmt.startIndex >= refNode.startIndex) continue;
                     const found = declarationBindingNode(stmt, name);
                     if (found) return { node: found };

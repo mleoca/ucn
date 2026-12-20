@@ -190,6 +190,38 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #831: repeated lexical binding lookups', () => {
+    it('reuses declarations without leaking a shadow across references or closures', () => {
+        const { getParser } = require('../languages');
+        const { findCallsInCode } = require('../languages/javascript');
+        const source = [
+            'const { read: work } = main;',
+            'function one(other) {',
+            '  work(1);',
+            '  { const { write: work } = inner; work(2); }',
+            '  { const work = other; work(3); }',
+            '  return work(4);',
+            '}',
+            'function two() {',
+            '  function nested() { return work.call(null, 5); }',
+            '  const { close: work } = later;',
+            '  return work(6);',
+            '}',
+            'function three(work) { return work(7); }',
+            'function four() { work(8); function work(v) { return v; } }',
+            'function five() { const { price: quote } = api, { tax: total } = api; return quote(9)+total(10); }',
+        ].join('\n');
+        for (const language of ['javascript', 'typescript']) {
+            const calls = findCallsInCode(source, getParser(language));
+            assert.deepStrictEqual(calls.filter(c => ['work', 'quote', 'total'].includes(c.name))
+                .map(c => [c.line, c.destructured?.key]), [
+                [3, 'read'], [4, 'write'], [5, undefined], [6, 'read'], [9, 'close'],
+                [11, 'close'], [13, undefined], [14, undefined], [15, 'price'], [15, 'tax'],
+            ], language);
+        }
+    });
+});
+
 describe('fix #806: indirect calls respect lexical ownership', () => {
     const { applyRenamePlan } = require('./helpers');
     const argumentsOf = impact => impact.byFile.flatMap(group => group.sites.map(site => site.args));
