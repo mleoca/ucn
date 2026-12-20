@@ -2131,10 +2131,14 @@ function findCallers(index, name, options = {}) {
                     }
                 }
 
-                if (call.receiverType && langTraits(fileEntry.language)?.callExpressionSyntax === 'cpp' &&
-                    pinnedLanguageTargets.length && pinnedLanguageTargets.every(t => t.className === call.receiverType)) {
-                    const type = _cppObjectClass(index, filePath, call);
-                    if (type !== undefined && (!type || !pinnedLanguageTargets.some(t =>
+                if (call.receiverType && pinnedLanguageTargets.length &&
+                    pinnedLanguageTargets.every(t => t.className === call.receiverType)) {
+                    const type = _declaredObjectClass(index, filePath, fileEntry, call);
+                    if (type?.namespace && langTraits(fileEntry.language)?.nameReferenceFamily === 'csharp') {
+                        // Feed the declaration's namespace into the normal
+                        // C# dispatch and provenance checks on both pins.
+                        call = { ...call, receiverTypeNamespace: type.namespace };
+                    } else if (type !== undefined && (!type || !pinnedLanguageTargets.some(t =>
                         ownerDefinitionOf(index, t) === type))) {
                         routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
                         continue;
@@ -10651,14 +10655,13 @@ function findCallees(index, definition, options = {}) {
                     const isCallableRT = (s) => isCallableMember(s) ||
                         (s.type === 'field' && s.fieldType && /^func\b/.test(s.fieldType));
                     // Same-class overload selection by static call shape (fix #268)
-                    const cppType = typeName === call.receiverType &&
-                        langTraits(language)?.callExpressionSyntax === 'cpp'
-                        ? _cppObjectClass(index, def.file, call) : undefined;
-                    if (cppType === null) {
+                    const declaredType = typeName === call.receiverType
+                        ? _declaredObjectClass(index, def.file, fileEntry, call) : undefined;
+                    if (declaredType === null) {
                         noteUnverified(siteId, call, 'ambiguous-binding');
                         continue;
                     }
-                    const receiverOriginFile = cppType?.file || directReceiverFlow?.fromFile ||
+                    const receiverOriginFile = declaredType?.file || directReceiverFlow?.fromFile ||
                         call.receiverTypeFlowFile ||
                         fieldHopInfo?.fromFile ||
                         (call.receiverType
@@ -10673,7 +10676,7 @@ function findCallees(index, definition, options = {}) {
                     // #389) denotes one definition here: the local in scope,
                     // else the file's module-level one; members of the other
                     // same-name types are not this receiver's.
-                    const receiverTypeDefinition = cppType || (typeName && receiverOriginFile
+                    const receiverTypeDefinition = declaredType || (typeName && receiverOriginFile
                         ? _scopedTypeDefinitionAt(index, receiverOriginFile, typeName,
                             receiverOriginFile === def.file ? call.line : null)
                         : null);
@@ -17512,6 +17515,76 @@ function _importRebinding(index, fileEntry, filePath, name, definition) {
     };
     visit(tree.rootNode);
     return assigned > 0 && aliases === assigned ? 'alias' : 'rebound';
+}
+
+// A file can contain same-named classes from several namespaces.
+// Resolve at the written type, where using directives and aliases apply.
+// A conflicting or unknown owner only withdraws confirmation (#1013).
+function _declaredObjectClass(index, file, entry, call) {
+    const traits = langTraits(entry.language);
+    if (traits?.callExpressionSyntax === 'cpp') return _cppObjectClass(index, file, call);
+    if (traits?.nameReferenceFamily !== 'csharp' || !call.isMethod ||
+        call.receiverTypeFlowFile || call.receiverHopType || call.receiverTypeArgs) return;
+    const site = call.receiverTypeEvidence;
+    const name = call.receiverType;
+    if (!name || typeof site?.type !== 'string' || !site.line ||
+        !['annotation', 'constructor'].includes(site.source)) return;
+    const types = classDefsNamed(index, name);
+    if (types.unique || types.hasScoped) return;
+    if (site.type !== name && !site.type.endsWith('.' + name)) return;
+    const memo = index._opMemo?.('csDeclaredObjectClass');
+    const key = file + '\0' + site.start + '\0' + site.end + '\0' + site.type + '\0' + call.name;
+    if (memo?.has(key)) return memo.get(key);
+    const choices = types.entries.map(e => e.def).filter(d =>
+        langTraits(index.files.get(d.file)?.language)?.nameReferenceFamily === 'csharp');
+    if (choices.length < 2 || new Set(choices.map(d => d.namespace || '')).size < 2 ||
+        choices.some(d => d.enclosingType || d.generics)) return;
+    let owner = null, owned;
+    if (Number.isInteger(site.start) && Number.isInteger(site.end)) {
+        try {
+            const text = index._readFile(file);
+            const tree = index._getParsedTree?.(file, text, entry.language) ||
+                (owned = getLanguageAdapter(entry.language).queryTree(text, getParser(entry.language), entry));
+            const token = tree?.rootNode.descendantForIndex(site.start, site.end);
+            if (token) owner = _csharpObjectOwner(index, file, name, site, token, choices, call.name);
+        } catch { /* an unavailable declaration leaves the call unverified */ }
+        finally { owned?.delete?.(); }
+    }
+    memo?.set(key, owner);
+    return owner;
+}
+
+function _csharpObjectOwner(index, file, name, site, token, choices, member) {
+    const { TypeReferenceResolver } = require('./type-references');
+    let aliasReference = false;
+    const exact = choices.filter(d => {
+        const resolver = new TypeReferenceResolver(index, d, name);
+        resolver.siteNode = token;
+        resolver.siteFile = file;
+        const verdict = site.type === name ? resolver.resolveName(file, site.line, name) :
+            resolver.resolveQualified(file, site.line, null, site.type.slice(0, -name.length - 1), { role: 'type' });
+        if (verdict?.reason === 'using-alias') aliasReference = true;
+        return verdict?.verdict === 'yes';
+    });
+    const singleOwner = selected => {
+        if (selected.length <= 1) return selected[0] || null;
+        const parts = partialTypeParts(index, selected[0]);
+        if (!parts || !selected.every(d => parts.includes(d))) return null;
+        const owners = new Set((index.symbols.get(member) || []).filter(d => d.className === name)
+            .map(d => ownerDefinitionOf(index, d)).filter(d => parts.includes(d)));
+        return owners.size === 1 ? [...owners][0] : null;
+    };
+    if (exact.length) return singleOwner(exact);
+    if (!aliasReference || site.type !== name) return null;
+    // A type-reference search intentionally skips occurrences of an
+    // alias. The object still has the type named by the alias target.
+    const ns = require('../languages/csharp-scope').usingScopesOf(token).at(-1)?.namespace || '';
+    const scope = csharpUsings(index, file, ns, token);
+    if (scope.unreadable || scope.ambiguousAliases.has(name)) return null;
+    const alias = scope.aliases.get(name);
+    if (!alias) return null;
+    const owner = choices.filter(d => [d.namespace, d.name].filter(Boolean).join('.') === alias);
+    return singleOwner(owner);
 }
 
 // A C++ object declaration can select between same-spelled classes in

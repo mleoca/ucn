@@ -7376,6 +7376,16 @@ function plan(index, name, options = {}) {
             cppMemberReferenceRisk(index, def, hierarchySlot, readPlanUsages(), changes)));
     const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
+    // Two C# owners in different namespaces may still be connected
+    // through inheritance, even with different method arities. Withhold
+    // a partial rename until the remaining dispatch or method group
+    // can be resolved (#1013).
+    const csharpRisk = options.renameTo && planTraits?.nameReferenceFamily === 'csharp' && def.className &&
+        changes.some(change => change.newExpression) &&
+        (index.symbols.get(name) || []).some(d => d.className === def.className &&
+            (d.namespace || '') !== (def.namespace || '') && index.files.get(d.file)?.language === planLang) &&
+        (planUnverified.find(site => ['possible-dispatch', 'ambiguous-binding', 'method-ambiguous',
+            'overload-ambiguous', 'provenance-incomplete'].includes(site.reason)) || changes.find(c => c.reviewReason === 'method-group'));
     const methodRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.className &&
         changes.some(change => change.newExpression) &&
         require('./python-rename').pythonMethodRenameRisk(index, def, readPlanUsages(), changes);
@@ -7503,6 +7513,10 @@ function plan(index, name, options = {}) {
     } else if (unresolvedPythonImport) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the fallback import at ' + unresolvedPythonImport + ' before renaming "' + name + '".');
+    } else if (csharpRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check which namespace owns the method reference at ' + csharpRisk.file + ':' + csharpRisk.line +
+            ' before renaming "' + name + '".');
     } else if (methodRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the method reference at ' + methodRisk.file + ':' + methodRisk.line +

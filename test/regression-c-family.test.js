@@ -14,6 +14,59 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1013: C# object types can share a name and a file across namespaces', () => {
+    const owner = ns => 'namespace ' + ns + ' { public partial class Token { public int Choose(int i)=>1; } }';
+    const invoke = type => 'class Client { public int Invoke(){' + type + ' t=new(); return t.Choose(1);} }';
+    for (const [prefix, site, line] of [
+        ['using A;', invoke('Token'), 2],
+        ['using B;', invoke('Token'), 3],
+        ['using A; using Token=B.Token;', invoke('Token'), 3],
+        ['using X=B;', invoke('X.Token'), 3],
+        ['using Token=A.Token;', 'namespace B { ' + invoke('Token') + ' }', 3],
+        ['using B;', 'namespace ClientSpace { using A; ' + invoke('Token') + ' }', 2],
+    ]) it(prefix + ' resolves a receiver in ' + site, () => {
+        const dir = tmp({
+            'App.cs': [prefix, owner('A'), owner('B'), site].join('\n'),
+            'Other.cs': 'namespace A { public partial class Token { public int Extra()=>2; } }',
+        });
+        try {
+            const index = idx(dir);
+            for (const target of [2, 3]) {
+                const pin = { name: 'Choose', file: 'App.cs', line: target };
+                const incoming = execute(index, 'show', pin).result.context;
+                assert.ok(incoming.meta.account.conserved);
+                assert.deepStrictEqual(incoming.callers.map(c => c.line), target === line ? [4] : []);
+                const plan = execute(index, 'plan', { ...pin, renameTo: 'Deliver' }).result;
+                assert.strictEqual(plan.changes.some(c => c.newExpression?.includes('t.Deliver(1)')), target === line);
+            }
+            const outgoing = execute(index, 'show', { name: 'Invoke' }).result.context;
+            assert.ok(outgoing.meta.calleeAccount.conserved);
+            assert.deepStrictEqual(outgoing.callees.filter(c => c.name === 'Choose').map(c => c.startLine), [line]);
+        } finally { rm(dir); }
+    });
+    it('uses the namespace at the annotation, even when the previous namespace ends on that line', () => {
+        const dir = tmp({ 'App.cs': 'using A; ' + owner('A') + '\n' + owner('B') + invoke('Token') });
+        try {
+            const result = execute(idx(dir), 'plan', { name: 'App.cs:1:Choose', renameTo: 'Deliver' }).result;
+            assert.ok(result.changes.some(c => c.newExpression?.includes('t.Deliver(1)')));
+        } finally { rm(dir); }
+    });
+    it('does not strand an inherited overload or a delegate when the method still needs review', () => {
+        for (const source of [invoke('Token'), 'class Client { System.Func<int,int> f = new A.Token().Choose; }']) {
+            const dir = tmp({
+                'A.cs': owner('A'),
+                'B.cs': 'namespace B { public class Token:A.Token { public int Choose(string s)=>2; } }',
+                'App.cs': 'using B;\n' + source,
+            });
+            try {
+                const result = execute(idx(dir), 'plan', { name: 'A.cs:1:Choose', renameTo: 'Deliver' }).result;
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'));
+                assert.ok(!result.changes.some(c => c.newExpression));
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #1006: C++ qualified method values must follow a virtual-slot rename', () => {
     const declarations = [
         'struct Base {virtual int choose(int x){return x+1;}};',
