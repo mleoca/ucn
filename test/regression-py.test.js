@@ -475,6 +475,91 @@ describe('fix #967: a Python module alias can change owners before a call or ref
     });
 });
 
+describe('fix #1023: Python re-exports require a stable provider binding', () => {
+    const facade = 'from api import choose as send\n__all__ = ["send"]';
+    const files = {
+        'api.py': 'def choose(primary): return primary\n',
+        'backup.py': 'def choose(other, qty=3): return other',
+        'public.py': facade,
+    };
+    const check = (index, stable, provider = 'api.py') => {
+        const response = execute(index, 'api', { file: 'public.py' });
+        assert.ok(response.ok, response.error);
+        assert.strictEqual(response.result.length, 1);
+        const [row] = response.result;
+        assert.strictEqual(row.name, 'send');
+        assert.strictEqual(row.reExportedFrom, provider);
+        assert.strictEqual(row.type, stable ? 'function' : 're-export');
+        assert.strictEqual(row.params, stable ? 'primary' : undefined);
+        assert.deepStrictEqual(index.fileExports('public.py'), response.result);
+        assert.deepStrictEqual(index.api().filter(r => r.file === 'public.py'), response.result);
+    };
+    it('checks provider writes, captures and wildcard alternatives while preserving unrelated names', () => {
+        for (const [statement, stable] of [
+            ['globals()["choose"] = alt'], ['globals()["unrelated"] = alt', true],
+            ['for choose in [alt]: pass'], ['match alt:\n    case choose: pass'],
+            ['from backup import *'], ['from unrelated import *', true],
+            ['def local():\n    choose = alt', true],
+        ]) {
+            const dir = tmp({ ...files, 'unrelated.py': 'def separate(): pass',
+                'api.py': files['api.py'] + 'from backup import choose as alt\n' + statement });
+            try { check(idx(dir), !!stable); } finally { rm(dir); }
+        }
+    });
+    it('does not replace a decorated declaration with a same-name child module', () => {
+        const dir = tmp({
+            'api/__init__.py': 'def wrap(fn): return lambda text, qty: fn(text)\n@wrap\n' + files['api.py'],
+            'api/choose.py': 'def choose(child): pass', 'public.py': facade,
+        });
+        try { check(idx(dir), false, 'api/__init__.py'); } finally { rm(dir); }
+    });
+    it('distinguishes writes through the module table from reads and unrelated keys', () => {
+        for (const [mutation, stable] of [
+            ['setattr(mods[__name__], "send", alt)'], ['mods.get(__name__).send = alt'],
+            ['own = __name__\nmods[own].send = alt'], ['mods[__name__].__dict__["send"] = alt'],
+            ['setattr(mods[__name__], "another", alt)', true], ['seen = mods[__name__].send', true],
+        ]) {
+            const dir = tmp({ ...files, 'public.py': [facade, 'from sys import modules as mods',
+                'from backup import choose as alt', mutation].join('\n') });
+            try {
+                const [row] = idx(dir).api('public.py');
+                assert.strictEqual(row.signature.includes('primary'), !!stable);
+                if (!stable) assert.strictEqual(row.signature, 'send (binding unresolved)');
+            } finally { rm(dir); }
+        }
+    });
+    it('checks direct, indirect and reflected provider mutations before importing', () => {
+        for (const statement of ['api.choose = alt', 'setattr(api, "choose", alt)',
+            'alias = api\nalias.choose = alt', 'import sys\nsys.modules["api"].choose = alt']) {
+            const dir = tmp({ ...files, 'public.py': ['import api', 'from backup import choose as alt',
+                statement, facade].join('\n') });
+            try { check(idx(dir), false); } finally { rm(dir); }
+        }
+    });
+    it('scopes mutations to shared importers and rechecks cycles and edits on the same cached facade', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const prefix = 'import api, backup\napi.choose = backup.choose\n';
+        const dir = tmp({ ...files, 'patch.py': prefix, 'app.py': 'import public' });
+        try {
+            const built = new ProjectIndex(dir);
+            built.build(null, { quiet: true, workers: 2 });
+            built.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, true);
+            for (const [pathName, statement, stable] of [
+                ['app.py', 'import patch, public', false],
+                ['patch.py', prefix + 'import app', false],
+                ['patch.py', prefix.replace('api.choose', 'api.unrelated'), true],
+            ]) {
+                fs.writeFileSync(path.join(dir, pathName), statement);
+                cached.build(null, { quiet: true, workers: 0 });
+                check(cached, stable);
+            }
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #911: Python re-exports belong to the module binding, at the local alias line', () => {
     const { clearProjectCache } = require('../core/cache');
     const provider = [

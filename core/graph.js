@@ -353,29 +353,35 @@ function pythonPublicImports(index, entry, api) {
     const candidates = api.names || new Set((entry.exportDetails || [])
         .filter(e => e.type === 're-export' && !api.local.has(e.line)).map(e => e.name));
     if (!candidates.size || !entry.importBindings?.some(b => candidates.has(b.alias || b.name))) return results;
-    const sourceOf = spec => {
-        const rel = entry.moduleResolved?.[spec];
+    const { pythonStableImport } = require('./python-modules');
+    const { pythonModuleMemberWritten } = require('./loaded-modules');
+    const sourceOf = (spec, importer = entry) => {
+        const rel = importer.moduleResolved?.[spec];
         return typeof rel === 'string' && index.files.get(path.resolve(index.root, rel));
     };
-    const wildcardNames = spec => {
-        const source = sourceOf(spec);
+    const wildcardCache = new Map();
+    const wildcardNames = (spec, importer) => {
+        const source = sourceOf(spec, importer);
         if (!source || source.parseRecovery) return null;
         const visible = pythonApiScope(source);
         if (visible.names) return visible.names;
         if (visible.dynamic || source.importNames?.includes('*')) return null;
+        if (wildcardCache.has(source)) return wildcardCache.get(source);
         // Without __all__, a wildcard binds public module names only.
         // Overestimate conditional bindings when guarding an earlier import.
         const names = new Set(source.moduleAssignedNames);
         for (const sym of source.symbols) names.add(sym.name);
         for (const imp of source.importBindings || []) names.add(imp.alias || imp.name);
-        return new Set([...names].filter(name => !name.startsWith('_')));
+        const result = new Set([...names].filter(name => !name.startsWith('_')));
+        wildcardCache.set(source, result);
+        return result;
     };
     const { imports } = extractImports(index._readFile(entry.path), 'python', {
         apiBindings: candidates, localTyping: !!entry.moduleResolved?.typing, wildcardNames,
     });
     const definitions = new Map();
     function lookup(source, name) {
-        if (!source) return null;
+        if (!source) return undefined;
         if (!definitions.has(source)) {
             const names = new Map();
             const { local } = pythonApiScope(source);
@@ -391,13 +397,21 @@ function pythonPublicImports(index, entry, api) {
             }
             definitions.set(source, names);
         }
-        return definitions.get(source).get(name);
+        // A provider can publish a replacement function (decorator,
+        // globals, or a mutation in a reachable importer). Keep the
+        // re-export visible without borrowing the declaration's signature.
+        const symbol = definitions.get(source).get(name);
+        if (!symbol) return symbol;
+        if (symbol.decorators?.length ||
+            !pythonStableImport(index, source, name, { ordered: true, reader: entry, wildcardNames }) ||
+            pythonModuleMemberWritten(index, source.relativePath, name, entry.path)) return null;
+        return symbol;
     }
 
     for (const imp of imports) {
         const { local: name, names: [original], line, module } = imp;
         if (api.names ? !api.names.has(name) : !imp.explicit) continue;
-        if (!require('./python-modules').pythonStableImport(index, entry, name, { ordered: true })) {
+        if (!pythonStableImport(index, entry, name, { ordered: true })) {
             if (api.names) {
                 results.set(name, { name, type: 'variable', file: entry.relativePath,
                     startLine: line, endLine: line, signature: name + ' (binding unresolved)' });
@@ -407,7 +421,9 @@ function pythonPublicImports(index, entry, api) {
         const from = imp.type === 'from';
         const source = sourceOf(module);
         const symbol = from && lookup(source, original);
-        const child = from && !symbol && entry.moduleResolved?.[
+        // A withheld signature (null) is still a declaration in this
+        // package. Only an absent binding can name a child module.
+        const child = from && symbol === undefined && entry.moduleResolved?.[
             module + (module.endsWith('.') ? '' : '.') + original];
         const alias = name !== original ? ' as ' + name : '';
         const fallback = from ? `re-export ${original}${alias} from '${module}'`

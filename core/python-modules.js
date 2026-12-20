@@ -13,7 +13,7 @@ const path = require('path');
  * tree. A normalized spelling, pattern capture, or explicit namespace write
  * may replace an otherwise unique public import (fixes #1009, #1010).
  */
-function pythonRuntimeBindings(root) {
+function pythonRuntimeBindings(root, ordered = false) {
     const { pythonScopeBindings, pythonSourceName } = require('./python-binding-identity');
     const names = new Map();
     const add = (name, entry) => {
@@ -109,6 +109,17 @@ function pythonRuntimeBindings(root) {
             }
             if (scope?.type !== 'module') continue;
         }
+        // In the API view, a direct literal assignment replaces just
+        // one key. An escaping dictionary still invalidates every key.
+        const sub = token.parent;
+        if (ordered && name !== 'exec' && sub.type === 'subscript' && sub.parent?.type === 'assignment' &&
+            require('../languages/utils').sameNode(sub.parent.childForFieldName('left'), sub)) {
+            const key = require('./runtime-entrypoints').pythonStringLiteral(sub.childForFieldName('subscript'));
+            if (key) {
+                add(key, { kind: 'binding', namespaceWrite: true });
+                continue;
+            }
+        }
         add('<dynamic>', { kind: 'binding' });
     }
     return names;
@@ -141,13 +152,69 @@ function namespaceReadOnly(token, names, aliasUses) {
     });
 }
 
+// sys.modules[__name__] is another handle to the current namespace.
+// Record known writes by module and key. An escaping module object
+// can invalidate every member. Keep no nodes beyond this operation.
+function pythonTableWrites(tree) {
+    const { sameNode } = require('../languages/utils');
+    const { pythonResolvedOrigins, pythonIdentity, pythonWriteTargets, pythonSourceName,
+        pythonPossibleValues } = require('./python-binding-identity');
+    const { pythonStringLiteral } = require('./runtime-entrypoints');
+    const memo = new Map(), writes = [];
+    const indirect = new Set(['__dict__', '__setattr__', '__delattr__']);
+    const ownName = node => node?.type === 'identifier' && pythonSourceName(node.text) === '__name__';
+    let targets;
+    for (const token of tree.rootNode.descendantsOfType(['subscript', 'call'])) {
+        const call = token.type === 'call';
+        const fn = token.childForFieldName(call ? 'function' : 'value');
+        if (call && fn?.childForFieldName('attribute')?.text !== 'get') continue;
+        if (!pythonResolvedOrigins(fn, memo).includes(call ? 'sys.modules.get' : 'sys.modules')) continue;
+        let key = call ? token.childForFieldName('arguments').firstNamedChild : token.childForFieldName('subscript');
+        while (key?.type === 'parenthesized_expression') key = key.firstNamedChild;
+        const self = ownName(key) || pythonPossibleValues(key, memo)?.some(ownName);
+        const module = self ? null : pythonStringLiteral(key);
+        // An arbitrary registry lookup (e.g. metadata requested from
+        // another module) alone does not identify this API or its provider.
+        if (!self && !module) continue;
+        let site = token;
+        while (site.parent?.type === 'parenthesized_expression') site = site.parent;
+        const parent = site.parent;
+        let member = null;
+        if (parent?.type === 'attribute' && sameNode(parent.childForFieldName('object'), site)) {
+            const name = pythonSourceName(parent.childForFieldName('attribute').text);
+            if (!indirect.has(name)) {
+                targets ||= new Set(pythonWriteTargets(tree).writes.map(node => node.endIndex));
+                if (!targets.has(parent.endIndex)) continue;
+                member = name;
+            }
+        } else if (parent?.type === 'argument_list') {
+            const [owner, attr] = parent.namedChildren.filter(n => n.type !== 'comment');
+            if (sameNode(site, owner)) {
+                const operation = pythonIdentity(parent.parent.childForFieldName('function'), memo);
+                const name = pythonStringLiteral(attr);
+                if (operation === 'builtins.hasattr' || operation === 'builtins.getattr' && name && !indirect.has(name)) continue;
+                if (operation === 'builtins.setattr' || operation === 'builtins.delattr') member = name;
+            }
+        }
+        writes.push({ self, module, member });
+    }
+    return writes;
+}
+
+function tableWritten(summary, writer, target, name, reader) {
+    return summary?.tableWrites?.some(site => (site.member === null || site.member === name) &&
+        (site.self ? writer.path === target.path :
+            (writer.moduleResolved?.[site.module] || reader?.moduleResolved?.[site.module]) === target.relativePath));
+}
+
 // The public spelling in __all__ is independent of the binding supplying
 // it. Check the same scope as audit-async, retaining only names across
 // operations, never nodes of the borrowed tree.
-const stableImports = new WeakMap();
-function pythonStableImport(index, entry, name, { ordered = false } = {}) {
+const stableImports = new WeakMap(), apiImports = new WeakMap();
+function pythonStableImport(index, entry, name, { ordered = false, reader, wildcardNames } = {}) {
     if (entry.parseRecovery) return false;
-    let summary = stableImports.get(entry);
+    const summaries = ordered ? apiImports : stableImports;
+    let summary = summaries.get(entry);
     if (!summary || summary.hash !== entry.hash) {
         const { getParser, safeParse } = require('../languages');
         let owned;
@@ -156,24 +223,39 @@ function pythonStableImport(index, entry, name, { ordered = false } = {}) {
             const tree = index._getParsedTree(entry.path, source, entry.language) ||
                 (owned = safeParse(getParser(entry.language), source));
             if (!tree) return false;
-            const bindings = pythonRuntimeBindings(tree.rootNode);
-            const imports = new Set(), unresolved = new Set();
+            const bindings = pythonRuntimeBindings(tree.rootNode, ordered);
+            const imports = new Set(), unresolved = new Set(), repeated = new Set();
             const dynamic = bindings.has('<dynamic>');
             if (!dynamic) {
                 for (const [local, sites] of bindings) {
                     const [site] = sites;
+                    if (sites.length > 1) repeated.add(local);
                     if (sites.some(s => s.normalized || s.namespaceWrite)) unresolved.add(local);
                     if (sites.length === 1 && site.kind === 'external' && site.topLevel) imports.add(local);
                 }
             }
-            summary = { hash: entry.hash, imports, unresolved, dynamic };
-            stableImports.set(entry, summary);
+            const stars = bindings.get('*')?.map(site => site.module);
+            // Cheap absence check only. The AST supplies every identity.
+            let tableWrites;
+            if (ordered) {
+                const inspect = entry.importBindings?.some(binding => binding.module === 'sys') &&
+                    source.normalize('NFKC').includes('modules');
+                tableWrites = inspect ? pythonTableWrites(tree) : null;
+            }
+            summary = { hash: entry.hash, imports, unresolved, dynamic, repeated, stars, tableWrites };
+            summaries.set(entry, summary);
         } catch { return false; }
         finally { owned?.delete?.(); }
     }
     // API has already resolved declaration order and TYPE_CHECKING
     // alternatives. Hidden namespace writes can still invalidate its source.
     if (ordered ? summary.dynamic || summary.unresolved.has(name) : !summary.imports.has(name)) return false;
+    if (ordered && tableWritten(summary, entry, entry, name, reader)) return false;
+    // Only the public alias has been ordered. Its provider must have a
+    // single binding with no conflicting wildcard or module-table write.
+    if (reader && (summary.repeated.has(name) ||
+        summary.stars?.some(spec => wildcardNames(spec, entry)?.has(name) !== false) ||
+        tableWritten(apiImports.get(reader), reader, entry, name))) return false;
     // A module may import itself and write through that alias. Writes
     // elsewhere require reader-specific evidence at the consumer.
     const selfWrite = entry.pythonNamespaceSites?.some(site => site.write &&
