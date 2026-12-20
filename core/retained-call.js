@@ -141,11 +141,13 @@ function numberDefault(owner, a, b) {
         parameter(owner, object.text, 'number')?.type !== 'required_parameter') return false;
     // An earlier assertion or predicate, including an imported one, can
     // refine number to an intersection with a literal-only toFixed overload.
-    // Accept the primitive guard above as the only prior receiver read.
+    // The precision must also retain its full numeric type. A test such
+    // as digits === 0 can make || and ?? select different literal overloads,
+    // including ones a dependency adds outside the indexed source.
     const guard = narrowed && field(field(test, 'left'), 'argument');
     for (const use of field(owner, 'body').descendantsOfType(['identifier', 'shorthand_property_identifier'])) {
         if (use.startIndex >= object.startIndex) break;
-        if (use.text === object.text && !sameNode(use, guard)) return false;
+        if (use.text === left.text || (use.text === object.text && !sameNode(use, guard))) return false;
     }
     return parameter(owner, left.text, 'number')?.type === 'optional_parameter' &&
         b.parent.type === 'arguments' && args(parent).length === 1 && property(parent) === 'toFixed' &&

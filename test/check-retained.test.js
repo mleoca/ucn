@@ -103,7 +103,8 @@ describe('fix #674: only unrelated calls survive a proved local substitution', (
             assert.ok(!pairedDefault(type, '', true), type);
         }
         for (const guarded of [true, false]) {
-            for (const prefix of ['keep(x);', 'if (!valid(x)) return;', 'const { \\u0078 } = model;',
+            for (const prefix of ['keep(x);', 'if (!valid(x)) return;', 'if (precision !== 0) return;',
+                'validate(precision);', 'const { \\u0078 } = model;',
                 'const { precisi\\u006fn } = model;', 'const box = {x};']) {
                 assert.ok(!pairedDefault('number', prefix, guarded), prefix);
             }

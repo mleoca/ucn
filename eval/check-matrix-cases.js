@@ -2312,19 +2312,22 @@ for (const ext of ['mts', 'cts']) {
         detail: 'cost:modified=ready', base, after: { [file]: text.replace('+ bonus', '- bonus') } });
 }
 
-// A numeric argument can still select a literal-specific overload. The same
-// change is valid on a primitive receiver with no previous refinements.
+// A numeric argument can still select a literal-specific overload. The
+// primitive control with a narrowed argument and the dependency case have
+// identical function bodies. Only the unrestricted control stays provable.
 {
     const branded = 'number & { toFixed(n: 2): "two" }';
     const model = L('export function assertRate(n: number): asserts n is ' + branded + ' {}');
-    for (const kind of ['primitive', 'assertion', 'intersection', 'escaped']) {
-        const valid = kind === 'primitive';
+    for (const kind of ['primitive', 'assertion', 'intersection', 'escaped', 'dependency', 'unrestricted']) {
+        const ready = kind === 'unrestricted';
+        const valid = kind === 'primitive' || ready;
         const type = kind === 'intersection' ? branded : 'number';
         const text = L(
             ...(kind === 'assertion' ? ['import { assertRate } from "./model";'] : []),
-            'function read(x: ' + (valid || kind === 'escaped' ? 'string' : '"two"') + '): string { return x; }',
+            ...(kind === 'dependency' ? ['import "extension";'] : []),
+            'function read(x: ' + (valid || kind === 'escaped' || kind === 'dependency' ? 'string' : '"two"') + '): string { return x; }',
             'export function show(amount: ' + type + ', digits?: number): string {',
-            '    if (digits !== 0) return "";',
+            ...(!ready ? ['    if (digits !== 0) return "";'] : []),
             ...(kind === 'assertion' ? ['    assertRate(amount);'] : []),
             '    if (typeof amount === "number") {',
             ...(kind === 'escaped' ? ['        const { d\\u0069gits } = { digits: "" } as const;'] : []),
@@ -2334,9 +2337,12 @@ for (const ext of ['mts', 'cts']) {
             '    return "";',
             '}');
         CASES.push({ id: 'ts-number-default-' + kind, lang: 'ts', expect: valid ? 'clean' : 'break',
-            answer: valid ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
-            detail: valid ? 'show:modified=ready' : 'show:modified=review(outgoing-call-unverified)',
-            base: { 'lib.ts': text, ...(kind === 'assertion' && { 'model.ts': model }) },
+            answer: ready ? 'READY_FOR_TOOLCHAIN' : 'REVIEW_REQUIRED',
+            detail: ready ? 'show:modified=ready' : 'show:modified=review(outgoing-call-unverified)',
+            base: { 'lib.ts': text, ...(kind === 'assertion' && { 'model.ts': model }),
+                ...(kind === 'dependency' && {
+                    'node_modules/extension/index.d.ts': L('export {}; declare global { interface Number { toFixed(n: 0): symbol; } }'),
+                }) },
             after: { 'lib.ts': text.replace('digits || 2', 'digits ?? 2') } });
     }
 }
