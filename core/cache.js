@@ -1069,7 +1069,8 @@ function clearAllCaches() {
 // v405 (fix #972): Recover exact multiline JS and TS forwarding clauses split by automatic semicolon insertion.
 // v406 (fix #962): Preserve same-line inline scripts, with ambiguous syntax recorded as recovery.
 // v407 (fix #968): Preserve split export declarations and default interface identity.
-const CACHE_FORMAT_VERSION = 407;
+// v408 (fix #983): Parse event handler bodies and preserve token positions through HTML references.
+const CACHE_FORMAT_VERSION = 408;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

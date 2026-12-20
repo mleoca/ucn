@@ -113,7 +113,11 @@ function bindingsOf(scope, state) {
     state.scopes.set(scope.id, table);
     // A named function/class expression binds its own name. A method
     // declaration contributes a property, not a local variable.
-    if (scope.type !== 'method_definition') notePattern(table, scope.childForFieldName('name'));
+    // A top-level function declaration binds in the program, already
+    // recorded there below. Its own body may recurse through that name.
+    const topFunction = (scope.type === 'function_declaration' || scope.type === 'generator_function_declaration') &&
+        (scope.parent?.type === 'program' || scope.parent?.type === 'export_statement');
+    if (!topFunction && scope.type !== 'method_definition') notePattern(table, scope.childForFieldName('name'));
     notePattern(table, scope.childForFieldName('parameters') || scope.childForFieldName('parameter'));
     if (scope.type === 'for_in_statement') notePattern(table, scope.childForFieldName('left'));
     const fn = FUNCTIONS.has(scope.type);
@@ -286,15 +290,18 @@ function jsConstValue(node, constructedMutable = false) {
 // A bare read, or one stable alias of it, can see an earlier classic
 // script's global only when this script neither binds nor writes that
 // name. Use the same decoded names and scope inventories as static keys.
-function jsReadsGlobal(node, name) {
+// A declaration in this script can bind at program level, never in an
+// intervening scope. A declaration in another script needs a free read.
+function jsReadsGlobal(node, name, sameScript = false) {
     if (node?.type !== 'identifier') return false;
     if (decodeJsSpelling(node.text, false) !== name) node = unwrapValueExpression(jsConstValue(node), true);
     if (node?.type !== 'identifier' || decodeJsSpelling(node.text, false) !== name ||
-        jsMayWriteModuleName(node, name)) return false;
+        (!sameScript && jsMayWriteModuleName(node, name))) return false;
     const state = scopeState(node.tree);
     for (let scope = node.parent; scope; scope = scope.parent) {
         if (scope.type === 'with_statement') return false;
         if (!SCOPES.has(scope.type)) continue;
+        if (sameScript && scope.type === 'program') return true;
         if (bindingsOf(scope, state).has(name) || state.dynamic.has(scope.id)) return false;
         if (scope.type === 'program') return true;
     }

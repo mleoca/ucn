@@ -1609,6 +1609,72 @@ describe('fix #962: adjacent inline scripts retain their own source positions', 
     });
 });
 
+describe('fix #983: script and handler calls respect their JavaScript scopes', () => {
+    const { extractEventHandlerCalls } = require('../languages/html');
+    const read = text => extractEventHandlerCalls(text, require('../languages').getParser('html'));
+
+    it('does not confirm a same-line local as the script declaration, including escaped shadows', () => {
+        for (const tag of ['<script>', '<script type="module">']) {
+            for (const local of ['const ping=()=>2;', 'const p\\u0069ng=()=>2;', '']) {
+                const dir = tmp({ 'index.html': tag + 'function ping(){return 1}' +
+                    'function run(){' + local + 'return ping.call(null)}</script>' });
+                try {
+                    const index = idx(dir);
+                    const context = index.context('ping', { file: 'index.html', line: 1 });
+                    assert.ok(context.meta.account.conserved);
+                    assert.strictEqual(context.callers.some(c => c.callerName === 'run'), !local);
+                    if (local) assert.ok(context.unverifiedCallers.some(c => c.reason === 'ambiguous-binding'));
+                } finally { rm(dir); }
+            }
+        }
+    });
+
+    it('retains recursive calls and separates a function parameter in an inline handler', () => {
+        const dir = tmp({ 'index.html': [
+            '<script>function ping(n){return n ? ping(n-1) : 1}</script>',
+            '<button onclick="function run(ping){return ping(2)}">A</button>',
+            '<button onclick="return ping(3)">B</button>',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const context = index.context('ping');
+            assert.ok(context.meta.account.conserved);
+            assert.ok(context.callers.some(c => c.line === 3));
+            assert.ok(!context.callers.some(c => c.line === 2));
+            assert.ok(context.unverifiedCallers.some(c => c.line === 2 && c.reason === 'ambiguous-binding'));
+            assert.ok(index.findCallers('ping').some(c => c.line === 1));
+        } finally { rm(dir); }
+    });
+
+    it('reads only call syntax and keeps UTF-16 positions in multiline attribute values', () => {
+        const text = [
+            '<button title="ping()" onclick="/* ping() */ const word=\'ping()\';',
+            '  function pingLocal(){} obj.ping(); // ping()',
+            "  alert('😀'); (ping)(); ping?.()\">Run</button>",
+        ].join('\n');
+        const line = text.split('\n')[2];
+        const calls = read(text).filter(c => c.name === 'ping');
+        assert.deepStrictEqual(calls.map(c => [c.line, c.column, c.uncertain]),
+            [[3, line.indexOf('ping'), false], [3, line.lastIndexOf('ping'), false]]);
+    });
+
+    it('decodes handler references once and keeps encoded names and unknown entities under review', () => {
+        const text = '<button onclick="ping(&quot;&#x1f34e;&quot;);&#10;p&#105;ng();ping()">Run</button>';
+        const calls = read(text);
+        assert.deepStrictEqual(calls.map(c => [c.name, c.line, c.column, c.uncertain]), [
+            ['ping', 1, text.indexOf('ping'), false],
+            ['ping', 1, text.indexOf('p&#105;'), true],
+            ['ping', 1, text.lastIndexOf('ping'), false],
+        ]);
+        assert.ok(!read('<i onclick="p&amp;#105;ng()"></i>').some(c => c.name === 'ping'));
+        for (const value of ['&unknown;', '&#0;', '&#xD800;', '&#x110000;', '&#123']) {
+            const [call] = read('<i onclick="ping(\'' + value + '\')"></i>');
+            assert.strictEqual(call.uncertain, true, value);
+        }
+        assert.strictEqual(read('<i onclick="p\\u0069ng()"></i>')[0].uncertain, true);
+    });
+});
+
 describe('fix #963: a virtual HTML file does not share every script binding', () => {
     const classic = '<script>', moduleTag = '<script type="module">';
     const probe = (owner, reader, body, expected) => {

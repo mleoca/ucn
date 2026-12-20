@@ -170,7 +170,7 @@ function projectScripts(htmlContent, blocks) {
 // unshadowed classic global. Never infer visibility from the virtual file.
 function scriptCallVisibility(content, parser) {
     const blocks = extractScriptBlocks(content, parser, { includeScopes: true });
-    if (!blocks.length || (blocks.length === 1 && !blocks[0].module)) return null;
+    if (!blocks.length) return null;
     const blockAt = (line, column) => {
         if (!Number.isInteger(line) || !Number.isInteger(column)) return null;
         const row = line - 1;
@@ -188,6 +188,7 @@ function scriptCallVisibility(content, parser) {
     let starts;
     const callColumn = call => {
         if (Number.isInteger(call.column)) return call.column;
+        if (call.callSite?.line === call.line && Number.isInteger(call.callSite.column)) return call.callSite.column;
         if (!Number.isInteger(call.callStart)) return null;
         if (!starts) {
             starts = [0];
@@ -201,14 +202,17 @@ function scriptCallVisibility(content, parser) {
         const span = target.sourceSpan;
         const owner = blockAt(span?.startLine, span?.startColumn);
         if (!owner) return false;
-        if (call.isEventHandler) return !owner.module;
+        if (call.isEventHandler) return !owner.module && !call.uncertain && !target.lexicalScopeStartLine;
         const column = callColumn(call);
         const use = blockAt(call.line, column);
         if (!use) return false;
-        if (owner === use) return true;
-        if (owner.module) return false;
-        if (call.isMethod || target.className) return !use.module;
-        if (target.lexicalScopeStartLine) return false;
+        const sameScript = owner === use;
+        // Constructor and alias resolution has already identified the
+        // target. The spelling at the use can differ from its name.
+        if (sameScript && (target.name !== call.name || call.isConstructor || target.type === 'class')) return true;
+        if (!sameScript && owner.module) return false;
+        if (call.isMethod || target.className) return sameScript || !use.module;
+        if (target.lexicalScopeStartLine) return sameScript;
         if (!use.tree) {
             const { safeParse, getParseOptions } = require('./index');
             use.tree = safeParse(getParser('javascript'), use.text, undefined, getParseOptions(use.text.length));
@@ -217,7 +221,7 @@ function scriptCallVisibility(content, parser) {
         if (!root || root.hasError) return false;
         const row = call.line - 1 - use.startRow;
         const node = root.descendantForPosition({ row, column: column - (row === 0 ? use.startCol : 0) });
-        return require('./static-js').jsReadsGlobal(node, target.name);
+        return require('./static-js').jsReadsGlobal(node, target.name, sameScript);
     };
 }
 
@@ -249,80 +253,138 @@ function extractJS(htmlContent, htmlParser) {
     return { ...source, jsParser: getParser('javascript'), jsModule: getLanguageAdapter('javascript') };
 }
 
-/**
- * Extract function calls from HTML event handler attributes (onclick, onchange, etc.).
- * Walks the HTML AST for elements with on* attributes, extracts function names
- * from the attribute values using regex, and returns call objects.
- *
- * @param {string} htmlContent - Raw HTML source
- * @param {object} htmlParser - tree-sitter parser configured for HTML
- * @returns {Array<{name: string, line: number, isMethod: boolean, enclosingFunction: null, uncertain: boolean, isEventHandler: boolean}>}
- */
-function extractEventHandlerCalls(htmlContent, htmlParser) {
+// Attribute values retain HTML character references in the tree. Decode
+// only exact, terminated references, once. Keep an offset map so an astral
+// character or encoded newline cannot move a later site in the source.
+const HTML_CHARS = new Map([
+    ['amp', '&'], ['lt', '<'], ['gt', '>'], ['quot', '"'], ['apos', "'"],
+    ['AMP', '&'], ['LT', '<'], ['GT', '>'], ['QUOT', '"'],
+]);
+
+function handlerSource(raw) {
+    if (!raw.includes('&')) return { text: raw };
+    let text = '', from = 0, offsets, ambiguous = false;
+    for (let i = raw.indexOf('&'); i >= 0; i = raw.indexOf('&', i + 1)) {
+        let end = i + 1, decoded;
+        if (raw[end] === '#') {
+            end++;
+            const hex = raw[end] === 'x' || raw[end] === 'X';
+            if (hex) end++;
+            const digits = end;
+            while (end < raw.length) {
+                const c = raw[end];
+                if (!(c >= '0' && c <= '9' || hex && (c >= 'A' && c <= 'F' || c >= 'a' && c <= 'f'))) break;
+                end++;
+            }
+            const n = parseInt(raw.slice(digits, end), hex ? 16 : 10);
+            if (n > 0 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) && !(n >= 0x80 && n <= 0x9f)) {
+                decoded = String.fromCodePoint(n);
+            }
+        } else {
+            while (end < raw.length && end - i <= 32) {
+                const c = raw[end];
+                if (!(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9')) break;
+                end++;
+            }
+            if (end === i + 1) continue; // e.g. logical &&
+            const key = raw.slice(i + 1, end);
+            decoded = HTML_CHARS.get(key);
+            if (!decoded && raw[end] !== ';') continue;
+        }
+        if (!decoded || raw[end] !== ';') {
+            ambiguous = true;
+            continue;
+        }
+        offsets ||= new Uint32Array(raw.length + 1);
+        for (let j = from; j < i; j++) offsets[text.length + j - from] = j;
+        text += raw.slice(from, i);
+        for (let j = 0; j < decoded.length; j++) offsets[text.length + j] = i;
+        text += decoded;
+        from = end + 1;
+        i = end;
+    }
+    if (!offsets) return { text: raw, ambiguous };
+    for (let j = from; j <= raw.length; j++) offsets[text.length + j - from] = j;
+    const rows = [0];
+    for (let i = raw.indexOf('\n'); i >= 0; i = raw.indexOf('\n', i + 1)) rows.push(i + 1);
+    return { text: text + raw.slice(from), ambiguous, offsets, rows };
+}
+
+function handlerPosition(start, source, node) {
+    let { row, column } = node.startPosition;
+    const { offsets, rows } = source;
+    if (offsets) {
+        const original = offsets[node.startIndex];
+        let lo = 0, hi = rows.length;
+        while (lo + 1 < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (rows[mid] <= original) lo = mid;
+            else hi = mid;
+        }
+        row = lo;
+        column = original - rows[row];
+    }
+    return { line: start.row + row + 1, column: column + (row === 0 ? start.column : 0) };
+}
+
+// Keep handlers in independent JavaScript scopes. Parsing the value at
+// its real start preserves UTF-16 columns even when attributes span rows.
+function visitEventHandlers(htmlContent, htmlParser, visit) {
     const { safeParse, getParseOptions } = require('./index');
     const tree = safeParse(htmlParser, htmlContent, undefined, getParseOptions(htmlContent.length));
-    const calls = [];
-
-    const JS_KEYWORDS = new Set([
-        'if', 'for', 'while', 'switch', 'catch', 'function', 'return',
-        'typeof', 'void', 'delete', 'new', 'throw', 'class', 'const',
-        'let', 'var', 'true', 'false', 'null', 'undefined', 'this'
-    ]);
-
-    const visit = (node) => {
-        // Skip script elements — their content is handled separately
-        if (node.type === 'script_element') return;
-
-        if (node.type === 'attribute') {
-            const nameNode = node.children.find(c => c.type === 'attribute_name');
-            if (!nameNode || !nameNode.text.toLowerCase().startsWith('on')) {
-                for (let i = 0; i < node.childCount; i++) visit(node.child(i));
-                return;
+    const { traverseTree } = require('./utils');
+    if (!tree) return;
+    // Repeated buttons often have identical handler bodies. Keep a
+    // small set of short syntax trees only for this traversal.
+    const short = new Map();
+    traverseTree(tree.rootNode, node => {
+        if (node.type === 'script_element') return false;
+        if (node.type !== 'attribute') return true;
+        const name = node.children.find(c => c.type === 'attribute_name')?.text.toLowerCase();
+        if (!name?.startsWith('on')) return false;
+        const value = node.children.find(c => c.type === 'quoted_attribute_value' || c.type === 'attribute_value');
+        const inner = value?.type === 'quoted_attribute_value'
+            ? value.children.find(c => c.type === 'attribute_value') : value;
+        const raw = inner?.text;
+        if (raw) {
+            let parsed = short.get(raw);
+            if (!parsed) {
+                const source = handlerSource(raw);
+                const js = safeParse(getParser('javascript'), source.text, undefined, getParseOptions(source.text.length));
+                parsed = { root: js?.rootNode, source };
+                if (raw.length <= 256 && short.size < 32) short.set(raw, parsed);
             }
-
-            const valueNode = node.children.find(c =>
-                c.type === 'quoted_attribute_value' || c.type === 'attribute_value'
-            );
-            if (!valueNode) return;
-
-            let valueText;
-            if (valueNode.type === 'quoted_attribute_value') {
-                const inner = valueNode.children.find(c => c.type === 'attribute_value');
-                valueText = inner ? inner.text : '';
-            } else {
-                valueText = valueNode.text;
-            }
-            if (!valueText) return;
-
-            const line = nameNode.startPosition.row + 1; // 1-indexed
-            const column = nameNode.startPosition.column;
-
-            // Extract standalone function calls (not method calls like obj.method())
-            const regex = /([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(/g;
-            let match;
-            while ((match = regex.exec(valueText)) !== null) {
-                const fnName = match[1];
-                if (JS_KEYWORDS.has(fnName)) continue;
-                // Skip if preceded by dot (method call on object)
-                if (match.index > 0 && valueText[match.index - 1] === '.') continue;
-
-                calls.push({
-                    name: fnName,
-                    line,
-                    column,
-                    isMethod: false,
-                    enclosingFunction: null,
-                    uncertain: false,
-                    isEventHandler: true
-                });
-            }
-            return;
+            visit(inner, parsed.root, parsed.source);
         }
+        return false;
+    });
+}
 
-        for (let i = 0; i < node.childCount; i++) visit(node.child(i));
-    };
-
-    visit(tree.rootNode);
+function extractEventHandlerCalls(htmlContent, htmlParser) {
+    const { decodeJsSpelling, jsReadsGlobal, unwrapValueExpression } = require('./static-js');
+    const calls = [];
+    visitEventHandlers(htmlContent, htmlParser, (value, root, source) => {
+        if (!root) return;
+        const start = value.startPosition;
+        for (const call of root.descendantsOfType(['call_expression', 'new_expression'])) {
+            const construct = call.type === 'new_expression';
+            const token = unwrapValueExpression(call.childForFieldName(construct ? 'constructor' : 'function'), true);
+            if (token?.type !== 'identifier') continue;
+            const name = decodeJsSpelling(token.text, false);
+            const encoded = name !== token.text || source.offsets &&
+                source.offsets[token.endIndex] - source.offsets[token.startIndex] !== name.length;
+            calls.push({
+                name,
+                ...handlerPosition(start, source, token),
+                isMethod: false,
+                ...(construct && { isConstructor: true }),
+                enclosingFunction: null,
+                uncertain: root.hasError || source.ambiguous || encoded ||
+                    name === 'event' || name === 'arguments' || !jsReadsGlobal(token, name),
+                isEventHandler: true,
+            });
+        }
+    });
     return calls;
 }
 
