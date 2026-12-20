@@ -1519,6 +1519,7 @@ const LANGUAGES = {
         treeSitterLang: 'go',
         module: () => require('./go'),
         treeSitterModule: () => require('tree-sitter-go'),
+        parseRecovery: () => require('./go').recoverGoDeclarations,
         traits: {
             ...NOMINAL_TRAITS,
             scalarParameters: { kinds: ['parameter_declaration'], name: 'name', shadowable: true,

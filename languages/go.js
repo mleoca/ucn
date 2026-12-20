@@ -29,6 +29,23 @@ function parseTree(parser, code) {
     return safeParse(parser, code, undefined, PARSE_OPTIONS);
 }
 
+// Go inserts a semicolon at EOF. Without a trailing newline the grammar
+// can lose the final grouped declaration, leaving only bare specs under
+// ERROR. Recover the declaration but retain the parse warning: a second
+// parse alone cannot certify valid automatic semicolon placement.
+function recoverGoDeclarations(tree, source, reparse) {
+    if (source.endsWith('\n')) return null;
+    const damaged = tree.rootNode.namedChildren.findLast(n => n.type !== 'comment');
+    if (damaged?.type !== 'ERROR') return null;
+    const candidate = reparse(source + '\n');
+    if (!candidate?.rootNode.hasError) return null;
+    const group = candidate.rootNode.namedChildren.findLast(n => n.type !== 'comment');
+    if (!group || !['var_declaration', 'const_declaration', 'type_declaration'].includes(group.type) ||
+        group.startIndex !== damaged.startIndex || group.endIndex !== damaged.endIndex ||
+        group.descendantsOfType('ERROR').length) return null;
+    return candidate;
+}
+
 /**
  * Extract return type from Go function/method
  */
@@ -3917,6 +3934,7 @@ function isPlatformConcreteType(moduleName, typeName) {
 }
 
 module.exports = {
+    recoverGoDeclarations,
     findFunctions,
     findClasses,
     findStateObjects,

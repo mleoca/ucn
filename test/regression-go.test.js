@@ -21,6 +21,40 @@ const { detectEntrypoints } = require('../core/entrypoints');
 
 const os = require('os');
 
+describe('fix #923: retain final grouped Go declarations without a trailing newline', () => {
+    for (const [statement, expected] of [
+        ['var (Alpha int; Бета int)', ['Alpha', 'Бета']],
+        ['const (A = 1; B = 2)', ['A', 'B']],
+        ['type (A int; B = A)', ['A', 'B']],
+    ]) it('recovers ' + statement + ' without discarding the parse warning', () => {
+        const code = 'package p\r\nfunc Earlier() {}\r\n' + statement;
+        const file = 'lib.go';
+        const dir = tmp({ [file]: code });
+        try {
+            const before = idx(dir);
+            const entry = before.files.get(path.join(dir, file));
+            assert.deepStrictEqual(entry.exports, ['Earlier', ...expected]);
+            assert.ok(entry.parseRecovery);
+            assert.ok(entry.symbols.every(s => s.endLine <= 3 &&
+                (!s.sourceSpan || s.sourceSpan.end <= code.length)));
+            fs.writeFileSync(path.join(dir, file), code + '\r\n');
+            assert.deepStrictEqual(before.api(), idx(dir).api());
+        } finally { rm(dir); }
+    });
+
+    it('never clears a warning for incomplete declarations or a damaged prefix', () => {
+        for (const source of ['var (A int; B =', 'var (A int; B bool\\', 'var (A\nint; B bool)',
+            'type (A int; B = )', 'func bad( {}\nconst (A = 1; B = 2)']) {
+            const code = 'package p\n' + source;
+            const parsed = parse(code, 'go');
+            assert.ok(parsed.parseRecovery, source);
+            for (const symbol of [...parsed.classes, ...parsed.functions, ...parsed.stateObjects]) {
+                if (symbol.sourceSpan) assert.ok(symbol.sourceSpan.end <= code.length, source);
+            }
+        }
+    });
+});
+
 describe('fix #920: Go package exports retain grouped names and exclude block-local declarations', () => {
     it('keeps same-line shadows, local fields, aliases and interface methods out of public results', () => {
         const { clearProjectCache } = require('../core/cache');
