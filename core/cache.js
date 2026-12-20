@@ -1064,7 +1064,8 @@ function clearAllCaches() {
 // v400 (fix #931): Record property writes through module.exports on the forwarded object.
 // v401 (fix #917): Rust standard macro arguments carry unit paths and empty-argument evidence.
 // v402 (fix #951): Record namespace membership, TS export assignments and destructured export targets.
-const CACHE_FORMAT_VERSION = 402;
+// v403 (fix #957): Track type-only stars, mixed import roles and re-export bindings separately.
+const CACHE_FORMAT_VERSION = 403;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

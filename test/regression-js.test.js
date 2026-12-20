@@ -18,6 +18,63 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #957: type-only public names survive import and re-export chains', () => {
+    const source = 'export class Value{};export interface Listener{};export function load(c:string){};export default 1';
+    const keys = (index, file) => index.fileExports(file).map(r => [r.name, !!r.isTypeExport]);
+    for (const ext of ['ts', 'tsx']) it('propagates the type-only path and keeps runtime exports separate in .' + ext, () => {
+        const file = stem => stem + '.' + ext;
+        const dir = tmp({
+            [file('source')]: source,
+            [file('types')]: 'export /* a */ type /* b */ * from "./source"',
+            [file('ns')]: 'export type * as /* docs */ Public from "./source"',
+            [file('relay')]: 'export * from "./types"; export * from "./end"',
+            [file('end')]: 'export * from "./relay"',
+            [file('alias')]: 'export {load as handle} from "./end"',
+            [file('both')]: 'export * from "./types"; export * from "./source"',
+            [file('mixed')]: 'import {type Value as Item, load} from "./source"; export {Item, load}',
+            [file('bad')]: 'export type ** from "./source"',
+        });
+        try {
+            const index = idx(dir);
+            const types = [['Listener', true], ['Value', true], ['load', true]];
+            for (const stem of ['end', 'types', 'relay']) assert.deepStrictEqual(keys(index, file(stem)), types);
+            assert.deepStrictEqual(keys(index, file('ns')), [['Public', true]]);
+            assert.deepStrictEqual(keys(index, file('alias')), [['handle', true]]);
+            assert.deepStrictEqual(keys(index, file('both')).sort(), [['Listener', true], ['Value', false], ['load', false]]);
+            assert.deepStrictEqual(keys(index, file('mixed')), [['Item', true], ['load', false]]);
+            assert.deepStrictEqual(keys(index, file('bad')), []);
+            assert.deepStrictEqual(index.files.get(path.join(dir, file('types'))).exportDetails, []);
+            const rows = execute(index, 'api', { file: file('alias'), all: true }).result;
+            assert.match(output.formatApi(rows), /\[type-only\].*handle/);
+            assert.strictEqual(JSON.parse(output.formatApiJson(rows)).data.exports[0].isTypeExport, true);
+            const all = execute(index, 'api', { all: true }).result;
+            for (const row of all) assert.deepStrictEqual(index.fileExports(row.file), all.filter(r => r.file === row.file));
+        } finally { rm(dir); }
+    });
+
+    it('does not let a re-export replace a local import and rechecks an erased dependency after edits', () => {
+        const { clearProjectCache } = require('../core/cache');
+        const file = 'view.ts';
+        const view = keyword => 'import ' + keyword + '{load} from "./source";' +
+            'export {load as second} from "./other"; export {load as first}';
+        const dir = tmp({ [file]: view('type '), 'source.ts': source, 'other.ts': 'export function load(num:number){}' });
+        const check = (index, erased) => assert.deepStrictEqual(index.fileExports(file)
+            .map(r => [r.name, r.params, !!r.isTypeExport]), [['first', 'c:string', erased], ['second', 'num:number', false]]);
+        try {
+            const index = new ProjectIndex(dir);
+            index.build(null, { quiet: true, workers: 2 });
+            check(index, true);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached, true);
+            fs.writeFileSync(path.join(dir, file), view(''));
+            cached.build(null, { quiet: true, workers: 0 });
+            check(cached, false);
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #958: structural search matches the local exported declaration', () => {
     for (const ext of ['js', 'jsx', 'ts', 'tsx']) it('distinguishes local aliases and forwarded names in .' + ext, () => {
         const file = 'view.' + ext;

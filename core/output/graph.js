@@ -144,7 +144,7 @@ function formatFileExports(exports, filePath) {
     const lines = [];
     lines.push(`Exports from ${filePath}:\n`);
     for (const exp of deduped) {
-        lines.push(`  ${lineRange(exp.startLine, exp.endLine)} ${exp.signature || exp.name}`);
+        lines.push(`  ${lineRange(exp.startLine, exp.endLine)} ${exp.isTypeExport ? '[type-only] ' : ''}${exp.signature || exp.name}`);
     }
     return lines.join('\n');
 }
@@ -189,7 +189,7 @@ function formatApi(symbols, filePath) {
             const dedupedSyms = dedupExportSymbols(syms);
             for (const s of dedupedSyms) {
                 const sig = s.signature || `${s.type} ${s.name}`;
-                lines.push(`  ${lineRange(s.startLine, s.endLine)} ${sig}`);
+                lines.push(`  ${lineRange(s.startLine, s.endLine)} ${s.isTypeExport ? '[type-only] ' : ''}${sig}`);
             }
             lines.push('');
         }
@@ -239,6 +239,7 @@ function formatApiJson(symbols, filePath) {
                     ...(s.returnType && { returnType: s.returnType }),
                     ...(s.docstring && { docstring: s.docstring }),
                     ...(s.signature && { signature: s.signature }),
+                    ...(s.isTypeExport && { isTypeExport: true }),
                 };
             }),
         },

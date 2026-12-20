@@ -50,7 +50,8 @@ function inJsNamespace(entry, symbol) {
 }
 
 function isEsm(entry) {
-    if (!entry?.exportDetails?.length || langTraits(entry.language)?.nameReferenceFamily !== 'js') return false;
+    if (!entry?.exportDetails || langTraits(entry.language)?.nameReferenceFamily !== 'js') return false;
+    if (!entry.exportDetails.length) return !!entry.importDetails?.some(i => i.typeStar);
     return entry.exportDetails.every(e => {
         if (e.type === 're-export-all') {
             // Object spreads in module.exports can also carry this record.
@@ -102,6 +103,7 @@ function collect(index, entry, eligible) {
         if (captured) declarations.set(name, defs.filter(d => d.type !== 'state' || d.startLine !== captured.startLine));
     }
     for (const imp of entry.importBindings || []) {
+        if (imp.isReExport) continue; // a forwarder introduces no local binding
         const name = spelling(imp.alias || imp.name);
         imports.set(name, imports.has(name) ? null : imp);
     }
@@ -110,7 +112,14 @@ function collect(index, entry, eligible) {
     // TypeScript's export assignment exposes the merged namespace's
     // members. An ordinary default export exposes only the default.
     const assigned = entry.exportDetails.find(e => e.exportAssignment && !e.namespaceMember)?.name;
-    for (const [order, exp] of entry.exportDetails.entries()) {
+    // The TS grammar reports an error on the type keyword in a star.
+    // Its exact, validated token sequence lives on the import edge only.
+    const recovered = entry.parseRecovery && entry.importDetails?.filter(i => i.typeStar);
+    const details = recovered?.length ? entry.exportDetails.concat(recovered.map(i => ({
+        type: 're-export-all', name: '*', source: i.module, line: i.line, isTypeExport: true,
+        ...(i.typeStar !== true && { alias: i.typeStar }),
+    }))).sort((a, b) => a.line - b.line) : entry.exportDetails;
+    for (const [order, exp] of details.entries()) {
         if (exp.namespaceMember && exp.namespaceMember !== assigned) continue;
         const local = spelling(exp.name);
         const symbols = !exp.source && declarations.get(local);
@@ -120,7 +129,7 @@ function collect(index, entry, eligible) {
         const spec = exp.source || binding?.module;
         const rel = spec && entry.moduleResolved?.[spec];
         const source = typeof rel === 'string' && index.files.get(path.resolve(index.root, rel));
-        const edge = { exp, source, spec, order };
+        const edge = { exp, source, spec, order, typeOnly: !!(exp.isTypeExport || binding?.typeOnly) };
         if (exp.type === 're-export-all' && !exp.alias) {
             if (source && eligible(source)) stars.push(edge);
             else open = true;
@@ -146,7 +155,7 @@ function collect(index, entry, eligible) {
         const id = namespace ? entry.relativePath + '\0' + key :
             source ? source.relativePath : spec ? entry.relativePath + '\0' + spec : entry.relativePath;
         const origin = { id: id + '\0' + imported, namespace, symbols: symbols || [], exp, imported, spec };
-        members.set(key, { origin, route });
+        members.set(key, { origin, route, typeOnly: route.typeOnly });
     }
     if (entry.parseRecovery) {
         // The parser separately recovers complete declaration fragments
@@ -185,7 +194,7 @@ function rows(index, table) {
             ...(original && name !== original && original !== '*' && { sourceName: original }),
             ...(spec && { reExportedFrom: source?.relativePath || spec }),
             ...(isDefault && { isDefault: true }),
-            ...((exp.isTypeExport || origin.exp.isTypeExport) && { isTypeExport: true }),
+            ...(link.typeOnly && { isTypeExport: true }),
         };
         for (const sym of origin.symbols.length ? origin.symbols : [null]) {
             const local = sym && !spec && !exp.alias;
@@ -258,13 +267,19 @@ function esmApi(index) {
             if (route.imported == null && (name === 'default' || table.explicit.has(name))) return;
             const current = table.members.get(name);
             if (current === null) return;
+            const typeOnly = !!(route.typeOnly || link?.typeOnly);
             if (link && current?.origin.id === link.origin.id) {
                 // Equal origins may arrive via different statements on
-                // the same line. Prefer source order even on a warm table.
-                if (route.order < current.route.order) current.route = route;
+                // the same line. A second path may expose the runtime
+                // binding as well. This upgrade propagates once per name.
+                if (current.typeOnly && !typeOnly) {
+                    current.typeOnly = false;
+                    current.route = route;
+                    queue.push([table, name]);
+                } else if (!!current.typeOnly === typeOnly && route.order < current.route.order) current.route = route;
                 return;
             }
-            table.members.set(name, !link || current ? null : { origin: link.origin, route });
+            table.members.set(name, !link || current ? null : { origin: link.origin, route, typeOnly });
             queue.push([table, name]);
         }
         for (const table of pending) {

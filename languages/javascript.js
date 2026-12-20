@@ -2730,12 +2730,12 @@ function loadArgument(args, callee, single = false) {
 // Only the exact recovered declaration proves a type dependency. Keep the
 // parse diagnostic and do not infer a runtime export from a damaged tree.
 function recoveredTypeStar(node) {
-    if (!node.hasError) return false;
+    if (!node.hasError) return null;
     const parts = node.children.filter(child => child.type !== 'comment' && child.type !== ';');
     return parts.length === 5 && parts[0].type === 'export' &&
         parts[1].type === 'ERROR' && parts[1].childCount === 1 && parts[1].child(0).type === 'type' &&
         (parts[2].type === '*' || parts[2].type === 'namespace_export') && !parts[2].hasError &&
-        parts[3].type === 'from' && parts[4].type === 'string' && !parts[4].hasError;
+        parts[3].type === 'from' && parts[4].type === 'string' && !parts[4].hasError ? parts[2] : null;
 }
 
 // ESM can reproduce the file's normal CommonJS resolver. Only a
@@ -6006,6 +6006,7 @@ function findImportsInCode(code, parser) {
             let modulePath = null;
             const names = [];
             const esmRenames = [];
+            const typeLocals = [];
             let importType = 'named';
             let defaultName = null;
             let typeOnly = hasTypeKeyword(node);
@@ -6058,7 +6059,10 @@ function findImportsInCode(code, parser) {
                                     const nameNode = specifier.childForFieldName('name');
                                     const aliasNode = specifier.childForFieldName('alias');
                                     specifierCount++;
-                                    if (hasTypeKeyword(specifier)) typeSpecifierCount++;
+                                    if (hasTypeKeyword(specifier)) {
+                                        typeSpecifierCount++;
+                                        if (nameNode) typeLocals.push((aliasNode || nameNode).text);
+                                    }
                                     if (nameNode) names.push(nameNode.text);
                                     // Track renamed imports: import { X as Y }
                                     if (nameNode && aliasNode && aliasNode.text !== nameNode.text) {
@@ -6099,6 +6103,7 @@ function findImportsInCode(code, parser) {
                 if (names.length > 0 || !defaultName) {
                     imports.push({ module: modulePath, names, type: importType, line,
                         ...(esmRenames.length > 0 && { renames: esmRenames }),
+                        ...(!typeOnly && typeLocals.length && { typeLocals }),
                         ...(typeOnly && { deferred: true, deferredReason: 'type-only' }) });
                 }
             }
@@ -6135,9 +6140,15 @@ function findImportsInCode(code, parser) {
             if (source) {
                 const line = node.startPosition.row + 1;
                 const importType = starExport(node) ? 'namespace' : 'named';
-                const typeOnly = node.hasError ? recoveredTypeStar(node)
+                const recovered = recoveredTypeStar(node);
+                const typeOnly = node.hasError ? !!recovered
                     : hasTypeKeyword(node) || (specifierCount > 0 && specifierCount === typeSpecifierCount);
+                // Only the API inventory can use a recovered * as a
+                // type export. Never add it to the runtime export table.
+                const typeStar = recovered && node.parent?.type === 'program' &&
+                    (recovered.type === '*' || recovered.namedChildren.find(c => c.type !== 'comment')?.text);
                 imports.push({ module: source, names, type: importType, line, isReExport: true,
+                    ...(typeStar && { typeStar }),
                     ...(typeOnly && { deferred: true, deferredReason: 'type-only' }) });
             }
             return true;

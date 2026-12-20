@@ -11,6 +11,7 @@
 function createImportBindings(imports) {
     return imports.flatMap(item => {
         const names = item.names || [];
+        const typeLocals = item.typeLocals && new Set(item.typeLocals);
         let renames;
         if (item.renames?.length) {
             const sourceNames = new Set(names);
@@ -41,6 +42,8 @@ function createImportBindings(imports) {
                 ...(item.type && { kind: item.type }),
                 ...(item.line != null && { line: item.line }),
                 ...(rename && { alias: rename.local }),
+                ...(item.isReExport && { isReExport: true }),
+                ...((item.deferredReason === 'type-only' || typeLocals?.has(rename?.local || name)) && { typeOnly: true }),
                 ...(item.defaultLike && { defaultLike: true }),
                 ...(item.deferred && { deferred: true }),
                 ...(item.dynamic && { dynamic: true }),
@@ -101,6 +104,7 @@ function createFileEntryFromIR({
         importDetails: imports.map(item => ({
             module: item.module,
             names: [...(item.names || [])],
+            ...(item.typeStar && { typeStar: item.typeStar }),
             ...(item.type && { type: item.type }),
             ...(item.dynamic && { dynamic: true }),
             ...(item.line != null && { line: item.line }),
