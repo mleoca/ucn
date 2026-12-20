@@ -6940,6 +6940,58 @@ describe('fix #369: Rust crate aliases, re-export paths, blanket traits, std rec
     });
 });
 
+describe('fix #892: discarded Rust tuples and arrays lose their futures', () => {
+    function inspect(lines) {
+        const dir = tmp({
+            'Cargo.toml': '[package]\nname="aggregate-test"\nversion="0.1.0"\nedition="2021"\n',
+            'src/lib.rs': [
+                'pub async fn read() -> u32 { 1 }',
+                'pub async fn other() -> u32 { 2 }',
+                'pub async fn run() {',
+                ...lines,
+                '}',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.calleeName, r.reason]);
+        } finally { rm(dir); }
+    }
+
+    it('reports the discarded calls and labels explicit wildcard drops separately', () => {
+        assert.deepStrictEqual(inspect([
+            '    (read(), [other()], read().await);',
+            '    [read(), read()];',
+            '    if true { (read(),) } else { (other(),) };',
+            '    [read(); 1_usize];',
+            '    let _ = (read(),);',
+            '    _ = [other()];',
+            '    _ = read();',
+        ]), [
+            [4, 'other', 'future-discarded'], [4, 'read', 'future-discarded'],
+            [5, 'read', 'future-discarded'], [5, 'read', 'future-discarded'],
+            [6, 'other', 'future-discarded'], [6, 'read', 'future-discarded'],
+            [7, 'read', 'future-discarded'], [8, 'read', 'future-dropped'],
+            [9, 'other', 'future-dropped'], [10, 'read', 'future-dropped'],
+        ]);
+    });
+
+    it('leaves passed, stored, projected, destructured or returned values to their consumer', () => {
+        assert.deepStrictEqual(inspect([
+            '    let (a, b) = (read(), other()); a.await; b.await;',
+            '    let tasks = [read()]; for task in tasks { task.await; }',
+            '    (read(),).0.await;',
+            '    drop((read(),));',
+            '    [read(); 0];',
+            '    let producer = || ([read()],); drop(producer());',
+            '    let _ = [read()].len();',
+            '    match (other(),) { (t,) => { t.await; } }',
+        ]), []);
+    });
+});
+
 describe('fix #889: audit-async resolves Rust imports at their exact call sites', () => {
     const files = {
         'Cargo.toml': '[package]\nname="alias-test"\nversion="0.1.0"\nedition="2021"\n',

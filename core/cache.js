@@ -1036,7 +1036,8 @@ function clearAllCaches() {
 // v372 (fix #828): retain Rust block import paths, glob boundaries and conditional bindings.
 // v373 (fix #838): retain the selected static bracket member through adapter calls.
 // v374 (fix #852): recognize complete Rust async closure token shapes in asyncClosureNames.
-const CACHE_FORMAT_VERSION = 374;
+// v375 (fix #892): retain discarded and wildcard-dropped Rust aggregate futures.
+const CACHE_FORMAT_VERSION = 375;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -137,9 +137,9 @@ function rustMatchDestructures(matchNode) {
  *   { kind: 'stored', holder, binding, declared }  plain local
  *   { kind: 'used-as-value', member? } treated as its Output
  */
-function rustValueFlow(exprNode, future, memberVerdict) {
+function rustValueFlow(exprNode, future, memberVerdict, startDepth = 0) {
     let expr = exprNode;
-    for (let depth = 0; depth < 32; depth++) {
+    for (let depth = startDepth; depth < 32; depth++) {
         const parent = expr.parent;
         if (!parent) return { kind: 'flow' };
         switch (parent.type) {
@@ -159,6 +159,9 @@ function rustValueFlow(exprNode, future, memberVerdict) {
                 continue;
             }
             case 'if_expression':
+                // A branch without an else must return unit. An aggregate
+                // tail there is ill-typed, not a discarded container.
+                if (startDepth && !parent.childForFieldName('alternative')) return { kind: 'flow' };
                 if (fieldIs(parent, 'condition', expr)) return { kind: 'used-as-value' };
                 expr = parent;
                 continue;
@@ -189,6 +192,20 @@ function rustValueFlow(exprNode, future, memberVerdict) {
                 }
                 return { kind: 'discarded' };
             }
+            case 'array_expression':
+            case 'tuple_expression': {
+                // A discarded aggregate loses its futures (#892). Other
+                // operations act on the container, not on this element.
+                if (parent.hasError) return { kind: 'flow' };
+                const length = parent.childForFieldName('length');
+                if (length) {
+                    if (sameNode(length, expr) || length.type !== 'integer_literal') return { kind: 'flow' };
+                    const count = length.text.replaceAll('_', '');
+                    if (!(Number(count.endsWith('usize') ? count.slice(0, -5) : count) > 0)) return { kind: 'flow' };
+                }
+                const outer = rustValueFlow(parent, null, null, depth + 1);
+                return outer.kind === 'discarded' || outer.kind === 'dropped' ? outer : { kind: 'flow' };
+            }
             case 'let_declaration': {
                 if (!fieldIs(parent, 'value', expr)) return { kind: 'flow' };
                 const pattern = rustLetPattern(parent);
@@ -201,10 +218,11 @@ function rustValueFlow(exprNode, future, memberVerdict) {
             case 'assignment_expression': {
                 if (!fieldIs(parent, 'right', expr)) return { kind: 'flow' };
                 const left = parent.childForFieldName('left');
+                if (left?.text === '_') return { kind: 'dropped' };
                 if (left?.type === 'identifier') {
                     return { kind: 'stored', holder: parent, binding: left.text, declared: false };
                 }
-                return left?.text === '_' ? { kind: 'dropped' } : { kind: 'flow' };
+                return { kind: 'flow' };
             }
             case 'try_expression':
             case 'binary_expression':
