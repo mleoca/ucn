@@ -777,17 +777,66 @@ function hasChildToken(node, tokenType) {
     return false;
 }
 
+// A directly declared bool in this block cannot be a captured name
+// shadowed by a nested lambda's parameter. Keep one table per block.
+function csharpBooleanLocal(value, invoke, locals) {
+    const statement = invoke.parent;
+    const block = statement?.parent;
+    if (!locals || value?.type !== 'identifier' || statement?.type !== 'expression_statement' ||
+        block?.type !== 'block') return false;
+    let names = locals.get(block.id);
+    if (!names) {
+        names = new Map();
+        for (const stmt of block.namedChildren) {
+            if (stmt.type !== 'local_declaration_statement') continue;
+            const declaration = stmt.namedChildren.find(n => n.type === 'variable_declaration');
+            if (declaration?.childForFieldName('type')?.text !== 'bool') continue;
+            for (const binding of declaration.namedChildren) {
+                if (binding.type !== 'variable_declarator') continue;
+                const name = binding.childForFieldName('name')?.text;
+                if (name) names.set(name, binding.endIndex);
+            }
+        }
+        locals.set(block.id, names);
+    }
+    return names.get(value.text) <= statement.startIndex;
+}
+
 /**
  * The async consumer a call feeds directly, or null:
  * 'async-for' (Python `async for` / async comprehension, JS `for await`,
- * C# `await foreach`) or 'async-with' (Python `async with`, TS/C# `await using`).
+ * C# `await foreach`), 'async-with' (Python `async with`, TS/C# `await using`)
+ * or 'configured-discard' (C# throwing away a configured awaitable).
  */
-function asyncConsumerRole(callNode) {
+function asyncConsumerRole(callNode, csharpLocals = null) {
     let expr = callNode;
     while (VALUE_TRANSPARENT.has(expr.parent?.type)) expr = expr.parent;
     let parent = expr.parent;
     if (!parent) return null;
     switch (parent.type) {
+        case 'member_access_expression': {
+            // Task and ValueTask have ConfigureAwait(bool). The instance
+            // method wins over extensions for that signature. Another named
+            // argument, a generic method or a different argument type may
+            // select an extension with unrelated semantics.
+            const name = parent.childForFieldName('name');
+            const invoke = parent.parent;
+            let receiver = callNode;
+            while (receiver.parent?.type === 'parenthesized_expression') receiver = receiver.parent;
+            if (name?.type !== 'identifier' || name.text !== 'ConfigureAwait' ||
+                !fieldIs(parent, 'expression', receiver) || invoke?.type !== 'invocation_expression' ||
+                !fieldIs(invoke, 'function', parent) || !isDiscardedCall(invoke) || invoke.hasError) return null;
+            const args = invoke.childForFieldName('arguments')?.namedChildren.filter(n => n.type === 'argument');
+            if (args?.length !== 1) return null;
+            const label = args[0].childForFieldName('name');
+            if (label && label.text !== 'continueOnCapturedContext') return null;
+            let value = args[0].namedChildren.filter(n => n.type !== 'comment').at(-1);
+            while (value?.type === 'parenthesized_expression') {
+                value = value.namedChildren.find(n => n.type !== 'comment');
+            }
+            return value?.type === 'boolean_literal' || csharpBooleanLocal(value, invoke, csharpLocals)
+                ? 'configured-discard' : null;
+        }
         case 'for_statement':
         case 'for_in_clause':
             return sameNode(parent.childForFieldName('right'), expr) && hasChildToken(parent, 'async')

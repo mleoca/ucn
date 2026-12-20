@@ -3667,8 +3667,10 @@ function auditAsync(index, options = {}) {
                 const name = def.returnType.split('<', 1)[0].trim();
                 if (name !== 'Task' && name !== 'ValueTask' && name !== 'System.Threading.Tasks.Task' &&
                     name !== 'System.Threading.Tasks.ValueTask') return false;
-                if (index.symbols.has(name) || index.files.get(def.file)?.importBindings
-                    ?.some(binding => binding.kind === 'using' && binding.name === name)) return false;
+                if (!def.file || index.symbols.has(name)) return false;
+                const usings = require('./type-denotation').csharpUsings(index, def.file, def.namespace);
+                const first = name.split('.')[0];
+                if (usings.unreadable || usings.aliases.has(first) || usings.ambiguousAliases.has(first)) return false;
                 found = true;
             }
             return found;
@@ -3926,6 +3928,7 @@ function auditAsync(index, options = {}) {
             // call starts on a different line from the name.
             const candidates = indexedCalls.filter(candidateCall);
             const csharpCalls = language === 'csharp' ? new Map() : null;
+            const csharpLocals = csharpCalls ? new Map() : null;
             if (csharpCalls) for (const call of candidates) {
                 if (!call.isPotentialCallback && Number.isInteger(call.callSite?.start)) {
                     csharpCalls.set(call.callSite.start, call);
@@ -4164,7 +4167,7 @@ function auditAsync(index, options = {}) {
                             if (calleeName && !methodBlocked &&
                                 (candidateName(calleeName) || typedMember) &&
                                 !isAwaited(node) && (enclosing = nearestAsyncEnclosing(node))) {
-                                const role = producers.asyncConsumerRole(node);
+                                const role = producers.asyncConsumerRole(node, csharpLocals);
                                 const kind = calleeProducerKind(node, calleeName, isMethodCall, funcNode, role);
                                 if (kind && kind !== 'void' && (!role || kind === 'coroutine')) {
                                     if (kind === 'unknown') {
@@ -4190,7 +4193,8 @@ function auditAsync(index, options = {}) {
                                         // is not a missing await; a lost value or
                                         // one used as if resolved is.
                                         let finding = null;
-                                        const flow = role ? { kind: 'used-as-value' } : producers.valueFlow(node, language);
+                                        const flow = role === 'configured-discard' ? { kind: 'discarded' } :
+                                            role ? { kind: 'used-as-value' } : producers.valueFlow(node, language);
                                         if (flow.kind === 'discarded') {
                                             finding = {};
                                         } else if (flow.kind === 'used-as-value') {

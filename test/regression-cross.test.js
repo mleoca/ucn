@@ -16676,6 +16676,64 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #938: a discarded configured Task is still unobserved', () => {
+    const audit = (lines, extra = {}) => {
+        const dir = tmp({ 'Calls.cs': lines.join('\n'), ...extra });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.calleeName, r.reason]);
+        } finally { rm(dir); }
+    };
+
+    it('identifies only the dropped built-in bool overload and respects extension signatures', () => {
+        assert.deepStrictEqual(audit([
+            'using System; using System.Threading.Tasks;',
+            'static class Extensions {',
+            '  public static void ConfigureAwait(this Task t, bool accept){}',
+            '  public static void ConfigureAwait(this Task t, int flag){}',
+            '  public static void ConfigureAwait(this object t, bool accept){}',
+            '  public static void ConfigureAwait<T>(this Task t, bool accept){}',
+            '}',
+            'class Client {',
+            '  async Task Read(){ await Task.Yield(); }',
+            '  async ValueTask<int> Next(){ await Task.Yield(); return 1; }',
+            '  async Task Run(){',
+            '    Read().ConfigureAwait(false);',
+            '    (Next()).ConfigureAwait( /* keep */ (true));',
+            '    Read().ConfigureAwait(continueOnCapturedContext: false);',
+            '    bool flag=true; Read().ConfigureAwait(flag);',
+            '    await Read().ConfigureAwait(false);',
+            '    _ = Next().ConfigureAwait(false);',
+            '    var v = Next().ConfigureAwait(false); await v;',
+            '    Read().ConfigureAwait(false).GetAwaiter().GetResult();',
+            '    Read().ConfigureAwait(accept: true);',
+            '    Read().ConfigureAwait<int>(true);',
+            '    (Read() as object).ConfigureAwait(false);',
+            '    Func<int, Task> f=async flag=>{ Read().ConfigureAwait(flag); await Task.Yield(); };',
+            '    await f(5);',
+            '  }',
+            '}',
+        ]), [[12, 'Read', undefined], [13, 'Next', undefined],
+            [14, 'Read', undefined], [15, 'Read', undefined]]);
+    });
+
+    it('withholds custom awaitables including a global using alias', () => {
+        assert.deepStrictEqual(audit([
+            'class Client {',
+            '  async Task Custom(){ await System.Threading.Tasks.Task.Yield(); }',
+            '  async Other Another(){ await System.Threading.Tasks.Task.Yield(); }',
+            '  async System.Threading.Tasks.Task Run(){',
+            '    Custom().ConfigureAwait(false);',
+            '    Another().ConfigureAwait(false);',
+            '    await System.Threading.Tasks.Task.Yield();',
+            '  }',
+            '}',
+        ], { 'Aliases.cs': 'global using Task=Other;' }), []);
+    });
+});
+
 describe('fix #853: C# async producers use the invocation name token', () => {
     const audit = lines => {
         const dir = tmp({ 'Calls.cs': lines.join('\n') });
