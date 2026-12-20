@@ -3958,6 +3958,34 @@ function planPythonExportEdits(index, def, name, renameTo, changes) {
     return null;
 }
 
+// Rust raw and ordinary identifiers denote the same name. Neither an
+// unedited alternate spelling nor a raw destination collision is safe:
+// the old call may still compile through a different trait implementation.
+function rustAlternateIdentifier(index, name, renameTo) {
+    const alternate = name.startsWith('r#') ? name.slice(2) : 'r#' + name;
+    const reserved = name.startsWith('r#') && require('./rust-macro-expansion').reservedAcrossEditions(alternate);
+    const destination = 'r#' + renameTo;
+    for (const [file, entry] of index.files) {
+        if (!langTraits(entry.language)?.itemScopeResolution) continue;
+        let code;
+        try { code = index._readFile(file); } catch { continue; }
+        if ((reserved || !code.includes(alternate)) && !code.includes(destination)) continue;
+        const tree = index._getParsedTree?.(file, code, entry.language) || safeParse(getParser(entry.language), code);
+        if (!tree) continue;
+        for (const token of tree.rootNode.descendantsOfType([
+            'identifier', 'type_identifier', 'field_identifier', 'shorthand_field_identifier',
+            // Earlier editions may use these as names even if the current
+            // grammar recovered them as keyword tokens (e.g. async()).
+            'async', 'await', 'dyn', 'try', 'gen',
+        ])) {
+            if ((!reserved && token.text === alternate) || token.text === destination) {
+                return { file: entry.relativePath, line: token.startPosition.row + 1, spelling: token.text };
+            }
+        }
+    }
+    return null;
+}
+
 function rustMacroValueRisk(index, ground, name, changes) {
     for (const file of ground?.perFile?.keys() || []) {
         const entry = index.files.get(file);
@@ -7249,6 +7277,8 @@ function plan(index, name, options = {}) {
     const ambiguousAlias = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'ambiguous-receiver-alias' ||
         planTraits?.itemScopeResolution && site.reason === 'alias-variants' && !site.externalContract);
+    const alternateIdentifier = options.renameTo && planTraits?.itemScopeResolution &&
+        changes.some(change => change.newExpression) && rustAlternateIdentifier(index, name, options.renameTo);
     const macroPathRisk = options.renameTo && planTraits?.itemScopeResolution && def.className &&
         changes.some(change => change.newExpression) && rustMacroValueRisk(index, planGroundSet, name, changes);
     const ambiguousPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'ambiguous-import');
@@ -7273,6 +7303,10 @@ function plan(index, name, options = {}) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Confirm which implementation of "' + name + '" applies at ' + dispatchRisk.file + ':' + dispatchRisk.line +
             ' before renaming. Partial edits can select a different trait or inherent method.');
+    } else if (alternateIdentifier) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the Rust identifier "' + alternateIdentifier.spelling + '" at ' + alternateIdentifier.file +
+            ':' + alternateIdentifier.line + '. Raw and ordinary spellings can bind the same name.');
     } else if (macroPathRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the method path passed to the macro at ' + macroPathRisk.file + ':' + macroPathRisk.line +

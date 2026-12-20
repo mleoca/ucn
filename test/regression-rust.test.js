@@ -12634,6 +12634,74 @@ describe('fix #917: Rust unit values in standard expression macro arguments', ()
     });
 });
 
+describe('fix #965: Rust raw identifiers and ordinary identifiers share a binding', () => {
+    const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
+    function plan(name, body, extra = '') {
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/lib.rs': [
+            'struct Token;',
+            'impl Token { fn ' + name + '(&self) -> u8 { 1 } }',
+            'trait Select { fn choose(&self) -> u8 { 2 } } impl Select for Token {}',
+            extra,
+            'pub fn run() -> u8 { ' + body + ' }',
+        ].join('\n') });
+        try {
+            const answer = execute(idx(dir), 'plan', { name: 'src/lib.rs:2:' + name, renameTo: 'replacement' });
+            assert.ok(answer.ok, answer.error);
+            return answer.result;
+        } finally { rm(dir); }
+    }
+
+    it('never edits one spelling and silently switches a second use to a trait', () => {
+        for (const [name, body, extra] of [
+            ['choose', 'Token.r#choose()'],
+            ['choose', 'Other.choose() + Token.r#choose()', 'struct Other; impl Other { fn choose(&self) -> u8 { 3 } }'],
+            ['choose', 'dbg!(Token.r#choose())'],
+            ['r#choose', 'Token.choose()'],
+            ['r#choose', 'Token.r#choose() + Token.choose()'],
+            ['r#choose', '(Token::choose)(&Token)'],
+            ['choose', 'Token.choose()', 'impl Token { fn r#replacement(&self) -> u8 { 4 } }'],
+        ]) {
+            const result = plan(name, body, extra);
+            assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), body);
+            assert.ok(result.changes.every(c => c.needsReview && !c.newExpression), body);
+        }
+    });
+
+    it('keeps possible identifiers in older editions and permits a consistently raw keyword', () => {
+        for (const [name, call] of [['async', 'async'], ['await', 'await'], ['dyn', 'dyn'], ['type', 'r#type']]) {
+            const dir = tmp({
+                'Cargo.toml': cargo.replace('2021', '2015'),
+                'src/lib.rs': 'fn r#' + name + '() -> u8 { 1 }\npub fn run() -> u8 { ' + call + '() }',
+            });
+            try {
+                const answer = execute(idx(dir), 'plan', { name: 'src/lib.rs:1:r#' + name, renameTo: 'replacement' });
+                assert.ok(answer.ok, answer.error);
+                const edits = answer.result.changes.filter(c => c.newExpression);
+                assert.strictEqual(edits.length, name === 'type' ? 2 : 0, name);
+            } finally { rm(dir); }
+        }
+    });
+
+    it('checks free functions across files while ignoring comments, strings and longer identifiers', () => {
+        for (const spelling of ['choose', 'r#choose']) {
+            const dir = tmp({ 'Cargo.toml': cargo,
+                'src/lib.rs': 'mod api;\npub fn run() -> u8 { api::' + spelling + '() }',
+                'src/api.rs': 'pub fn choose() -> u8 { 1 }\n// r#choose\nconst r#chooses: &str = "r#replacement";',
+            });
+            try {
+                const plan = execute(idx(dir), 'plan', { name: 'src/api.rs:1:choose', renameTo: 'replacement' }).result;
+                if (spelling === 'choose') {
+                    assert.deepStrictEqual(plan.changes.filter(c => c.newExpression).map(c => c.file).sort(),
+                        ['src/api.rs', 'src/lib.rs']);
+                } else {
+                    assert.ok(plan.changes.some(c => c.suggestion.includes('src/lib.rs:2')));
+                    assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+                }
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #964: unresolved method values inside Rust macro arguments', () => {
     const cargo = '[package]\nname="probe"\nversion="1.0.0"\nedition="2021"\n';
     function plan(body, setup = '', generic = false) {

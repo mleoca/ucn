@@ -737,6 +737,13 @@ const RUST_KEYWORDS = new Set([
     'use', 'where', 'while', '_',
 ]);
 
+// A raw spelling such as r#type cannot also occur as a plain identifier
+// when the keyword is reserved across editions. Earlier editions can
+// still use async, await and dyn as ordinary identifiers.
+function reservedAcrossEditions(name) {
+    return RUST_KEYWORDS.has(name) && !['async', 'await', 'dyn'].includes(name);
+}
+
 function renameHygienicLocals(tokens) {
     const binders = new Set();
     const collect = list => {
@@ -3328,6 +3335,7 @@ function retainedRustMacroMembers(index, revisions) {
 }
 
 module.exports = {
+    reservedAcrossEditions,
     EXPANSION_WORKERS,
     retainedRustMacroMembers,
     planRustMacroExpansion,
