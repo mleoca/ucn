@@ -190,6 +190,98 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #806: indirect calls respect lexical ownership', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const argumentsOf = impact => impact.byFile.flatMap(group => group.sites.map(site => site.args));
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) {
+        it(`keeps parameter, block and catch shadows out of the outer function's calls in .${ext}`, () => {
+            const source = [
+                'function price(value) { return value * 10; }',
+                'function probe(price) {',
+                '  price.call(null, 1);',
+                '  price.apply(null, [2]);',
+                '  return price.bind(null, 3);',
+                '}',
+                'function mixed(other) {',
+                '  { const price = other; price.call(null, 4); } return price.apply(null, [5]);',
+                '}',
+                'function caught() {',
+                '  try { throw (x) => x; } catch (price) { price.call(null, 6); }',
+                '  return price.call(null, 7);',
+                '}',
+            ].join('\n');
+            const file = 'service.' + ext;
+            const dir = tmp({ [file]: ext === 'html' ? '<script>\n' + source + '\n</script>' : source });
+            try {
+                const index = idx(dir);
+                const impact = index.impact('price');
+                assert.deepStrictEqual(argumentsOf(impact), [['5'], ['7']]);
+                assert.strictEqual(impact.account.confirmed, 2);
+                assert.strictEqual(impact.account.excluded.byReason['local-shadow'].count, 4);
+                assert.ok(impact.account.conserved);
+                assert.ok(!impact.callableReferences?.length);
+                const trace = execute(index, 'trace', { name: 'probe', depth: 1 });
+                assert.strictEqual(trace.result.treeAccount.callSites.excluded, 3);
+                if (ext !== 'html') {
+                    const plan = execute(index, 'plan', { name: 'price', renameTo: 'cost' });
+                    const { contents, reviews } = applyRenamePlan(dir, plan.result);
+                    assert.deepStrictEqual(reviews, []);
+                    assert.strictEqual(contents[file], source.replace('function price(', 'function cost(')
+                        .replace('price.apply(null, [5])', 'cost.apply(null, [5])')
+                        .replace('price.call(null, 7)', 'cost.call(null, 7)'));
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('follows renamed destructured members through call, apply and bind up to an inner shadow', () => {
+        const source = [
+            'class Service { price(x) { return x; } }',
+            'function probe() {',
+            '  const a = new Service();',
+            '  const { price: quote } = a;',
+            '  function shadow(quote) { return quote.call(a, 1); }',
+            '  quote.bind(a, 2);',
+            '  return quote.call(a, 3) + quote.apply(a, [4]);',
+            '}',
+        ].join('\n');
+        const dir = tmp({ 'service.js': source });
+        try {
+            const index = idx(dir);
+            const impact = index.impact('price');
+            assert.deepStrictEqual(argumentsOf(impact), [['3'], ['4']]);
+            assert.strictEqual(impact.callableReferences.length, 1);
+            assert.ok(impact.account.conserved);
+            assert.strictEqual(index.verify('price').valid, 2);
+            const plan = execute(index, 'plan', { name: 'price', renameTo: 'cost' });
+            const { contents, reviews } = applyRenamePlan(dir, plan.result);
+            assert.deepStrictEqual(reviews, []);
+            assert.strictEqual(contents['service.js'], source.replaceAll('price', 'cost'));
+        } finally { rm(dir); }
+    });
+
+    it('withholds receiver evidence for aliases that may have been reassigned', () => {
+        for (const assignment of ['quote = other;', '(/* value */ quote) = other;', '({ amount: quote } = other);']) {
+            const dir = tmp({ 'service.js': [
+                'class Service { price(x) { return x; } }',
+                'function probe(other) {',
+                '  const a = new Service();',
+                '  let { price: quote } = a;',
+                '  ' + assignment,
+                '  return quote.call(a, 3) + quote.apply(a, [4]);',
+                '}',
+            ].join('\n') });
+            try {
+                const impact = idx(dir).impact('price');
+                assert.deepStrictEqual(argumentsOf(impact), [], assignment);
+                assert.strictEqual(impact.unverifiedSites.length, 2, assignment);
+                assert.ok(impact.account.conserved);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #782: functions as test bodies and test titles', () => {
     function cases(runner, lines, extension = 'js') {
         const { createTestModel } = require('../core/test-units');

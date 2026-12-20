@@ -3978,6 +3978,27 @@ function findCallsInCode(code, parser) {
         }
         return null;
     };
+    // A mutable destructured binding may have been replaced before its
+    // indirect call. Any possible write withholds receiver evidence. Pay
+    // for the write scan only in files with such a binding.
+    let writtenNames;
+    const possiblyWritten = name => {
+        if (!writtenNames) {
+            const names = [];
+            for (const write of tree.rootNode.descendantsOfType([
+                'assignment_expression', 'augmented_assignment_expression', 'update_expression', 'for_in_statement',
+            ])) {
+                const lhs = write.childForFieldName(write.type === 'update_expression' ? 'argument' : 'left');
+                const target = unwrapValueExpression(lhs, true);
+                if (target?.type === 'identifier' || target?.type.endsWith('_pattern')) {
+                    collectBoundPatternNames(target, names);
+                }
+            }
+            writtenNames = new Set(names);
+        }
+        return writtenNames.has(name);
+    };
+
     // The destructuring that binds `name` at `refNode`, when the innermost
     // binding is an object-pattern property whose source is not an import
     // (`const { f } = require('./m')` stays an import binding): the property
@@ -3985,7 +4006,7 @@ function findCallsInCode(code, parser) {
     // `source.key`. A parameter pattern's source is the argument (typed by a
     // plain TS annotation when present); nested patterns, loop and catch
     // bindings and defaulted properties have an unknown source.
-    const destructuredBindingOf = (refNode, name) => {
+    const destructuredBindingOf = (refNode, name, indirect = false) => {
         if (!destructuredNames.has(name)) return null;
         const binding = innermostBinding(refNode, name);
         const node = binding?.node;
@@ -4044,6 +4065,11 @@ function findCallsInCode(code, parser) {
                         receiverTypeEvidence: typeOrigin('annotation', written) };
                 }
             }
+        }
+        if (indirect && facts && (holder?.type !== 'variable_declarator' ||
+            holder.parent?.child(0)?.type !== 'const') && possiblyWritten(name)) {
+            facts = null;
+            sourceKind = 'unknown';
         }
         return {
             key: keyNode.text,
@@ -4492,7 +4518,10 @@ function findCallsInCode(code, parser) {
                             sameNode(boundValue.parent.childForFieldName('function'), boundValue));
                         const reference = bindingOnly ? { referenceUse: 'partial-application', referenceConsumer: 'bind' } : {};
                         if (objNode.type === 'identifier') {
-                            // foo.call() -> call to foo
+                            // foo.call() reads the same lexical binding as
+                            // foo(). Index a destructured alias by its key,
+                            // but only if this occurrence reads that binding.
+                            const destructured = destructuredBindingOf(objNode, objNode.text, true);
                             calls.push({
                                 name: objNode.text,
                                 line: node.startPosition.row + 1,
@@ -4500,7 +4529,9 @@ function findCallsInCode(code, parser) {
                                 callEnd: node.endIndex,
                                 isMethod: false,
                                 boundCall: true, ...reference,
-                                ...destructuredFields(objNode),
+                                ...localShadowFields(objNode, objNode.text),
+                                ...(destructured && { destructured }),
+                                ...(destructured && destructured.key !== objNode.text && { resolvedName: destructured.key }),
                                 enclosingFunction
                             });
                         } else if (objNode.type === 'member_expression') {

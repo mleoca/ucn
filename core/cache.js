@@ -1020,7 +1020,8 @@ function clearAllCaches() {
 // v357 (fix #804): static template loads now carry a module specifier
 // on import and call records.
 // v358 (fix #815): virtual HTML roots do not establish module bindings.
-const CACHE_FORMAT_VERSION = 358;
+// v359 (fix #806): indirect calls carry lexical shadows and alias keys.
+const CACHE_FORMAT_VERSION = 359;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
