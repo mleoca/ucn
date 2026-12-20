@@ -16676,6 +16676,64 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #939: C# static async producers require an exact class and overload', () => {
+    const audit = lines => {
+        const dir = tmp({ 'Calls.cs': lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const result = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), result);
+            return result.issues.map(r => [r.line, r.calleeName]);
+        } finally { rm(dir); }
+    };
+
+    it('uses the callee resolver for same-line calls, overloads and generic owners', () => {
+        assert.deepStrictEqual(audit([
+            'using System.Threading.Tasks;',
+            'class Fast { public static int Read()=>1; }',
+            'partial class Slow { public static async Task Read(){await Task.Yield();} }',
+            'partial class Slow { public static int Read(int n)=>1; }',
+            'class Fast<T> { public static async Task Read(){await Task.Yield();} }',
+            'class Client { public async Task Run(){',
+            '  await Slow.Read(); Fast.Read();',
+            '  Fast.Read(); Slow.Read();',
+            '  Slow.Read(1);',
+            '  Fast<int>.Read();',
+            '} }',
+        ]), [[8, 'Read'], [10, 'Read']]);
+    });
+
+    it('does not borrow a static target from a different namespace, type parameter or inherited value', () => {
+        assert.deepStrictEqual(audit([
+            'using System; using System.Threading.Tasks;',
+            'using Alias = Other.Fast;',
+            'namespace Other { public class Fast { public static int Read()=>1; } }',
+            'namespace Unrelated { public class Alias { public static async Task Read(){await Task.Yield();} } }',
+            'class Slow { public static async Task Read(){await Task.Yield();} }',
+            'class Immediate { public int Read()=>1; }',
+            'interface IReader { static abstract int Read(); }',
+            'class Base { public Immediate Slow=>new Immediate(); }',
+            'class Derived : Base { public async Task Run(){Slow.Read(); await Task.Yield();} }',
+            'class Client { public async Task Run<Slow>() where Slow:IReader {',
+            '  Slow.Read(); Alias.Read(); Console.Read(); await Task.Yield();',
+            '} }',
+        ]), []);
+    });
+
+    it('does not select a configuration-dependent partial method by source order', () => {
+        assert.deepStrictEqual(audit([
+            'using System.Threading.Tasks;',
+            'partial class Data {}',
+            '#if OPTIONAL',
+            'partial class Data { public static async Task Read(){await Task.Yield();} }',
+            '#else',
+            'partial class Data { public static int Read()=>1; }',
+            '#endif',
+            'class Client { public async Task Run(){ Data.Read(); await Task.Yield(); } }',
+        ]), []);
+    });
+});
+
 describe('fix #938: a discarded configured Task is still unobserved', () => {
     const audit = (lines, extra = {}) => {
         const dir = tmp({ 'Calls.cs': lines.join('\n'), ...extra });

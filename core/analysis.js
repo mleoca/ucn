@@ -4026,7 +4026,7 @@ function auditAsync(index, options = {}) {
             // Which definition a call reaches, and what calling it returns.
             // Lexical scope first, then import identity. Unrelated project
             // definitions cannot turn a builtin or an unbound call async.
-            function calleeProducerKind(callNode, calleeName, isMethodCall, nameNode, role) {
+            function calleeProducerKind(callNode, calleeName, isMethodCall, nameNode, role, owner) {
                 if (language === 'csharp') {
                     // C# method identity is nominal. Prefer the indexed
                     // receiver type at this call site; fall back only when
@@ -4037,6 +4037,12 @@ function auditAsync(index, options = {}) {
                     // A local delegate shadows the method. Its return value
                     // cannot be inferred from the same-named method.
                     if (indexed?.localShadow) return null;
+                    if (indexed?.receiverIsTypeQualified && !indexed.receiverType) {
+                        const target = require('./callers').csharpStaticCallTarget(
+                            index, owner, fileEntry, indexed, nameNode);
+                        if (!target || (role && !knownTasks([target], role))) return null;
+                        return producers.collapseKinds(index, [target], kindMemo, true);
+                    }
                     let receiverType = indexed?.receiverType || null;
                     if (!receiverType && indexed?.receiverField && indexed?.receiverRootType) {
                         const field = (fileEntry.symbols || []).find(symbol =>
@@ -4168,7 +4174,7 @@ function auditAsync(index, options = {}) {
                                 (candidateName(calleeName) || typedMember) &&
                                 !isAwaited(node) && (enclosing = nearestAsyncEnclosing(node))) {
                                 const role = producers.asyncConsumerRole(node, csharpLocals);
-                                const kind = calleeProducerKind(node, calleeName, isMethodCall, funcNode, role);
+                                const kind = calleeProducerKind(node, calleeName, isMethodCall, funcNode, role, enclosing);
                                 if (kind && kind !== 'void' && (!role || kind === 'coroutine')) {
                                     if (kind === 'unknown') {
                                         skippedUnknown++;

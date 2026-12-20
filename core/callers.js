@@ -17157,6 +17157,25 @@ function _csharpTypeParameterStaticReceiver(index, call, enclosing) {
         receiverTypeParameter: call.receiver };
 }
 
+// Static async-producer lookup uses the same class and overload selection
+// as callee navigation. Require the exact declaring class in active scope.
+// An alias, type parameter or inherited value can hide the apparent type.
+function csharpStaticCallTarget(index, owner, entry, call, token) {
+    if (!call.receiverIsTypeQualified || !owner?.file || !owner.className ||
+        index._getInheritanceParents?.(owner.className, owner.file)?.length ||
+        _declaredTypeParameterNames(owner).has(call.receiver)) return null;
+    const { receiver, line, receiverTypeArgs } = call;
+    const scope = csharpUsings(index, owner.file, owner.namespace, token);
+    if (scope.unreadable || scope.aliases.has(receiver) || scope.ambiguousAliases.has(receiver)) return null;
+    const ref = resolveClassRef(index, receiver, owner.file,
+        { line, arity: receiverTypeArgs || 0, namespace: owner.namespace });
+    if (!ref?.key || !ref.def || ref.def.enclosingType || (ref.def.namespace !== owner.namespace &&
+        (!scope.namespaces.has(ref.def.namespace) || scope.statics.size))) return null;
+    const selected = _calleeTypeQualifiedReceiver(index, owner, entry, call, entry.language)?.match;
+    return selected?.modifiers?.includes('static') && ownerRefOf(index, selected)?.key === ref.key
+        ? selected : null;
+}
+
 /** Whether a project class implements the constraint a `T.M()` call was
  * typed by (fix #434). */
 function _constraintImplementedBy(index, call, className) {
@@ -34121,6 +34140,6 @@ function findCallbackUsages(index, name) {
     return usages;
 }
 
-module.exports = { callableReferenceUse, argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
+module.exports = { csharpStaticCallTarget, callableReferenceUse, argumentProvablyConverts: _argProvablyConverts, cppArgumentProvablyConverts: _cppArgProvablyConverts, rustPathQualifierVerdict: _pathQualifierVerdict, rustTraitDeclPathProbe: _rustTraitDeclPathProbe, _recordIsNoCall, _cppMemberUsingBases, _cppTargetVisibility, rustTypeNameDenotes, _textualIncludeClosures, _textualLinkVerdict, isProvenanceBuiltinReceiver, provenanceParameterIdentity: _overloadTypeIdentity, selectProvenanceOverload, _unresolvedModuleIsGap, _nonSourceModuleFile, _moduleValueAliasType, _importReaches, _moduleExposesTarget, _receiverPassedImplicitly, _receiverNameDenotation, _sameNominalPackageDir, getCachedCalls, getCachedCallsBearing, findCallers, findCallees, getInstanceAttributeTypes, findCallbackUsages, _nameBindingReaches, _moduleAttributeBindingReaches, _declaredFieldType, _projectTopLevelNames, _callArityCompatible, _closeCallableIdentityGroup, _overloadDiscipline, _overloadApplicable, _buildReturnTypeFlowMap, _lookupReturnTypeFlow, _cFamilySignatureKey,
     _isConfigurationAlternative, _isCrossFileConfigurationMember, _configurationAlternativeFiles, _sameOwnerPath,
     _goFileConstraint, _typeQueryRecords, rustMethodCompetitors };
