@@ -12925,3 +12925,56 @@ describe('fix #953: disabled Rust macros cannot replace active prelude arguments
         });
     });
 });
+
+describe('fix #849: same-spelling Rust receiver types cannot settle each other’s dot calls', () => {
+    const file = 'src/lib.rs';
+    const item = '#[derive(Clone,Copy)]pub struct Token;';
+    const inherent = 'impl Token{pub fn choose(&self)->u8{1}}';
+    const side = 'mod side{pub struct Token;}';
+    const method = 'impl side::Token{pub fn choose(&mut self)->u8{2}}';
+    const imported = 'use self::side::Token as Other;impl Other{pub fn choose(&self)->u8{3}}';
+    const otherTrait = 'trait Select{fn choose(self)->u8;}impl Select for side::Token{fn choose(self)->u8{2}}';
+
+    function fixture(extra, body, check, pin = 2, first = item) {
+        const code = [first, inherent, extra, 'pub fn run()->u8{' + body + '}'].join('\n');
+        const dir = tmp({ 'Cargo.toml': '[package]\nname="probe_owners"\nversion="1.0.0"\nedition="2021"\n',
+            [file]: code });
+        try {
+            const response = execute(idx(dir), 'plan', { name: file + ':' + pin + ':choose', renameTo: 'replacement' });
+            assert.ok(response.ok, response.error);
+            assert.ok(response.result.account.conserved);
+            check(response.result);
+        } finally { rm(dir); }
+    }
+
+    function held(plan) {
+        assert.ok(plan.changes.length);
+        assert.ok(plan.changes.every(c => c.needsReview && !c.newExpression));
+        assert.ok(plan.changes.some(c => c.reviewReason === 'ambiguous-binding'));
+    }
+
+    for (const [label, extra, body, pin] of [
+        ['an explicit trait impl on a namesake', side + otherTrait, 'let t:Token=Token;t.choose()'],
+        ['an unrelated inherent impl', side + method, 'let mut t:side::Token=side::Token;t.choose()'],
+        ['a block alias for that receiver', side + method,
+            'use self::side::Token as Right;let mut t:Right=Right;t.choose()'],
+        ['an imported owner', side + imported, 'Token.choose()'],
+        ['a pin on the import itself', side + imported, 'let t:side::Token=side::Token;t.choose()', 3],
+        ['a second receiver on the same line', side + method,
+            'let x:Token=Token;let mut y:side::Token=side::Token;x.choose()+y.choose()'],
+        ['a raw identifier', side.replace('Token', 'r#Token') + method, 'let mut t:side::Token=side::Token;t.choose()'],
+        ['a single unresolved receiver owner', side, 'Token.choose()'],
+    ]) it('withholds partial edits for ' + label, () => fixture(extra, body, held, pin));
+
+    it('does not suppress a qualified call for a unique method', () => {
+        fixture(side, 'Token::choose(&Token)', plan => {
+            assert.deepStrictEqual(plan.changes.filter(c => c.newExpression).map(c => c.line), [2, 4]);
+        });
+    });
+
+    it('keeps alternate configurations of the same item together', () => {
+        fixture('', 'let t:Token=Token;t.choose()', plan => {
+            assert.deepStrictEqual(plan.changes.filter(c => c.newExpression).map(c => c.line), [2, 4]);
+        }, 2, '#[cfg(test)]' + item + '#[cfg(not(test))]' + item);
+    });
+});

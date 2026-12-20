@@ -23561,17 +23561,52 @@ function _rustMethodOwners(index, members, renamed = null, trait = null) {
     return { owners, blankets, root };
 }
 
+// The dot-call probe retains a receiver's name and source file, which
+// can denote several distinct items even in one file. A declaration-only
+// edit after a namesake won the probe is not a safe rename (fix #849).
+function _rustAmbiguousOwner(index, member) {
+    const name = member.className;
+    if (_rustAmbiguousOwnerName(index, name)) return true;
+    const entry = index.files.get(member.file);
+    if (!entry?.importBindings?.some(binding => binding.alias === name) &&
+        !index.symbols.get(name)?.some(d => d.aliasOf)) return false;
+    const node = _rustWrittenItem(index, member);
+    const binding = _rustProbeBinding(index, member, node?.childForFieldName('type'));
+    return !!binding?.def && binding.def.name !== name && _rustAmbiguousOwnerName(index, binding.def.name);
+}
+
+function _rustAmbiguousOwnerName(index, name) {
+    const plain = name.startsWith('r#') ? name.slice(2) : name;
+    const items = (index.symbols.get(plain) || []).concat(index.symbols.get('r#' + plain) || []).filter(d =>
+        (d.type === 'struct' || d.type === 'enum' || d.type === 'union') &&
+        index.files.get(d.file)?.language === 'rust');
+    if (items.length < 2) return false;
+    const { rustModulePathAt } = require('./rust-modules');
+    let first = null;
+    for (const item of items) {
+        const scope = rustModulePathAt(index, item.file, item.startLine, item.sourceSpan?.start);
+        if (!scope) return true;
+        if (first && (scope.root !== first.root || scope.segs.join('::') !== first.segs.join('::'))) return true;
+        first = scope;
+    }
+    return false;
+}
+
 // Which project receivers might have same-named methods both inside and
 // outside a rename?
 function rustMethodCompetitors(index, definitions, renamed, trait) {
     const members = definitions.filter(d => d.className && d.type === 'method' &&
         index.files.get(d.file)?.language === 'rust');
-    if (members.length < 2 || members.every(d => renamed.has(d))) return null;
+    const duplicates = new Set();
+    for (const member of members) {
+        if (renamed.has(member) && _rustAmbiguousOwner(index, member)) duplicates.add(member.className);
+    }
+    if (!duplicates.size && (members.length < 2 || members.every(d => renamed.has(d)))) return null;
     const groups = _rustMethodOwners(index, members, renamed, trait);
     if (groups.missing) return groups;
     const { owners, blankets, root } = groups;
-    const overlap = new Set();
-    const hidden = new Set();
+    const overlap = new Set(duplicates);
+    const hidden = new Set([...duplicates].map(root));
     const sameOwner = entries => {
         const seen = new Map();
         for (const { name, site, inside } of entries) {
