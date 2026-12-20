@@ -2113,6 +2113,11 @@ function findCallers(index, name, options = {}) {
                     }
                 }
 
+                if (call.memberQualifier && _ambiguousMemberQualifier(index, call)) {
+                    routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
+                    continue;
+                }
+
                 // The qualifier of a path names a type, trait or module by
                 // the same scopes (fix #422): `Trait::m(x)` / `<T as
                 // Trait>::m(x)` names the trait's member - never an inherent
@@ -9469,7 +9474,7 @@ function findCallees(index, definition, options = {}) {
             if (call.isFunctionReference && call.isPathCall &&
                 !(index.symbols.get(call.name) || []).some(d => CALLABLE_SYMBOL_KINDS.has(d.type))) continue;
             if (calleeAccount) calleeAccount.totalSites++;
-            if (!scopedCall) {
+            if (!scopedCall || (call.memberQualifier && _ambiguousMemberQualifier(index, call))) {
                 noteUnverified(siteId, call, 'ambiguous-binding');
                 continue;
             }
@@ -17473,6 +17478,20 @@ function _importRebinding(index, fileEntry, filePath, name, definition) {
     };
     visit(tree.rootNode);
     return assigned > 0 && aliases === assigned ? 'alias' : 'rebound';
+}
+
+// In obj.Base::f(), Base can be an injected class name visible only
+// through obj. A different Base in the current namespace cannot settle
+// the call. A leading global qualifier uses ordinary path lookup (#991).
+function _ambiguousMemberQualifier(index, call) {
+    if (call.memberQualifier === true) return false;
+    let found = false;
+    for (const def of index.symbols.get(call.memberQualifier) || []) {
+        if (def.type !== 'type' && !IDENTITY_TYPE_KINDS.has(def.type)) continue;
+        if (found) return true;
+        found = true;
+    }
+    return false;
 }
 
 function _isFunctionLocalType(def) {

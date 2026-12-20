@@ -6308,6 +6308,17 @@ function callIdentity(fnNode) {
         // member is the template_method's name, the arguments are explicit
         // template arguments.
         if (nameNode?.type === 'dependent_name') nameNode = nameNode.namedChild(0);
+        // Explicit member qualification suppresses virtual dispatch.
+        // In obj.Base::f() the path Base::f, not obj's derived class,
+        // supplies the declaration (fix #991). Retain the object only
+        // for its const qualification when ranking overloads.
+        if (nameNode?.type === 'qualified_identifier') {
+            const scope = nameNode.childForFieldName('scope');
+            const qualifier = scope?.type === 'template_type' ? scope.childForFieldName('name') : scope;
+            return { ...callIdentity(nameNode), qualifiedObject: fnNode.childForFieldName('argument'),
+                memberQualifier: qualifier?.text || true,
+                pointerAccess: fnNode.children.some(c => c.type === '->') };
+        }
         const explicitTemplateCall = nameNode?.type === 'template_method';
         if (explicitTemplateCall) {
             nameNode = nameNode.childForFieldName('name') || nameNode.namedChild(0);
@@ -6339,7 +6350,8 @@ function callIdentity(fnNode) {
                     : { isMethod: false, globalQualified: true }),
             };
         }
-        const nested = rawNameNode?.type === 'template_function' ||
+        const nested = rawNameNode?.type === 'template_function' || rawNameNode?.type === 'template_method' ||
+            rawNameNode?.type === 'dependent_name' ||
             rawNameNode?.type === 'qualified_identifier'
             ? callIdentity(rawNameNode) : null;
         const qualifierRoot = String(scopeNode?.text || '')
@@ -6357,7 +6369,8 @@ function callIdentity(fnNode) {
                 { qualifierTemplateParam: true }),
         };
     }
-    if (fnNode.type === 'template_function' || fnNode.type === 'template_type') {
+    if (fnNode.type === 'dependent_name') return callIdentity(fnNode.namedChild(0));
+    if (fnNode.type === 'template_function' || fnNode.type === 'template_type' || fnNode.type === 'template_method') {
         const nested = callIdentity(
             fnNode.childForFieldName('name') || fnNode.namedChild(0));
         return {
@@ -6675,10 +6688,11 @@ function findCallsInTree(code, parser, _options = {}, existingTree = null,
             const enclosingFunction = enclosingFunctionOf(node);
             const owner = enclosingClassName(node) ||
                 enclosingFunction?.className;
-            const receiverNode = identity.receiverNode ||
+            const receiverNode = identity.qualifiedObject ? null : identity.receiverNode ||
                 (functionNode?.type === 'field_expression'
                     ? functionNode.childForFieldName('argument') || functionNode.namedChild(0)
                     : null);
+            const object = identity.qualifiedObject || receiverNode;
             let receiverCall;
             let receiverCallIsMethod = false;
             let receiverCallReceiver;
@@ -6776,6 +6790,7 @@ function findCallsInTree(code, parser, _options = {}, existingTree = null,
                 ...(identity.receiver && { receiver: identity.receiver }),
                 ...(identity.isPathCall && { isPathCall: true }),
                 ...(identity.globalQualified && { globalQualified: true }),
+                ...(identity.memberQualifier && { memberQualifier: identity.memberQualifier }),
                 ...(identity.qualifierTemplateParam && {
                     qualifierTemplateParam: true,
                 }),
@@ -6793,9 +6808,9 @@ function findCallsInTree(code, parser, _options = {}, existingTree = null,
                     receiverFields.length === 0 && { receiverArrow: true }),
                 // The implicit object's constness where the declaration of
                 // a plain variable receiver decides it (fix #427).
-                ...(receiverNode?.type === 'identifier' && receiverFields.length === 0 && !arrowThroughObject &&
-                    variableTypes.objectConst?.(receiverNode.text, node, identity.pointerAccess) !== undefined && {
-                    receiverConst: variableTypes.objectConst(receiverNode.text, node, identity.pointerAccess),
+                ...(object?.type === 'identifier' && receiverFields.length === 0 && !arrowThroughObject &&
+                    variableTypes.objectConst?.(object.text, node, identity.pointerAccess) !== undefined && {
+                    receiverConst: variableTypes.objectConst(object.text, node, identity.pointerAccess),
                 }),
                 ...(arrowThroughObject && variableTypes.get(receiverRoot, node) && {
                     receiverArrowObject: variableTypes.get(receiverRoot, node),

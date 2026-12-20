@@ -4001,6 +4001,21 @@ function rustMacroValueRisk(index, ground, name, changes) {
     return null;
 }
 
+// A qualified object call can name an overload, alias, or an injected
+// base class. Do not edit the method declaration without it (fix #991).
+function unresolvedQualifiedMember(index, name, unverified) {
+    const { getCachedCallsBearing } = require('./callers');
+    const lines = new Map();
+    for (const site of unverified) {
+        if (!lines.has(site.file)) {
+            const calls = getCachedCallsBearing(index, path.resolve(index.root, site.file), name) || [];
+            lines.set(site.file, new Set(calls.filter(c => c.memberQualifier && c.name === name).map(c => c.line)));
+        }
+        if (lines.get(site.file).has(site.line)) return site;
+    }
+    return null;
+}
+
 // A Go method omitted at an unresolved receiver can leave a broken program
 // even when all other edited sites are exact (fix #994). A closure in a
 // block with a local alias can hide the receiver binding entirely. An
@@ -7315,6 +7330,8 @@ function plan(index, name, options = {}) {
         }
     }
 
+    const memberRisk = options.renameTo && planTraits?.isInvokedName && def.className &&
+        unresolvedQualifiedMember(index, name, planUnverified);
     const goRisk = options.renameTo && planTraits?.packageScope === 'directory' && def.className &&
         changes.some(change => change.newExpression) && goUnresolvedMethod(index, def, planUnverified);
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
@@ -7411,6 +7428,9 @@ function plan(index, name, options = {}) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the conditional macro binding at ' + conditionalMacro.file + ':' + conditionalMacro.line +
             ' before renaming "' + name + '".');
+    } else if (memberRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the qualified member at ' + memberRisk.file + ':' + memberRisk.line + ' before renaming "' + name + '".');
     } else if (goRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the method receiver at ' + goRisk.file + ':' + goRisk.line + ' before renaming "' + name + '".');

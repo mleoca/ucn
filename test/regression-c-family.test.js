@@ -14,6 +14,72 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #991: C++ qualified object calls name the member after the qualifier', () => {
+    const file = 'app.cpp';
+    const base = [
+        'struct Base {virtual int choose(int x){return x+1;}};',
+        'struct Token : Base {int choose(int x)override{return x+4;}};',
+    ];
+    it('uses the explicit class on the caller, callee and rename sides', () => {
+        for (const expression of ['obj.Base::choose(3)', '(&obj)->Base::choose(3)', '(obj.Base::choose)(3)',
+            'obj.Base::\nchoose(3)', 'get().Base::choose(3)', 'obj.Token::choose(3)']) {
+            const source = [...base, 'Token get(){return {};}',
+                'int run(){Token obj;return ' + expression + ';}'].join('\n');
+            const dir = tmp({ [file]: source });
+            try {
+                const index = idx(dir);
+                const owner = expression.includes('Token::') ? 'Token' : 'Base';
+                const line = owner === 'Token' ? 2 : 1;
+                const opts = { file, name: 'choose', line };
+                const ctx = index.context('choose', opts);
+                assert.ok(ctx.meta.account.conserved);
+                assert.deepStrictEqual(ctx.callers.map(c => c.line), [source.split('\n').length], expression);
+                assert.deepStrictEqual(index.context('choose', { file, line: 3 - line }).callers, [], expression);
+                assert.deepStrictEqual(index.context('run').callees.filter(c => c.name === 'choose').map(c => c.className),
+                    [owner], expression);
+                const result = execute(index, 'plan', { ...opts, renameTo: 'deliver' }).result;
+                const { contents } = require('./helpers').applyRenamePlan(dir, result);
+                assert.ok(contents[file]?.includes(expression.replace('choose', 'deliver')), expression);
+            } finally { rm(dir); }
+        }
+    });
+    it('preserves the terminal token, template marker and const evidence', () => {
+        const source = [
+            'namespace n {struct Token { template<typename T> int choose(T x)const{return x+1;} };}',
+            'int run(){ const n::Token t{};return t.n::Token::choose<int>(3); }',
+        ];
+        const dir = tmp({ [file]: source.join('\n') });
+        try {
+            const index = idx(dir);
+            const call = index.getCachedCalls(path.join(dir, file)).find(c => c.name === 'choose');
+            assert.strictEqual(call.column, source[1].indexOf('choose'));
+            assert.strictEqual(call.receiver, 'n::Token');
+            assert.ok(call.explicitTemplateCall && call.receiverConst && call.isPathCall);
+            assert.deepStrictEqual(index.context('choose').callers.map(c => c.line), [2]);
+        } finally { rm(dir); }
+    });
+    it('does not use a global homonym to resolve an injected name from another namespace', () => {
+        const dir = tmp({ [file]: [
+            'struct Token {int choose(int x)const{return x+1;}};',
+            'namespace n {struct Token {int choose(int x)const{return x+4;}};}',
+            'int run(){n::Token t;return t.Token::choose(3);}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const line of [1, 2]) {
+                const opts = { file, name: 'choose', line };
+                const ctx = index.context('choose', opts);
+                assert.strictEqual(ctx.callers.length, 0);
+                assert.ok(ctx.unverifiedCallers.some(c => c.line === 3 && c.reason === 'ambiguous-binding'));
+                const result = execute(index, 'plan', { ...opts, renameTo: 'deliver' }).result;
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'));
+                assert.ok(result.changes.every(c => !c.newExpression));
+            }
+            assert.ok(!index.context('run').callees.some(c => c.name === 'choose'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #914: ASP.NET MapMethods retains explicit HTTP verb restrictions', () => {
     it('matches only the literal methods of arrays and collection expressions, including named arguments', () => {
         const dir = tmp({
