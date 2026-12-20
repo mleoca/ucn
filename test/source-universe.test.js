@@ -533,6 +533,34 @@ describe('fix #555: disclose symlinks outside the project without reading their 
         } finally { rm(dir); }
     });
 
+    it('fix #1040: a unique nested suffix must not hide a skipped exact path', () => {
+        const dir = fixture();
+        const root = path.join(dir, 'proj');
+        try {
+            fs.mkdirSync(path.join(root, 'pkg/src'), { recursive: true });
+            fs.writeFileSync(path.join(root, 'pkg/src/fake.js'), 'export function local() {}');
+            for (const file of ['src/fake.js', 'src/missed.spec.js']) {
+                fs.symlinkSync(path.join(dir, 'secret-dir/secret-name.js'), path.join(root, file));
+            }
+            link(root);
+            const index = idx(root);
+            const file = 'src/fake.js';
+            for (const [command, params] of [
+                ['find', { name: 'local' }], ['usages', { name: 'local' }],
+                ['api', {}], ['repo', { sections: 'files' }],
+            ]) {
+                const result = execute(index, command, { ...params, file });
+                assert.deepStrictEqual(result.externalSymlinks, { count: 1, sample: [file] }, command);
+                assert.strictEqual(execute(index, command, { ...params, file: 'pkg/' + file }).externalSymlinks,
+                    undefined, command);
+            }
+            assert.deepStrictEqual(execute(index, 'api', { file: 'src/missed.spec.js' }).externalSymlinks,
+                { count: 1, sample: ['src/missed.spec.js'] });
+            assert.strictEqual(execute(index, 'api', { file: 'missed' }).externalSymlinks, undefined);
+            assert.deepStrictEqual(execute(index, 'find', { name: 'local', in: 'shared/child' }).externalSymlinks, summary);
+        } finally { rm(dir); }
+    });
+
     it('fix #1039: follows each inventory’s test and exact-file selection rules', () => {
         const dir = fixture();
         const root = path.join(dir, 'proj');

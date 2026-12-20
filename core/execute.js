@@ -224,20 +224,20 @@ function unmatchedScope(error) {
 // Inventories with exact-file selection must not warn about unrelated
 // links sharing a substring. Usages also considers text-only files.
 function inventoryLinkSelector(index, command, file) {
+    // A unique suffix match may select pkg/src/a.js even though the
+    // requested src/a.js was itself skipped. Always disclose that scope.
+    const relative = path.relative(index.root, path.resolve(index.root, file));
+    const requestedLink = name => relative === name || relative.startsWith(name + path.sep);
     if (command === 'usages') {
         const selected = require('./search').resolveUsagePath(index, file);
-        if (selected) return selected.matches;
+        if (selected) return name => requestedLink(name) || selected.matches(name);
     }
     if (['find', 'repo', 'api'].includes(command) && typeof index.resolveFilePathForQuery(file) === 'string') {
-        return () => false;
+        return requestedLink;
     }
     // For a rejected path, recognize a request beneath the link without
     // resolving it. An absolute path can only name its own root-relative link.
-    if (path.isAbsolute(file)) {
-        const relative = path.relative(index.root, file);
-        return name => relative === name || relative.startsWith(name + path.sep);
-    }
-    return name => name.includes(file) || file.startsWith(name + '/');
+    return path.isAbsolute(file) ? requestedLink : name => name.includes(file) || requestedLink(name);
 }
 
 function externalLinksForQuery(index, command, p, result) {
@@ -262,7 +262,8 @@ function externalLinksForQuery(index, command, p, result) {
             matchesFile ||= inventoryLinkSelector(index, command, file);
             if (!matchesFile(relativePath)) return false;
         }
-        if (command === 'api' && !p.includeTests) {
+        if (command === 'api' && !p.includeTests &&
+            !(file && path.resolve(index.root, file) === path.resolve(index.root, relativePath))) {
             // API uses language-specific filename conventions. Don't probe
             // the filesystem for the language of a .h header (#396).
             const language = path.extname(relativePath).toLowerCase() === '.h' ? 'c' : detectLanguage(relativePath);
@@ -272,8 +273,14 @@ function externalLinksForQuery(index, command, p, result) {
         // slash is also significant for literal directory exclusions.
         if (!index.matchesFilters(relativePath, { exclude })) return false;
         if (excludedDirs.length && !index.matchesFilters(relativePath + '/', { exclude: excludedDirs })) return false;
-        return !directory || directory.startsWith(relativePath + '/') ||
-            index.matchesFilters(relativePath, { in: directory }) ||
+        if (!directory) return true;
+        // --in accepts a directory at any component boundary. Even a
+        // requested descendant can be hidden behind that directory link.
+        for (let slash = directory.indexOf('/'); slash > 0; slash = directory.indexOf('/', slash + 1)) {
+            const prefix = directory.slice(0, slash);
+            if (relativePath === prefix || relativePath.endsWith('/' + prefix)) return true;
+        }
+        return index.matchesFilters(relativePath, { in: directory }) ||
             index.matchesFilters(relativePath + '/', { in: directory });
     });
 }
