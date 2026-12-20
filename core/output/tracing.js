@@ -175,9 +175,8 @@ function formatTrace(trace, options = {}) {
             label += ` ${node.callCount}x`;
         }
         label += referenceEdgeSuffix(node, node.callCount);
-        if (node.alreadyShown) {
-            label += ' (see above)';
-        }
+        if (node.alreadyShown) label += ' (see above)';
+        if (node.shownLater) label += ' (see below)';
 
         lines.push(prefix + connector + label);
 

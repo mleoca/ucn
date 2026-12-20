@@ -8973,3 +8973,34 @@ describe('fix #842: show the evidence for stack function attribution', () => {
         } finally { rm(dir); }
     });
 });
+
+describe('fix #836: shared callees expand on their shortest trace path', () => {
+    it('reaches the depth boundary through either definition order and counts every expansion once', () => {
+        for (const order of [false, true]) {
+            const middle = ['function leg(){ hub(); }', 'function hub(){ leaf(); leaf(); }'];
+            if (order) middle.reverse();
+            const dir = tmp({ 'walk.js': [
+                order ? 'function root(){ hub(); leg(); }' : 'function root(){ leg(); hub(); }', ...middle,
+                'function leaf(){ last(); }', 'function last(){}',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                for (const depth of [2, 3]) {
+                    const p = { name: 'root', direction: 'callees', depth };
+                    const tree = execute(index, 'trace', p).result;
+                    const hub = tree.tree.children.find(child => child.name === 'hub');
+                    const repeat = tree.tree.children.find(child => child.name === 'leg').children[0];
+                    assert.strictEqual(repeat.name, 'hub');
+                    assert.strictEqual(repeat.children.length, 0);
+                    assert.strictEqual(repeat[order ? 'alreadyShown' : 'shownLater'], true);
+                    assert.deepStrictEqual(hub.children.map(c => [c.name, c.callCount]), [['leaf', 2]]);
+                    assert.deepStrictEqual(hub.children[0].children.map(c => c.name), depth === 2 ? [] : ['last']);
+                    assert.strictEqual(tree.treeAccount.nodesExpanded, depth + 1);
+                    assert.strictEqual(tree.treeAccount.callSites.total, depth + 3);
+                    assert.strictEqual(tree.treeAccount.callSites.confirmed, depth + 3);
+                    assert.deepStrictEqual(execute(index, 'trace', p).result, tree);
+                }
+            } finally { rm(dir); }
+        }
+    });
+});

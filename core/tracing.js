@@ -203,6 +203,39 @@ function filterTraceCallees(index, callees, exclude) {
     return visible;
 }
 
+// Expand in increasing hop count. Otherwise a longer branch that reaches
+// the depth limit first can suppress a sibling's entire remaining subtree.
+// Each edge still has its own display node. Link repeats in display order
+// after expansion, when a shorter route may appear later in the listing.
+function traceVisits() {
+    const owners = new Map(), repeated = new Map();
+    function first(key, node) {
+        const owner = owners.get(key);
+        if (owner) {
+            repeated.set(node, owner);
+            return false;
+        }
+        owners.set(key, node);
+        return true;
+    }
+    function labelRepeats(root) {
+        if (!repeated.size) return;
+        const shown = new Set();
+        function visit(node) {
+            const owner = repeated.get(node);
+            if (owner) {
+                if (shown.has(owner)) node.alreadyShown = true;
+                else node.shownLater = true;
+                return;
+            }
+            shown.add(node);
+            for (const child of node.children) visit(child);
+        }
+        visit(root);
+    }
+    return { owners, first, labelRepeats };
+}
+
 /**
  * Trace execution flow — build a tree of callees (down), callers (up), or both.
  *
@@ -227,11 +260,8 @@ function trace(index, name, options = {}) {
     if (!def) {
         return null;
     }
-    const visited = new Set();
-    // Memoize findCallees results within this trace operation.
-    // At depth 5, the same function appears at multiple tree positions — without
-    // caching, findCallees is called redundantly (O(10^depth) → O(unique functions)).
-    const calleeCache = new Map();
+    const visits = traceVisits();
+    const pending = [];
 
     // Down-direction conservation rollup: every call site at every expanded
     // node lands in exactly one bucket (per-node calleeAccount, summed here).
@@ -241,107 +271,80 @@ function trace(index, name, options = {}) {
         unverifiedByReason: {},
     } : null;
 
-    const buildTree = (funcDef, currentDepth, dir) => {
-        const funcName = funcDef.name;
-        const key = declarationKey(funcDef);
-        if (currentDepth > maxDepth) {
-            return null;
-        }
-        if (visited.has(key)) {
-            // Already explored — show as leaf node without recursing (prevents infinite loops)
-            return {
-                name: funcName,
-                file: funcDef.relativePath,
-                line: funcDef.startLine,
-                type: funcDef.type,
-                children: [],
-                alreadyShown: true
-            };
-        }
-        visited.add(key);
-
+    const makeNode = (funcDef, currentDepth) => {
         const node = {
-            name: funcName,
+            name: funcDef.name,
             file: funcDef.relativePath,
             line: funcDef.startLine,
             type: funcDef.type,
             children: []
         };
-
-        // A depth frontier is a node label, not a partially analyzed node.
-        // Do not expose only its unverified callee band while suppressing its
-        // confirmed children; both evidence tiers expand at the same depth.
-        if (currentDepth >= maxDepth) return node;
-
-        if (dir === 'down' || dir === 'both') {
-            const hints = require('./runtime-hints').computedDispatchHints(index, funcDef);
-            if (hints.length) node.runtimeHints = hints;
-            let callees = calleeCache.get(key);
-            if (!callees) {
-                callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });
-                if (exclude.length) callees = filterTraceCallees(index, callees, exclude);
-                calleeCache.set(key, callees);
-            }
-            // A function handed over as a value stays an edge of the tree,
-            // labeled as a reference and counted apart from invocations.
-            const references = calleeReferenceEdges(index, funcDef, callees);
-            // Callee contract: per-node account + visible unverified entries.
-            const acct = callees.calleeAccount;
-            if (acct && downAccount) {
-                node.calleeAccount = references.siteCount ? { ...acct, referenceSites: references.siteCount } : acct;
-                if (references.siteCount) {
-                    downAccount.callSites.references = (downAccount.callSites.references || 0) + references.siteCount;
-                }
-                downAccount.nodesExpanded++;
-                downAccount.callSites.total += acct.totalSites;
-                downAccount.callSites.confirmed += acct.confirmed;
-                downAccount.callSites.unverified += acct.unverified;
-                downAccount.callSites.external += acct.external.count;
-                downAccount.callSites.excluded += acct.excluded.total;
-                downAccount.callSites.filtered += acct.filtered.count;
-                if (acct.filtered.count) {
-                    downAccount.filteredByReason ??= {};
-                    for (const [reason, count] of Object.entries(acct.filtered.byReason)) {
-                        downAccount.filteredByReason[reason] = (downAccount.filteredByReason[reason] || 0) + count;
-                    }
-                }
-            }
-            if (callees.unverifiedCallees && callees.unverifiedCallees.length > 0) {
-                node.unverifiedCallees = callees.unverifiedCallees;
-                if (downAccount) {
-                    for (const u of node.unverifiedCallees) {
-                        downAccount.unverifiedByReason[u.reason] =
-                            (downAccount.unverifiedByReason[u.reason] || 0) + u.callCount;
-                    }
-                }
-            }
-            // A construction whose constructor body is undecided (fix #421):
-            // its class edge is a child, the review a leaf beside it.
-            if (callees.initializerReviews && callees.initializerReviews.length > 0) {
-                node.initializerReviews = callees.initializerReviews;
-            }
-            for (const callee of callees.slice(0, maxChildren)) {
-                // callee already has the best-matched definition from findCallees
-                const childTree = buildTree(callee, currentDepth + 1, 'down');
-                if (childTree) {
-                    node.children.push({
-                        ...childTree,
-                        callCount: callee.callCount,
-                        weight: callee.weight,
-                        ...references.edges.get(callee),
-                        ...(callee.initializerOf && { constructs: callee.initializerOf }),
-                    });
-                }
-            }
-            if (callees.length > maxChildren) {
-                node.truncatedChildren = callees.length - maxChildren;
-            }
+        // At the depth boundary show the label only. Both evidence tiers
+        // and the per-node account must refer to the same set of expansions.
+        if (visits.first(declarationKey(funcDef), node) && downAccount && currentDepth < maxDepth) {
+            pending.push({ node, funcDef, currentDepth });
         }
-
         return node;
     };
 
-    const tree = buildTree(def, 0, direction);
+    const tree = makeNode(def, 0);
+    for (const { node, funcDef, currentDepth } of pending) {
+        const hints = require('./runtime-hints').computedDispatchHints(index, funcDef);
+        if (hints.length) node.runtimeHints = hints;
+        let callees = index.findCallees(funcDef, { includeMethods, collectAccount: true });
+        if (exclude.length) callees = filterTraceCallees(index, callees, exclude);
+        // A function handed over as a value stays an edge of the tree,
+        // labeled as a reference and counted apart from invocations.
+        const references = calleeReferenceEdges(index, funcDef, callees);
+        // Callee contract: per-node account + visible unverified entries.
+        const acct = callees.calleeAccount;
+        if (acct) {
+            node.calleeAccount = references.siteCount ? { ...acct, referenceSites: references.siteCount } : acct;
+            if (references.siteCount) {
+                downAccount.callSites.references = (downAccount.callSites.references || 0) + references.siteCount;
+            }
+            downAccount.nodesExpanded++;
+            downAccount.callSites.total += acct.totalSites;
+            downAccount.callSites.confirmed += acct.confirmed;
+            downAccount.callSites.unverified += acct.unverified;
+            downAccount.callSites.external += acct.external.count;
+            downAccount.callSites.excluded += acct.excluded.total;
+            downAccount.callSites.filtered += acct.filtered.count;
+            if (acct.filtered.count) {
+                downAccount.filteredByReason ??= {};
+                for (const [reason, count] of Object.entries(acct.filtered.byReason)) {
+                    downAccount.filteredByReason[reason] = (downAccount.filteredByReason[reason] || 0) + count;
+                }
+            }
+        }
+        if (callees.unverifiedCallees && callees.unverifiedCallees.length > 0) {
+            node.unverifiedCallees = callees.unverifiedCallees;
+            for (const u of node.unverifiedCallees) {
+                downAccount.unverifiedByReason[u.reason] =
+                    (downAccount.unverifiedByReason[u.reason] || 0) + u.callCount;
+            }
+        }
+        // A construction whose constructor body is undecided (fix #421):
+        // its class edge is a child, the review a leaf beside it.
+        if (callees.initializerReviews && callees.initializerReviews.length > 0) {
+            node.initializerReviews = callees.initializerReviews;
+        }
+        for (const callee of callees.slice(0, maxChildren)) {
+            // callee already has the best-matched definition from findCallees
+            const child = makeNode(callee, currentDepth + 1);
+            Object.assign(child, {
+                callCount: callee.callCount,
+                weight: callee.weight,
+                ...references.edges.get(callee),
+                ...(callee.initializerOf && { constructs: callee.initializerOf }),
+            });
+            node.children.push(child);
+        }
+        if (callees.length > maxChildren) {
+            node.truncatedChildren = callees.length - maxChildren;
+        }
+    }
+    visits.labelRepeats(tree);
 
     // Also get callers if direction is 'up' or 'both' — one contract hop:
     // confirmed callers render in CALLED BY, unverified candidates in the

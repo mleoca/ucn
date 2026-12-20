@@ -4139,10 +4139,14 @@ describe('fix #114: trace shows all direct callees including shared ones', () =>
             `root should show alpha as child (got: ${rootChildren.join(', ')})`);
         assert.ok(rootChildren.includes('shared'),
             `root should show shared as direct child (got: ${rootChildren.join(', ')})`);
-        // The shared node under root should be marked as alreadyShown
+        // Expand at the shortest path, preserving the longer edge too (#836).
         const sharedChild = result.tree.children.find(c => c.name === 'shared');
-        assert.ok(sharedChild.alreadyShown,
-            'shared under root should be marked alreadyShown');
+        assert.ok(sharedChild.calleeAccount);
+        const indirect = result.tree.children.find(c => c.name === 'alpha').children[0];
+        assert.strictEqual(indirect.name, 'shared');
+        assert.strictEqual(indirect.shownLater, true);
+        assert.strictEqual(indirect.alreadyShown, undefined);
+        assert.match(output.formatTrace(result), /shared .*\(see below\)/);
         rm(tmpDir);
     });
 
