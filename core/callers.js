@@ -2060,6 +2060,14 @@ function findCallers(index, name, options = {}) {
                 // qualifier; the item declared there IS the callee.
                 if (macroSyntax === 'marked' && call.isPathCall && call.receiver && !call.isMacro) {
                     const moduleRoute = _rustModulePathRoute(index, filePath, call, name, pinnedLanguageTargets);
+                    if (moduleRoute === 'alternative') {
+                        routeUnverified(filePath, fileEntry, call, 'configuration-alternative', calledAs, {
+                            uncertaintyClass: 'compile-time-dispatch',
+                            dispatchFamily: `${name} conditional imports`,
+                            dispatchVia: 'conditional-reexport',
+                        });
+                        continue;
+                    }
                     if (moduleRoute === 'other') {
                         recordExcluded(filePath, call.line, 'other-definition');
                         continue;
@@ -10149,9 +10157,11 @@ function findCallees(index, definition, options = {}) {
             // resolves `crate::f` / `super::f` / `self::m::f` / `m::f` to.
             if (langTraits(language)?.macroInvocationSyntax === 'marked' &&
                 call.isPathCall && call.receiver && !call.isMacro) {
-                const { rustPathModule, rustModuleItems } = require('./rust-modules');
-                const resolvedModule = rustPathModule(index, def.file, call.line, call.receiver);
-                const items = resolvedModule ? rustModuleItems(index, resolvedModule, call.name) : [];
+                const { items, conditional } = _rustModulePathBindings(index, def.file, call, call.name);
+                if (conditional) {
+                    noteUnverified(siteId, call, 'configuration-alternative');
+                    continue;
+                }
                 // A tuple struct's name is its constructor (fix #389).
                 if (items.length === 1 && (!NON_CALLABLE_TYPES.has(items[0].type) ||
                     (items[0].type === 'struct' && items[0].valueShape === 'tuple'))) {
@@ -22209,15 +22219,10 @@ function _rustCalleeTraitPathSelf(index, def, call) {
     return selected.length === 1 ? selected[0] : null;
 }
 
-/**
- * Rust module-path call ownership (fix #377): 'target' when the qualifier
- * resolves through the module tree to a module whose only item of this name
- * is a pinned definition, 'other' when that module declares the name as a
- * different item, null when the tree cannot decide (use aliases, extern
- * crates, types, re-exports, cfg alternatives).
- */
 let _rustModulesApi = null;
-function _rustModulePathRoute(index, filePath, call, name, targets) {
+// Callers and callees ask about the same terminal value, including module
+// imports and re-exports (fix #832).
+function _rustModulePathBindings(index, filePath, call, name) {
     // The module items a record's qualifier names, kept per record while the
     // index lives (fix #405b: orientation asked per record for every
     // definition of the name it refined).
@@ -22228,14 +22233,28 @@ function _rustModulePathRoute(index, filePath, call, name, targets) {
     if (!known || known.name !== name) {
         const { rustPathModule, rustModuleItems } = _rustModulesApi || (_rustModulesApi = require('./rust-modules'));
         const resolved = rustPathModule(index, filePath, call.line, call.receiver);
-        known = { name, items: resolved ? rustModuleItems(index, resolved, name) : [] };
+        const items = resolved ? rustModuleItems(index, resolved, name) : [];
+        // A type in the module can share a name with an imported value.
+        const hasValue = items.some(def => def.type === 'function' || def.type === 'state' ||
+            def.type === 'struct' && (def.valueShape === 'tuple' || def.valueShape === 'unit'));
+        const imported = !hasValue && call.name === name &&
+            require('./rust-names').rustPathFunction(index, filePath, call);
+        known = imported ? { name, ...imported } : { name, items };
         byRecord.set(call, known);
     }
-    const items = known.items;
+    return known;
+}
+
+/** Rust module-path ownership (fix #377): 'target' for one pinned item,
+ * 'other' for known different items, 'alternative' for configuration-
+ * dependent imports and null when the module tree cannot decide. */
+function _rustModulePathRoute(index, filePath, call, name, targets) {
+    const { items, conditional } = _rustModulePathBindings(index, filePath, call, name);
     if (items.length === 0) return null;
     const pinned = items.filter(item => targets.some(target =>
         sameDeclaration(declarationIdentity(item), declarationIdentity(target))));
     if (pinned.length === 0) return 'other';
+    if (conditional) return 'alternative';
     return items.length === 1 ? 'target' : null;
 }
 

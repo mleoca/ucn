@@ -838,4 +838,55 @@ function resolveRustUsePathUncached(index, file, line, usePath, ns) {
     return publicResult(result);
 }
 
-module.exports = { resolveRustName, resolveRustPathQualifier, resolveRustUsePath };
+/**
+ * A module path can call an imported function without spelling the module
+ * that declares it. Follow the value binding in the terminal module. The
+ * written name has to survive every hop: `pub use f as g` reaches f but a
+ * rename of f keeps the public spelling g. Leave cycles, block aliases and
+ * ambiguous bindings to the other evidence rules.
+ */
+function rustPathFunction(index, file, call) {
+    if (call.receiverScopeBinding || call.inMacroDefinition || call.macroScopeUnknown ||
+        !call.receiver || !call.name) return null;
+    const free = def => def.type === 'function' && !def.className && !def.receiver;
+    if (!index.symbols.get(call.name)?.some(free)) return null;
+    const tree = moduleTree(index);
+    const mod = moduleAt(index, file, call.line);
+    if (!mod || !isProperCrateRoot(index, mod.root)) return null;
+    const name = call.name;
+    const segments = call.receiver.split('::');
+    const scope = resolvePathPrefix(index, tree, mod, { file, line: call.line }, segments, 0);
+    if (scope.cut) return null;
+    let current = scope.module;
+    // A one-segment `use m as local` can name a module in this scope,
+    // alongside the extern crates handled by ordinary use lookup.
+    if (scope.unknown) {
+        const aliases = moduleContent(index, tree, mod).uses.get(segments[0]);
+        const alias = aliases?.length === 1 && aliases[0];
+        if (!alias || alias.conditions || alias.path.includes('::') || alias.path === segments[0]) return null;
+        current = resolvePathPrefix(index, tree, mod, alias, [alias.path, ...segments.slice(1)], 0).module;
+    }
+    for (let depth = 0; current && depth < 16; depth++) {
+        const result = lookupInModule(index, tree, current, name, 'value', null, 0);
+        if (!result.defs?.length || result.unknown || result.open || result.external || result.cut) return null;
+        const items = result.defs.map(item => item.def);
+        if (!items.every(def => free(def) && def.name === name)) return null;
+        // A module declared in multiple cfg arms can re-export different
+        // functions even though its individual use statements are ungated.
+        if (result.conditional || result.widened || items.length > 1 &&
+            result.defs.some(item => item.module?.key !== current.key)) return { items, conditional: true };
+        if (items.length !== 1) return null;
+        if (result.defs[0].module?.key === current.key) return { items };
+        const content = moduleContent(index, tree, current);
+        const explicit = content.uses.get(name);
+        const paths = explicit || content.globs;
+        if (paths.length !== 1 || content.opaque || content.macroWords.has(name)) return null;
+        const [use] = paths;
+        const prefix = use.path.split('::');
+        if (explicit && prefix.pop() !== name) return null;
+        current = resolvePathPrefix(index, tree, current, use, prefix, 0).module;
+    }
+    return null;
+}
+
+module.exports = { resolveRustName, resolveRustPathQualifier, resolveRustUsePath, rustPathFunction };

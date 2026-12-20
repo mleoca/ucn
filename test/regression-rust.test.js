@@ -10791,3 +10791,108 @@ describe('fix #803: Rust function imports follow the selected item, not just its
         });
     }
 });
+
+describe('fix #832: calls through Rust function re-exports follow the terminal binding', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const cargo = '[package]\nname="exports"\nversion="1.0.0"\nedition="2021"\n';
+    const roots = 'mod one {pub fn compute()->i32{1}}\nmod two {pub fn compute()->i32{2}}\n';
+    const api = 'mod api {pub use crate::one::compute;}\n';
+
+    function fixture(body, run, extra = {}) {
+        const dir = tmp({ 'Cargo.toml': cargo, 'src/main.rs': roots + body, ...extra });
+        try {
+            const index = idx(dir);
+            const query = (command, name, options) => {
+                const done = execute(index, command, { name: 'src/main.rs:' + name, ...options });
+                assert.ok(done.ok, done.error);
+                const result = done.result;
+                assert.ok((result.account || result.meta.account).conserved);
+                return result;
+            };
+            const rename = line => {
+                const plan = query('plan', line + ':compute', { renameTo: 'finish' });
+                return { plan, ...applyRenamePlan(dir, plan) };
+            };
+            run({ query, rename, context: name => query('context', name) });
+        } finally { rm(dir); }
+    }
+
+    it('agrees in both directions and edits only the chosen tokens of a mixed line', () => {
+        fixture(api + 'mod other {pub use crate::two::compute;}\n' +
+            'fn apply(f:fn()->i32)->i32{f()}\nfn main(){\n let _=api::compute()+other::compute()+apply(api::compute);\n}', ({ context, rename }) => {
+            const left = context('1:compute'), right = context('2:compute');
+            assert.deepStrictEqual(left.callers.map(c => c.line), [7, 7]);
+            assert.deepStrictEqual(right.callers.map(c => c.line), [7]);
+            assert.deepStrictEqual([...left.unverifiedCallers, ...right.unverifiedCallers], []);
+            assert.deepStrictEqual(context('6:main').callees.filter(c => c.name === 'compute')
+                .map(c => [c.startLine, c.callCount]), [[1, 2], [2, 1]]);
+            assert.strictEqual(rename(1).contents['src/main.rs'].split('\n')[6],
+                ' let _=api::finish()+other::compute()+apply(api::finish);');
+            assert.strictEqual(rename(2).contents['src/main.rs'].split('\n')[6],
+                ' let _=api::compute()+other::finish()+apply(api::compute);');
+        });
+    });
+
+    for (const [label, exports, expression] of [
+        ['nested exports', api + 'mod via {pub use crate::api::compute;}\n', 'via::compute()'],
+        ['a module alias', api + 'use api as via;\n', 'via::compute()'],
+        ['a glob', 'mod api {pub use crate::one::*;}\n', 'api::compute()'],
+        ['a redundant alias', 'mod api {pub use crate::one::compute as compute;}\n', 'crate::api::compute()'],
+        ['a type with the same spelling', 'mod api {pub type compute=i32; pub use crate::one::compute;}\n', 'api::compute()'],
+        ['an explicit import before a glob', 'mod api {pub use crate::one::compute;pub use crate::two::*;}\n', 'api::compute()'],
+    ]) it('resolves ' + label, () => {
+        fixture(exports + 'fn main(){let _=' + expression + ';}', ({ context, rename }) => {
+            assert.strictEqual(context('1:compute').callers.length, 1);
+            assert.deepStrictEqual(context('2:compute').callers, []);
+            const { plan, contents, reviews } = rename(1);
+            assert.deepStrictEqual(reviews, []);
+            assert.strictEqual(plan.unverifiedCount, 0);
+            assert.ok(contents['src/main.rs'].includes(expression.replace('compute', 'finish')));
+        });
+    });
+
+    it('keeps self and super anchored at the module supplying the value', () => {
+        fixture('mod api {\n use crate::one::compute;\n pub fn wrap()->i32{self::compute()}\n' +
+            ' pub mod inner {pub fn wrap()->i32{super::compute()}}\n}\nfn main(){}', ({ context, rename }) => {
+            assert.deepStrictEqual(context('1:compute').callers.map(c => c.line), [5, 6]);
+            assert.deepStrictEqual(rename(1).plan.changes.map(c => c.line), [1, 4, 5, 6]);
+        });
+    });
+
+    it('rejects a same-file namesake behind a re-export in a second file', () => {
+        fixture('mod api;\nfn main(){let _=api::compute();}', ({ context, rename, query }) => {
+            assert.deepStrictEqual(context('1:compute').callers, []);
+            assert.deepStrictEqual(context('2:compute').callers.map(c => c.line), [4]);
+            assert.strictEqual(query('impact', '1:compute').account.excluded.total, 1);
+            assert.strictEqual(query('verify', '2:compute').totalCalls, 1);
+            assert.deepStrictEqual(rename(1).plan.changes.map(c => c.line), [1]);
+            assert.strictEqual(rename(2).contents['src/api.rs'], 'pub use crate::two::finish;');
+        }, { 'src/api.rs': 'pub use crate::two::compute;' });
+    });
+
+    it('does not rewrite a path through a differently named public alias or block-local shadow', () => {
+        for (const [exports, expression] of [
+            ['mod api {pub use crate::one::compute as other;}\n', 'api::other()'],
+            ['mod api {pub use crate::one::compute as other;}\nmod via {pub use crate::api::other as compute;}\n', 'via::compute()'],
+            [api, '{use crate::two as api; api::compute()}'],
+        ]) fixture(exports + 'fn main(){let _=' + expression + ';}', ({ rename }) => {
+            assert.ok(rename(1).contents['src/main.rs'].includes(expression));
+        });
+    });
+
+    it('withholds partial renames when configuration selects the re-exported function', () => {
+        for (const exports of [
+            'mod api {\n #[cfg(unix)] pub use crate::one::compute;\n #[cfg(not(unix))] pub use crate::two::compute;\n}\n',
+            '#[cfg(unix)] mod api {pub use crate::one::compute;}\n#[cfg(not(unix))] mod api {pub use crate::two::compute;}\n',
+        ]) fixture(exports + 'fn main(){let _=api::compute();}', ({ context, rename }) => {
+            for (const line of [1, 2]) {
+                const result = context(line + ':compute');
+                assert.deepStrictEqual(result.callers, []);
+                assert.deepStrictEqual(result.unverifiedCallers.map(c => c.reason), ['configuration-alternative']);
+                const { plan } = rename(line);
+                assert.ok(plan.changes.length >= 2 && plan.changes.every(c =>
+                    c.reviewReason === 'configuration-alternative' && c.needsReview && !c.newExpression));
+            }
+        });
+    });
+});

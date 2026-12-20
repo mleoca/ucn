@@ -7076,7 +7076,11 @@ function plan(index, name, options = {}) {
         }
     }
 
-    if (privatePass?.conflict) {
+    const conditionalPath = rustUseFiles && planUnverified.find(site => site.dispatchVia === 'conditional-reexport');
+    if (conditionalPath) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'configuration-alternative',
+            'Check which item this path reaches in each build at ' + conditionalPath.file + ':' + conditionalPath.line + '.');
+    } else if (privatePass?.conflict) {
         const { line, reason } = privatePass.conflict;
         const message = reason === 'rename-target-conflict' ? 'is already a private member' :
             'would change which private member this reference names';
