@@ -110,9 +110,20 @@ function toolEnv(extra = {}, base = process.env) {
 const CI_MARKERS = ['CI', 'GITHUB_ACTIONS'];
 
 /** The environment a case's commands run in: the tools' own, with no CI marker. */
-function runnerEnv(extra = {}, base = process.env) {
+function runnerEnv(extra = {}, base = process.env, runner) {
     const env = toolEnv(extra, base);
     for (const marker of CI_MARKERS) delete env[marker];
+    // These tiny projects otherwise start a pool sized for the host on
+    // every selector. Leave any explicit pool settings alone (#837).
+    if (runner === 'vitest') {
+        for (const pool of ['FORKS', 'THREADS']) {
+            const min = `VITEST_MIN_${pool}`, max = `VITEST_MAX_${pool}`;
+            if (!(min in env) && !(max in env)) {
+                env[min] = '1';
+                env[max] = '1';
+            }
+        }
+    }
     return env;
 }
 
@@ -544,7 +555,8 @@ async function main() {
             }
             // go reports a cached result for a package it already ran with
             // the same flags, and executes nothing: every run here must run.
-            const env = runnerEnv({ CARGO_TARGET_DIR: cargoTarget, NO_COLOR: '1', GOFLAGS: '-count=1' });
+            const env = runnerEnv({ CARGO_TARGET_DIR: cargoTarget, NO_COLOR: '1', GOFLAGS: '-count=1' },
+                process.env, testCase.runner);
             const cwd = path.join(dir, testCase.cwd || '');
             const full = await runRecorded(testCase.full || spec.full, cwd, env);
             const label = labelOf;

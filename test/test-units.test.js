@@ -3419,6 +3419,19 @@ describe('test units: the judge holds a weaker claim to what it says', () => {
         const here = runnerEnv();
         assert.ok(!('CI' in here) && !('GITHUB_ACTIONS' in here));
     });
+
+    it('fix #837: limits only the matrix Vitest pool, respecting either explicit bound', () => {
+        const host = { PATH: '/usr/bin', CI: 'true' };
+        assert.deepStrictEqual(runnerEnv({}, host, 'vitest'), {
+            PATH: host.PATH, VITEST_MIN_FORKS: '1', VITEST_MAX_FORKS: '1',
+            VITEST_MIN_THREADS: '1', VITEST_MAX_THREADS: '1',
+        });
+        assert.deepStrictEqual(runnerEnv({}, host, 'jest'), { PATH: host.PATH });
+        const explicit = { VITEST_MIN_FORKS: '2', VITEST_MAX_THREADS: '4' };
+        assert.deepStrictEqual(runnerEnv({ VITEST_MIN_FORKS: '2' },
+            { ...host, VITEST_MAX_THREADS: '4' }, 'vitest'), { PATH: host.PATH, ...explicit });
+        assert.deepStrictEqual(host, { PATH: '/usr/bin', CI: 'true' });
+    });
 });
 
 describe('fix #503: test-link identity at the bounded frontier', () => {
