@@ -6221,6 +6221,71 @@ describe('fix #357: same-name items renamed from different modules pair with the
     });
 });
 
+describe('fix #1014: Rust macro calls bind at the invocation', () => {
+    const outer = 'use left::choose;macro_rules! go{()=>{choose(3)}}';
+    function plans(prefix, body, check) {
+        const dir = tmp({
+            'main.rs': ['mod left; mod right;', prefix, 'fn invoke()->i32{' + body + '}',
+                'fn main(){std::process::exit(invoke());}'].join('\n'),
+            'left.rs': 'pub fn choose(_:i32)->i32{11}',
+            'right.rs': 'pub fn choose(_:i32)->i32{22}',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['left.rs', 'right.rs']) {
+                const plan = execute(index, 'plan', { file, line: 1, name: 'choose', renameTo: 'deliver' }).result;
+                check(plan.changes, file);
+            }
+        } finally { rm(dir); }
+    }
+    function held(changes) {
+        assert.ok(!changes.some(c => c.newExpression), JSON.stringify(changes));
+        assert.ok(changes.some(c => c.reviewReason === 'ambiguous-binding'));
+    }
+    it('holds both sides of a shadow, including mixed invocations, aliases and forwarding', () => {
+        plans(outer, 'use right::choose;go!()', held);
+        plans(outer, 'let _=go!();{use right::choose;go!()}', held);
+        plans(outer + 'macro_rules! wrap{()=>{go!()}}', 'use right::choose;wrap!()', held);
+        plans('use left::choose;#[macro_export]macro_rules! go{()=>{choose(3)}}',
+            'use right::choose;use crate::go as run;run!()', held);
+        plans('use left::choose;macro_rules! go{()=>{{use crate::right::{choose};choose(3)}}}', 'go!()', held);
+    });
+    it('checks a renamed invocation even if the original spelling is never called', () => {
+        const dir = tmp({
+            'main.rs': ['mod left; mod right;', 'use left::choose;', '#[macro_export]macro_rules! go{()=>{choose(3)}}',
+                'mod worker;', 'fn main(){std::process::exit(worker::invoke());}'].join('\n'),
+            'worker.rs': 'use crate::go as run;\nuse crate::right::choose;\npub fn invoke()->i32{run!()}',
+            'left.rs': 'pub fn choose(_:i32)->i32{11}',
+            'right.rs': 'pub fn choose(_:i32)->i32{22}',
+        });
+        try {
+            const index = idx(dir);
+            for (const file of ['left.rs', 'right.rs']) {
+                held(execute(index, 'plan', { file, line: 1, name: 'choose', renameTo: 'deliver' }).result.changes);
+            }
+        } finally { rm(dir); }
+    });
+    it('holds a call to a local item that hides the outer pin', () => {
+        for (const [prefix, body] of [
+            [outer, 'fn choose(_:i32)->i32{33}go!()'],
+            ['use left::choose;macro_rules! go{()=>{{fn choose(_:i32)->i32{33}choose(3)}}}', 'go!()'],
+        ]) {
+            plans(prefix, body, (changes, file) => {
+                if (file === 'left.rs') held(changes);
+            });
+        }
+    });
+    it('keeps consistent invocations and unrelated imports editable', () => {
+        for (const prefix of [outer, 'use left::choose;macro_rules! go{()=>{{use std::io::{BufRead, Read};choose(3)}}}']) {
+            plans(prefix, 'use left::choose;go!()', (changes, file) => {
+                assert.ok(changes.some(c => c.file === file && c.newExpression));
+                const edited = changes.some(c => c.file === 'main.rs' && c.newExpression?.includes('deliver(3)'));
+                assert.strictEqual(edited, file === 'left.rs');
+            });
+        }
+    });
+});
+
 describe('fix #1008: Rust free-function paths used as values follow the selected item', () => {
     function check(prefix, body, left, right) {
         const dir = tmp({

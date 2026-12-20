@@ -29,6 +29,87 @@ function rustFunctionValueTarget(index, ref, name) {
         ? resolved.items[0] : null;
 }
 
+// A bare function name in a macro_rules template resolves where the macro
+// is invoked. An import or item emitted by the template itself can shadow
+// that binding, but the token tree has no lexical declarations of its own.
+function templateMayBind(token, name) {
+    for (let group = token?.parent; group?.type === 'token_tree'; group = group.parent) {
+        let importing = false;
+        for (const child of group.children) {
+            if (child.type === 'use') importing = true;
+            else if (child.type === ';') importing = false;
+            else if (child.type === 'identifier' && child.text === name &&
+                (importing || child.previousSibling?.type === 'fn')) return true;
+            else if (importing && (child.type === '*' || child.type === 'token_tree' &&
+                child.descendantsOfType(['identifier', '*']).some(n => n.type === '*' || n.text === name))) return true;
+        }
+    }
+    return false;
+}
+
+// Only a veto. Names and aliases locate possible expansions, never prove
+// one. Compare the planned template edit with each invocation's value scope
+// and hold a conflicting rename on either side of the shadow (fix #1014).
+function rustMacroCallRisk(index, name, closure, sites) {
+    const targets = closure.map(declarationIdentity);
+    const matches = candidate => targets.some(target => sameDeclaration(declarationIdentity(candidate), target));
+    const treeOf = file => {
+        const lang = index.files.get(file)?.language;
+        if (!langTraits(lang)?.itemScopeResolution) return null;
+        const source = index._readFile(file);
+        return index._getParsedTree(file, source, lang) || safeParse(getParser(lang), source);
+    };
+    // An imported alias is indexed as the callee under its local spelling.
+    const aliasFiles = new Map();
+    for (const [file, entry] of index.files) {
+        if (!langTraits(entry.language)?.itemScopeResolution) continue;
+        for (const imp of entry.importBindings || []) {
+            if (!imp.alias || !index.calleeIndex.get(imp.alias)?.has(file)) continue;
+            if (!aliasFiles.has(imp.name)) aliasFiles.set(imp.name, new Set());
+            aliasFiles.get(imp.name).add(file);
+        }
+    }
+    const seen = new Set();
+    for (const { site, edited } of sites) {
+        const token = treeOf(site.file)?.rootNode.descendantForPosition({ row: site.line - 1, column: site.column });
+        if (templateMayBind(token, name)) return site;
+        const key = site.file + '\0' + site.macroName + '\0' + edited;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const queue = new Set([site.macroName]);
+        for (const macroName of queue) {
+            if (queue.size > 64) return site;
+            const files = new Set([site.file, ...(index.calleeIndex.get(macroName) || []),
+                ...(aliasFiles.get(macroName) || [])]);
+            for (const file of files) {
+                const tree = treeOf(file);
+                if (!tree) continue;
+                const names = new Set([macroName]);
+                for (const imp of index.files.get(file).importBindings || []) {
+                    if (imp.name === macroName && imp.alias) names.add(imp.alias);
+                }
+                // Follow a forwarding template to its outer invocation.
+                for (const macro of tree.rootNode.descendantsOfType('macro_definition')) {
+                    const wrapper = macro.childForFieldName('name')?.text;
+                    if (wrapper && macro.descendantsOfType('identifier').some(id =>
+                        id.nextSibling?.type === '!' && names.has(id.text))) queue.add(wrapper);
+                }
+                for (const invocation of tree.rootNode.descendantsOfType('macro_invocation')) {
+                    const macro = invocation.childForFieldName('macro');
+                    if (!names.has((macro?.childForFieldName('name') || macro)?.text)) continue;
+                    const line = invocation.startPosition.row + 1;
+                    const binding = rustBlockScopeBinding(invocation, name, 'value');
+                    const result = resolveRustName(index, file, line, name, 'value', binding,
+                        { startIndex: invocation.startIndex });
+                    if (result?.defs?.some(def => matches(def) !== edited) ||
+                        (!result?.defs?.length && binding && edited)) return site;
+                }
+            }
+        }
+    }
+    return null;
+}
+
 // Rust binds each terminal use-tree leaf separately. The module path and a
 // distinct local alias stay unchanged, even if they contain the old name.
 function importsOf(tree) {
@@ -178,4 +259,4 @@ function rustUseRenameSites(index, file, name, closure, changes) {
         conflict: conflictingUse(index, file, tree, leaves, name, changes, entry.relativePath, matches) };
 }
 
-module.exports = { rustUseRenameSites, rustFunctionValueTarget };
+module.exports = { rustUseRenameSites, rustFunctionValueTarget, rustMacroCallRisk };

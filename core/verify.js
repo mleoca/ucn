@@ -4327,6 +4327,7 @@ function plan(index, name, options = {}) {
     const goContractReviews = [];
     // Hierarchy slot closure of a rename (fix #376), for the contract check.
     let hierarchySlot = null;
+    const rustBareTemplates = [];
     let unchangedSites = 0;
 
     if (options.addParam) {
@@ -5769,6 +5770,7 @@ function plan(index, name, options = {}) {
                 } else if (site.shape === 'call') {
                     if (def.className) decision = 'skip'; // bare calls never denote methods
                     else {
+                        if (rustUseFiles && site.macroName) rustBareTemplates.push(site);
                         decision = _nameBindingReaches(index, site.file, name, renameTargetFiles) === 'yes'
                             ? 'edit' : 'review';
                     }
@@ -7457,6 +7459,12 @@ function plan(index, name, options = {}) {
     const conditionalPath = rustUseFiles && planUnverified.find(site =>
         site.dispatchVia === 'conditional-reexport' || site.dispatchVia === 'conditional-module' ||
         site.dispatchVia === 'conditional-import');
+    const templateEdits = rustBareTemplates.length ? changes.filter(c => c.newExpression) : [];
+    const macroCallRisk = templateEdits.length && require('./rust-rename').rustMacroCallRisk(index, name,
+        renameClosure, rustBareTemplates.map(site => ({
+            site, edited: siteCoveredByChanges(index, templateEdits,
+                { file: site.relativePath, line: site.line, _token: site }, name),
+        })));
     const conditionalMacro = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'conditional-prelude');
     const embeddedRisk = !jsSpelling && !esmRisk && options.renameTo && planTraits?.embeddedSyntax?.renameRisk &&
@@ -7475,6 +7483,10 @@ function plan(index, name, options = {}) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the exported name "' + name + '" at ' + esmRisk +
             ' before renaming. A public alias can keep its spelling when its source changes.');
+    } else if (macroCallRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the binding of "' + name + '" in macro ' + macroCallRisk.macroName + ' at ' +
+            macroCallRisk.relativePath + ':' + macroCallRisk.line + ' before renaming its expansions.');
     } else if (conditionalMacro) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the conditional macro binding at ' + conditionalMacro.file + ':' + conditionalMacro.line +
