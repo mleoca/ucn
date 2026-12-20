@@ -16886,6 +16886,79 @@ describe('fix #889: audit-async assigns receiver calls to their enclosing source
     });
 });
 
+describe('fix #854: protocol members and unpacked async results', () => {
+    const audit = (ext, lines) => {
+        if (ext === 'html') {
+            lines[0] = '<script>' + lines[0];
+            lines.push('</script>');
+        }
+        const dir = tmp({ ['app.' + ext]: lines.join('\n') });
+        try {
+            const index = idx(dir);
+            const first = index.auditAsync({});
+            assert.deepStrictEqual(index.auditAsync({}), first);
+            return first.issues.map(r => [r.line, r.reason, r.originLine]);
+        } finally { rm(dir); }
+    };
+    const direct = line => [line, 'async-result-used-as-value', undefined];
+    const stored = (line, origin) => [line, 'stored-promise-used-as-value', origin];
+
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks exact Promise members and spread operands', () => {
+        assert.deepStrictEqual(audit(ext, [
+            'async function load(){return [1,2]}',
+            'const method="then";',
+            'async function run(){',
+            '  load()["then"](String);',
+            '  load()?.[/* exact */"c\\u0061tch"](String);',
+            '  load().th\\u0065n(String);',
+            '  const p=load();',
+            '  p[method](String);',
+            '  p[`finally`](()=>{});',
+            '  const bad=load();',
+            '  { const method="map"; bad[method](String); }',
+            '  load()["th\\\\u0065n"](String);',
+            '  const more=load();',
+            '  const all=[...more];',
+            '  Array.of(...load());',
+            '  const ok=[...await load()];',
+            '  Array.of(...[load()]);',
+            '  const props={...load()};',
+            '}',
+        ]), [stored(11, 10), direct(12), stored(14, 13), direct(15)]);
+    });
+
+    it('handles casts of both the stored promise and the receiver', () => {
+        assert.deepStrictEqual(audit('ts', [
+            'async function load(){return [1]}',
+            'async function run(){',
+            '  const p=load() as Promise<number[]>;',
+            '  (p as Promise<number[]>)["then"](String);',
+            '  (p as any)["count"]();',
+            '}',
+        ]), [stored(5, 3)]);
+    });
+
+    it('Python checks actual unpacking while allowing awaited values and containers of coroutines', () => {
+        assert.deepStrictEqual(audit('py', [
+            'import asyncio',
+            'async def rows(): return [1,2]',
+            'async def data(): return {"x":1}',
+            'async def run():',
+            '    print(*rows())',
+            '    print(**data())',
+            '    values=rows()',
+            '    copied=[*values]',
+            '    options=data()',
+            '    more={**options}',
+            '    print(*await rows())',
+            '    other={**await data()}',
+            '    await asyncio.gather(*[rows()])',
+            '    await asyncio.gather(*(rows() for _ in range(2)))',
+        ]), [direct(5), direct(6), [8, 'stored-coroutine-used-as-value', 7],
+            [10, 'stored-coroutine-used-as-value', 9]]);
+    });
+});
+
 describe('fix #851: async protocol consumers need the result of a coroutine', () => {
     const audit = (file, lines) => {
         const dir = tmp({ [file]: lines.join('\n') });

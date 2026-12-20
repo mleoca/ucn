@@ -3498,10 +3498,11 @@ const _AUDIT_ASYNC_LANGS = new Set([
 // operations that require its resolved value. Passing/returning/awaiting the
 // promise and its own methods are valid. Reassignment stops the inference;
 // nested functions and shadowing blocks cannot borrow the outer binding.
-function storedPromiseMisuse(call, functionNodes, asyncConsumerRole) {
+function storedPromiseMisuse(call, functionNodes, producers, language) {
     const { sameNode } = require('../languages/utils');
+    const { JS_VALUE_WRAPPERS } = require('../languages/static-js');
     let value = call;
-    while (value.parent?.type === 'parenthesized_expression') value = value.parent;
+    while (JS_VALUE_WRAPPERS.has(value.parent?.type)) value = value.parent;
     const assignment = value.parent;
     if (!assignment || !['variable_declarator', 'assignment_expression'].includes(assignment.type)) return null;
     const binding = assignment.childForFieldName(assignment.type === 'variable_declarator' ? 'name' : 'left');
@@ -3510,8 +3511,6 @@ function storedPromiseMisuse(call, functionNodes, asyncConsumerRole) {
     while (scope && scope.type !== 'statement_block' && !functionNodes.has(scope.type)) scope = scope.parent;
     if (!scope) return null;
     const name = binding.text;
-    const promiseMembers = new Set(['then', 'catch', 'finally', 'constructor',
-        'toString', 'toLocaleString', 'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable']);
     let stopped = false;
     let misuse = null;
     const namesBinding = node => !!node && ((['identifier', 'shorthand_property_identifier_pattern'].includes(node.type) && node.text === name) ||
@@ -3539,15 +3538,14 @@ function storedPromiseMisuse(call, functionNodes, asyncConsumerRole) {
         }
         if (node.type === 'identifier' && node.text === name && node.startIndex >= call.endIndex) {
             let use = node;
-            while (use.parent?.type === 'parenthesized_expression') use = use.parent;
+            while (JS_VALUE_WRAPPERS.has(use.parent?.type)) use = use.parent;
             const parent = use.parent;
-            if (asyncConsumerRole(use)) {
+            if (producers.asyncConsumerRole(use)) {
                 misuse = node;
-            } else if (parent?.type === 'member_expression' && sameNode(parent.childForFieldName('object'), use)) {
-                const property = parent.childForFieldName('property');
-                if (property && !promiseMembers.has(property.text)) misuse = node;
-            } else if (parent?.type === 'subscript_expression' && sameNode(parent.childForFieldName('object'), use)) {
-                misuse = node;
+            } else if (parent?.type === 'spread_element' ||
+                (['member_expression', 'subscript_expression'].includes(parent?.type) &&
+                    sameNode(parent.childForFieldName('object'), use))) {
+                if (producers.valueFlow(use, language).kind === 'used-as-value') misuse = node;
             } else if (parent?.type === 'binary_expression') {
                 const operator = parent.childForFieldName('operator')?.text;
                 if (['+', '-', '*', '/', '%', '**', '<', '>', '<=', '>=', '|', '&', '^', '<<', '>>', '>>>'].includes(operator)) misuse = node;
@@ -3580,7 +3578,7 @@ function storedPromiseMisuse(call, functionNodes, asyncConsumerRole) {
  *   3. The call is not wrapped in `await` (or its Python equivalent).
  *   4. The value is lost or misused: discarded as a bare statement, stored
  *      in a local that is never read, or used as if it were the resolved
- *      value. A value that flows on (argument, collection, spread, return,
+ *      value. A value that flows on (argument, collection, return,
  *      conditional branch, stored field) hands the awaitable to other code.
  *
  * Detection is AST-based per language; the language must support an
@@ -4207,7 +4205,7 @@ function auditAsync(index, options = {}) {
                                             finding = { reason: 'async-result-used-as-value' };
                                         } else if (flow.kind === 'stored') {
                                             finding = (langTraits(language)?.storedPromises
-                                                ? storedPromiseMisuse(node, FN_NODE_TYPES, producers.asyncConsumerRole) : null) ||
+                                                ? storedPromiseMisuse(node, FN_NODE_TYPES, producers, language) : null) ||
                                                 (langTraits(language)?.storedCoroutines
                                                     ? producers.storedCoroutineMisuse(node, flow.holder, flow.binding,
                                                         FN_NODE_TYPES, language) : null) ||

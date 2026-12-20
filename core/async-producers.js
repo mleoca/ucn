@@ -893,7 +893,7 @@ function isDiscardedCall(callNode) {
 // fix #367c: where an unawaited coroutine/promise value GOES. Only a lost
 // value (discarded, or stored in a local that is never read) or a value used
 // as if it were already resolved is a missing await; any other destination
-// (an argument, a collection/generator/spread element, a returned or yielded
+// (an argument, a collection/generator, a returned or yielded
 // value, a conditional/logical branch that itself flows, a stored field)
 // hands the awaitable on.
 const VALUE_TRANSPARENT = new Set([
@@ -905,7 +905,7 @@ const VALUE_FLOW_PARENTS = new Set([
     'arguments', 'argument_list', 'argument', 'keyword_argument',
     // collections, spreads, generators, comprehensions
     'array', 'list', 'tuple', 'set', 'dictionary', 'pair', 'object',
-    'spread_element', 'list_splat', 'dictionary_splat', 'expression_list',
+    'expression_list',
     'generator_expression', 'list_comprehension', 'set_comprehension',
     'dictionary_comprehension', 'initializer_expression',
     'collection_expression', 'spread_expression',
@@ -921,7 +921,8 @@ const RESOLVED_OPERATORS = new Set(['+', '-', '*', '/', '%', '**', '//', '@', '<
 const AWAITABLE_MEMBERS = {
     // Promise protocol and Object.prototype members.
     promise: new Set(['then', 'catch', 'finally', 'constructor', 'toString', 'toLocaleString',
-        'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable']),
+        'valueOf', 'hasOwnProperty', 'isPrototypeOf', 'propertyIsEnumerable',
+        '__defineGetter__', '__defineSetter__', '__lookupGetter__', '__lookupSetter__']),
     // Coroutine object protocol and attributes, and members every object has.
     coroutine: new Set(['send', 'throw', 'close', '__await__', 'cr_await', 'cr_frame',
         'cr_running', 'cr_code', 'cr_origin', 'cr_suspended', '__name__', '__qualname__',
@@ -989,7 +990,8 @@ function valueFlow(callNode, language) {
             case 'augmented_assignment':
             case 'template_substitution':
             case 'interpolation':
-            case 'subscript_expression':
+            case 'list_splat':
+            case 'dictionary_splat':
             case 'element_access_expression':
                 return { kind: 'used-as-value' };
             case 'unary_expression':
@@ -1002,14 +1004,27 @@ function valueFlow(callNode, language) {
             }
             case 'subscript':
                 return fieldIs(parent, 'value', expr) ? { kind: 'used-as-value' } : { kind: 'flow' };
+            case 'spread_element':
+                // Argument and array spreads need an iterable. Object
+                // spread copies own properties and has no such requirement.
+                return ['array', 'arguments'].includes(parent.parent?.type)
+                    ? { kind: 'used-as-value' } : { kind: 'flow' };
             case 'member_expression':
-            case 'attribute': {
-                if (!fieldIs(parent, 'object', expr)) return { kind: 'flow' };
-                const member = (parent.childForFieldName('property') ||
-                    parent.childForFieldName('attribute'))?.text;
-                const members = type === 'attribute' ? AWAITABLE_MEMBERS.coroutine : AWAITABLE_MEMBERS.promise;
-                return members.has(member) ? { kind: 'flow' } : { kind: 'used-as-value' };
+            case 'subscript_expression': {
+                if (!fieldIs(parent, 'object', expr)) {
+                    return type === 'subscript_expression' ? { kind: 'used-as-value' } : { kind: 'flow' };
+                }
+                // Static subscript keys are already decoded. Only decode
+                // identifier escapes on a dot property.
+                const { jsMemberName, decodeJsSpelling } = require('../languages/static-js');
+                const key = jsMemberName(parent);
+                const member = type === 'member_expression' ? decodeJsSpelling(key, false) : key;
+                return AWAITABLE_MEMBERS.promise.has(member) ? { kind: 'flow' } : { kind: 'used-as-value' };
             }
+            case 'attribute':
+                return !fieldIs(parent, 'object', expr) ||
+                    AWAITABLE_MEMBERS.coroutine.has(parent.childForFieldName('attribute')?.text)
+                    ? { kind: 'flow' } : { kind: 'used-as-value' };
             case 'member_access_expression':
                 // Task members (ConfigureAwait, Result, ContinueWith, ...).
                 return { kind: 'flow' };
