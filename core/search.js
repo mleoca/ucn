@@ -44,11 +44,32 @@ const NESTED_SINGLE_ATOM_REPEAT = /\((?:\?:)?(?:\\.|\[[^\]]*\]|[^\\()[\]{}|?+*])
  * Case-insensitive by default. Returns a function (string) => boolean.
  */
 function buildGlobMatcher(pattern, caseSensitive) {
-    const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&')
-        .replace(/\*/g, '.*')
-        .replace(/\?/g, '.');
-    const regex = new RegExp('^' + escaped + '$', caseSensitive ? '' : 'i');
-    return (name) => regex.test(name);
+    // Each non-star part has fixed width in Unicode code points. Taking
+    // the earliest non-overlapping match leaves the most room for the
+    // remaining parts. Never retry partitions of the name between stars.
+    const flags = caseSensitive ? 'su' : 'isu';
+    const source = part => part.split('?').map(escapeRegExp).join('.');
+    const parts = pattern.split(/\*+/);
+    if (parts.length === 1) {
+        const exact = new RegExp('^' + source(pattern) + '$', flags);
+        return name => exact.test(name);
+    }
+    const matchers = [];
+    for (let i = 0; i < parts.length; i++) {
+        if (!parts[i]) continue;
+        const start = i === 0 ? '^' : '';
+        const end = i === parts.length - 1 ? '$' : '';
+        matchers.push(new RegExp(start + source(parts[i]) + end, flags + 'g'));
+    }
+    return name => {
+        let offset = 0;
+        for (const matcher of matchers) {
+            matcher.lastIndex = offset;
+            if (!matcher.test(name)) return false;
+            offset = matcher.lastIndex;
+        }
+        return true;
+    };
 }
 
 // The kinds a structural search takes: the parameter table's set.
@@ -124,22 +145,10 @@ function find(index, name, options = {}) {
     // Glob pattern matching (e.g., _update*, handle*Request, get?ata)
     const isGlob = name.includes('*') || name.includes('?');
     if (isGlob && !options.exact) {
-        // Bare wildcard: return all symbols
-        const stripped = name.replace(/[*?]/g, '');
-        if (stripped.length === 0) {
-            const all = [];
-            for (const [, symbols] of index.symbols) {
-                for (const sym of symbols) {
-                    all.push({ ...sym, _fuzzyScore: 800 });
-                }
-            }
-            all.sort((a, b) => codeUnitCompare((a.name || ''), b.name || ''));
-            return _applyFindFilters(index, all, options);
-        }
-        const globRegex = new RegExp('^' + name.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.') + '$', 'i');
+        const nameMatches = buildGlobMatcher(name, false);
         const matches = [];
         for (const [symName, symbols] of index.symbols) {
-            if (globRegex.test(symName)) {
+            if (nameMatches(symName)) {
                 for (const sym of symbols) {
                     matches.push({ ...sym, _fuzzyScore: 800 });
                 }

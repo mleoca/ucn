@@ -8750,6 +8750,49 @@ describe('fix #433: source <file> --range=N-M', () => {
     });
 });
 
+describe('fix #1004: find and structural search share the same name wildcards', () => {
+    it('counts question marks in Unicode characters, including patterns made entirely of wildcards', () => {
+        const names = ['a', 'Ab', 'abc', '𐐀', 'x𐐨', 'x𐐨t', 'a_b_c'];
+        const dir = tmp({ 'lib.js': names.map(name => 'function ' + name + '() {}\n' + name + '();').join('\n') });
+        try {
+            const index = idx(dir);
+            for (const [pattern, expected] of [
+                ['?', ['a', '𐐀']], ['??', ['Ab', 'x𐐨']], ['???', ['abc', 'x𐐨t']],
+                ['????', []], ['**??*?', ['abc', 'x𐐨t', 'a_b_c']], ['***', names],
+                ['*𐐀', ['𐐀', 'x𐐨']], ['x?t', ['x𐐨t']], ['a*?*c', ['abc', 'a_b_c']], ['a**a*', []], ['*a*a*', []],
+            ]) {
+                const wanted = [...expected].sort();
+                assert.deepStrictEqual(index.find(pattern).map(row => row.name).sort(), wanted, pattern);
+                for (const type of ['call', 'function']) {
+                    const { results } = index.structuralSearch({ type, term: pattern });
+                    assert.deepStrictEqual(results.map(row => row.name).sort(), wanted, type + ' ' + pattern);
+                }
+            }
+            assert.deepStrictEqual(index.find('?', { exact: true }), []);
+            const exact = index.structuralSearch({ type: 'function', term: '*𐐀', caseSensitive: true });
+            assert.deepStrictEqual(exact.results.map(r => r.name), ['𐐀']);
+            const { results } = index.structuralSearch({ type: 'call', term: 'a?', caseSensitive: true });
+            assert.deepStrictEqual(results, []);
+        } finally { rm(dir); }
+    });
+
+    it('keeps suffixes anchored and does not reuse an earlier part of the name', () => {
+        const dir = tmp({ 'src.js': 'function abc() {}\nfunction abbc() {}\nfunction abbbc() {}\nfunction abcb() {}' });
+        try {
+            const index = idx(dir);
+            for (const [term, expected] of [
+                ['ab*bc', ['abbbc', 'abbc']], ['*b*b*c', ['abbbc', 'abbc']], ['a?*?c', ['abbbc', 'abbc']],
+                ['*b*c*b', ['abcb']], ['*b**b**b**c', ['abbbc']], ['a.*', []],
+            ]) {
+                assert.deepStrictEqual(index.find(term).map(r => r.name).sort(), expected, term);
+                assert.deepStrictEqual(index.structuralSearch({ type: 'function', term }).results.map(r => r.name).sort(),
+                    expected, term);
+            }
+        } finally { rm(dir); }
+    });
+});
+
+
 describe('fix #1003: V8 computed method names and nested eval origins', () => {
     it('does not turn parts of a computed name into a source path', () => {
         const dir = tmp({
