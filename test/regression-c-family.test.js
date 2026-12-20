@@ -14,6 +14,48 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1017: C# static receivers honor scoped aliases and nearer declarations', () => {
+    for (const [alias, scope, receiver, line] of [
+        ['Reader = R.Alpha', 'namespace Inner { class Reader { @ } }', 'Reader', 3],
+        ['reader = R.Alpha', 'namespace Inner { class reader { @ } }', 'reader', 3],
+        ['Ns = R', 'namespace Inner { class Beta { @ } }', 'Ns.Alpha', 3],
+        // Two same-named declarations can still need review after
+        // expanding the alias. Neither can claim or edit the other's call.
+        ['Ns = R', 'namespace Inner { class Alpha { @ } }', 'Ns.Alpha', null],
+        ['reader = R', 'class Parent { public class reader { public class Alpha { @ } } }', 'reader.Alpha', null],
+        ['Reader = R.Alpha', 'class Parent { public class Reader { @ } }', 'Reader', 4],
+    ]) it(alias + ' with ' + scope, () => {
+        const method = 'public static int Read()=>1;';
+        const dir = tmp({ 'Calls.cs': [
+            'namespace R {',
+            'using ' + alias + ';',
+            'class Alpha { ' + method + ' }',
+            scope.replace('@', method),
+            'class Client' + (scope.startsWith('class Parent') ? ' : Parent' : '') + ' {',
+            'public int Run()=>' + receiver + '.Read();',
+            '} }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const target of [3, 4]) {
+                const name = 'Calls.cs:' + target + ':Read';
+                const incoming = execute(index, 'show', { name }).result.context;
+                assert.ok(incoming.meta.account.conserved);
+                assert.deepStrictEqual(incoming.callers.map(c => c.line), target === line ? [6] : []);
+                const plan = execute(index, 'plan', { name, renameTo: 'ReadNext' }).result;
+                assert.strictEqual(plan.changes.some(c => c.line === 6 && c.newExpression?.includes('ReadNext')), target === line);
+                if (!line) {
+                    assert.deepStrictEqual(incoming.unverifiedCallers.map(c => c.line), [6]);
+                    assert.strictEqual(plan.unverifiedCount, 1);
+                }
+            }
+            const outgoing = execute(index, 'show', { name: 'Run' }).result.context;
+            assert.ok(outgoing.meta.calleeAccount.conserved);
+            assert.deepStrictEqual(outgoing.callees.filter(c => c.name === 'Read').map(c => c.startLine), line ? [line] : []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1013: C# object types can share a name and a file across namespaces', () => {
     const owner = ns => 'namespace ' + ns + ' { public partial class Token { public int Choose(int i)=>1; } }';
     const invoke = type => 'class Client { public int Invoke(){' + type + ' t=new(); return t.Choose(1);} }';
