@@ -4749,6 +4749,47 @@ describe('fix #856: Go ServeMux method-qualified registrations', () => {
     });
 });
 
+describe('fix #1011: ServeMux compares unescaped path segments once', () => {
+    it('preserves escaped slashes, literal braces and wildcard bytes, and exact HEAD precedence', () => {
+        const dir = tmp({
+            'server.go': [
+                'package api',
+                'import "net/http"',
+                'func emit(w http.ResponseWriter, r *http.Request) {}',
+                'func head(w http.ResponseWriter, r *http.Request) {}',
+                'func install() {',
+                '    m := http.NewServeMux()',
+                '    m.HandleFunc("GET /files/a%2Fb", emit)',
+                '    m.HandleFunc("HEAD /files/a%2fb", head)',
+                '    m.HandleFunc("GET /literal/%7Btoken%7D", emit)',
+                '    m.HandleFunc("GET /star/%2A", emit)',
+                '    m.HandleFunc("GET /one/{name}", emit)',
+                '    m.HandleFunc("GET /raw/%FF", emit)',
+                '    m.HandleFunc("GET /plus/a+b", emit)',
+                '    m.HandleFunc("GET /end/{$}", emit)',
+                '}',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/files/a%2fb");', 'fetch("/files/a%2Fb", {method:"HEAD"});',
+                'fetch("/files/a/b");', 'fetch("/files/a%252Fb");',
+                'fetch("/literal/{token}");', 'fetch("/literal/other");',
+                'fetch("/star/*");', 'fetch("/star/key");',
+                'fetch("/one/a%2Fb");', 'fetch("/one/%2F");',
+                'fetch("/raw/%ff");', 'fetch("/raw/%25ff");',
+                'fetch("/plus/a%2Bb?x=1");', 'fetch("/plus/a%20b");',
+                'fetch("/end/%2F");', 'fetch("/end/{$}");',
+            ].join('\n'),
+        });
+        try {
+            const result = execute(idx(dir), 'endpoints', { bridge: true }).result;
+            assert.deepStrictEqual(result.bridges.map(b => [b.request.line, b.route.handler]), [
+                [1, 'emit'], [2, 'head'], [5, 'emit'], [7, 'emit'],
+                [9, 'emit'], [11, 'emit'], [13, 'emit'], [15, 'emit'],
+            ]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('endpoints command (Go)', () => {
     const FIXTURE = path.join(FIXTURES_PATH, 'endpoints', 'go');
 

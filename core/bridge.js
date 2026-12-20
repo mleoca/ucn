@@ -1459,7 +1459,8 @@ function serveMuxRegistrations(fileEntry, calls, sess) {
         // parameters can be different routers even with the same name.
         const start = c.receiverTypeEvidence?.start;
         const owner = onPackage(c) || defaultMux ? 'default' : constructors.has(start) ? start : null;
-        const key = owner == null ? null : `${owner}:${path}`;
+        const canonical = muxSegments(path, true);
+        const key = owner == null ? null : `${owner}:${canonical.join('/')}`;
         if (method === 'HEAD' && key) explicitHeads.add(key);
         // A mux mounted as a Handler is a router, not a second handler
         // for every request under its prefix. Keep the registration in
@@ -1474,12 +1475,48 @@ function serveMuxRegistrations(fileEntry, calls, sess) {
             const decl = h?.type === 'identifier' && routeGraph.findDecl(sess, fileEntry.path, h.text, h);
             mount = constructors.has(decl?.valueNode?.startIndex);
         }
-        registrations.set(c, { method, path, framework: 'go-http', serveMux: { key, mount } });
+        registrations.set(c, { method, path, framework: 'go-http',
+            serveMux: { key, mount, comparison: canonical } });
     }
     for (const { method, serveMux } of registrations.values()) {
         serveMux.headByGet = method === 'GET' && !explicitHeads.has(serveMux.key);
     }
     return registrations;
+}
+
+// ServeMux unescapes each segment once, after recognizing pattern tokens.
+// Encode the resulting literal consistently for comparison. An escaped slash
+// remains part of its segment, and an escaped brace never creates a wildcard.
+function muxSegments(path, pattern) {
+    return path.slice(1).split('/').map(segment => {
+        if (pattern && (segment === '' || (segment.startsWith('{') && segment.endsWith('...}')))) return '**';
+        if (segment === '' || (pattern && segment === '{$}')) return '$';
+        if (pattern && segment.startsWith('{')) return '*';
+        // PathUnescape works on bytes, including sequences that are
+        // invalid UTF-8. A malformed escape leaves the entire segment raw.
+        const encoded = segment.includes('%') && !/%(?![0-9a-f]{2})/i.test(segment);
+        const literal = Buffer.from(segment).toString('latin1');
+        const bytes = encoded ? literal.replace(/%([0-9a-f]{2})/gi, (_, code) =>
+            String.fromCharCode(parseInt(code, 16))) : literal;
+        // A decoded segment consisting solely of '/' is the mux's
+        // end-marker key, not a match for the single-segment wildcard.
+        return bytes === '/' ? '$' : Buffer.from(bytes, 'latin1').toString('hex');
+    });
+}
+
+const muxRequestPaths = new WeakMap();
+function matchMuxLiteral(route, req, literal) {
+    if (!muxRequestPaths.has(req)) muxRequestPaths.set(req, muxSegments(literal, false));
+    const requested = muxRequestPaths.get(req);
+    const pattern = route.serveMux.comparison;
+    let wildcard = false;
+    for (let i = 0; i < pattern.length; i++) {
+        if (requested[i] == null) return null;
+        if (pattern[i] === '**') return { matchType: 'partial' };
+        if (pattern[i] === '*' && requested[i] !== '$') wildcard = true;
+        else if (pattern[i] !== requested[i]) return null;
+    }
+    return requested.length === pattern.length ? { matchType: wildcard ? 'partial' : 'exact' } : null;
 }
 
 // A trailing slash denotes the entire subtree. /docs/{$} alone means
@@ -3070,8 +3107,15 @@ function matchPath(route, req) {
     if (sNorm === '' || cNorm === '') return null;
     if (route.serveMux) {
         if (route.serveMux.mount) return null;
-        if (!req.interp && req.path.includes('*')) cNorm = normalizePath(req.path.replaceAll('*', '%2A'), 'client');
-        const slash = req.path.split(/[?#]/, 1)[0].endsWith('/');
+        const literal = req.path.split(/[?#]/, 1)[0];
+        if (!req.interp && literal.startsWith('/') &&
+            (route.path.includes('%') || literal.includes('%') || literal.includes('{$}'))) {
+            return matchMuxLiteral(route, req, literal);
+        }
+        if (!req.interp && req.path.includes('*')) {
+            cNorm = normalizePath(req.path.replaceAll('*', '%2A'), 'client');
+        }
+        const slash = literal.endsWith('/');
         if (sNorm.endsWith('/**')) {
             // /docs/ serves /docs/ and /docs/a, but /docs only redirects.
             const base = sNorm.slice(0, -3) || '/';
