@@ -185,7 +185,7 @@ function parseViewParts(entry, language = entry.language) {
 const SYNTAX_FAMILIES = Object.freeze({
     nodeResourceReads: { prefix: 'node-resource-reads-v1', weight: 'json' },
     callToken: { prefix: 'call-token-v1', weight: 'rows' },
-    declarationToken: { prefix: 'declaration-token-v1', weight: 'rows' },
+    declarationToken: { prefix: 'declaration-token-v2', weight: 'rows' },
     contractSyntax: { prefix: 'contract-syntax-v1', weight: 'json' },
     usageText: { prefix: 'usage-text-v2', weight: 'json' },
     enumSyntax: { prefix: 'enum-syntax-v2', weight: 'json' },

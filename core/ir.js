@@ -96,6 +96,38 @@ function normalizeSymbol(symbol, family, language, kind, owner = null) {
     return normalized;
 }
 
+function declarationShape(symbol, kind = symbol.type, owner = null) {
+    // Members one macro invocation declares share its lines (fix #385):
+    // their own binding ids keep overloads apart.
+    return JSON.stringify([
+        owner || symbol.className || '', symbol.name, kind,
+        symbol.startLine, symbol.endLine, symbol.namespace || '',
+        symbol.enclosingType || '', symbol.lexicalScopeStartLine ?? null,
+        symbol.lexicalScopeEndLine ?? null, symbol.anonymousNamespace || false,
+        symbol.typeArity ?? null, symbol.ownerTypeArity ?? null,
+        symbol.params ?? null,
+        symbol.generatedByMacro ? symbol.bindingId || '' : '',
+    ]);
+}
+
+function hasSourceRange(span) {
+    return Number.isInteger(span?.start) && Number.isInteger(span.end) &&
+        span.start >= 0 && span.end > span.start;
+}
+
+function disjointDeclarations(left, right) {
+    if (left.bindingId && left.bindingId === right.bindingId) return false;
+    const a = left.sourceSpan, b = right.sourceSpan;
+    return hasSourceRange(a) && hasSourceRange(b) && (a.end <= b.start || b.end <= a.start);
+}
+
+// A line pin cannot select one of these, even by qualifying its owner.
+// Distinct overload signatures and parser-proven owners stay distinguishable.
+function sameLineDeclarationCollision(left, right) {
+    return left.file === right.file && left.startLine === right.startLine &&
+        disjointDeclarations(left, right) && declarationShape(left) === declarationShape(right);
+}
+
 function createFileIR({
     language,
     file = null,
@@ -108,21 +140,21 @@ function createFileIR({
     const stateObjects = parsed.stateObjects || [];
     const macros = parsed.macros || [];
     const normalizedSymbols = [];
-    const seen = new Set();
+    const seen = new Map();
     const append = (symbol, family, kind, owner = null) => {
-        // Members one macro invocation declares share its lines (fix #385):
-        // their own binding ids keep overloads apart.
-        const key = JSON.stringify([
-            owner || symbol.className || '', symbol.name, kind,
-            symbol.startLine, symbol.endLine, symbol.namespace || '',
-            symbol.enclosingType || '', symbol.lexicalScopeStartLine ?? null,
-            symbol.lexicalScopeEndLine ?? null, symbol.anonymousNamespace || false,
-            symbol.typeArity ?? null, symbol.ownerTypeArity ?? null,
-            symbol.params ?? null,
-            symbol.generatedByMacro ? symbol.bindingId || '' : '',
-        ]);
-        if (seen.has(key)) return;
-        seen.add(key);
+        const key = declarationShape(symbol, kind, owner);
+        // A method emitted both as a function and as a member can have
+        // overlapping spans. Preserve the old fold unless positive source
+        // evidence distinguishes separate declarations on the same line.
+        const previous = seen.get(key);
+        if (previous) {
+            const prior = Array.isArray(previous) ? previous : [previous];
+            for (const other of prior) {
+                if (!disjointDeclarations(symbol, other)) return;
+            }
+            prior.push(symbol);
+            seen.set(key, prior);
+        } else seen.set(key, symbol);
         normalizedSymbols.push(normalizeSymbol(symbol, family, language, kind, owner));
     };
     for (const symbol of functions) {
@@ -400,6 +432,7 @@ module.exports = {
     IR_SCHEMA_VERSION,
     EVIDENCE_TIERS,
     createFileIR,
+    sameLineDeclarationCollision,
     validateFileIR,
     createEvidenceEdge,
 };

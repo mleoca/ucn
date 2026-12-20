@@ -14,6 +14,7 @@ const { isTypeRenamePin, referenceRole } = require('./type-references');
 const { findAccessorReferences, isAccessorDefinition } = require('./accessors');
 const { csharpLocalBinding } = require('../languages/csharp-scope');
 const { validateCallMismatch, declarationIdentity } = require('./provenance');
+const { sameLineDeclarationCollision } = require('./ir');
 const { UcnError } = require('./errors');
 const { assertGitBaseRef } = require('./snapshot');
 const { execFileSync, spawn } = require('child_process');
@@ -65,6 +66,14 @@ function codeUnitColumnForByteColumn(line, byteColumn) {
 function pickDeclarationNameToken(candidates, definition) {
     if (!candidates || candidates.length === 0) return null;
     let pool = candidates;
+    // Go receivers and Rust impl targets do not lexically enclose their
+    // methods in a named class. The indexed span still identifies the right
+    // declaration when two owners share a line.
+    const span = definition?.sourceSpan;
+    if (span && pool.length > 1) {
+        const enclosed = pool.filter(c => c.decl.startIndex >= span.start && c.decl.endIndex <= span.end);
+        if (enclosed.length > 0) pool = enclosed;
+    }
     if (definition && Number.isInteger(definition.endLine)) {
         const spanMatch = pool.filter(c => c.decl.endPosition.row + 1 === definition.endLine);
         if (spanMatch.length > 0) pool = spanMatch;
@@ -3895,6 +3904,13 @@ function plan(index, name, options = {}) {
 
     const resolved = index.resolveSymbol(name, { file: options.file, className: options.className, line: options.line });
     let def = resolved.def || definitions[0];
+    // Value declarations already have a scope-aware ambiguity check
+    // below, including static vs instance fields (fix #415).
+    if (options.renameTo && !isValueDefinition(def) &&
+        definitions.some(other => sameLineDeclarationCollision(def, other))) {
+        return { found: true, function: name,
+            error: 'This source handle names multiple indistinguishable declarations. Put them on separate source lines before renaming.' };
+    }
     if (options.renameTo && definitions.some(other => other !== def && other.file === def.file &&
         (other.nameLine || other.startLine) === (def.nameLine || def.startLine) &&
         (!options.className || other.className === options.className) &&

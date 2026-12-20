@@ -247,3 +247,143 @@ describe('v5 semantic provider boundary', () => {
         });
     });
 });
+
+describe('fix #839: distinct declarations on a shared source line', () => {
+    const { tmp, rm, idx } = require('./helpers');
+    const { createFileIR } = require('../core/ir');
+    const { ProjectIndex } = require('../core/project');
+    const { execute } = require('../core/execute');
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const rename = (index, file, className) => execute(index, 'plan',
+        { name: file + ':1:same', className, renameTo: 'run' });
+
+    it('requires disjoint source spans and preserves parser duplicates as one binding', () => {
+        const symbol = { name: 'same', startLine: 1, endLine: 1 };
+        const at = (start, end) => ({ ...symbol, sourceSpan: { start, end } });
+        const count = (...functions) => createFileIR({ language: 'javascript', parsed: { functions } }).symbols.length;
+        assert.equal(count(at(10, 20), at(0, 10), at(20, 30), at(0, 10), at(22, 24)), 3);
+        for (const other of [symbol, at(-2, 0), at(0, 0), at(2, 1), at(0, Infinity), at(8, 11), at(8, 25)]) {
+            assert.equal(count(at(10, 20), other), 1);
+            assert.equal(count(other, at(10, 20)), 1);
+        }
+        assert.equal(count({ ...at(0, 10), bindingId: 'item' }, { ...at(10, 20), bindingId: 'item' }), 1);
+        const ir = createFileIR({ language: 'java', parsed: {
+            functions: [{ ...at(12, 21), className: 'Item', type: 'method' }],
+            classes: [{ name: 'Item', startLine: 1, endLine: 1, members: [at(10, 21)] }],
+        } });
+        assert.equal(ir.symbols.filter(item => item.name === 'same').length, 1);
+    });
+
+    const collisions = {
+        'a.rs': 'mod one {pub fn same(){}} mod two {pub fn same(){}}',
+        'a.js': 'if (a) {function same(){return 1}} else {function same(){return 2}}',
+        'a.ts': 'function a(){function same(){return 1}} function b(){function same(){return 2}}',
+        'a.jsx': 'function a(){function same(){return <i/>}} function b(){function same(){return <b/>}}',
+        'a.tsx': 'function a(){function same(){return <i/>}} function b(){function same(){return <b/>}}',
+        'a.html': '<script>function a(){function same(){return 1}} function b(){function same(){return 2}}</script>',
+        'a.java': 'class A {void a(){class Item {int same(){return 1;}}} void b(){class Item {int same(){return 2;}}}}',
+        'a.cs': 'class A {void A1(){int same()=>1;} void B1(){int same()=>2;}}',
+        'a.cpp': 'void f(){struct One {void same(){}};} void g(){struct One {void same(){}};}',
+        'a.c': 'void a(){struct same {int a;};} void b(){struct same {int b;};}',
+    };
+    for (const [file, text] of Object.entries(collisions)) it(file + ' keeps both bindings and refuses an ambiguous edit', () => {
+        const dir = tmp({ [file]: text });
+        try {
+            const index = idx(dir);
+            const defs = index.symbols.get('same');
+            assert.equal(defs.length, 2);
+            assert.notEqual(defs[0].bindingId, defs[1].bindingId);
+            assert.ok(defs[0].sourceSpan.end <= defs[1].sourceSpan.start);
+            const plan = rename(index, file);
+            assert.equal(plan.ok, false);
+            assert.match(plan.error, /separate source lines/);
+            assert.equal(plan.result, undefined);
+        } finally { rm(dir); }
+    });
+
+    for (const [file, text, calls] of [
+        ['a.go', 'package p; type A struct{}; type B struct{}; func (a A) same(){};func(b B) same(){}',
+            'func f(){a:=A{};b:=B{};a.same();b.same()}'],
+        ['a.rs', 'struct A;struct B;impl A {fn same(){}} impl B {fn same(){}}',
+            'fn main(){A::same(); B::same();}'],
+        ['a.ts', 'class A {same(){}} class B {same(){}}',
+            'function f(){const a=new A(),b=new B();a.same(); b.same();}'],
+    ]) it(file + ' selects the owner and corresponding call, including after reload', () => {
+        const dir = tmp({ [file]: text + '\n' + calls });
+        const check = index => {
+            for (const owner of ['B', 'A']) {
+                const expected = line => {
+                    const at = owner === 'A' ? line.indexOf('same') : line.lastIndexOf('same');
+                    return line.slice(0, at) + 'run' + line.slice(at + 4);
+                };
+                const plan = rename(index, file, owner);
+                assert.ok(plan.ok, plan.error);
+                assert.deepEqual(plan.result.changes.map(c => c.newExpression), [expected(text), expected(calls)]);
+            }
+        };
+        try {
+            const index = idx(dir);
+            check(index);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            check(cached);
+        } finally { rm(dir); }
+    });
+
+    it('retains the original overload and configuration choices', () => {
+        for (const [file, text] of [
+            ['A.java', 'class A {static int same(int v){return 1;}static int same(String v){return 2;}}'],
+            ['a.cs', 'class A {static int same(int v){return 1;}static int same(string v){return 2;}}'],
+            ['a.cpp', 'struct A {static int same(int v){return 1;}static int same(double v){return 2;}};'],
+            ['a.rs', '#[cfg(test)] fn same()->i32{1}\n#[cfg(not(test))] fn same()->i32{2}\nfn main(){same();}'],
+        ]) {
+            const dir = tmp({ [file]: text });
+            try {
+                const index = idx(dir);
+                assert.equal(index.symbols.get('same').length, 2);
+                const plan = rename(index, file);
+                assert.ok(plan.ok, plan.error);
+                assert.deepEqual(plan.result.changes.map(c => c.newExpression),
+                    text.split('\n').map(line => line.replace('same', 'run')));
+            } finally { rm(dir); }
+        }
+    });
+
+    it('does not silently edit just one of two equal signatures or cfg alternatives', () => {
+        for (const [file, text] of [
+            ['a.cpp', 'struct A {int same(){return 1;} int same() const {return 2;}};'],
+            ['a.c', 'int same(); int same(){return 1;} int query(){return same();}'],
+            ['a.ts', 'function same(x:number):number; function same(x:number){return x} const a = same(1);'],
+            ['a.rs', '#[cfg(test)] fn same()->i32{1} #[cfg(not(test))] fn same()->i32{2}\nfn main(){same();}'],
+        ]) {
+            const dir = tmp({ [file]: text });
+            try { assert.match(rename(idx(dir), file).error, /separate source lines/); }
+            finally { rm(dir); }
+        }
+    });
+
+    it('conserves binding identities through workers, cache and edits in both directions', () => {
+        const file = 'a.rs', two = collisions[file], one = 'mod one {pub fn same(){}}';
+        const dir = tmp({ [file]: two, 'b.rs': 'mod b {}', 'c.rs': 'mod c {}', 'd.rs': 'mod d {}' });
+        const snapshot = index => index.symbols.get('same').map(d => [d.bindingId, d.sourceSpan.start, d.sourceSpan.end]);
+        try {
+            const original = snapshot(idx(dir));
+            const built = new ProjectIndex(dir);
+            built.build(null, { quiet: true, workers: 2 });
+            assert.deepEqual(snapshot(built), original);
+            built.saveCache();
+            for (const [before, after] of [[two, one], [one, two]]) {
+                const cached = new ProjectIndex(dir);
+                assert.ok(cached.loadCache());
+                assert.deepEqual(snapshot(cached), before === two ? original : original.slice(0, 1));
+                fs.writeFileSync(path.join(dir, file), after);
+                cached.build(null, { quiet: true, workers: 0 });
+                assert.deepEqual(snapshot(cached), snapshot(idx(dir)));
+                assert.equal(rename(cached, file).ok, after === one);
+                cached.saveCache();
+            }
+        } finally { rm(dir); }
+    });
+});
