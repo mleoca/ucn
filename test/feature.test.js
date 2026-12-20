@@ -2939,6 +2939,86 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #932: resolve repeated callback exports in a single AST session', () => {
+    const { execute } = require('../core/execute');
+    const { AstSession, resolveJsExport } = require('../core/route-graph');
+    const list = index => execute(index, 'entrypoints', { type: 'http' }).result;
+
+    it('keeps individual declaration and registration lines through warm reads, cache load and edits', () => {
+        const names = Array.from({ length: 64 }, (_, i) => 'serve' + i);
+        const api = names.map(name => 'export function ' + name + '() {}').join('\n');
+        const dir = tmp({
+            'api.ts': api,
+            'barrel.ts': 'export * from "./api";',
+            'routes.ts': [
+                'import * as fx from "./barrel";',
+                ...names.map(name => 'app.get("/' + name + '", fx.' + name + ');'),
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const first = list(index);
+            const locations = entries => entries.map(e => [e.file, e.line, e.name, e.registeredAt.line]);
+            const expected = offset => names.map((name, i) => ['api.ts', i + 1 + offset, name, i + 2]);
+            assert.deepStrictEqual(locations(first), expected(0));
+            assert.deepStrictEqual(list(index), first);
+            index.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            assert.deepStrictEqual(list(cached), first);
+            fs.writeFileSync(path.join(dir, 'api.ts'), '// shifted\n' + api);
+            cached.build(null, { quiet: true, workers: 0 });
+            assert.deepStrictEqual(locations(list(cached)), expected(1));
+            assert.deepStrictEqual(locations(list(cached)), expected(1));
+        } finally { rm(dir); }
+    });
+
+    it('resolves aliases, star cycles and object exports without leaking one lookup into the next', () => {
+        const dir = tmp({
+            'api.js': 'export const start = "/start";\nexport const end = "/end";',
+            'left.js': 'export * from "./right.js";\nexport { start as first } from "./api.js";',
+            'right.js': 'export * from "./left.js";\nexport { end as last } from "./api.js";',
+            'object.cjs': 'const start = "/local";\nmodule.exports = { start, last: "/done" };',
+            'members.cjs': 'exports.start = "/first";\nmodule.exports.last = "/last";',
+        });
+        try {
+            const index = idx(dir);
+            for (const names of [['first', 'last', 'missing'], ['missing', 'last', 'first']]) {
+                const session = new AstSession(index);
+                const read = (file, name) => resolveJsExport(session, path.join(dir, file), name, 0)?.valueNode?.text;
+                const expected = { first: '"/start"', last: '"/end"' };
+                for (const name of names) {
+                    assert.strictEqual(read('left.js', name), expected[name]);
+                }
+                assert.strictEqual(read('object.cjs', 'last'), '"/done"');
+                assert.strictEqual(read('members.cjs', 'start'), '"/first"');
+                assert.strictEqual(read('object.cjs', 'start'), '"/local"');
+                assert.strictEqual(read('members.cjs', 'last'), '"/last"');
+            }
+        } finally { rm(dir); }
+    });
+
+    it('leaves duplicate named exports and competing wildcard paths unresolved', () => {
+        const dir = tmp({
+            'api.js': 'export function show() {}',
+            'other.js': 'export function show() {}',
+            'barrel.js': 'export * from "./api.js";\nexport * from "./other.js";',
+            'dup.cjs': 'exports.show = function() {};\nexports.show = function() {};',
+            'routes.js': [
+                'import * as table from "./barrel.js";',
+                'const duplicate = require("./dup.cjs");',
+                'app.get("/one", table.show);',
+                'app.get("/two", duplicate.show);',
+            ].join('\n'),
+        });
+        try {
+            const entries = list(idx(dir));
+            assert.deepStrictEqual(entries.map(e => e.name), ['<anonymous>', '<anonymous>']);
+            for (const e of entries) assert.match(e.evidence[0], /handler unresolved/);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #925: do not attribute imported HTTP handlers after shared module writes', () => {
     const { execute } = require('../core/execute');
     function list(index) {

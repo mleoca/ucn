@@ -806,6 +806,55 @@ function lookupImport(sess, file, name, depth) {
 // JS module exports (ESM + CommonJS), AST-level
 // ---------------------------------------------------------------------------
 
+// Build the table once per source tree. Keep the first direct match and
+// the number of earlier star exports, so each lookup follows the same
+// paths in source order without scanning the module for every handler.
+// Resolve values only on demand: indirect exports can form cycles.
+function jsExportBindings(sess, file, root) {
+    return sess.once(`jsbindings\0${file}`, null, () => {
+        const named = new Map(), stars = [];
+        const add = (name, record) => {
+            if (!named.has(name)) named.set(name, { ...record, before: stars.length });
+        };
+        for (const stmt of namedChildren(root)) {
+            if (stmt.type === 'export_statement') {
+                const decl = field(stmt, 'declaration');
+                if (decl) {
+                    for (const name of declaredNames(decl)) add(name, { local: name });
+                    continue;
+                }
+                const source = field(stmt, 'source');
+                const clause = namedChildren(stmt).find(c => c.type === 'export_clause');
+                if (clause) {
+                    for (const spec of namedChildren(clause)) {
+                        if (spec.type !== 'export_specifier') continue;
+                        const local = field(spec, 'name')?.text;
+                        if (local) add(field(spec, 'alias')?.text || local, { local, source });
+                    }
+                } else if (source && /\*/.test(stmt.text.slice(0, stmt.text.indexOf('from')))) {
+                    stars.push(source);
+                }
+            }
+            // CommonJS: module.exports = { name }, module.exports.name = X, exports.name = X
+            const assign = stmt.type === 'expression_statement' ? stmt.namedChild(0) : null;
+            if (assign?.type !== 'assignment_expression') continue;
+            const left = field(assign, 'left'), right = field(assign, 'right');
+            if (!left || !right) continue;
+            const lt = left.text.replace(/\s+/g, '');
+            if (lt.startsWith('module.exports.') || lt.startsWith('exports.')) {
+                const prefix = lt.startsWith('module.') ? 'module.exports.' : 'exports.';
+                add(lt.slice(prefix.length), { value: right });
+            } else if (lt === 'module.exports' && unwrap(right).type === 'object') {
+                for (const pair of namedChildren(unwrap(right))) {
+                    if (pair.type === 'pair') add(field(pair, 'key')?.text, { value: field(pair, 'value') });
+                    if (pair.type === 'shorthand_property_identifier') add(pair.text, { local: pair.text });
+                }
+            }
+        }
+        return { named, stars };
+    });
+}
+
 /**
  * Resolve an exported NAME of a JS/TS module to its declaration.
  * Returns { file, declNode|null, valueNode|null, value } where `value` is a
@@ -816,68 +865,30 @@ function resolveJsExport(sess, file, name, depth) {
     return sess.once(`jsexport\0${file}\0${name}`, null, () => {
         const root = sess.root(file);
         if (!root) return null;
-        const lang = sess.lang(file);
-        const decls = scopeDecls(sess, file, lang, root);
-        const local = (localName) => {
-            const d = decls.get(localName);
-            if (d) {
-                return { file, declNode: d.nameNode, valueNode: d.valueNode, decl: d,
-                    value: declValue(sess, file, d, depth) };
-            }
-            const imported = lookupImport(sess, file, localName, depth + 1);
-            return imported ? { file, declNode: null, valueNode: null, value: imported,
-                importedName: localName } : null;
-        };
-        for (const stmt of namedChildren(root)) {
-            if (stmt.type === 'export_statement') {
-                const decl = field(stmt, 'declaration');
-                if (decl) {
-                    for (const d of declaredNames(decl)) if (d === name) return local(name);
-                    continue;
-                }
-                const source = field(stmt, 'source');
-                const clause = namedChildren(stmt).find(c => c.type === 'export_clause');
-                if (clause) {
-                    for (const spec of namedChildren(clause)) {
-                        if (spec.type !== 'export_specifier') continue;
-                        const orig = field(spec, 'name')?.text;
-                        const alias = field(spec, 'alias')?.text || orig;
-                        if (alias !== name || !orig) continue;
-                        if (source) {
-                            const target = resolveJsSpecifier(sess, file, readLiteral(source, () => ''));
-                            return target ? resolveJsExport(sess, target, orig, depth + 1) : null;
-                        }
-                        return local(orig);
-                    }
-                } else if (source && /\*/.test(stmt.text.slice(0, stmt.text.indexOf('from')))) {
-                    const target = resolveJsSpecifier(sess, file, readLiteral(source, () => ''));
-                    const hit = target && resolveJsExport(sess, target, name, depth + 1);
-                    if (hit) return hit;
-                }
-            }
-            // CommonJS: module.exports = { name }, module.exports.name = X, exports.name = X
-            const assign = stmt.type === 'expression_statement' ? stmt.namedChild(0) : null;
-            if (assign && assign.type === 'assignment_expression') {
-                const left = field(assign, 'left');
-                const right = field(assign, 'right');
-                if (!left || !right) continue;
-                const lt = left.text.replace(/\s+/g, '');
-                if ((lt === `module.exports.${name}` || lt === `exports.${name}`)) {
-                    return jsValueRecord(sess, file, right, depth);
-                }
-                if (lt === 'module.exports' && unwrap(right).type === 'object') {
-                    for (const pair of namedChildren(unwrap(right))) {
-                        if (pair.type === 'pair' && field(pair, 'key')?.text === name) {
-                            return jsValueRecord(sess, file, field(pair, 'value'), depth);
-                        }
-                        if (pair.type === 'shorthand_property_identifier' && pair.text === name) {
-                            return local(name);
-                        }
-                    }
-                }
-            }
+        const { named, stars } = jsExportBindings(sess, file, root);
+        const binding = named.get(name);
+        for (let i = 0; i < (binding?.before ?? stars.length); i++) {
+            const target = resolveJsSpecifier(sess, file, readLiteral(stars[i], () => ''));
+            const hit = target && resolveJsExport(sess, target, name, depth + 1);
+            if (hit) return hit;
         }
-        return null;
+        if (!binding) return null;
+        if (binding.source) {
+            const target = resolveJsSpecifier(sess, file, readLiteral(binding.source, () => ''));
+            return target ? resolveJsExport(sess, target, binding.local, depth + 1) : null;
+        }
+        if ('value' in binding) return jsValueRecord(sess, file, binding.value, depth);
+
+        const decls = scopeDecls(sess, file, sess.lang(file), root);
+        const localName = binding.local;
+        const d = decls.get(localName);
+        if (d) {
+            return { file, declNode: d.nameNode, valueNode: d.valueNode, decl: d,
+                value: declValue(sess, file, d, depth) };
+        }
+        const imported = lookupImport(sess, file, localName, depth + 1);
+        return imported ? { file, declNode: null, valueNode: null, value: imported,
+            importedName: localName } : null;
     });
 }
 
@@ -2069,12 +2080,20 @@ function stableCommonJsExports(sess, file, tree) {
 function exportedHandler(sess, file, name, depth) {
     if (depth > MAX_DEPTH || !JS_LANGS.has(sess.lang(file))) return null;
     return sess.once(`http-handler\0${file}\0${name}`, null, () => {
-        const exports = sess.entry(file).exportDetails || [];
-        let matches = exports.filter(e => (e.defaultLike || e.type === 'default'
-            ? 'default' : e.alias || e.name) === name);
-        if (!matches.length && name !== 'default') matches = exports.filter(e => e.type === 're-export-all');
-        if (matches.length !== 1) return null;
-        const exp = matches[0];
+        const { named, star } = sess.once(`http-exports\0${file}`, null, () => {
+            const named = new Map();
+            let star;
+            for (const e of sess.entry(file).exportDetails || []) {
+                const key = e.defaultLike || e.type === 'default' ? 'default' : e.alias || e.name;
+                // Duplicates are ambiguous. A literal name still takes
+                // precedence over any number of re-export-all statements.
+                named.set(key, named.has(key) ? null : e);
+                if (e.type === 're-export-all') star = star === undefined ? e : null;
+            }
+            return { named, star };
+        });
+        const exp = named.has(name) ? named.get(name) : name !== 'default' && star;
+        if (!exp) return null;
         if ((exp.type === 'module.exports' || exp.type === 'exports') &&
             !stableCommonJsExports(sess, file, sess.root(file)?.tree)) return null;
         if (exp.source) {
