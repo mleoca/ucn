@@ -2961,6 +2961,20 @@ function annotateLocalClassReferences(tree, calls, classNodes) {
     }
 }
 
+// In a single-element list or set display the grammar can attach the
+// unpacking star to the callee: [*load()] has a call whose function is
+// (list_splat (identifier)). Require the complete display; *load() alone
+// or a second splat is not this shape.
+function unpackedCallName(splat) {
+    if (splat?.type !== 'list_splat') return null;
+    const call = splat.parent;
+    if (call?.type !== 'call' || !sameNode(call.childForFieldName('function'), splat)) return null;
+    const display = call.parent;
+    if (!['list', 'set'].includes(display?.type) || display.hasError) return null;
+    const names = splat.namedChildren.filter(child => child.type !== 'comment');
+    return names.length === 1 && names[0].type === 'identifier' ? names[0] : null;
+}
+
 function findCallsInCode(code, parser, options = {}) {
     const tree = parseTree(parser, code);
     const sink = { classNodes: [] };
@@ -3984,7 +3998,8 @@ function findCallsInTree(code, tree, parser, sink = null) {
 
         // Handle function calls: foo(), obj.foo()
         if (node.type === 'call') {
-            const funcNode = node.childForFieldName('function');
+            const fn = node.childForFieldName('function');
+            const funcNode = unpackedCallName(fn) || fn;
             if (!funcNode) return true;
 
             const enclosingFunction = getCurrentEnclosingFunction();
@@ -4046,7 +4061,7 @@ function findCallsInTree(code, tree, parser, sink = null) {
                     calls.push({
                         callSite: typeOrigin('call', funcNode),
                         name: memberAlias.attr,
-                        line: node.startPosition.row + 1,
+                        line: funcNode.startPosition.row + 1,
                         isMethod: true,
                         aliasCall: true,
                         ...(memberAlias.receiver && { receiver: memberAlias.receiver }),
@@ -4069,7 +4084,7 @@ function findCallsInTree(code, tree, parser, sink = null) {
                         callSite: typeOrigin('call', funcNode),
                         name: funcNode.text,
                         ...(resolvedName && { resolvedName }),
-                        line: node.startPosition.row + 1,
+                        line: funcNode.startPosition.row + 1,
                         isMethod: false,
                         ...(assignedTo && { assignedTo }),
                         ...assignedIterFields,
@@ -5027,8 +5042,8 @@ function findUsagesInTree(code, name, parser, tree, options = {}) {
                 usageType = 'import';
             }
             // Call: name()
-            else if (parent.type === 'call' &&
-                     sameNode(parent.childForFieldName('function'), node)) {
+            else if ((parent.type === 'call' && sameNode(parent.childForFieldName('function'), node)) ||
+                (parent.type === 'list_splat' && sameNode(unpackedCallName(parent), node))) {
                 usageType = 'call';
             }
             // Definition: def name(...):
@@ -7710,6 +7725,7 @@ function checkedImportAt(root, line, module) {
 }
 
 module.exports = {
+    unpackedCallName,
     pythonExportNameSites,
     checkDirectiveComment,
     checkFileDirectiveComment,

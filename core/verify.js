@@ -667,6 +667,7 @@ function matchingCallName(node, funcName) {
         return type && type.text.replace(/<.*>$/, '').split('.').pop() === funcName ? type : null;
     }
     let fn = node.childForFieldName('function') || node.childForFieldName('name');
+    if (fn?.type === 'list_splat') fn = require('../languages/python').unpackedCallName(fn);
     if (fn?.type === 'generic_function') { // process::<T>()
         fn = fn.childForFieldName('function') || fn.namedChild(0);
     }

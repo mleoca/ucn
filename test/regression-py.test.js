@@ -8169,6 +8169,57 @@ describe('fix #366: absolute imports resolve against a nested source root', () =
     });
 });
 
+describe('fix #946: direct calls unpacked into Python list and set displays', () => {
+    it('agrees on callees, usage, keyword arguments, shadowing and missing arguments', () => {
+        const dir = tmp({
+            'lib.py': 'def batch(label, *, count=1): return [label] * count\nasync def rows(): return [1,2]',
+            'main.py': [
+                'from lib import batch as collect, rows',
+                "def good(): return [*collect('a', count=2)]",
+                'def missing(): return {*collect()}',
+                'def callback(collect): return [*collect()]',
+                'async def run(): return [*rows()]',
+                'async def run2(): return {*await rows()}',
+                'async def shadow(rows): return {*rows()}',
+                'def ref(): return [*collect]',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const batch = index.context('batch', { file: 'lib.py' });
+            assert.ok(batch.meta.account.conserved);
+            assert.deepStrictEqual(batch.callers.map(r => [r.line, r.calledAs]), [[2, 'collect'], [3, 'collect']]);
+            const verify = index.verify('batch', { file: 'lib.py' });
+            assert.deepStrictEqual([verify.valid, verify.mismatches, verify.uncertain], [1, 1, 0]);
+            assert.deepStrictEqual(verify.mismatchDetails.map(r => [r.line, r.actual]), [[3, 0]]);
+            const rows = index.context('rows', { file: 'lib.py' });
+            assert.ok(rows.meta.account.conserved);
+            assert.deepStrictEqual(rows.callers.map(r => r.line), [5, 6]);
+            assert.deepStrictEqual(index.auditAsync({}).issues.map(r => [r.line, r.reason]),
+                [[5, 'async-result-used-as-value']]);
+            for (const [name, expected] of [['good', ['batch']], ['missing', ['batch']], ['callback', []],
+                ['run', ['rows']], ['run2', ['rows']], ['shadow', []], ['ref', []]]) {
+                const c = index.findCallees(index.symbols.get(name)[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(c.filter(r => r.tier === 'confirmed').map(r => r.name), expected, name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('checks one unpacking star without treating malformed or standalone stars as calls', () => {
+        for (const [expression, count] of [['[*items()]', 1], ['{*items()}', 1], ['[*items(),*items()]', 2],
+            ['[*items]', 0], ['*items()', 0], ['[**items()]', 0], ['[*items(]', 0]]) {
+            const dir = tmp({ 'main.py': 'def items(): return [1]\ndef collect(): return ' + expression });
+            try {
+                const index = idx(dir);
+                const calls = index.getCachedCalls(path.join(dir, 'main.py')).filter(r =>
+                    r.name === 'items' && !r.isPotentialCallback);
+                assert.strictEqual(calls.length, count, expression);
+                for (const call of calls) assert.strictEqual(call.callSite.nodeType, 'identifier');
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #367c: audit-async flags lost or misused coroutines, not ones that flow on (Python)', () => {
     it('arguments, generators, spreads and conditional returns flow; discarded, unread and misused values are findings', () => {
         const dir = tmp({

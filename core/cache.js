@@ -1057,7 +1057,8 @@ function clearAllCaches() {
 // v393 (fix #825): Recognize declared call/apply/bind methods reached through class fields.
 // v394 (fix #940): Type local field receivers only from stable TypeScript declarations and assignments.
 // v395 (fix #947): Read JS import, export and namespace aliases through comments.
-const CACHE_FORMAT_VERSION = 395;
+// v396 (fix #946): Include direct Python calls unpacked into list and set displays.
+const CACHE_FORMAT_VERSION = 396;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

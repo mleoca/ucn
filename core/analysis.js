@@ -4127,12 +4127,15 @@ function auditAsync(index, options = {}) {
             function visit(node) {
                 if (!node) return;
                 if (callTypes.has(node.type)) {
-                    const line = node.startPosition.row + 1;
                     let enclosing;
                     {
                         // Get the callee name + skip if not async.
                         let funcNode = node.childForFieldName('function') ||
                                          node.childForFieldName('name');
+                        const unpacked = funcNode?.type === 'list_splat' &&
+                            require('../languages/python').unpackedCallName(funcNode);
+                        if (unpacked) funcNode = unpacked;
+                        const line = (unpacked || node).startPosition.row + 1;
                         // C# `obj?.DoAsync()`: the member binding names it (fix #395).
                         if (funcNode?.type === 'conditional_access_expression') {
                             funcNode = (funcNode.namedChildren || []).find(child =>
@@ -4171,7 +4174,7 @@ function auditAsync(index, options = {}) {
                             if (calleeName && !methodBlocked &&
                                 (candidateName(calleeName) || typedMember) &&
                                 !isAwaited(node) && (enclosing = nearestAsyncEnclosing(node))) {
-                                const role = producers.asyncConsumerRole(node, csharpLocals);
+                                const role = unpacked ? 'unpacked' : producers.asyncConsumerRole(node, csharpLocals);
                                 const kind = calleeProducerKind(node, calleeName, isMethodCall, funcNode, role, enclosing);
                                 if (kind && kind !== 'void' && (!role || kind === 'coroutine')) {
                                     if (kind === 'unknown') {
