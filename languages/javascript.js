@@ -5698,7 +5698,7 @@ function findReExports(code, parser) {
                     for (let j = 0; j < child.namedChildCount; j++) {
                         const specifier = child.namedChild(j);
                         if (specifier.type === 'export_specifier') {
-                            const nameNode = specifier.childForFieldName('name') || specifier.namedChild(0);
+                            const nameNode = specifier.childForFieldName('name');
                             if (nameNode) {
                                 names.push(nameNode.text);
                             }
@@ -5919,8 +5919,10 @@ function findImportsInCode(code, parser) {
                             for (let k = 0; k < clauseChild.namedChildCount; k++) {
                                 const specifier = clauseChild.namedChild(k);
                                 if (specifier.type === 'import_specifier') {
-                                    const nameNode = specifier.namedChild(0);
-                                    const aliasNode = specifier.namedChild(1);
+                                    // Comments around 'as' and 'type' are named
+                                    // children too. Only the grammar fields bind.
+                                    const nameNode = specifier.childForFieldName('name');
+                                    const aliasNode = specifier.childForFieldName('alias');
                                     specifierCount++;
                                     if (hasTypeKeyword(specifier)) typeSpecifierCount++;
                                     if (nameNode) names.push(nameNode.text);
@@ -5935,8 +5937,7 @@ function findImportsInCode(code, parser) {
                             importType = 'named';
                         } else if (clauseChild.type === 'namespace_import') {
                             // Namespace import: import * as foo from 'x'
-                            const nsName = clauseChild.childForFieldName('name') ||
-                                          clauseChild.namedChild(0);
+                            const nsName = clauseChild.namedChildren.find(n => n.type === 'identifier');
                             if (nsName) names.push(nsName.text);
                             importType = 'namespace';
                             hasValueBinding = true;
@@ -5990,7 +5991,7 @@ function findImportsInCode(code, parser) {
                         if (specifier.type === 'export_specifier') {
                             specifierCount++;
                             if (hasTypeKeyword(specifier)) typeSpecifierCount++;
-                            const nameNode = specifier.namedChild(0);
+                            const nameNode = specifier.childForFieldName('name');
                             if (nameNode) names.push(nameNode.text);
                         }
                     }
@@ -6230,7 +6231,7 @@ function findExportsInCode(code, parser) {
                     for (let j = 0; j < child.namedChildCount; j++) {
                         const specifier = child.namedChild(j);
                         if (specifier.type === 'export_specifier') {
-                            const nameNode = specifier.childForFieldName('name') || specifier.namedChild(0);
+                            const nameNode = specifier.childForFieldName('name');
                             // Export rename: `export { _gt as gt }` — name keeps the
                             // local/source symbol (deadcode and re-export resolution
                             // key on it); alias carries the external name callers use.

@@ -186,6 +186,77 @@ describe('fix #921: explicit ESM function exports take precedence over stars', (
     }
 });
 
+describe('fix #947: comments cannot bind JavaScript imports or re-exports', () => {
+    const { applyRenamePlan } = require('./helpers');
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'mts', 'cts']) {
+        it('keeps named and namespace aliases through comments in .' + ext, () => {
+            const file = 'routes.' + ext;
+            const source = [
+                'import { show /* docs */ as /* note */ receive, read } from "./api";',
+                'import * /* from */ as /* note */ users from "./api";',
+                'import { tools // note',
+                '  as actions } from "./barrel";',
+                'export function run() { receive(1); users.show(2); read(3); }',
+                'app.get("/users", actions.show);',
+            ].join('\n');
+            const dir = tmp({
+                'a.js': 'function receive() {} function show() {}',
+                'api.js': 'export function show(a) { return a; }\nexport function read(a) { return a; }',
+                'barrel.js': 'export * as tools from "./api";',
+                [file]: source,
+            });
+            try {
+                const verify = index => {
+                    const entry = index.files.get(path.join(dir, file));
+                    assert.deepStrictEqual(entry.importBindings.map(b => [b.name, b.alias, b.kind]), [
+                        ['show', 'receive', 'named'], ['read', undefined, 'named'],
+                        ['users', undefined, 'namespace'], ['tools', 'actions', 'named'],
+                    ]);
+                    const target = { file: 'api.js', line: 1 };
+                    const impact = index.impact('show', target);
+                    assert.ok(impact.account.conserved);
+                    assert.deepStrictEqual(impact.byFile.flatMap(g => g.sites.map(s => s.args)), [['1'], ['2']]);
+                    const edges = index.findCallees(index.symbols.get('run')[0], { includeMethods: true, collectAccount: true });
+                    assert.ok(edges.calleeAccount.conserved);
+                    assert.deepStrictEqual(edges.map(e => [e.relativePath, e.name, e.callCount]), [
+                        ['api.js', 'show', 2], ['api.js', 'read', 1],
+                    ]);
+                    const handlers = execute(index, 'entrypoints', { type: 'http' }).result;
+                    assert.deepStrictEqual(handlers.map(e => [e.file, e.line, e.name]), [['api.js', 1, 'show']]);
+                };
+                const index = idx(dir);
+                verify(index);
+                if (ext === 'ts') {
+                    const plan = index.plan('show', { file: 'api.js', line: 1, renameTo: 'serve' });
+                    assert.strictEqual(applyRenamePlan(dir, plan).contents[file], source.replaceAll('show', 'serve'));
+                    index.saveCache();
+                    const cached = new ProjectIndex(dir);
+                    assert.ok(cached.loadCache());
+                    verify(cached);
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('takes type-only imports and re-exports from the name field and preserves their deferral', () => {
+        const dir = tmp({
+            'api.ts': 'export type Name = string;',
+            'aliases.ts': [
+                'import { type /* docs */ Name as /* note */ Alias } from "./api";',
+                'export { type /* docs */ Name as /* note */ Exposed } from "./api";',
+            ].join('\n'),
+        });
+        try {
+            const entry = idx(dir).files.get(path.join(dir, 'aliases.ts'));
+            assert.deepStrictEqual(entry.importDetails.map(d => [d.names, d.deferredReason]),
+                [[['Name'], 'type-only'], [['Name'], 'type-only']]);
+            assert.deepStrictEqual(entry.importAliases, [{ original: 'Name', local: 'Alias' }]);
+            assert.deepStrictEqual(entry.exportDetails.map(e => [e.name, e.alias, e.isTypeExport]),
+                [['Name', 'Exposed', true]]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #926: structural wildcard and type re-exports', () => {
     for (const ext of ['js', 'ts']) it('uses the star token and namespace alias in .' + ext, () => {
         const dir = tmp({
