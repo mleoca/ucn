@@ -3857,76 +3857,6 @@ function constructorRenameOwner(index, member, requireConstructorSyntax = false)
     return first.def;
 }
 
-// A file-wide import match cannot authorize rewriting a different module's
-// attribute (fix #967). Check the binding visible at each edited occurrence,
-// including bare method values. Several imports of one local name are safe
-// only if the possible origins at this occurrence all name our provider.
-function pythonReceiverRenameRisk(index, def, changes) {
-    const { referenceScopeNode } = require('../languages/lexical-scope');
-    const { pythonScopeBindings, pythonResolvedOrigins, pythonSourceName } = require('./python-binding-identity');
-    const { pythonNameEscapes } = require('./loaded-modules');
-    const grouped = new Map();
-    for (const change of changes) {
-        if (!change.newExpression || !change._edit?.columns?.length) continue;
-        if (!grouped.has(change.file)) grouped.set(change.file, []);
-        grouped.get(change.file).push(change);
-    }
-    for (const [file, edits] of grouped) {
-        const abs = path.resolve(index.root, file);
-        const entry = index.files.get(abs);
-        if (!langTraits(entry?.language)?.assignmentDeclaresLocal) continue;
-        const modules = Object.keys(entry.moduleResolved || {}).filter(spec => entry.moduleResolved[spec] === def.relativePath);
-        const names = new Map();
-        for (const binding of entry.importBindings || []) {
-            if (!binding.module) continue;
-            const spec = binding.kind === 'import' ? binding.module :
-                binding.module + (binding.module.endsWith('.') ? '' : '.') + binding.name;
-            for (const provider of modules) {
-                if (spec !== provider && !provider.startsWith(spec + '.')) continue;
-                const name = pythonSourceName((binding.alias || binding.name) + provider.slice(spec.length));
-                if (!names.has(name)) names.set(name, new Set());
-                // A relative 'from . import child' has one more separator in
-                // the source identity than in the resolved module key.
-                names.get(name).add(pythonSourceName(binding.kind === 'import'
-                    ? spec : binding.module + '.' + binding.name));
-            }
-        }
-        if (!names.size) continue;
-        let content;
-        try { content = index._readFile(abs); } catch { return edits[0]; }
-        const tree = index._getParsedTree?.(abs, content, entry.language) || safeParse(getParser(entry.language), content);
-        if (!tree) return edits[0];
-        const memo = new Map();
-        for (const change of edits) {
-            for (const column of change._edit.columns) {
-                const token = tree.rootNode.descendantForPosition({ row: change.line - 1, column });
-                if (token?.parent?.type !== 'attribute' ||
-                    !sameNode(token.parent.childForFieldName('attribute'), token)) continue;
-                let root = token.parent.childForFieldName('object');
-                let tail = '';
-                while (root?.type === 'parenthesized_expression' || root?.type === 'attribute') {
-                    if (root.type === 'attribute') {
-                        tail = '.' + root.childForFieldName('attribute')?.text + tail;
-                        root = root.childForFieldName('object');
-                    } else root = root.namedChild(0);
-                }
-                if (root?.type !== 'identifier') continue;
-                const expected = names.get(pythonSourceName(root.text + tail));
-                if (!expected) continue;
-                const scope = referenceScopeNode(root, root.text, memo);
-                if (!scope || !['module', 'function_definition'].includes(scope.type) ||
-                    pythonNameEscapes(tree, root.text) ||
-                    (scope.type === 'module' && entry.importNames?.includes('*'))) return change;
-                const sites = pythonScopeBindings(scope).get(root.text);
-                if (!sites?.length || sites.some(site => site.kind !== 'import')) return change;
-                const origins = pythonResolvedOrigins(root, memo);
-                if (origins.length !== 1 || !expected.has(origins[0])) return change;
-            }
-        }
-    }
-    return null;
-}
-
 // __all__ entries refer to the module binding, not to any string that
 // happens to share a line with an entry. Use the same ordered list reader
 // as api. A dynamic list can hide the spelling entirely (escapes, calls,
@@ -4311,6 +4241,7 @@ function plan(index, name, options = {}) {
     const renameClosure = [def];
     let rustTraitSlot;
     let unresolvedPythonExports;
+    let unresolvedPythonImport;
     // Contract membership (fix #360): project slot roots the rename closed
     // over, and Go satisfaction sites the closure could not complete.
     const contractRootDefs = [];
@@ -4796,7 +4727,7 @@ function plan(index, name, options = {}) {
         // never imports its own definition, so in the pin's file an import of
         // the name from any other (or unresolvable) module is never this
         // rename's import.
-        const importSourceBindsPin = (filePath, line, column = null) => {
+        const importSourceBindsPin = (filePath, line, column = null, moduleName = null) => {
             const fileEntry = index.files.get(filePath);
             // Bindings carry their statement's first line: a token on a later
             // line of a multi-line import (`import {\n  a,\n} from './m'`,
@@ -4806,7 +4737,7 @@ function plan(index, name, options = {}) {
             const statementLine = onLine ? line : importStatementLine(index, filePath, line, column, name);
             const bindings = (fileEntry?.importBindings || []).filter(binding =>
                 (binding.line === line || binding.line === statementLine) &&
-                binding.name === name && binding.module);
+                binding.name === name && binding.module && (!moduleName || binding.module === moduleName));
             // The name is only the LOCAL alias of another imported name on
             // this line (`import { g as f }`, `const f = require('m').g`,
             // fix #397): an import alias keeps its local name, and the
@@ -4814,7 +4745,7 @@ function plan(index, name, options = {}) {
             if (bindings.length === 0 && (fileEntry?.importBindings || []).some(binding =>
                 (binding.line === line || binding.line === statementLine) &&
                 binding.alias === name && binding.name !== name)) return false;
-            if (bindings.length === 0) return true;
+            if (bindings.length === 0) return !moduleName;
             return bindings.some(binding => {
                 // A Rust `use` path names the item its module declares (fix
                 // #422): another module's namesake is never the pin.
@@ -4875,7 +4806,12 @@ function plan(index, name, options = {}) {
             const { pythonScopeBindingKinds } = require('../languages/lexical-scope');
             return pythonScopeBindingKinds(importNode, name).some(site => site.kind === 'def');
         };
+        const alternatives = planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className
+            ? require('./python-rename').pythonAlternativeImports(index, name, options.renameTo, importSourceBindsPin, changes)
+            : null;
+        unresolvedPythonImport = alternatives?.conflict;
         for (const imp of importUsages) {
+            if (alternatives?.rows.has(imp.file + ':' + imp.line)) continue;
             if (rustUseFiles && langTraits(index.files.get(imp.file)?.language)?.itemScopeResolution) continue;
             // Skip if already covered by a call site change in the same file:line
             const alreadyCovered = changes.some(c =>
@@ -4926,6 +4862,7 @@ function plan(index, name, options = {}) {
                     .find(alias => alias.original === binding.name)?.local;
                 if (binding.name !== name || !localAlias ||
                     localAlias === name || !binding.line) continue;
+                if (alternatives?.rows.has(filePath + ':' + binding.line)) continue;
                 if (!importMayBindPin(filePath)) continue;
                 if (!importSourceBindsPin(filePath, binding.line)) continue;
                 const rel = fileEntry.relativePath || filePath;
@@ -4957,6 +4894,7 @@ function plan(index, name, options = {}) {
             for (const exported of targetEntry.exportDetails || []) {
                 if ((exported.name !== name && exported.alias !== name) ||
                     !exported.line) continue;
+                if (alternatives?.rows.has(exportPath + ':' + exported.line)) continue;
                 // Under the pin's own name (fix #423): `export { other as
                 // name } from './pin'` exposes another declaration.
                 const ownership = _nameBindingReaches(
@@ -6003,6 +5941,10 @@ function plan(index, name, options = {}) {
             const pinIsFileBinding = pinAtFileScope && fileScopeBinders.length >= 1 &&
                 fileScopeBinders.every(binder => binder.def === def);
             // One record's verdict: 'edit', 'review' or null (not the pin).
+            // Importing one alternative keeps its local name (fix #976).
+            // References through the same module binding also keep that
+            // name, including a consumer of the re-export.
+            const configurationVerdict = !!planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className;
             const verdictFor = (ref) => {
                 // A C++ qualified reference (`template auto ns::f(float)
                 // -> R;`, `&Cls::m`, fix #393) names what its qualifier
@@ -6058,7 +6000,7 @@ function plan(index, name, options = {}) {
                     if (ref.receiver) {
                         const viaModule = !ref.receiverLocalBinding
                             ? _moduleAttributeBindingReaches(index, ref.file, ref.receiver, name,
-                                renameTargetFiles)
+                                renameTargetFiles, 8, { configurationVerdict })
                             : null;
                         return viaModule === 'yes' ? 'edit' : viaModule === 'unknown' ? 'review' : null;
                     }
@@ -6128,7 +6070,7 @@ function plan(index, name, options = {}) {
                     !ref.receiverLocalBinding
                     ? _moduleAttributeBindingReaches(
                         index, ref.file, ref.receiver, name,
-                        renameTargetFiles)
+                        renameTargetFiles, 8, { configurationVerdict })
                     : null;
                 if (moduleOwnership === 'yes') return 'edit';
                 if (moduleOwnership === 'unknown') return 'review';
@@ -6164,7 +6106,8 @@ function plan(index, name, options = {}) {
                 // swr `import { middleware as preload }`): an import alias
                 // spelled like the pin binds the other export.
                 const ownership = _nameBindingReaches(
-                    index, ref.file, name, renameTargetFiles, 4, { targetName: name });
+                    index, ref.file, name, renameTargetFiles, 4, { targetName: name, configurationVerdict });
+                if (ownership === 'configuration') return null;
                 if (ownership === 'yes' &&
                     (ref.scopeBinding === 'module' ||
                         !insideFunctionLike(ref.file, ref.line))) {
@@ -7341,7 +7284,7 @@ function plan(index, name, options = {}) {
     }
 
     const receiverRisk = options.renameTo && planTraits?.assignmentDeclaresLocal && def.type === 'function' && !def.className &&
-        pythonReceiverRenameRisk(index, def, changes);
+        require('./python-rename').pythonReceiverRenameRisk(index, def, changes);
     const esmRisk = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className &&
         require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
             const edit = change._edit;
@@ -7381,6 +7324,9 @@ function plan(index, name, options = {}) {
     } else if (ambiguousAlias) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the receiver type alias at ' + ambiguousAlias.file + ':' + ambiguousAlias.line + ' before renaming this member.');
+    } else if (unresolvedPythonImport) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the fallback import at ' + unresolvedPythonImport + ' before renaming "' + name + '".');
     } else if (receiverRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check which module the receiver names at ' + receiverRisk.file + ':' + receiverRisk.line +

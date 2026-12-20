@@ -16751,7 +16751,7 @@ function _submoduleReceiverAt(index, fileEntry, call) {
  * module binding.
  */
 function _moduleAttributeBindingReaches(index, filePath, receiverName, name,
-    targetFiles, maxDepth = 8) {
+    targetFiles, maxDepth = 8, options = {}) {
     const fileEntry = index.files.get(filePath);
     if (!fileEntry || !receiverName || !name ||
         langTraits(fileEntry.language)?.typeSystem !== 'structural') return null;
@@ -16782,14 +16782,16 @@ function _moduleAttributeBindingReaches(index, filePath, receiverName, name,
     }
 
     if (!matchedBinding) return null;
+    let alternative = false;
     for (const start of starts) {
         const verdict = _nameBindingReaches(
-            index, start, name, targetFiles, maxDepth);
+            index, start, name, targetFiles, maxDepth, options);
         if (verdict === 'yes') return 'yes';
+        if (verdict === 'configuration') alternative = true;
         if (verdict === 'unknown') unknown = true;
     }
     if (unknown || starts.size === 0) return 'unknown';
-    return 'no';
+    return alternative ? 'configuration' : 'no';
 }
 
 /**

@@ -16,6 +16,56 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #976: keep Python fallback names at references and import only the renamed source', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const replacements = [
+        ['from api import choose', 'from api import deliver as choose'],
+        ['from api import choose as choose', 'from api import deliver as choose'],
+        ['from api import (\n        choose,\n    )', 'from api import (\n        deliver as choose,\n    )'],
+        ['from api import (\n        choose as\n            choose,\n    )', 'from api import (\n        deliver as\n            choose,\n    )'],
+        ['from api import choose; f = choose', 'from api import deliver as choose; f = choose'],
+        ['from api import choose, choose as alt', 'from api import deliver as choose, deliver as alt'],
+    ];
+    it('updates just the source even with repeated, split, or adjacent names', () => {
+        for (const [source, expected] of replacements) {
+            const files = {
+                'api.py': 'def choose(x): return x + 1',
+                'other.py': 'def choose(x): return x + 4',
+                'relay.py': 'try:\n    ' + source + '\nexcept ImportError:\n    from other import choose as choose' +
+                    '\n__all__ = ["choose"]\nvalue = choose\ndef default(f=choose): return f(1)',
+                'use.py': 'import relay\nfrom relay import choose\npair = (relay.choose, choose)\n',
+            };
+            const dir = tmp(files);
+            try {
+                const plan = execute(idx(dir), 'plan', {
+                    file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+                }).result;
+                const updated = { ...files, ...applyRenamePlan(dir, plan).contents };
+                assert.strictEqual(updated['api.py'], 'def deliver(x): return x + 1');
+                assert.strictEqual(updated['other.py'], files['other.py']);
+                assert.strictEqual(updated['relay.py'], files['relay.py'].replace(source, expected));
+                assert.strictEqual(updated['use.py'], files['use.py']);
+            } finally { rm(dir); }
+        }
+    });
+    it('retains the configured reference alongside an independent direct import on one line', () => {
+        const files = {
+            'api.py': 'def choose(x): return x',
+            'lib.py': 'try:\n    from api import choose\nexcept ImportError:\n    def choose(x): return -x',
+            'app.py': 'import api, lib\nfrom lib import choose\ncallbacks = (choose, api.choose, lib.choose)',
+        };
+        const dir = tmp(files);
+        try {
+            const plan = execute(idx(dir), 'plan', {
+                file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+            }).result;
+            const updated = { ...files, ...applyRenamePlan(dir, plan).contents };
+            assert.strictEqual(updated['app.py'], files['app.py'].replace('api.choose', 'api.deliver'));
+            assert.strictEqual(updated['lib.py'], files['lib.py'].replace('import choose', 'import deliver as choose'));
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #967: a Python module alias can change owners before a call or reference', () => {
     const { applyRenamePlan } = require('./helpers');
     const provider = {
