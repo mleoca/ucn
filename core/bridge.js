@@ -1406,7 +1406,7 @@ function serveMuxRegistrations(fileEntry, calls, sess) {
         // for every request under its prefix. Keep the registration in
         // the inventory and let the actual subroutes own their bridges.
         let mount = false;
-        if (c.name === 'Handle' && constructors.size && c.callStart != null) {
+        if (sess && c.name === 'Handle' && constructors.size && c.callStart != null) {
             const root = sess.root(fileEntry.path);
             const reg = root && routeGraph.locateSpan(root, c.callStart, c.callEnd, 'call_expression');
             const args = reg && routeGraph.namedChildren(reg.childForFieldName('arguments'))
@@ -3246,6 +3246,7 @@ function endpoints(index, options = {}) {
 
 module.exports = {
     ENDPOINT_FRAMEWORKS,
+    serveMuxRegistrations,
     endpoints,
     extractServerRoutes,
     extractClientRequests,

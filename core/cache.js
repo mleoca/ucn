@@ -1042,7 +1042,8 @@ function clearAllCaches() {
 // v378 (fix #894): Reassess open Rust calls whose sole stored read is discarded.
 // v379 (fix #882): Retain Rust associated type projections and item macro coverage.
 // v380 (fix #885): Record the identifier line for decorated JS methods and applied member usage kinds.
-const CACHE_FORMAT_VERSION = 380;
+// v381 (fix #857): Rebuild reachability with registration-specific entrypoint roots.
+const CACHE_FORMAT_VERSION = 381;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

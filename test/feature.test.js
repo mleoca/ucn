@@ -2939,6 +2939,126 @@ function another() { return 2; }
 // FEATURE TESTS: entrypoints command
 // ============================================================================
 
+describe('fix #857: associate HTTP entrypoints with the exact registration arguments', () => {
+    const { execute } = require('../core/execute');
+    function list(index) {
+        const response = execute(index, 'entrypoints', { type: 'http' });
+        assert.ok(response.ok, response.error);
+        return response.result;
+    }
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'mts', 'cts']) {
+        it(`separates adjacent callbacks, multiline and inline handlers in .${ext}`, () => {
+            const file = 'routes.' + ext;
+            const dir = tmp({ [file]: [
+                'function read() {}',
+                'function save() {}',
+                'function remove() {}',
+                'function audit() {}',
+                'app.get("/🚲", read); queue(audit); app.post("/save", save);',
+                'app.delete(',
+                '  "/delete", /* before */',
+                '  remove',
+                ');',
+                'app.patch("/change",',
+                '  function change() {}',
+                ');',
+                'app.post("/a", () => queue(audit)); app.put("/b", () => 1);',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                const entries = list(index);
+                assert.deepStrictEqual(entries.map(e => [e.name, e.line, e.registeredAt.line, e.evidence[0].split(' ')[0]]), [
+                    ['read', 1, 5, 'GET'], ['save', 2, 5, 'POST'], ['remove', 3, 6, 'DELETE'],
+                    ['change', 11, 10, 'PATCH'], ['<anonymous>', 13, 13, 'POST'], ['<anonymous>', 13, 13, 'PUT'],
+                ]);
+                assert.match(entries[4].evidence[0], /POST \/a/);
+                assert.match(entries[5].evidence[0], /PUT \/b/);
+                assert.deepStrictEqual(list(index), entries);
+                if (ext === 'tsx') {
+                    index.saveCache();
+                    const loaded = new ProjectIndex(dir);
+                    assert.ok(loaded.loadCache());
+                    assert.deepStrictEqual(list(loaded), entries);
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('keeps duplicate local names and invalidates the registration map on rebuild', () => {
+        const { isFrameworkEntrypoint } = require('../core/entrypoints');
+        const dir = tmp({
+            'routes.js': [
+                'function first() { function handle() {}',
+                '    app.get("/first", handle); }',
+                'function second() { function handle() {}',
+                '    app.post("/second", handle); }',
+                'function third(handle) { app.put("/unknown", handle); }',
+            ].join('\n'),
+            'other.js': 'function handle() {}\napp.delete("/other", handle);',
+        });
+        try {
+            const index = idx(dir);
+            const entries = list(index);
+            assert.deepStrictEqual(entries.map(e => [e.name, e.file, e.line]), [
+                ['handle', 'other.js', 1], ['handle', 'routes.js', 1], ['handle', 'routes.js', 3],
+                ['<anonymous>', 'routes.js', 5],
+            ]);
+            assert.match(entries.at(-1).evidence[0], /unresolved/);
+            const sym = index.symbols.get('handle')[0];
+            assert.ok(isFrameworkEntrypoint(sym, index));
+            fs.writeFileSync(path.join(dir, 'routes.js'), 'function untouched() {}');
+            fs.writeFileSync(path.join(dir, 'other.js'), 'function handle() {}');
+            index.build(null, { quiet: true, forceRebuild: true });
+            assert.ok(!isFrameworkEntrypoint(index.symbols.get('handle')[0], index));
+            assert.deepStrictEqual(list(index), []);
+        } finally { rm(dir); }
+    });
+
+    it('uses the specific ServeMux registration and never a neighboring function reference', () => {
+        const dir = tmp({ 'routes.go': [
+            'package api',
+            'import web "net/http"',
+            'func show(w web.ResponseWriter, r *web.Request) {}',
+            'func save(w web.ResponseWriter, r *web.Request) {}',
+            'func audit() {}',
+            'func install() {',
+            '  web.HandleFunc("GET /", show); queue(audit); web.HandleFunc(',
+            '    "POST /save", save,',
+            '  )',
+            '}',
+        ].join('\n') });
+        try {
+            const entries = list(idx(dir));
+            assert.deepStrictEqual(entries.map(e => [e.name, e.line, e.registeredAt.line]), [
+                ['show', 3, 7], ['save', 4, 7],
+            ]);
+            assert.match(entries[0].evidence[0], /^GET /);
+            assert.match(entries[1].evidence[0], /^POST /);
+        } finally { rm(dir); }
+    });
+
+    it('uses ASP.NET minimal API argument spans on adjacent and multiline calls', () => {
+        const dir = tmp({ 'Program.cs': [
+            'var app = WebApplication.Create();',
+            'string Status() => "ok";',
+            'string Save() => "done";',
+            'void Audit() {}',
+            'app.MapGet("/health", Status); Queue(Audit); app.MapPost(',
+            '    "/save", /* before */ Save',
+            ');',
+        ].join('\n') });
+        try {
+            const entries = list(idx(dir));
+            assert.deepStrictEqual(entries.map(e => [e.name, e.line, e.registeredAt.line]), [
+                ['Status', 2, 5], ['Save', 3, 5],
+            ]);
+            assert.match(entries[0].evidence[0], /^GET /);
+            assert.match(entries[1].evidence[0], /^POST /);
+        } finally { rm(dir); }
+    });
+});
+
 describe('Feature: entrypoints command', () => {
     const { execute } = require('../core/execute');
 

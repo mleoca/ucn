@@ -16,6 +16,7 @@ const fs = require('fs');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const path = require('path');
 const { getCachedCalls } = require('./callers');
+const { AstSession, findDecl, registrationReader, registrationHandler } = require('./route-graph');
 const { getLanguageAdapter } = require('../languages');
 
 // ============================================================================
@@ -679,10 +680,19 @@ function buildCallbackEntrypointMap(index) {
     // symbol defs — a handler defined in a different file than its
     // registration was never seeded. The registration site is kept as
     // evidence (registrationFile/registrationLine).
-    const resolveHandlerDef = (name, registrationFile) => {
+    const session = new AstSession(index);
+    const resolveHandlerDef = (name, registrationFile, arg = null) => {
         const defs = (index.symbols.get(name) || []).filter(definition =>
             !NON_CALLABLE_TYPES.has(definition.type));
         if (!defs || defs.length === 0) return null;
+        if (arg?.type === 'identifier') {
+            const local = findDecl(session, registrationFile, name, arg);
+            if (local) {
+                if (local.kind === 'param') return null;
+                const line = local.nameNode.startPosition.row + 1;
+                return defs.find(d => d.file === registrationFile && d.startLine === line) || null;
+            }
+        }
         // Prefer a def in the registration file; defs are canonical-sorted,
         // so falling back to the first is deterministic.
         return defs.find(d => d.file === registrationFile) || defs[0];
@@ -694,134 +704,78 @@ function buildCallbackEntrypointMap(index) {
         const calls = getCachedCalls(index, filePath);
         if (!calls) continue;
 
-        // Pass 1+2: call-pattern detection (e.g., app.GET("/", handler))
+        // Attribute callbacks to their exact registration, never to a line.
+        // On one line there may be multiple verbs or unrelated callbacks,
+        // and a handler argument may itself start several lines later.
         const relevantCallPatterns = callPatterns.filter(p => p.languages.has(lang));
         if (relevantCallPatterns.length > 0) {
-            // Pass 1: find route-registration calls, index by line
-            const routeLines = new Map(); // line -> { pattern, call }
+            const readArgs = registrationReader(index, filePath);
+            let hasInlineNames;
+            const http = relevantCallPatterns.find(p => p.id === 'go-http');
+            const mux = http && require('./bridge').serveMuxRegistrations(fileEntry, calls);
             for (const call of calls) {
-                if (!call.receiver) continue;
-                for (const pattern of relevantCallPatterns) {
-                    if (pattern.receiverPattern.test(call.receiver) &&
-                        pattern.methodPattern.test(call.name)) {
-                        // BUG M2 (interpolated paths): align with bridge.js's
-                        // extractServerRoutes — skip routes whose path is interpolated.
-                        if (pattern.type === 'http' && call.name.toLowerCase() !== 'use' &&
-                            (!call.firstStringArg || call.firstStringArgInterp)) continue;
-                        // BUG M5: Express dual-purpose APIs — 1-arg .get('env') is a
-                        // config getter, not a route registration.
-                        if (pattern.framework === 'express' &&
-                            typeof call.argCount === 'number' && call.argCount < 2) continue;
-                        routeLines.set(call.line, { pattern, call });
-                        break;
-                    }
+                const registration = mux?.get(call);
+                const pattern = registration ? http : call.receiver && relevantCallPatterns.find(p =>
+                    p.receiverPattern.test(call.receiver) && p.methodPattern.test(call.name));
+                if (!pattern) continue;
+                // Dynamic paths cannot establish a route. Express's
+                // one-argument app.get('env') reads a setting.
+                if (call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
+                if (pattern.framework === 'express' && call.argCount < 2) continue;
+                const route = registration?.path || call.firstStringArg;
+                const method = registration?.method || (pattern.id === 'aspnet-minimal-route'
+                    ? call.name.slice(3).toUpperCase() : call.name.toUpperCase());
+                // Most routes use anonymous functions. The parser already
+                // records that shape, so inspect the tree only where an
+                // inline name or a handler expression could be present.
+                const lastOnly = pattern.id === 'fastify-route' && call.name !== 'use';
+                const parsed = lastOnly ? call.handlerArgs?.slice(-1) : call.handlerArgs;
+                const anonymous = parsed?.length && parsed.every(n => n === '<anonymous>');
+                if (anonymous && hasInlineNames === undefined) {
+                    hasInlineNames = fileEntry.symbols?.some(d => d.bodyScopedName);
                 }
-            }
-
-            if (routeLines.size > 0) {
-                // Pass 2b prep: routes whose handler is an inline NAMED
-                // function expression (`app.post('/x', function createUser()
-                // {...})`) have no function-reference record — the name is
-                // only visible as the enclosingFunction of the handler
-                // body's own calls (fix #247; the route vanished entirely).
-                const handledLines = new Set();
-                // Route lines that produced an actual entry (pass 2 or 2b) —
-                // the remainder are anonymous-handler routes for pass 2c.
-                const attributedLines = new Set();
-
-                // Pass 2: find callbacks on route-registration lines
-                for (const call of calls) {
-                    if (!call.isFunctionReference && !call.isPotentialCallback) continue;
-                    const route = routeLines.get(call.line);
-                    if (!route) continue;
-                    handledLines.add(call.line);
-
-                    // BUG M2: only treat as a handler if the name resolves to a
-                    // project-defined symbol. Library code like gin's
-                    //   `group.GET(relativePath, handler)`
-                    // (routergroup.go:185) has identifiers that are local parameters,
-                    // not exported handler functions — they must not be marked as
-                    // entry points. This aligns the HTTP Routes section with
-                    // bridge.js's extractServerRoutes.
-                    const def = resolveHandlerDef(call.name, filePath);
+                const args = anonymous && !hasInlineNames ? null : readArgs(call);
+                const first = call.name === 'use' && !call.firstStringArg ? 0
+                    : lastOnly && args?.length ? args.length - 1 : call.name === 'MapMethods' ? 2 : 1;
+                // Keep parser evidence when no source view is available.
+                // A function expression is named by its own name token,
+                // even with an empty body or a multiline registration.
+                const names = args ? args.slice(first).map(registrationHandler) : parsed || [];
+                const base = {
+                    framework: pattern.framework, type: pattern.type, patternId: pattern.id,
+                    method, registrationFile: filePath, registrationLine: call.line,
+                };
+                let attributed = false;
+                for (let i = 0; i < names.length; i++) {
+                    const name = names[i];
+                    if (!name || name === '<anonymous>') continue;
+                    const arg = args?.[i + first];
+                    const inline = arg?.type === 'function_expression' || arg?.type === 'generator_function';
+                    const def = inline ? { file: filePath, startLine: arg.startPosition.row + 1 }
+                        : resolveHandlerDef(name, filePath, arg);
                     if (!def) continue;
-                    attributedLines.add(call.line);
-
-                    if (!result.has(call.name)) {
-                        result.set(call.name, {
-                            framework: route.pattern.framework,
-                            type: route.pattern.type,
-                            patternId: route.pattern.id,
-                            method: route.call.name.toUpperCase(),
-                            file: def ? def.file : filePath,
-                            line: def ? def.startLine : call.line,
-                            registrationFile: filePath,
-                            registrationLine: call.line,
-                        });
-                    }
-                }
-
-                // Pass 2b: inline NAMED function-expression handlers. The
-                // function is defined IN argument position, so the only
-                // evidence is the enclosingFunction of calls inside its body,
-                // anchored at the registration line (fix #247).
-                for (const call of calls) {
-                    const enc = call.enclosingFunction;
-                    if (!enc || !enc.name || enc.name === '<anonymous>') continue;
-                    const route = routeLines.get(enc.startLine);
-                    if (!route || handledLines.has(enc.startLine)) continue;
-                    // Real defs took pass 2 (they arrive as function
-                    // REFERENCES on the route line). The inline expression's
-                    // own indexed symbol (bodyScopedName, anchored at this
-                    // registration line) is not a pass-2 shape — it IS the
-                    // handler this pass exists to surface.
-                    const encDefs = index.symbols.get(enc.name) || [];
-                    const inlineDef = encDefs.find(d => d.bodyScopedName &&
-                        d.file === filePath && d.startLine === enc.startLine);
-                    if (encDefs.length > 0 && !inlineDef) continue;
-                    attributedLines.add(enc.startLine);
-                    if (!result.has(enc.name)) {
-                        result.set(enc.name, {
-                            framework: route.pattern.framework,
-                            type: route.pattern.type,
-                            patternId: route.pattern.id,
-                            method: route.call.name.toUpperCase(),
-                            file: filePath,
-                            line: enc.startLine,
-                            registrationFile: filePath,
-                            registrationLine: enc.startLine,
-                        });
-                    }
-                }
-
-                // Pass 2c: routes with no attributable handler — anonymous
-                // arrows (`app.get('/e', (req, res) => …)`) or handlers UCN
-                // cannot name. The ROUTE is still a framework entry point:
-                // `endpoints` lists it, and `entrypoints` must agree.
-                // Literal-path routes only — the same rule that keeps
-                // library-internal registration helpers (gin's
-                // `group.GET(relativePath, handler)`) out of the route list.
-                for (const [line, route] of routeLines) {
-                    if (attributedLines.has(line)) continue;
-                    if (!route.call.firstStringArg || route.call.firstStringArgInterp) continue;
-                    const key = `<anonymous>@${filePath}:${line}`;
+                    attributed = true;
+                    // Keep the first name key for the conservative
+                    // isFrameworkEntrypoint check. Independent definitions
+                    // in different files are distinct entries.
+                    const prev = result.get(name);
+                    if (prev && prev.file === def.file && prev.line === def.startLine) continue;
+                    const key = prev ? `${name}@${def.file}:${def.startLine}` : name;
                     if (!result.has(key)) {
-                        result.set(key, {
-                            name: '<anonymous>',
-                            framework: route.pattern.framework,
-                            type: route.pattern.type,
-                            patternId: route.pattern.id,
-                            method: route.call.name.toUpperCase(),
-                            file: filePath,
-                            line,
-                            registrationFile: filePath,
-                            registrationLine: line,
-                            route: route.call.firstStringArg,
-                        });
+                        result.set(key, { ...base, name, file: def.file, line: def.startLine });
                     }
+                }
+                if (!attributed && route && !call.firstStringArgInterp) {
+                    const pos = call.callStart ?? call.callSite?.start ?? call.line;
+                    const key = `<anonymous>@${filePath}:${pos}`;
+                    const last = args?.at(-1);
+                    const unresolved = !anonymous && !['arrow_function', 'function_expression', 'generator_function',
+                        'func_literal', 'lambda_expression', 'anonymous_method_expression'].includes(last?.type);
+                    result.set(key, { ...base, name: '<anonymous>', file: filePath, line: call.line, route, unresolved });
                 }
             }
         }
+
 
         // Pass 3: composite literal patterns (e.g., &cobra.Command{RunE: handler})
         const relevantCompositePatterns = compositePatterns.filter(p => p.languages.has(lang));
@@ -892,7 +846,7 @@ function detectEntrypoints(index, options = {}) {
     }
 
     // Build callback entrypoint map (call-pattern detection)
-    const callbackMap = buildCallbackEntrypointMap(index);
+    const callbackMap = callbackEntries(index);
 
     const results = [];
     const seen = new Set(); // file:line:name dedup key
@@ -1015,11 +969,13 @@ function detectEntrypoints(index, options = {}) {
         const name = info.name || mapKey;
         const fileEntry = index.files.get(info.file);
         const relPath = fileEntry?.relativePath || info.file;
-        const key = `${info.file}:${info.line}:${name}`;
+        const key = name === '<anonymous>' ? mapKey : `${info.file}:${info.line}:${name}`;
         if (seen.has(key)) continue;
         seen.add(key);
 
-        let evidence = info.route
+        let evidence = info.unresolved
+            ? `${info.method} ${info.route} — handler unresolved`
+            : info.route
             ? `${info.method} ${info.route} — inline anonymous handler`
             : `${info.method} route handler`;
         let registeredAt;
@@ -1456,13 +1412,15 @@ function isFrameworkEntrypoint(symbol, index) {
         return true;
     }
 
-    // Slow path: check call-pattern patterns (needs callback map)
-    // Build and cache on first use
-    if (!index._callbackEntrypointMap) {
-        index._callbackEntrypointMap = buildCallbackEntrypointMap(index);
-    }
+    return callbackEntries(index).has(symbol.name);
+}
 
-    return index._callbackEntrypointMap.has(symbol.name);
+// Reuse the registration scan within one index generation. Rebuild and
+// file removal invalidate the endpoints cache, including handler changes.
+function callbackEntries(index) {
+    const cache = index._endpointsCache || (index._endpointsCache = {});
+    if (!cache.callbacks) cache.callbacks = buildCallbackEntrypointMap(index);
+    return cache.callbacks;
 }
 
 module.exports = {

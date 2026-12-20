@@ -1862,6 +1862,55 @@ function locateSpan(root, start, end, type) {
     return node && node.type === type && node.startIndex === start && node.endIndex === end ? node : null;
 }
 
+// Resolve the exact registration argument list once per call, sharing the
+// operation's language-specific view of the file (including C# directives).
+// JS and Go record the whole call span. C# records the selected member token.
+// Never infer that a reference elsewhere on the line belongs to this call.
+function registrationReader(index, file) {
+    let root;
+    return call => {
+        if (root === undefined) {
+            index._beginOp?.();
+            try {
+                const lang = index.files.get(file)?.language;
+                root = index._getParsedTree?.(file, index._readFile(file), lang)?.rootNode || null;
+            } catch (_) { root = null; }
+            finally { index._endOp?.(); }
+        }
+        if (!root) return null;
+        let node = null;
+        if (call.callStart != null && call.callEnd != null) {
+            node = locateSpan(root, call.callStart, call.callEnd, 'call_expression');
+        } else if (call.callSite) {
+            const { start, end } = call.callSite;
+            if (start == null || end == null) return null;
+            node = root.descendantForIndex(start, end - 1);
+            while (node && node.type !== 'invocation_expression') node = node.parent;
+            const fn = field(node, 'function');
+            if (!fn || fn.startIndex > start || fn.endIndex < end) return null;
+        }
+        const args = field(node, 'arguments');
+        if (!args) return null;
+        return namedChildren(args).filter(n => !isComment(n)).map(n => {
+            if (n.type === 'argument') n = namedChildren(n).filter(c => !isComment(c)).at(-1);
+            return unwrap(n);
+        });
+    };
+}
+
+function registrationHandler(node) {
+    if (!node) return null;
+    if (node.type === 'identifier') return node.text;
+    if (node.type === 'selector_expression') return field(node, 'field')?.text || null;
+    if (node.type === 'member_expression') return field(node, 'property')?.text || null;
+    if (node.type === 'member_access_expression') return field(node, 'name')?.text || null;
+    if (node.type === 'function_expression' || node.type === 'generator_function') {
+        return field(node, 'name')?.text || null;
+    }
+    return null;
+}
+
+
 /** Returned expressions of a function body, excluding nested functions. */
 function collectReturns(body, out, fnTypes) {
     if (!body) return;
@@ -1899,6 +1948,8 @@ module.exports = {
     AstSession,
     buildRouteGraph,
     locateSpan,
+    registrationReader,
+    registrationHandler,
     evalString,
     hasUnresolved,
     unresolved,
