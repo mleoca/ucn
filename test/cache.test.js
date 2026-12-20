@@ -25,6 +25,44 @@ const {
 } = require('../core/cache');
 const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
 
+describe('fix #891: source verification across operations', () => {
+    it('requires both the exact text and the indexed hash and rechecks witness reads', () => {
+        const { indexedContent } = require('../core/source-memo');
+        const old = 'const before = "🥝";';
+        const next = 'const before = "🍇";';
+        const digest = content => crypto.createHash('md5').update(content).digest('hex');
+        const oldEntry = { hash: digest(old) }, newEntry = { hash: digest(next) };
+        const dir = tmp({ 'source.js': old });
+        const original = crypto.createHash;
+        try {
+            const index = idx(dir);
+            const file = path.join(dir, 'source.js');
+            const probe = (entry, content) => {
+                index._beginOp();
+                try { return indexedContent(index, file, entry, content); }
+                finally { index._endOp(); }
+            };
+            assert.strictEqual(probe(oldEntry, old), true);
+            let hashes = 0;
+            crypto.createHash = function (algorithm, ...args) {
+                if (algorithm === 'md5') hashes++;
+                return original.call(this, algorithm, ...args);
+            };
+            assert.strictEqual(probe(oldEntry, old), true);
+            assert.strictEqual(hashes, 0);
+            assert.strictEqual(indexedContent({ isProvenanceFactIndex: true }, file, oldEntry, old), true);
+            assert.strictEqual(hashes, 1);
+            assert.strictEqual(probe(oldEntry, next), false);
+            assert.strictEqual(probe(newEntry, next), true);
+            assert.strictEqual(probe(newEntry, old), false);
+            assert.strictEqual(probe(oldEntry, old), true);
+        } finally {
+            crypto.createHash = original;
+            rm(dir);
+        }
+    });
+});
+
 describe('fix #772: metadata-preserving edits', () => {
     const time = 1600000000;
     const old = 'function alpha() { first(); }';

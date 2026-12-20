@@ -135,6 +135,14 @@ function digestOf(parts) {
     return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
+// A hot file can be read in many successive queries. Only reuse a
+// successful comparison when BOTH the indexed hash and the complete
+// source match. Keep the table bounded even for long-lived MCP servers.
+// Witness views must still derive the comparison from their own reads.
+const verifiedSources = new BoundedMap({
+    maxEntries: 512, maxWeight: 8 * 1024 * 1024, weigh: text => text.length * 2,
+});
+
 /**
  * Does `content` equal the source the index read for `file`? One hash per
  * file and content in an operation (every syntax cache of an operation
@@ -146,7 +154,9 @@ function indexedContent(index, file, entry, content) {
         ? index._opMemo('indexedContent', () => new Map()) : null;
     const saved = memo?.get(file);
     if (saved && saved.content === content && saved.hash === entry.hash) return saved.fresh;
-    const fresh = crypto.createHash('md5').update(content).digest('hex') === entry.hash;
+    const known = !index.isProvenanceFactIndex && verifiedSources.get(entry.hash) === content;
+    const fresh = known || crypto.createHash('md5').update(content).digest('hex') === entry.hash;
+    if (fresh && !known && !index.isProvenanceFactIndex) verifiedSources.set(entry.hash, content);
     memo?.set(file, { content, hash: entry.hash, fresh });
     return fresh;
 }
