@@ -18,6 +18,57 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #906: grouped and computed Object and Reflect writes', () => {
+    const changed = [
+        "Object['assign'](plug, { probe: replacement })",
+        "Obj\\u0065ct.def\\u0069neProperty(plug, 'probe', {value: replacement})",
+        "(Object.defineProperties)(plug, {probe: {value: replacement}})",
+        "((/* owner */ Reflect)['s\\x65t'])(plug, 'probe', replacement)",
+        "const key = 'defineProperty'; Reflect[key](plug, 'probe', {value: replacement})",
+        "Reflect?.['deleteProperty']?.(plug, 'probe')",
+    ];
+    const unchanged = [
+        "function local(Object) { Object['assign'](plug, { probe: replacement }); } local({ assign(){} })",
+        "function local(Obj\\u0065ct) { Object.assign(plug, { probe: replacement }); } local({ assign(){} })",
+        "const Reflect = {set(){}}; Refl\\u0065ct.set(plug, 'probe', replacement)",
+        "((Reflect)['set'])(plug, 'other', replacement)",
+        "Object['assign']({}, plug)",
+        "invoke(Object['assign'], plug, {probe: replacement})",
+    ];
+    for (const ext of ['js', 'ts', 'tsx', 'html']) it(ext + ' checks the actual callee and its lexical owner', () => {
+        const writes = [...changed];
+        if (ext === 'ts' || ext === 'tsx') {
+            writes.push("((Reflect as typeof Reflect)['set']!)(plug, 'probe', replacement)");
+        }
+        const files = {};
+        const code = [...writes, ...unchanged].map((action, i) => {
+            files['api' + i + '.js'] = 'function probe() {}\nmodule.exports = { probe };';
+            return [
+                "function run" + i + "(replacement){ const plug" + i + "=require('./api" + i + "');",
+                action.replaceAll('plug', 'plug' + i) + ';',
+                'return plug' + i + '.probe(); }',
+            ].join('\n');
+        }).join('\n');
+        files['app.' + ext] = ext === 'html' ? '<script>' + code + '</script>' : code;
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (let i = 0; i < writes.length + unchanged.length; i++) {
+                const file = 'api' + i + '.js';
+                const c = index.context('probe', { file });
+                const line = (i + 1) * 3;
+                const changed = i < writes.length;
+                assert.ok(c.meta.account.conserved);
+                assert.strictEqual(c.callers.some(r => r.line === line), !changed, file);
+                assert.strictEqual(c.unverifiedCallers.some(r => r.line === line), changed, file);
+                const calls = index.findCallees(index.symbols.get('run' + i)[0], { collectAccount: true, includeMethods: true });
+                assert.deepStrictEqual(calls.unverifiedCallees.filter(r => r.name === 'probe')
+                    .map(r => r.reason), changed ? ['possible-dispatch'] : [], file);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #844: method writes on a loaded JavaScript object', () => {
     const defs = { 'api.js': 'export function probe(){}' };
     const changed = [

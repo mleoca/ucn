@@ -2802,12 +2802,42 @@ function jsLiteralRequireModule(node) {
     return loadArgument(args, fn, true)?.spec ?? undefined;
 }
 
+// Object/Reflect mutations reach their target through the first argument.
+// The member and its object can both be grouped, including TS wrappers.
+function jsIntrinsicMutation(node, scopes, escaped) {
+    const parentOf = value => {
+        let parent = value.parent;
+        while (parent && JS_VALUE_WRAPPERS.has(parent.type)) parent = parent.parent;
+        return parent;
+    };
+    const member = parentOf(node);
+    if (!member || !['member_expression', 'subscript_expression'].includes(member.type) ||
+        !sameNode(node, unwrapValueExpression(member.childForFieldName('object'), true))) return null;
+    const call = parentOf(member);
+    if (call?.type !== 'call_expression' ||
+        !sameNode(member, unwrapValueExpression(call.childForFieldName('function'), true))) return null;
+
+    const name = decodeJsSpelling(node.text, false);
+    const method = member.type === 'member_expression'
+        ? decodeJsSpelling(jsMemberName(member), false) : jsMemberName(member);
+    const methods = name === 'Object' ? ['assign', 'defineProperty', 'defineProperties']
+        : ['set', 'defineProperty', 'deleteProperty'];
+    if (!methods.includes(method)) return null;
+    // The global can be shadowed under any spelling, even by a later
+    // declaration. Consult the complete inventory from the first pass.
+    const shadowed = raw => referenceScope(node, 'javascript', scopes, raw) !== 'module' ||
+        declarationVisibleAt(node, raw);
+    if (shadowed(name)) return null;
+    for (const raw of escaped?.get(name) || []) if (shadowed(raw)) return null;
+    return { call, method };
+}
+
 // Associate writes with the lexical declaration they reach. A module
 // alias can still hold the original object after a member was replaced.
-function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt) {
+function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt, mutations) {
     const reassigned = new Set();
     const memberWrites = new Map();
-    if (!requireAliases.size || !writes.length) return { reassigned, memberWrites };
+    if (!requireAliases.size || !writes.length && !mutations.length) return { reassigned, memberWrites };
 
     // Follow simple const copies for property writes only. Assigning a
     // variable changes that variable alone. Cache by declaration, with
@@ -2864,11 +2894,9 @@ function moduleReceiverWrites(writes, requireAliases, constAliases, receiverBind
         }
     };
     for (const write of writes) {
-        if (write.type !== 'call_expression') {
-            target(write.childForFieldName('left') || write.childForFieldName('argument'), write);
-            continue;
-        }
-        const method = write.childForFieldName('function').childForFieldName('property').text;
+        target(write.childForFieldName('left') || write.childForFieldName('argument'), write);
+    }
+    for (const { call: write, method } of mutations) {
         const args = write.childForFieldName('arguments')?.namedChildren.filter(n => n.type !== 'comment');
         if (!args?.length) continue;
         const declaration = sourceOf(unwrapValueExpression(args[0], true), write, true);
@@ -2940,6 +2968,7 @@ function findCallsInCode(code, parser) {
     const moduleScopes = new Map();
     const escaped = code.includes('\\u') ? new Map() : null;
     const writes = [];
+    const intrinsics = [];
     const constAliases = new Set();
     const arrayAnnotationNames = new Set();
     const accessRoot = (node) => {
@@ -3116,18 +3145,8 @@ function findCallsInCode(code, parser) {
             writes.push(node);
         }
         const identifier = node.type === 'identifier' && node.text;
-        if (identifier === 'Object' || identifier === 'Reflect') {
-            const member = node.parent;
-            if (member?.type === 'member_expression' && member.parent?.type === 'call_expression' &&
-                sameNode(node, member.childForFieldName('object')) &&
-                sameNode(member, member.parent.childForFieldName('function'))) {
-                const method = member.childForFieldName('property')?.text;
-                if ((node.text === 'Object' ? ['assign', 'defineProperty', 'defineProperties']
-                    : ['set', 'defineProperty', 'deleteProperty']).includes(method) &&
-                    referenceScope(node, 'javascript', moduleScopes) === 'module' &&
-                    !declarationVisibleAt(node, node.text)) writes.push(member.parent);
-            }
-        }
+        const intrinsic = identifier && escaped ? decodeJsSpelling(identifier, false) : identifier;
+        if (intrinsic === 'Object' || intrinsic === 'Reflect') intrinsics.push(node);
         if (escaped && (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') &&
             node.text.includes('\\')) {
             const name = decodeJsSpelling(node.text, false);
@@ -3197,7 +3216,9 @@ function findCallsInCode(code, parser) {
         return binding;
     };
 
-    const { reassigned, memberWrites } = moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt);
+    const mutations = requireAliases.size && intrinsics.length
+        ? intrinsics.map(node => jsIntrinsicMutation(node, moduleScopes, escaped)).filter(Boolean) : [];
+    const { reassigned, memberWrites } = moduleReceiverWrites(writes, requireAliases, constAliases, receiverBindingAt, mutations);
 
     const receiverAliasAt = (ref, key) => {
         if (!ref || (!requireAliases.has(ref.text) && !importAliases.has(ref.text))) return null;
