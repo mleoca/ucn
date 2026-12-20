@@ -1066,7 +1066,8 @@ function clearAllCaches() {
 // v402 (fix #951): Record namespace membership, TS export assignments and destructured export targets.
 // v403 (fix #957): Track type-only stars, mixed import roles and re-export bindings separately.
 // v404 (fix #953): Remember conditional Rust macro availability and conditional prelude gaps.
-const CACHE_FORMAT_VERSION = 404;
+// v405 (fix #972): Recover exact multiline JS and TS forwarding clauses split by automatic semicolon insertion.
+const CACHE_FORMAT_VERSION = 405;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

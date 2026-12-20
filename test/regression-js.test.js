@@ -18,6 +18,55 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #972: multiline export clauses retain their source and declaration line', () => {
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' checks a split export or from clause', () => {
+        const files = {
+            ['source.' + ext]: 'export function read(input){}',
+            ['standalone.' + ext]: 'function read(local){}\nexport\n{read as use};\nfrom;\n"./source";',
+        };
+        const layouts = [
+            'export\n{read as use} from "./source"',
+            'export {read as use}\r\nfrom "./source"',
+            'export // note\n{read as use} // note\nfrom // source\n"./source"',
+            'export\n{\nread\nas\nuse\n}\nfrom\n"./source"',
+            'export /* a */\n{read as use} /* b */\nfrom "./source"',
+        ];
+        layouts.forEach((value, i) => { files['relay' + i + '.' + ext] = 'const before=1;\n' + value + ';'; });
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            for (const i of layouts.keys()) {
+                const file = 'relay' + i + '.' + ext;
+                const entry = index.files.get(path.join(dir, file));
+                assert.deepStrictEqual(entry.importDetails.map(e => [e.line, e.module]), [[2, './source']]);
+                assert.deepStrictEqual(index.fileExports(file).map(r => [r.name, r.startLine, r.params]),
+                    [['use', 2, 'input']]);
+            }
+            const local = index.fileExports('standalone.' + ext);
+            assert.deepStrictEqual(local.map(r => [r.name, r.startLine, r.params, r.reExportedFrom]),
+                [['use', 2, 'local', undefined]]);
+        } finally { rm(dir); }
+    });
+
+    it('never promotes a recovered type star to a runtime edge or accepts damaged syntax', () => {
+        const dir = tmp({
+            'source.ts': 'export class Token {}',
+            'valid.ts': 'export // comment\ntype\n*\nfrom\n"./source";',
+            'bad.ts': 'export\ntype ** from "./source";',
+            'comment.ts': '// export\n{read()}\nfrom;\n"./source";',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.fileExports('valid.ts').map(r => [r.name, r.isTypeExport]), [['Token', true]]);
+            const entry = index.files.get(path.join(dir, 'valid.ts'));
+            assert.deepStrictEqual(entry.exportDetails, []);
+            assert.strictEqual(entry.importDetails[0].deferredReason, 'type-only');
+            assert.deepStrictEqual(index.fileExports('bad.ts'), []);
+            assert.deepStrictEqual(index.fileExports('comment.ts'), []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #957: type-only public names survive import and re-export chains', () => {
     const source = 'export class Value{};export interface Listener{};export function load(c:string){};export default 1';
     const keys = (index, file) => index.fileExports(file).map(r => [r.name, !!r.isTypeExport]);

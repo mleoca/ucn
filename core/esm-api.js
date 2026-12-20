@@ -114,7 +114,7 @@ function collect(index, entry, eligible) {
     const assigned = entry.exportDetails.find(e => e.exportAssignment && !e.namespaceMember)?.name;
     // The TS grammar reports an error on the type keyword in a star.
     // Its exact, validated token sequence lives on the import edge only.
-    const recovered = entry.parseRecovery && entry.importDetails?.filter(i => i.typeStar);
+    const recovered = entry.importDetails?.filter(i => i.typeStar);
     const details = recovered?.length ? entry.exportDetails.concat(recovered.map(i => ({
         type: 're-export-all', name: '*', source: i.module, line: i.line, isTypeExport: true,
         ...(i.typeStar !== true && { alias: i.typeStar }),

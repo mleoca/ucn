@@ -2738,6 +2738,46 @@ function recoveredTypeStar(node) {
         parts[3].type === 'from' && parts[4].type === 'string' && !parts[4].hasError ? parts[2] : null;
 }
 
+// A line break after "export" or before "from" can make this grammar
+// insert a semicolon and parse a legal forwarding clause as several
+// top-level statements. Reparse just those sibling fragments. Accept
+// only one complete export clause or star, never a partial declaration.
+function moduleExportStatement(node, parser) {
+    const ordinary = node.type === 'export_statement' ? node : null;
+    if (ordinary) {
+        if (node.childForFieldName('source') || node.lastChild?.type === ';' ||
+            !node.namedChildren.some(c => c.type === 'export_clause')) return ordinary;
+    } else if (node.type !== 'expression_statement' || node.firstNamedChild?.type !== 'identifier' ||
+        node.firstNamedChild.text !== 'export' || node.lastChild?.type === ';') return null;
+    if (node.parent?.type !== 'program') return ordinary;
+    const next = current => {
+        let part = current.nextNamedSibling;
+        while (part?.type === 'comment') part = part.nextNamedSibling;
+        return part;
+    };
+    let part = next(node);
+    if (ordinary && part?.firstNamedChild?.text !== 'from') return ordinary;
+    const parts = [node];
+    // A long specifier list is still one statement block. The other
+    // fragments are the keyword, type, star, alias, from and specifier.
+    while (part && parts.length < 8) {
+        if (part.type !== 'statement_block' && part.type !== 'expression_statement') break;
+        if (part.firstNamedChild?.type === 'identifier' && part.firstNamedChild.text === 'export') break;
+        parts.push(part);
+        const end = part.lastChild;
+        if ((end?.type === ';' && !end.isMissing) || part.firstNamedChild?.type === 'string') break;
+        if (part.type === 'statement_block' && next(part)?.firstNamedChild?.text !== 'from') break;
+        part = next(part);
+    }
+    if (parts.length === 1) return ordinary;
+    const root = parseTree(parser, parts.map(nodeTextWithoutComments).join(' '))?.rootNode;
+    const statement = root?.firstNamedChild;
+    if (root?.namedChildCount !== 1 || statement?.type !== 'export_statement') return ordinary;
+    if (recoveredTypeStar(statement) || (!statement.hasError &&
+        (starExport(statement) || statement.namedChildren.some(c => c.type === 'export_clause')))) return statement;
+    return ordinary;
+}
+
 // ESM can reproduce the file's normal CommonJS resolver. Only a
 // top-level const made by Node's own import and this file's URL
 // has a known base. Another URL can place the same path elsewhere.
@@ -6110,9 +6150,11 @@ function findImportsInCode(code, parser) {
             return true;
         }
 
-        // Re-export statements: export { X } from './module' or export * from './module'
-        // These are implicit imports that must be tracked for dependency resolution
-        if (node.type === 'export_statement') {
+        // Re-exports are implicit imports for dependency resolution.
+        const forwarding = moduleExportStatement(node, parser);
+        if (forwarding) {
+            const line = node.startPosition.row + 1;
+            node = forwarding;
             let source = null;
             const names = [];
             let specifierCount = 0;
@@ -6138,7 +6180,6 @@ function findImportsInCode(code, parser) {
             }
 
             if (source) {
-                const line = node.startPosition.row + 1;
                 const importType = starExport(node) ? 'namespace' : 'named';
                 const recovered = recoveredTypeStar(node);
                 const typeOnly = node.hasError ? !!recovered
@@ -6343,9 +6384,10 @@ function findExportsInCode(code, parser) {
     const exports = [];
 
     traverseTreeCached(tree.rootNode, (node) => {
-        // ES6 export statements
-        if (node.type === 'export_statement') {
+        const statement = moduleExportStatement(node, parser);
+        if (statement) {
             const line = node.startPosition.row + 1;
+            node = statement;
             let source = null;
             // Keep nested declarations for namespace analysis. They do
             // not introduce independent names on the enclosing module.
