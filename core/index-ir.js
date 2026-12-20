@@ -143,6 +143,7 @@ function createFileEntryFromIR({
         }),
         ...(ir.importAliases && { importAliases: ir.importAliases }),
         ...(ir.apiVisibility && { apiVisibility: ir.apiVisibility }),
+        ...(ir.escapedIdentifiers?.length && { escapedIdentifiers: ir.escapedIdentifiers }),
         ...(ir.moduleAssignedNames?.length > 0 && {
             moduleAssignedNames: ir.moduleAssignedNames,
         }),

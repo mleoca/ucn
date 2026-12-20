@@ -30,7 +30,7 @@ function aliasLookup(index, name, lookup = esmTables(index)) {
             if (file.parseRecovery || link === null || link?.typeOnly) incomplete = true;
             if (route) {
                 if (route.typeOnly || route.spec && !route.source) incomplete = true;
-                if (route.exp.alias && (route.exp.name !== name || route.exp.alias !== name) ||
+                if (route.exp.name !== name || route.exp.alias && route.exp.alias !== name ||
                     route.imported !== name) fixed = true;
                 else if (route.source) pending.add(route.source);
                 else moves = true;
@@ -57,8 +57,8 @@ function protectPublicAliases(index, def, changes, retain) {
     if (!origin || def.lexicalScopeStartLine != null || inJsNamespace(origin, def)) return null;
     // Avoid constructing an export inventory for ordinary rename queries.
     if (![...index.files.values()].some(entry =>
-        entry.exportDetails?.some(e => e.alias && publicName(e.alias) === name &&
-            (e.name !== name || e.alias !== name)) ||
+        entry.exportDetails?.some(e => publicName(e.alias || e.name) === name &&
+            (e.name !== name || e.alias && e.alias !== name)) ||
         entry.importBindings?.some(b => b.kind === 'named' && b.alias === name && b.name !== name))) return null;
 
     const lookup = aliasLookup(index, name);
@@ -111,7 +111,7 @@ function protectPublicAliases(index, def, changes, retain) {
                 let stmt = parent.parent;
                 while (stmt && !stmt.childForFieldName('source')) stmt = stmt.parent;
                 if (stmt) {
-                    const route = provider(stmt.childForFieldName('source').text.slice(1, -1));
+                    const route = provider(publicName(stmt.childForFieldName('source').text));
                     if (route === 'mixed') return risk;
                     if (route === 'fixed') continue;
                     keep.push(column);
@@ -294,4 +294,98 @@ function namespaceSites(index, def, usages, changes) {
     return { sites };
 }
 
-module.exports = { protectPublicAliases, namespaceSites };
+// Module source names have a dedicated token pass. A local spelling,
+// including the destination, must be checked before proposing edits.
+function alternateIdentifier(index, def, renameTo) {
+    for (const entry of index.files.values()) {
+        for (const token of entry.escapedIdentifiers || []) {
+            if (token.name === renameTo || token.name === def.name && (!token.specifier || entry.language === 'html')) {
+                return { file: entry.relativePath, line: token.line, spelling: token.spelling };
+            }
+        }
+    }
+    return null;
+}
+
+// A caller edit on an import's line does not cover the specifier token.
+// Quoted and escaped source names need a syntax walk even when a text
+// search for the plain identifier found no occurrences in the file.
+function esmImportSites(index, def, changes) {
+    const name = def.name;
+    const sites = [];
+    const origin = index.files.get(def.file);
+    if (!origin || def.lexicalScopeStartLine != null || inJsNamespace(origin, def)) return { sites };
+    const byFile = new Map(), lookup = esmTables(index), alias = aliasLookup(index, name, lookup);
+    for (const change of changes) {
+        if (!change.newExpression) continue;
+        if (!byFile.has(change.file)) byFile.set(change.file, new Map());
+        byFile.get(change.file).set(change.line, change);
+    }
+    for (const [file, entry] of index.files) {
+        if (!entry.importBindings?.length || langTraits(entry.language)?.nameReferenceFamily !== 'js') continue;
+        const lines = byFile.get(entry.relativePath);
+        const wanted = entry.importBindings.filter(b => b.kind === 'named' &&
+            (b.name !== name ? publicName(b.name) === name : lines?.has(b.line) &&
+                !lines.get(b.line).isImport && !lines.get(b.line).isExport));
+        if (!wanted.length) continue;
+        const content = index._readFile(file);
+        const tree = index._getParsedTree?.(file, content, entry.language) ||
+            safeParse(getParser(entry.language), content);
+        const statements = new Map(), inspected = new Set();
+        for (const stmt of tree?.rootNode.namedChildren || []) {
+            if (stmt.type !== 'import_statement' && stmt.type !== 'export_statement') continue;
+            const key = stmt.startPosition.row + 1;
+            if (!statements.has(key)) statements.set(key, []);
+            statements.get(key).push(stmt);
+        }
+        for (const b of wanted) {
+            const unusual = b.name !== name;
+            const risk = entry.relativePath + ':' + b.line;
+            const rel = entry.moduleResolved?.[b.module];
+            const provider = rel && index.files.get(path.resolve(index.root, rel));
+            const table = provider && lookup(provider);
+            const link = table?.members.get(name);
+            const route = alias(provider);
+            if (route === 'fixed') continue;
+            if (!tree || entry.parseRecovery || !link || link.typeOnly || b.typeOnly || table.open ||
+                provider.parseRecovery || route === 'mixed' || !link.origin.symbols.length) {
+                if (unusual) return { risk };
+                continue;
+            }
+            const owners = link.origin.symbols.filter(s => s.file === def.file && s.startLine === def.startLine &&
+                s.name === name && s.type === def.type);
+            if (!owners.length) continue;
+            if (owners.length !== 1 || link.origin.symbols.length !== 1) return { risk };
+            let matched = false;
+            for (const stmt of statements.get(b.line) || []) {
+                if (stmt.type !== (b.isReExport ? 'export_statement' : 'import_statement') ||
+                    publicName(stmt.childForFieldName('source')?.text) !== b.module) continue;
+                const key = stmt.startIndex + ':' + b.name;
+                if (inspected.has(key)) { matched = true; continue; }
+                inspected.add(key);
+                for (const item of stmt.descendantsOfType(b.isReExport ? 'export_specifier' : 'import_specifier')) {
+                    const token = item.childForFieldName('name'), as = item.childForFieldName('alias');
+                    if (token?.text !== b.name) continue;
+                    matched = true;
+                    if (stmt.hasError || token.startPosition.row !== token.endPosition.row) return { risk };
+                    const line = token.startPosition.row + 1;
+                    const existing = lines?.get(line);
+                    if (unusual && (existing || !b.isReExport && !as)) return { risk };
+                    const columns = [token.startPosition.column];
+                    if (as?.text === b.name) {
+                        if (unusual || as.startPosition.row !== token.startPosition.row) return { risk };
+                        columns.push(as.startPosition.column);
+                    }
+                    // A plain re-export of an escaped spelling retains the
+                    // old public key so consumers need no compensating edit.
+                    sites.push({ file, line, existing, columns, old: token.text, keep: unusual && !as,
+                        forward: b.isReExport, risk });
+                }
+            }
+            if (unusual && !matched) return { risk };
+        }
+    }
+    return { sites };
+}
+
+module.exports = { protectPublicAliases, namespaceSites, alternateIdentifier, esmImportSites };

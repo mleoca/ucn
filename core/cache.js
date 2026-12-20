@@ -1070,7 +1070,8 @@ function clearAllCaches() {
 // v406 (fix #962): Preserve same-line inline scripts, with ambiguous syntax recorded as recovery.
 // v407 (fix #968): Preserve split export declarations and default interface identity.
 // v408 (fix #983): Parse event handler bodies and preserve token positions through HTML references.
-const CACHE_FORMAT_VERSION = 408;
+// v409 (fix #970): Retain escaped identifier facts and resolve literal ESM source values.
+const CACHE_FORMAT_VERSION = 409;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -441,6 +441,40 @@ function unwrapObjectRegistry(node) {
     return null;
 }
 
+// The module specifier is the cooked string. Keep the original token
+// for edits, but resolve the same path the module loader sees (#970).
+function esmSource(node) {
+    const raw = node.text;
+    if (node.hasError || raw.length < 2 || raw[0] !== raw.at(-1)) return null;
+    const value = decodeJsSpelling(raw.slice(1, -1), true);
+    return value?.includes('\0') ? null : value;
+}
+
+// Capture the few escaped spellings once, while the parser has the
+// tree. Re-reading every source for every rename is costly, and ordinary
+// text matching cannot see these spellings. Keep one witness per name,
+// preferring a local identifier over a separately editable module key.
+function escapedIdentifierFacts(root) {
+    const found = new Map();
+    for (const token of root.descendantsOfType(['identifier', 'type_identifier',
+        'property_identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern'])) {
+        const spelling = token.text;
+        if (!spelling.includes('\\u')) continue;
+        const name = decodeJsSpelling(spelling, false);
+        if (!name || found.has(name) && !found.get(name).specifier) continue;
+        const spec = token.parent;
+        let specifier = spec.type === 'export_specifier' && sameNode(spec.childForFieldName('alias'), token);
+        if (!specifier && (spec.type === 'import_specifier' || spec.type === 'export_specifier') &&
+            sameNode(spec.childForFieldName('name'), token)) {
+            let parent = spec.parent;
+            while (parent && !parent.childForFieldName('source')) parent = parent.parent;
+            specifier = !!parent;
+        }
+        found.set(name, { name, spelling, line: token.startPosition.row + 1, ...(specifier && { specifier }) });
+    }
+    return [...found.values()];
+}
+
 function objectPropertyName(nameNode) {
     if (!nameNode) return null;
     if (nameNode.type === 'identifier' || nameNode.type === 'property_identifier') return nameNode.text;
@@ -2465,6 +2499,7 @@ function parse(code, parser) {
     callableAliases.sort((a, b) => a.startLine - b.startLine);
     markAmbientAugmentations(tree.rootNode, [functions, classes, stateObjects]);
     const { aliases: moduleValueAliases, assignedNames: moduleAssignedNames } = jsModuleValueAliases(tree.rootNode);
+    const escapedIdentifiers = code.includes('\\u') && escapedIdentifierFacts(tree.rootNode);
     const requiredForward = code.includes('require') &&
         jsRequiredForward(tree.rootNode, moduleAssignedNames, code.includes('\\u'));
 
@@ -2476,6 +2511,7 @@ function parse(code, parser) {
         stateObjects,
         callableAliases,
         ...(requiredForward && { requiredForward }),
+        ...(escapedIdentifiers?.length && { escapedIdentifiers }),
         ...(moduleValueAliases.length > 0 && { moduleValueAliases }),
         ...(moduleAssignedNames.length > 0 && { moduleAssignedNames }),
         ...(tree.rootNode.hasError && { parseRecovery: true, parseErrorRegions: parseErrorRegions(tree.rootNode) }),
@@ -6083,9 +6119,7 @@ function findImportsInCode(code, parser) {
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 if (child.type === 'string') {
-                    // Extract text without quotes
-                    const text = child.text;
-                    modulePath = text.slice(1, -1);
+                    modulePath = esmSource(child);
                 }
                 // TS import-equals: `import x = require('./y')` — the
                 // dependency edge was invisible to imports/exporters/graph/
@@ -6189,7 +6223,7 @@ function findImportsInCode(code, parser) {
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 if (child.type === 'string') {
-                    source = child.text.slice(1, -1);
+                    source = esmSource(child);
                 }
                 if (child.type === 'export_clause') {
                     for (let j = 0; j < child.namedChildCount; j++) {
@@ -6435,7 +6469,7 @@ function findExportsInCode(code, parser) {
             for (let i = 0; i < node.namedChildCount; i++) {
                 const child = node.namedChild(i);
                 if (child.type === 'string') {
-                    source = child.text.slice(1, -1);
+                    source = esmSource(child);
                 }
             }
 

@@ -17317,3 +17317,94 @@ describe('fix #971: a namespace rename checks the exact receiver and token', () 
         assert.strictEqual(contents['consumer.js'] ?? consumer, consumer);
     });
 });
+
+describe('fix #970: ESM source spellings and same-line references', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const source = 'export function load(s) {return s+1}';
+    const rename = index => {
+        const answer = execute(index, 'plan', { name: 'source.js:1:load', renameTo: 'replacement' });
+        assert.ok(answer.ok, answer.error);
+        return answer.result;
+    };
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' checks source tokens independently of the consumer line', () => {
+        const barrel = 'barrel.' + ext;
+        const files = {
+            'source.js': source,
+            [barrel]: 'export {load} from "./\\u0073ource.js";',
+            'escaped.js': 'export {\\u006coad} from "./source.js";',
+            'quoted.js': 'import {"lo\\x61d" as x} from "./source.js";export {x as load};',
+            'consumer.js': 'import {load} from "./' + barrel + '";export function run(){return load(3)}',
+            'other.js': 'import {load as fixed} from "./escaped.js";import {load} from "./quoted.js";\n' +
+                'export function run(){return load(3)+fixed(3)}',
+            'read.js': 'import {load} from "./\\x73ource.js";\nexport function read(){return load(3)}',
+            'prose.js': 'const label = "l\\u006fad"; // l\\u006fad',
+        };
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const { contents } = applyRenamePlan(dir, rename(index));
+            assert.strictEqual(contents['source.js'], source.replace('load', 'replacement'));
+            assert.strictEqual(contents[barrel], files[barrel].replace('load', 'replacement'));
+            assert.strictEqual(contents['escaped.js'], 'export {replacement as \\u006coad} from "./source.js";');
+            assert.strictEqual(contents['quoted.js'], 'import {replacement as x} from "./source.js";export {x as load};');
+            for (const file of ['consumer.js', 'read.js']) {
+                assert.strictEqual(contents[file], files[file].replaceAll('load', 'replacement'));
+            }
+            assert.strictEqual(contents['other.js'] ?? files['other.js'], files['other.js']);
+            assert.strictEqual(contents['prose.js'], undefined);
+            const api = execute(index, 'api', { file: barrel });
+            assert.ok(api.ok, api.error);
+            assert.ok(api.result.some(record => record.name === 'load' && record.type === 'function'));
+        } finally { rm(dir); }
+    });
+
+    for (const ext of ['js', 'jsx', 'ts', 'tsx', 'html']) it(ext + ' checks alternate local and destination spellings', () => {
+        for (const spelling of ['l\\u006fad', '\\u{72}eplacement']) {
+            const code = 'function load(s){return s+1}\nfunction run(){return ' + spelling + '(3)}';
+            const file = 'app.' + ext;
+            const dir = tmp({ [file]: ext === 'html' ? '<script>' + code + '</script>' : code });
+            try {
+                const plan = execute(idx(dir), 'plan', { name: file + ':1:load', renameTo: 'replacement' }).result;
+                assert.ok(plan.changes.length);
+                assert.ok(plan.changes.every(c => c.newExpression === undefined && c.reviewReason === 'ambiguous-binding'));
+                assert.ok(plan.changes.some(c => c.suggestion.includes(spelling)));
+            } finally { rm(dir); }
+        }
+    });
+
+    it('holds unresolved or type-only quoted source names', () => {
+        for (const statement of ['import {"load" as x} from "./missing";',
+            'export type {"load" as x} from "./source.js";']) {
+            const dir = tmp({ 'source.js': source, 'barrel.ts': statement });
+            try {
+                const changes = rename(idx(dir)).changes;
+                assert.ok(changes.length);
+                assert.ok(changes.every(c => c.newExpression === undefined && c.reviewReason === 'ambiguous-binding'));
+            } finally { rm(dir); }
+        }
+    });
+
+    it('retains the same escaped name evidence in workers and persisted indexes', () => {
+        const { saveCache, loadCache } = require('../core/cache');
+        const files = {
+            'source.js': source + '\nexport function run(){return l\\u006fad(3)}',
+            'user.ts': 'import {"load" as local} from "./\\x73ource.js";',
+        };
+        for (let i = 0; i < 101; i++) files['pad/' + i + '.js'] = 'function fn' + i + '(){}';
+        const dir = tmp(files);
+        try {
+            const worker = new ProjectIndex(dir), loaded = new ProjectIndex(dir);
+            worker.build(null, { quiet: true, workers: 2 });
+            assert.strictEqual(worker.lastBuildWorkerCount, 2);
+            const cache = path.join(dir, 'saved');
+            saveCache(worker, cache);
+            assert.strictEqual(loadCache(loaded, cache), true);
+            const sequential = new ProjectIndex(dir);
+            sequential.build(null, { quiet: true, workers: 0 });
+            const baseline = rename(sequential).changes;
+            assert.ok(baseline.some(c => c.suggestion.includes('l\\u006fad')));
+            assert.deepStrictEqual(rename(worker).changes, baseline);
+            assert.deepStrictEqual(rename(loaded).changes, baseline);
+        } finally { rm(dir); }
+    });
+});

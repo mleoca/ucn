@@ -7321,7 +7321,9 @@ function plan(index, name, options = {}) {
         (require('./python-rename').pythonReceiverRenameRisk(index, def, changes) ||
         (pythonProviders && !unresolvedPythonExports && require('./python-rename').uneditedPythonReceiver(
             index, def, readPlanUsages(), changes, pythonProviders, pythonStars)));
-    const esmPin = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className;
+    const jsSpelling = options.renameTo && planTraits?.nameReferenceFamily === 'js' && !privateRename && !def.className &&
+        changes.some(c => c.newExpression) && require('./esm-rename').alternateIdentifier(index, def, options.renameTo);
+    const esmPin = !jsSpelling && options.renameTo && planTraits?.nameReferenceFamily === 'js' && !def.className;
     let esmRisk = esmPin && require('./esm-rename').protectPublicAliases(index, def, changes, (change, columns) => {
             const edit = change._edit;
             const renamed = renameColumns(edit.rawSource, columns, edit.oldName, edit.newName, edit.aliasColumns).trim();
@@ -7353,6 +7355,30 @@ function plan(index, name, options = {}) {
             changes.push(change);
         }
     }
+    if (esmPin && !esmRisk && !jsSpelling) {
+        const { sites, risk } = require('./esm-rename').esmImportSites(index, def, changes);
+        esmRisk = risk;
+        for (const site of sites || []) {
+            const { file, line, existing, old, columns, forward } = site;
+            const renamed = options.renameTo + (site.keep ? ' as ' + old : '');
+            const edit = renameIdentifierTokens(index, file, line, old, renamed, columns);
+            if (edit.count !== columns.length || existing && !mergeTokenEdit(existing, edit)) {
+                esmRisk = site.risk;
+                break;
+            }
+            if (existing) continue;
+            const relative = index.files.get(file).relativePath;
+            if (changes.some(c => c.file === relative && c.line === line && c.newExpression)) {
+                esmRisk = site.risk;
+                break;
+            }
+            changes.push(tagTokenEdit({
+                file: relative, line, expression: edit.source, newExpression: edit.renamed,
+                suggestion: 'Update ' + (forward ? 'export' : 'import') + ': ' + edit.renamed,
+                ...(forward ? { isExport: true, editKind: 'export' } : { isImport: true, editKind: 'import' }),
+            }, edit));
+        }
+    }
     const dispatchRisk = options.renameTo && planTraits?.inherentMethodsPrecedeTraitImpls &&
         def.className && changes.some(change => change.newExpression) &&
         rustMethodRenameRisk(index, definitions, renameClosure, rustTraitSlot, planUnverified, planAccountParts);
@@ -7373,7 +7399,11 @@ function plan(index, name, options = {}) {
         site.dispatchVia === 'conditional-import');
     const conditionalMacro = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'conditional-prelude');
-    if (esmRisk) {
+    if (jsSpelling) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check the escaped identifier "' + jsSpelling.spelling + '" at ' + jsSpelling.file + ':' + jsSpelling.line +
+            ' before renaming "' + name + '". Escaped and ordinary spellings can bind the same name.');
+    } else if (esmRisk) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the exported name "' + name + '" at ' + esmRisk +
             ' before renaming. A public alias can keep its spelling when its source changes.');

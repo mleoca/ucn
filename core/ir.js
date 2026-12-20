@@ -284,6 +284,7 @@ function createFileIR({
         importAliases: parsed.imports?.aliases || null,
         ...(parsed.apiVisibility && { apiVisibility: parsed.apiVisibility }),
         moduleAssignedNames: [...(parsed.moduleAssignedNames || [])],
+        ...(parsed.escapedIdentifiers?.length && { escapedIdentifiers: parsed.escapedIdentifiers.map(e => ({ ...e })) }),
         ...(parsed.asyncClosureNames?.length > 0 && {
             asyncClosureNames: [...parsed.asyncClosureNames],
         }),
