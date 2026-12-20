@@ -16,7 +16,7 @@ const fs = require('fs');
 const { codeUnitCompare, NON_CALLABLE_TYPES } = require('./shared');
 const path = require('path');
 const { getCachedCalls } = require('./callers');
-const { AstSession, findDecl, registrationReader, registrationHandler } = require('./route-graph');
+const { AstSession, findDecl, registrationReader, registrationHandler, aspNetMethods } = require('./route-graph');
 const { getLanguageAdapter } = require('../languages');
 
 // ============================================================================
@@ -723,8 +723,6 @@ function buildCallbackEntrypointMap(index) {
                 if (call.name !== 'use' && (!call.firstStringArg || call.firstStringArgInterp)) continue;
                 if (pattern.framework === 'express' && call.argCount < 2) continue;
                 const route = registration?.path || call.firstStringArg;
-                const method = registration?.method || (pattern.id === 'aspnet-minimal-route'
-                    ? call.name.slice(3).toUpperCase() : call.name.toUpperCase());
                 // Most routes use anonymous functions. The parser already
                 // records that shape, so inspect the tree only where an
                 // inline name or a handler expression could be present.
@@ -735,6 +733,10 @@ function buildCallbackEntrypointMap(index) {
                     hasInlineNames = fileEntry.symbols?.some(d => d.bodyScopedName);
                 }
                 const args = anonymous && !hasInlineNames ? null : readArgs(call);
+                const method = call.name === 'MapMethods'
+                    ? aspNetMethods(args?.[1])?.join(', ') || 'HTTP'
+                    : registration?.method || (pattern.id === 'aspnet-minimal-route'
+                        ? call.name.slice(3).toUpperCase() : call.name.toUpperCase());
                 const first = call.name === 'use' && !call.firstStringArg ? 0
                     : lastOnly && args?.length ? args.length - 1 : call.name === 'MapMethods' ? 2 : 1;
                 // Keep parser evidence when no source view is available.

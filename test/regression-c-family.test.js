@@ -14,6 +14,56 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #914: ASP.NET MapMethods retains explicit HTTP verb restrictions', () => {
+    it('matches only the literal methods of arrays and collection expressions, including named arguments', () => {
+        const dir = tmp({
+            'Program.cs': [
+                'var app = WebApplication.Create();',
+                'static string Bulk() => "bulk";',
+                'static string Tags() => "tags";',
+                'static string Pins() => "pins";',
+                'static string Send() => "send";',
+                'app.MapMethods("/bulk", new[] {"GET", "POST"}, Bulk);',
+                'app.MapMethods("/tags", ["PUT", /* comma */ "DELETE"], Tags);',
+                'app.MapMethods("/pins", new string[] {"pAtch", "HEAD"}, Pins);',
+                'app.MapMethods("/send", handler: Send, httpMethods: new[] {@"POST", """PUT"""});',
+            ].join('\n'),
+            'client.js': [
+                'fetch("/bulk", {method:"GET"});',
+                'fetch("/bulk", {method:"DELETE"});',
+                'fetch("/tags", {method:"DELETE"});',
+                'fetch("/pins", {method:"POST"});',
+                'fetch("/send", {method:"PUT"});',
+            ].join('\n'),
+        });
+        try {
+            const index = idx(dir);
+            const { routes, bridges } = execute(index, 'endpoints', { bridge: true }).result;
+            assert.deepEqual(routes.map(r => [r.method, r.handler]), [
+                ['GET', 'Bulk'], ['POST', 'Bulk'], ['DELETE', 'Tags'], ['PUT', 'Tags'],
+                ['HEAD', 'Pins'], ['PATCH', 'Pins'], ['POST', 'Send'], ['PUT', 'Send'],
+            ]);
+            assert.deepEqual(bridges.map(b => b.request.line), [1, 3, 5]);
+            const entries = execute(index, 'entrypoints', { type: 'http' }).result;
+            assert.deepEqual(entries.map(e => e.name), ['Bulk', 'Tags', 'Pins', 'Send']);
+            assert.match(entries[0].evidence[0], /^GET, POST route handler/);
+        } finally { rm(dir); }
+    });
+
+    it('never narrows an incomplete or spread list to the known subset', () => {
+        const dir = tmp({ 'Program.cs': [
+            'app.MapMethods("/mixed", new[] {"GET", verb}, Show);',
+            'app.MapMethods("/spread", ["GET", ..more], Show);',
+            'app.MapMethods("/computed", ResolveMethods(), Show);',
+            'app.MapMethods("/escaped", new[] {"\\u0047ET"}, Show);',
+        ].join('\n') });
+        try {
+            const routes = execute(idx(dir), 'endpoints', {}).result.routes;
+            assert.deepEqual(routes.map(r => r.method), ['ALL', 'ALL', 'ALL', 'ALL']);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #858: ASP.NET minimal API handlers belong to their exact registration', () => {
     it('keeps multiline method groups and adjacent callbacks separate from lambda bodies', () => {
         const dir = tmp({ 'Program.cs': [

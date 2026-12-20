@@ -908,12 +908,15 @@ function extractServerRoutes(index) {
             // same line in the same scope (a reference inside an inline
             // handler's body is not the handler).
             let handlerName = null;
+            let methods = call.methodFirstRoute?.methods;
             if (r.framework === 'aspnet-minimal') {
                 // ASP.NET passes the delegate last. A callback in an
                 // adjacent invocation, or called inside a lambda, is not
                 // that delegate. Use the same argument as entrypoints.
                 readArgs ||= routeGraph.registrationReader(index, filePath);
-                handlerName = routeGraph.registrationHandler(readArgs(call)?.at(-1)) || '<anonymous>';
+                const args = readArgs(call);
+                handlerName = routeGraph.registrationHandler(args?.at(-1)) || '<anonymous>';
+                if (call.name === 'MapMethods') methods = routeGraph.aspNetMethods(args?.[1]);
             } else if (Array.isArray(call.handlerArgs) && call.handlerArgs.length > 0) {
                 // Echo takes the handler first and middleware after it;
                 // the other routers take middleware first, handler last.
@@ -936,8 +939,8 @@ function extractServerRoutes(index) {
             // method router serves (fix #383).
             const variants = Array.isArray(call.methodRouter) && call.methodRouter.length > 0
                 ? call.methodRouter.map(m => ({ method: m.method, handler: m.handler || '<anonymous>' }))
-                : call.methodFirstRoute
-                    ? call.methodFirstRoute.methods.map(method => ({ method, handler: handlerName }))
+                : methods
+                    ? methods.map(method => ({ method, handler: handlerName }))
                     : [{ method: r.method, handler: handlerName }];
 
             const prefixes = routerPrefixesOf(call);

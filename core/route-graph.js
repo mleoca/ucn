@@ -148,7 +148,9 @@ function namedChildren(node) {
 }
 
 function isComment(node) {
-    return node && node.type.includes('comment');
+    // Inside an aliased grammar rule an extra can present the alias's
+    // type (e.g. C# collection expressions). Its grammar type is stable.
+    return node && (node.isExtra ? node.grammarType || node.type : node.type).includes('comment');
 }
 
 function unwrap(node) {
@@ -1891,11 +1893,44 @@ function registrationReader(index, file) {
         }
         const args = field(node, 'arguments');
         if (!args) return null;
-        return namedChildren(args).filter(n => !isComment(n)).map(n => {
+        const values = namedChildren(args).filter(n => !isComment(n));
+        // ASP.NET permits the two named arguments in either order. Keep
+        // the HTTP method collection before the handler for both readers.
+        if (call.name === 'MapMethods' && values.length === 3 &&
+            field(values[2], 'name')?.text === 'httpMethods') {
+            [values[1], values[2]] = [values[2], values[1]];
+        }
+        return values.map(n => {
             if (n.type === 'argument') n = namedChildren(n).filter(c => !isComment(c)).at(-1);
             return unwrap(n);
         });
     };
+}
+
+// MapMethods accepts an IEnumerable<string>. Only a complete literal
+// collection restricts the route. An expression or spread in the list
+// keeps the existing method-unknown fallback instead of dropping verbs.
+function aspNetMethods(value) {
+    let list = value;
+    if (value?.type === 'implicit_array_creation_expression' || value?.type === 'array_creation_expression') {
+        list = namedChildren(value).find(n => n.type === 'initializer_expression');
+    } else if (value?.type !== 'collection_expression' && value?.type !== 'element_binding_expression') {
+        return null;
+    }
+    if (!list || list.hasError) return null;
+    const methods = new Set();
+    for (let item of namedChildren(list)) {
+        if (isComment(item)) continue;
+        if (item.type === 'argument' || item.type === 'expression_element') {
+            item = namedChildren(item).find(n => !isComment(n));
+        }
+        if (!['string_literal', 'verbatim_string_literal', 'raw_string_literal'].includes(item?.type) ||
+            item.text.includes('\\')) return null;
+        const method = readLiteral(item)?.toUpperCase();
+        if (!method || !/^[A-Z][A-Z-]*$/.test(method) || method === 'ALL' || method === 'USE') return null;
+        methods.add(method);
+    }
+    return methods.size ? [...methods] : null;
 }
 
 function registrationHandler(node) {
@@ -1950,6 +1985,7 @@ module.exports = {
     locateSpan,
     registrationReader,
     registrationHandler,
+    aspNetMethods,
     evalString,
     hasUnresolved,
     unresolved,
