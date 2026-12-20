@@ -4906,12 +4906,14 @@ function findCppUsingFacts(tree) {
         }
         const groups = conditionalGroupsOf(node);
         const location = {
-            line: node.startPosition.row + 1,
+            line: node.startPosition.row + 1, column: node.startPosition.column,
             ...(groups.length > 0 && { ppGroups: groups }),
             ...(enclosingNamespace(node) && { namespace: enclosingNamespace(node) }),
             ...(block && {
                 scopeStartLine: block.startPosition.row + 1,
                 scopeEndLine: block.endPosition.row + 1,
+                scopeStartColumn: block.startPosition.column,
+                scopeEndColumn: block.endPosition.column,
             }),
         };
         if (node.type === 'namespace_alias_definition') {
@@ -5827,6 +5829,7 @@ function buildVariableTypes(tree) {
                 ...(pointers === 0 && arrays === 0 && { valueDeclarator: true }),
                 ...(declConst !== undefined && arrays === 0 && pointers <= 1 && { declConst, pointers }),
                 ...(typeNamespace?.name === type && { typeNamespace: typeNamespace.namespace }),
+                ...(typeNamespace?.location && { typeLocation: typeNamespace.location }),
                 declaredAt: node.type === 'parameter_declaration'
                     ? scope.startIndex : declarator.startIndex,
                 scopeStart: scope.startIndex,
@@ -5978,7 +5981,7 @@ function buildVariableTypes(tree) {
             candidate.scope.startIndex <= use.at &&
             use.at < candidate.scope.endIndex)) {
             addBindings(candidate.node, candidate.type, candidate.pointeeType,
-                candidate.scope, [candidate.direct]);
+                candidate.scope, [candidate.direct], undefined, writtenTypeNamespace(candidate.node.childForFieldName('type')));
         }
     }
     for (const candidate of autoElementInitializers) {
@@ -5995,6 +5998,12 @@ function buildVariableTypes(tree) {
                 [candidate.declarator]);
         }
     }
+    // A copy or decltype keeps the type's original lookup position,
+    // including across a nested using-declaration.
+    const copiedType = binding => ({
+        name: binding.type, namespace: binding.typeNamespace,
+        location: binding.typeLocation || { line: binding.origin.line, column: binding.origin.column },
+    });
     // In source order, each sees the bindings before it (fix #434).
     autoCopyInitializers.sort((a, b) => a.node.startIndex - b.node.startIndex);
     for (const candidate of autoCopyInitializers) {
@@ -6008,7 +6017,7 @@ function buildVariableTypes(tree) {
         const source = sources[0];
         if (source?.type && source.valueDeclarator && !source.pointeeType) {
             addBindings(candidate.node, source.type, undefined, candidate.scope, [candidate.declarator],
-                undefined, undefined, false);
+                undefined, copiedType(source), false);
         }
     }
     // In source order: `decltype(copy) c2` sees the binding `copy` got.
@@ -6026,7 +6035,7 @@ function buildVariableTypes(tree) {
         // has its type.
         if (operand?.type && operand.valueDeclarator && !operand.pointeeType) {
             addBindings(candidate.node, operand.type, undefined, candidate.scope, candidate.declarators,
-                undefined, undefined, false);
+                undefined, copiedType(operand), false);
         }
     }
     // Bindings are complete before call extraction. Partition by spelling
@@ -6056,8 +6065,10 @@ function buildVariableTypes(tree) {
         evidence: (name, atNode) => {
             const binding = resolveBinding(name, atNode);
             return { receiverTypeSource: binding?.origin?.source || 'unknown',
-                ...(binding && { receiverTypeEvidence: { ...binding.origin, name, type: binding.type } }),
-                ...(binding?.typeNamespace && { receiverTypeNamespace: binding.typeNamespace }),
+                ...(binding && { receiverTypeEvidence: { ...binding.origin, name, type: binding.type,
+                    ...(binding.typeLocation && { typeLocation: binding.typeLocation }) } }),
+                // The empty namespace spells an explicit global ::T.
+                ...(binding?.typeNamespace != null && { receiverTypeNamespace: binding.typeNamespace }),
             };
         },
         getPointee: (name, atNode) =>
@@ -7842,7 +7853,7 @@ function parse(code, parser, mode, options = {}) {
             if (markers.length > 0) result.macroScopeMarkers = markers;
             const primaryUsings = findCppUsingFacts(tree);
             const originalUsings = literal ? findCppUsingFacts(literal) : primaryUsings;
-            const key = fact => `${fact.line}:${fact.kind}:${fact.target}`;
+            const key = fact => `${fact.line}:${fact.column}:${fact.kind}:${fact.target}`;
             const original = new Map(originalUsings.map(fact => [key(fact), fact]));
             const usings = mergeExtracted(primaryUsings, originalUsings, key).map(fact => {
                 const groups = original.get(key(fact))?.ppGroups;

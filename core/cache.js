@@ -1074,7 +1074,8 @@ function clearAllCaches() {
 // v410 (fix #981): Carry module and local bindings into JavaScript callback and adapter references.
 // v411 (fix #991): Index the terminal token and explicit path of qualified C++ object calls.
 // v412 (fix #997): Persist imported Python namespace sites for dictionary and attribute operations.
-const CACHE_FORMAT_VERSION = 412;
+// v413 (fix #1005): Preserve C++ using positions, explicit global qualification and copied type locations.
+const CACHE_FORMAT_VERSION = 413;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

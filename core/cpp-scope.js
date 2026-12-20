@@ -346,6 +346,11 @@ function _usingsInScope(index, context, visibleFiles) {
     const take = (file, fact) => {
         if (file === context.file) {
             if (fact.line > context.line) return;
+            if (Number.isInteger(context.column)) {
+                if (fact.line === context.line && fact.column > context.column) return;
+                if (fact.scopeStartLine === context.line && context.column < fact.scopeStartColumn) return;
+                if (fact.scopeEndLine === context.line && context.column >= fact.scopeEndColumn) return;
+            }
             if (fact.ppGroups?.some(group => {
                 const branch = _branchAt(group, context.line);
                 return branch >= 0 && branch !== _branchAt(group, fact.line);
@@ -533,7 +538,7 @@ function resolveQualifier(index, context, spelling, visibleFiles, depth = 0, opt
     }
     if (depth > MAX_ALIAS_HOPS) return { kind: 'unknown', why: 'alias-depth' };
     const origin = context.origin || context.file;
-    const cacheKey = `${origin}\0${context.file}\0${context.line}\0${context.className || ''}\0${plain}` +
+    const cacheKey = `${origin}\0${context.file}\0${context.line}:${context.column ?? ''}\0${context.className || ''}\0${plain}` +
         `${declarationsOnly ? '\0d' : ''}${options.externalTypes ? '\0external' : ''}${values ? `\0v:${options.valueSite?.index ?? ''}` : ''}${context.namespace != null ? `\0ns:${context.namespace}` : ''}`;
     const state = _state(index);
     if (state.resolved.has(cacheKey)) return state.resolved.get(cacheKey);

@@ -14,6 +14,59 @@ const {
     mergeExtracted,
 } = require('../languages/c-family');
 
+describe('fix #1005: homonymous C++ receiver types are resolved at their declarations', () => {
+    const file = 'app.cpp';
+    const types = [
+        'struct Token {Token(int=0){} int choose(int)const{return 11;}};',
+        'namespace api {struct Token {Token(int=0){} int choose(int)const{return 22;}};}',
+    ];
+    const check = (scope, setup, expected, expression = 't.choose(3)') => {
+        const caller = 'int invoke(){' + setup + 'return ' + expression + ';}';
+        const text = [...types, 'namespace a=api; int make(){return 1;}',
+            scope ? 'namespace api{' + caller + '}' : caller].join('\n');
+        const dir = tmp({ [file]: text });
+        try {
+            const index = idx(dir);
+            for (const line of [1, 2]) {
+                const opts = { file, line, name: 'choose' };
+                const ctx = execute(index, 'show', opts).result.context;
+                const impact = execute(index, 'impact', opts).result;
+                const trace = execute(index, 'trace', { ...opts, direction: 'callers', depth: 1 }).result;
+                const lines = line === expected ? [4] : [];
+                assert.ok(ctx.meta.account.conserved && impact.account.conserved);
+                assert.deepStrictEqual(ctx.callers.map(c => c.line), lines, caller);
+                assert.deepStrictEqual(impact.byFile.flatMap(f => f.sites.map(s => s.line)), lines, caller);
+                assert.deepStrictEqual(trace.tree.children.flatMap(c => c.callLines || []), lines, caller);
+                const plan = execute(index, 'plan', { ...opts, renameTo: 'deliver' }).result;
+                assert.strictEqual(plan.changes.some(c => c.line === 4 && c.newExpression?.includes('deliver(3)')),
+                    line === expected, caller);
+                if (line !== expected) assert.ok(ctx.unverifiedCallers.some(c => c.reason === 'ambiguous-binding'));
+            }
+            const out = index.context('invoke');
+            assert.ok(out.meta.calleeAccount.conserved);
+            assert.deepStrictEqual(out.callees.filter(c => c.name === 'choose').map(c => c.startLine), [expected], caller);
+        } finally { rm(dir); }
+    };
+
+    it('respects written namespaces, global qualification, pointers and direct initialization', () => {
+        check(false, 'api::Token t;', 2);
+        check(false, 'api::Token t(make());', 2);
+        check(false, 'a::Token value; a::Token* t=&value;', 2, 't->choose(3)');
+        check(true, 'Token t;', 2);
+        check(true, '::Token t;', 1);
+    });
+    it('respects the order and scope of a using-declaration on the same row', () => {
+        check(false, 'Token t;using api::Token;', 1);
+        check(false, 'using api::Token; Token t;', 2);
+        check(false, '{using api::Token;} Token t;', 1);
+    });
+    it('preserves the original lookup when copying a variable or using decltype', () => {
+        check(false, 'api::Token x;auto t=x;', 2);
+        check(false, 'api::Token x;decltype(x) t;', 2);
+        check(false, 'Token x;using api::Token;auto t=x;', 1);
+    });
+});
+
 describe('fix #991: C++ qualified object calls name the member after the qualifier', () => {
     const file = 'app.cpp';
     const base = [

@@ -2113,6 +2113,15 @@ function findCallers(index, name, options = {}) {
                     }
                 }
 
+                if (call.receiverType && langTraits(fileEntry.language)?.callExpressionSyntax === 'cpp' &&
+                    pinnedLanguageTargets.length && pinnedLanguageTargets.every(t => t.className === call.receiverType)) {
+                    const type = _cppObjectClass(index, filePath, call);
+                    if (type !== undefined && (!type || !pinnedLanguageTargets.some(t =>
+                        ownerDefinitionOf(index, t) === type))) {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
+                        continue;
+                    }
+                }
                 if (call.memberQualifier && _ambiguousMemberQualifier(index, call)) {
                     routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
                     continue;
@@ -10624,7 +10633,14 @@ function findCallees(index, definition, options = {}) {
                     const isCallableRT = (s) => isCallableMember(s) ||
                         (s.type === 'field' && s.fieldType && /^func\b/.test(s.fieldType));
                     // Same-class overload selection by static call shape (fix #268)
-                    const receiverOriginFile = directReceiverFlow?.fromFile ||
+                    const cppType = typeName === call.receiverType &&
+                        langTraits(language)?.callExpressionSyntax === 'cpp'
+                        ? _cppObjectClass(index, def.file, call) : undefined;
+                    if (cppType === null) {
+                        noteUnverified(siteId, call, 'ambiguous-binding');
+                        continue;
+                    }
+                    const receiverOriginFile = cppType?.file || directReceiverFlow?.fromFile ||
                         call.receiverTypeFlowFile ||
                         fieldHopInfo?.fromFile ||
                         (call.receiverType
@@ -10639,10 +10655,10 @@ function findCallees(index, definition, options = {}) {
                     // #389) denotes one definition here: the local in scope,
                     // else the file's module-level one; members of the other
                     // same-name types are not this receiver's.
-                    const receiverTypeDefinition = typeName && receiverOriginFile
+                    const receiverTypeDefinition = cppType || (typeName && receiverOriginFile
                         ? _scopedTypeDefinitionAt(index, receiverOriginFile, typeName,
                             receiverOriginFile === def.file ? call.line : null)
-                        : null;
+                        : null);
                     const acceptsReceiverDefinition = constructedClass || aliasedClass ? isCallableRT : symbol =>
                         isCallableRT(symbol) &&
                         (!receiverTypeDefinition || !ownerDefinitionOf(index, symbol) ||
@@ -17478,6 +17494,32 @@ function _importRebinding(index, fileEntry, filePath, name, definition) {
     };
     visit(tree.rootNode);
     return assigned > 0 && aliases === assigned ? 'alias' : 'rebound';
+}
+
+// A C++ object declaration can select between same-spelled classes in
+// different namespaces, even in one file. Use the existing qualifier
+// lookup at the declaration, before the call's scope can hide that name.
+// undefined: ordinary receiver lookup. null: the spelling is ambiguous.
+function _cppObjectClass(index, file, call) {
+    const name = call.receiverType;
+    const site = call.receiverTypeEvidence;
+    if (!name || !site || site.type !== name || !call.isMethod || call.isPathCall ||
+        call.memberQualifier || call.receiverTypeFlowFile) return;
+    const types = classDefsNamed(index, name);
+    if (types.unique || types.hasScoped) return;
+    const choices = types.entries.filter(e =>
+        langTraits(index.files.get(e.def.file)?.language)?.callExpressionSyntax === 'cpp');
+    if (choices.length < 2 || new Set(choices.map(e => cppEffectiveNamespace(index, e.def))).size < 2) return;
+    const location = site.typeLocation || site;
+    if (!Number.isInteger(location.line)) return null;
+    const enclosing = index.findEnclosingFunction(file, location.line, true, location);
+    const spelling = call.receiverTypeNamespace == null ? name : call.receiverTypeNamespace + '::' + name;
+    const resolved = resolveCppQualifier(index, {
+        file, line: location.line, column: location.column, className: enclosing?.className || null,
+        namespace: enclosing ? cppEffectiveNamespace(index, enclosing) : undefined,
+    }, spelling, _cppVisibleFiles(index, file));
+    if (resolved.kind !== 'type' || !resolved.visible || resolved.classes.length !== 1) return null;
+    return choices.find(e => e.def === resolved.classes[0])?.def || null;
 }
 
 // In obj.Base::f(), Base can be an injected class name visible only
