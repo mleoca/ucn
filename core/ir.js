@@ -314,6 +314,9 @@ function createFileIR({
         // Where the file's string literals are (core/string-regions.js);
         // an empty string when it has none.
         ...(typeof parsed.stringRegions === 'string' && { stringRegions: parsed.stringRegions }),
+        ...(parsed.pythonNamespaceSites?.length && {
+            pythonNamespaceSites: parsed.pythonNamespaceSites.map(site => ({ ...site, modules: [...site.modules] })),
+        }),
         // The file's identifiers Python reads under another spelling (NFKC,
         // core/python-binding-identity.js), when analysis read them; an
         // empty list when it has none.

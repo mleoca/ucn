@@ -275,7 +275,7 @@ function pythonReceiverRenameRisk(index, def, changes) {
 // attribute (fix #977). Resolve only paths actually observed on a receiver.
 // These origins include alternatives: they may withdraw an edit, never
 // grant one. Keep the operation cache free of syntax nodes.
-function moduleReceiverChecker(index, providers) {
+function moduleOriginReader() {
     const { pythonScopeBindings, pythonResolvedOrigins, pythonImportedIdentity } = require('./python-binding-identity');
     const { referenceScopeNode } = require('../languages/lexical-scope');
     // The generic identity joins module and member with a dot. With
@@ -306,6 +306,12 @@ function moduleReceiverChecker(index, providers) {
         if (sites.length && sites.every(site => ['parameters', 'typed_parameter'].includes(site.node.parent?.type))) return [];
         return pythonResolvedOrigins(node, memo);
     }
+    return { origins, importOrigin };
+}
+
+function moduleReceiverChecker(index, providers) {
+    const { pythonScopeBindings, pythonResolvedOrigins } = require('./python-binding-identity');
+    const { origins, importOrigin } = moduleOriginReader();
     const forwarded = new Map();
     function memberOrigins(file, name) {
         const key = file + '\0' + name;
@@ -380,32 +386,85 @@ function pythonRuntimeMemberRisk(index, def, providers, checker) {
         }
     }
     for (const [file, entry] of index.files) {
-        if (!entry.reflectionSites?.length || !langTraits(entry.language)?.assignmentDeclaresLocal) continue;
-        const rows = new Map();
-        for (const site of entry.reflectionSites) {
-            if (!['getattr', 'setattr', 'delattr', 'hasattr'].includes(site.kind) || !matches(site)) continue;
-            // getattr(mod, x) for x in dir(mod) names nothing specific.
-            // A dynamic write can install the old binding.
-            if (!site.name && !site.patterns && !['setattr', 'delattr'].includes(site.kind)) continue;
-            if (!rows.has(site.line)) rows.set(site.line, []);
-            rows.get(site.line).push(site);
-        }
-        if (!rows.size) continue;
-        const tree = fileTree(index, file, entry);
-        if (!tree) continue;
-        const memo = new Map();
-        for (const call of tree.rootNode.descendantsOfType('call')) {
-            const line = call.startPosition.row + 1;
-            const sites = rows.get(line);
-            if (!sites?.some(site => site.expression === call.text ||
-                (site.expression.endsWith('...') && call.text.startsWith(site.expression.slice(0, -3))))) continue;
-            const owner = call.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
-            if (checker.origins(owner, memo).some(module => checker.reaches(file, module, new Set()))) {
-                return { file: entry.relativePath, line };
+        if (!entry.pythonNamespaceSites) continue;
+        for (const site of entry.pythonNamespaceSites) {
+            if (matches(site) && site.modules.some(module => checker.reaches(file, module, new Set()))) {
+                return { file: entry.relativePath, line: site.line };
             }
         }
     }
     return null;
+}
+
+// Sparse source-only inventory (fix #997). The parser has both the tree
+// and reflection facts here. Retain possible imported module names, never
+// nodes or resolved files: a provider can change without another parse.
+function pythonNamespaceSites(tree, source, reflectionSites) {
+    const rows = new Map();
+    for (const site of reflectionSites || []) {
+        if (!['getattr', 'setattr', 'delattr', 'hasattr'].includes(site.kind)) continue;
+        // An open read (getattr(mod, x) for x in dir(mod)) names nothing
+        // specific. An open write can install the old binding.
+        if (!site.name && !site.patterns && !['setattr', 'delattr'].includes(site.kind)) continue;
+        if (!rows.has(site.line)) rows.set(site.line, []);
+        rows.get(site.line).push(site);
+    }
+    const special = ['__dict__', '__setattr__', '__delattr__', '__getattribute__'];
+    const attributes = special.some(key => source.includes(key));
+    const vars = source.includes('vars');
+    if (!tree || (!rows.size && !attributes && !vars)) return [];
+    const { classifyNameExpression } = require('./reflection');
+    const { pythonResolvedOrigins } = require('./python-binding-identity');
+    const { origins } = moduleOriginReader();
+    const memo = new Map();
+    const sites = [];
+    function add(node, owner, key) {
+        if (!key || !owner) return;
+        const modules = origins(owner, memo);
+        if (!modules.length) return;
+        sites.push({
+            line: node.startPosition.row + 1, modules,
+            ...(key.name && { name: key.name }),
+            ...(key.patterns && { patterns: key.patterns }),
+            ...(key.dynamic && { dynamic: true }),
+        });
+    }
+    function namespaceKey(value) {
+        const parent = value.parent;
+        let key;
+        if (parent?.type === 'subscript' && sameNode(parent.childForFieldName('value'), value)) {
+            key = parent.childForFieldName('subscript');
+        } else if (parent?.type === 'call' && sameNode(parent.childForFieldName('function'), value)) {
+            key = parent.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
+        } else if (parent?.type === 'attribute' &&
+            ['keys', 'items', 'values'].includes(parent.childForFieldName('attribute')?.text)) return null;
+        // A namespace or bound method passed on can receive any key.
+        return key ? classifyNameExpression(key, { language: 'python' }) : { dynamic: true };
+    }
+    if (vars || rows.size) {
+        for (const call of tree.rootNode.descendantsOfType('call')) {
+            const line = call.startPosition.row + 1;
+            const arg = () => call.childForFieldName('arguments')?.namedChildren.find(n => n.type !== 'comment');
+            for (const site of rows.get(line) || []) {
+                if (site.expression === call.text ||
+                    (site.expression.endsWith('...') && call.text.startsWith(site.expression.slice(0, -3)))) {
+                    add(call, arg(), site);
+                }
+            }
+            if (!vars) continue;
+            const fn = call.childForFieldName('function');
+            if (fn?.text === 'vars' && pythonResolvedOrigins(fn, memo).includes('builtins.vars')) {
+                add(call, arg(), namespaceKey(call));
+            }
+        }
+    }
+    if (attributes) {
+        for (const access of tree.rootNode.descendantsOfType('attribute')) {
+            if (!special.includes(access.childForFieldName('attribute')?.text)) continue;
+            add(access, access.childForFieldName('object'), namespaceKey(access));
+        }
+    }
+    return sites.sort((a, b) => a.line - b.line);
 }
 
 function uneditedPythonReceiver(index, def, usages, changes, providers, stars) {
@@ -474,4 +533,4 @@ function pythonMethodRenameRisk(index, def, usages, changes) {
     });
 }
 
-module.exports = { pythonMethodRenameRisk, pythonAlternativeImports, pythonReceiverRenameRisk, uneditedPythonReceiver };
+module.exports = { pythonNamespaceSites, pythonMethodRenameRisk, pythonAlternativeImports, pythonReceiverRenameRisk, uneditedPythonReceiver };

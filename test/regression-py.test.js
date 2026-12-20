@@ -16,6 +16,60 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #997: sparse Python module namespace evidence survives workers and cache history', () => {
+    const { clearProjectCache } = require('../core/cache');
+    const base = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4',
+        'app.py': 'import api, relay\ndef run(): return api.choose(1)',
+    };
+    const plan = index => execute(index, 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+    const prefix = 'import api as svc, other\n';
+    it('holds a namespace or a setter even when passed through a local alias', () => {
+        for (const source of [
+            'vars(svc)["choose"] = other.choose',
+            'svc.__dict__["choose"] = other.choose',
+            'members = vars(svc)\nmembers["choose"] = other.choose',
+            'target = svc\ntarget.__setattr__("choose", other.choose)',
+            'replace = svc.__setattr__\nreplace("choose", other.choose)',
+            'svc.__dict__.update(choose=other.choose)',
+        ]) {
+            const dir = tmp({ ...base, 'relay.py': prefix + source });
+            try {
+                const result = plan(idx(dir));
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), source);
+                assert.ok(result.changes.every(c => !c.newExpression), source);
+            } finally { rm(dir); }
+        }
+    });
+    it('indexes owner and key, drops redundant sites and rechecks edits from cache', () => {
+        const dir = tmp({ ...base,
+            'relay.py': prefix + 'svc.__dict__["choose"] = other.choose\nsetattr(other, "unused", svc.choose)',
+            'plain.py': 'class Box:\n    def run(self): return self.__dict__["choose"]',
+        });
+        try {
+            const parallel = new ProjectIndex(dir);
+            parallel.build(null, { quiet: true, workers: 2 });
+            parallel.saveCache();
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache());
+            for (const index of [idx(dir), parallel, cached]) {
+                assert.strictEqual(index.files.get(path.join(dir, 'plain.py')).pythonNamespaceSites, undefined);
+                assert.deepStrictEqual(index.files.get(path.join(dir, 'relay.py')).pythonNamespaceSites, [
+                    { line: 2, modules: ['api'], name: 'choose' },
+                    { line: 3, modules: ['other'], name: 'unused' },
+                ]);
+                assert.ok(plan(index).changes.every(c => !c.newExpression));
+            }
+            fs.writeFileSync(path.join(dir, 'relay.py'), prefix + 'svc.__dict__["other"] = other.choose\n');
+            cached.build(null, { quiet: true, workers: 0 });
+            assert.ok(plan(cached).changes.some(c => c.newExpression?.includes('api.deliver(1)')));
+        } finally { clearProjectCache(dir); rm(dir); }
+    });
+});
+
 describe('fix #980: a Python method reference can outlive a class alias', () => {
     const { applyRenamePlan } = require('./helpers');
     const base = {
