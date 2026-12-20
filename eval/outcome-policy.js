@@ -420,8 +420,21 @@ function deleteVerdictFromAssessment(doc) {
 // ── Judge-output parsing (error keys are line-INDEPENDENT so deletions that
 //    shift line numbers do not manufacture phantom "new" errors) ─────────────
 
-function truncateMessage(message) {
-    return String(message || '').replace(/\s+/g, ' ').trim().slice(0, 160);
+// Diagnostic identity must survive a rename at any position. A clipped
+// key can split the new identifier before folding it back, or hide a
+// genuine error whose text differs only after a common prefix (#934).
+function normalizeDiagnosticMessage(message) {
+    return String(message || '').replace(/\s+/g, ' ').trim();
+}
+
+// Only clip text at the reporting boundary, after matching and counting.
+function errorSamples(keys) {
+    return keys.slice(0, 3).map(key => key.length <= 256 ? key : key.slice(0, 255) + '…');
+}
+
+function diffRenameErrors(baselineKeys, afterKeys, oldName, newName) {
+    const pattern = identifierRegex(newName);
+    return diffErrorKeys(baselineKeys, afterKeys.map(key => key.replace(pattern, () => oldName)));
 }
 
 /** Diagnostic paths as the judges print them → repo-relative, slash-separated. */
@@ -442,7 +455,7 @@ function parseGoDiagnostics(text) {
         const match = line.match(/^(.+?\.go):(\d+)(?::\d+)?:\s*(.+)$/);
         if (!match) continue;
         diagnostics.push({
-            key: `${match[1]}|${truncateMessage(match[3])}`,
+            key: `${match[1]}|${normalizeDiagnosticMessage(match[3])}`,
             file: normalizeDiagnosticFile(match[1]),
             line: Number(match[2]),
         });
@@ -464,7 +477,7 @@ function parseCargoDiagnostics(text) {
     for (const raw of String(text || '').split('\n')) {
         const match = raw.match(/^(.+?\.rs):(\d+):(\d+):\s*error(?:\[[^\]]+\])?:\s*(.+)$/);
         if (!match) continue;
-        const key = `${match[1]}|${truncateMessage(match[4])}`;
+        const key = `${match[1]}|${normalizeDiagnosticMessage(match[4])}`;
         const identity = `${key}\0${match[2]}`;
         if (seen.has(identity)) continue;
         seen.add(identity);
@@ -498,7 +511,7 @@ function parsePyrightDiagnostics(doc, root) {
         const startLine = diag.range && diag.range.start &&
             Number.isInteger(diag.range.start.line) ? diag.range.start.line + 1 : null;
         diagnostics.push({
-            key: `${file}|${diag.rule || ''}|${truncateMessage(diag.message)}`,
+            key: `${file}|${diag.rule || ''}|${normalizeDiagnosticMessage(diag.message)}`,
             file: normalizeDiagnosticFile(file),
             line: startLine,
         });
@@ -523,7 +536,7 @@ function parseJavacDiagnostics(text, root) {
         if (!match) continue;
         let file = match[1];
         if (prefix && file.startsWith(prefix)) file = file.slice(prefix.length);
-        const key = `${file}|${truncateMessage(match[3])}`;
+        const key = `${file}|${normalizeDiagnosticMessage(match[3])}`;
         const identity = `${key}\0${match[2]}`;
         if (seen.has(identity)) continue;
         seen.add(identity);
@@ -545,7 +558,7 @@ function parseTscDiagnostics(text) {
         const match = raw.match(/^(.+?)\((\d+),(\d+)\):\s*error\s+(TS\d+):\s*(.+)$/);
         if (!match) continue;
         diagnostics.push({
-            key: `${match[1]}|${match[4]}|${truncateMessage(match[5])}`,
+            key: `${match[1]}|${match[4]}|${normalizeDiagnosticMessage(match[5])}`,
             file: normalizeDiagnosticFile(match[1]),
             line: Number(match[2]),
         });
@@ -1233,6 +1246,9 @@ module.exports = {
     evaluateCheckCoverage,
     unsupportedCheckPairs,
     normalizeDiagnosticFile,
+    normalizeDiagnosticMessage,
+    errorSamples,
+    diffRenameErrors,
     parseGoDiagnostics,
     parseCargoDiagnostics,
     parsePyrightDiagnostics,

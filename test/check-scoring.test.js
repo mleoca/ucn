@@ -128,6 +128,28 @@ describe('fix #808: TypeScript matrix compiler inputs', () => {
     });
 });
 
+describe('fix #934: toolchain error identity includes the entire message', () => {
+    for (const [language, prefix] of [
+        ['ts', 'a.ts(2,1): error TS2554: '],
+        ['go', 'a.go:2:1: '],
+        ['rs', 'a.rs:2:1: error[E0061]: '],
+        ['java', 'A.java:2: error: '],
+        ['cs', 'A.cs(2,1): error CS7036: '],
+        ['cpp', 'a.cpp:2:1: error: '],
+        ['py', ''],
+    ]) it('keeps new errors after a common prefix in ' + language, () => {
+        const run = name => {
+            const message = 'Argument '.repeat(25) + name;
+            return scoring.locate(language, language === 'py' ? JSON.stringify({
+                generalDiagnostics: [{ file: 'a.py', severity: 'error', message, range: { start: { line: 1 } } }],
+            }) : prefix + message, ROOT);
+        };
+        const placed = scoring.placeNewErrors(run('old'), run('new'), new Map(), true);
+        assert.strictEqual(placed.outside, 1);
+        assert.ok(placed.outsideKeys[0].endsWith('new'));
+    });
+});
+
 describe('fix #511: judges read with their locations', () => {
     it('tsc: an error line, not its related information', () => {
         const text = 'lib.ts(5,14): error TS2420: Class \'Square\' incorrectly implements interface \'Shape\'.\n' +

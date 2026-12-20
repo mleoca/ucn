@@ -32,7 +32,7 @@
 'use strict';
 
 const {
-    classifyNewDiagnostics, normalizeDiagnosticFile, codeUnitCompare,
+    classifyNewDiagnostics, normalizeDiagnosticFile, normalizeDiagnosticMessage, codeUnitCompare,
     parseGoDiagnostics, parseCargoDiagnostics, parsePyrightDiagnostics,
     parseJavacDiagnostics, parseTscDiagnostics,
 } = require('./outcome-policy');
@@ -138,9 +138,11 @@ function parseDotnetDiagnostics(text, root) {
             let file = match[1];
             if (prefix && file.startsWith(prefix)) file = file.slice(prefix.length);
             file = normalizeDiagnosticFile(file);
-            diagnostic = { key: `${file}|${match[4]}|${truncate(match[5])}`, file, line: Number(match[2]), column: Number(match[3]) };
+            diagnostic = { key: `${file}|${match[4]}|${normalizeDiagnosticMessage(match[5])}`,
+                file, line: Number(match[2]), column: Number(match[3]) };
         } else if ((match = line.match(/^(?:.*?:\s*)?error\s+([A-Z]+\d+):\s*(.+)$/))) {
-            diagnostic = { key: `|${match[1]}|${truncate(match[2])}`, file: null, line: null, column: null };
+            diagnostic = { key: `|${match[1]}|${normalizeDiagnosticMessage(match[2])}`,
+                file: null, line: null, column: null };
         } else continue;
         const identity = `${diagnostic.key}\0${diagnostic.line}\0${diagnostic.column}`;
         if (seen.has(identity)) continue;
@@ -161,17 +163,15 @@ function parseClangDiagnostics(text) {
         let match = raw.match(/^(.+?):(\d+):(\d+):\s*(?:fatal\s+)?error:\s*(.+)$/);
         if (match) {
             const file = normalizeDiagnosticFile(match[1]);
-            diagnostics.push({ key: `${file}|${truncate(match[4])}`, file, line: Number(match[2]) });
+            diagnostics.push({ key: `${file}|${normalizeDiagnosticMessage(match[4])}`, file, line: Number(match[2]) });
             continue;
         }
         match = raw.match(/^(?:\S*\/)?(?:clang(?:\+\+)?|c\+\+|g\+\+|gcc|cc|ld)(?:-[\w.]+)?:\s*error:\s*(.+)$/);
-        if (match) diagnostics.push({ key: `|${truncate(match[1])}`, file: null, line: null });
+        if (match) {
+            diagnostics.push({ key: `|${normalizeDiagnosticMessage(match[1])}`, file: null, line: null });
+        }
     }
     return diagnostics;
-}
-
-function truncate(message) {
-    return String(message || '').replace(/\s+/g, ' ').trim().slice(0, 160);
 }
 
 /**

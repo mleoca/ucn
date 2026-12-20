@@ -382,6 +382,29 @@ describe('outcome-policy: judge parsing and error diffing', () => {
         assert.ok(keys[0].includes('reportUndefinedVariable'));
     });
 
+    it('fix #934: folds complete renamed identifiers before shortening diagnostic samples', () => {
+        const keys = (name, tail) => policy.parsePyrightErrors({
+            generalDiagnostics: [{
+                file: 'a.py', severity: 'error', rule: 'reportArgumentType',
+                message: 'Argument in ' + name + ' ' + 'x'.repeat(127) + ' "' + name + '"\n  ' + tail,
+            }],
+        });
+        const base = keys('check', 'expected a list');
+        const after = keys('check_ucnq', 'expected a list');
+        const changed = keys('check_ucnq', 'expected a number');
+        const diff = keys => policy.diffRenameErrors(base, keys, 'check', 'check_ucnq');
+        assert.deepStrictEqual(diff(after), []);
+        assert.deepStrictEqual(diff([...after, ...after]), base);
+        assert.deepStrictEqual(diff(changed), keys('check', 'expected a number'));
+        assert.strictEqual(diff(keys('check_ucnq_more', 'expected a list')).length, 1);
+        const long = keys('check', 'type '.repeat(100));
+        const samples = policy.errorSamples([...base, ...long, ...after, ...changed]);
+        assert.strictEqual(samples.length, 3);
+        assert.strictEqual(samples[0], base[0]);
+        assert.strictEqual(samples[1].length, 256);
+        assert.ok(long[0].length > 500);
+    });
+
     it('parses tsc errors', () => {
         const keys = policy.parseTscErrors(
             "src/a.ts(4,1): error TS2304: Cannot find name 'oldName'.");

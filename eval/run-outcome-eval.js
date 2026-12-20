@@ -989,7 +989,7 @@ function runSeededDeleteTasks(context, options) {
                         ground = {
                             broken: judged.newKeys.length > 0,
                             newErrors: judged.newKeys.length,
-                            samples: judged.newKeys.slice(0, 3),
+                            samples: policy.errorSamples(judged.newKeys),
                             repairs: judged.repairs,
                             source: 'judge',
                         };
@@ -1130,7 +1130,7 @@ function runCheckTasks(context, options, pools) {
                     trust: data.trust,
                     outsideNew: placed.outside,
                     insideNew: placed.inside,
-                    outsideSamples: placed.outsideSamples,
+                    outsideSamples: policy.errorSamples(placed.outsideSamples),
                     cost: {
                         outputChars: checkText.stdout.length,
                         toolCalls: 1,
@@ -1293,14 +1293,12 @@ async function runRepo(repo, options) {
                 // Fold the new name back before diffing; genuinely new errors
                 // (old name unresolved, new name unknown on other types) keep
                 // distinct keys either way.
-                const foldPattern = policy.identifierRegex(proposal.newName);
-                const foldedKeys = result.keys.map(key =>
-                    key.replace(foldPattern, task.name));
-                const newKeys = policy.diffErrorKeys(baseline.keys, foldedKeys);
+                const newKeys = policy.diffRenameErrors(
+                    baseline.keys, result.keys, task.name, proposal.newName);
                 row.arms[arm] = {
                     broken: newKeys.length > 0,
                     newErrorCount: newKeys.length,
-                    newErrorSamples: newKeys.slice(0, 3),
+                    newErrorSamples: policy.errorSamples(newKeys),
                     proposedSites: armProposal.sites.length,
                     ...(armProposal.planFailed && { planFailed: true }),
                     ...(armProposal.deferredExternalSites > 0 &&
@@ -1355,7 +1353,7 @@ async function runRepo(repo, options) {
                 ...(judgeCovered != null && { judgeCovered }),
                 groundBroken: judged.newKeys.length > 0,
                 groundNewErrors: judged.newKeys.length,
-                groundErrorSamples: judged.newKeys.slice(0, 3),
+                groundErrorSamples: policy.errorSamples(judged.newKeys),
                 importRepairs: judged.repairs,
                 arms: verdicts.arms,
             };
