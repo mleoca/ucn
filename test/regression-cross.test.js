@@ -16676,6 +16676,62 @@ describe('fix #394: internal errors, constructor renames, check before/after, de
     });
 });
 
+describe('fix #1021: async producers cannot cross runtime families', () => {
+    it('never borrows a foreign bare producer, receiver method or base class for a C# call', () => {
+        const dir = tmp({
+            'Calls.cs': [
+                'using System.IO; using System.Threading.Tasks; using static System.Console;',
+                'class Ghost { public async Task<int> ReadByte() { await Task.Yield(); return 1; } }',
+                'class Client { public async Task Run(){',
+                '    MemoryStream reader = new MemoryStream();',
+                '    reader.ReadByte();',
+                '    WriteLine("hello");',
+                '    await Task.Yield();',
+                '} }',
+            ].join('\n'),
+            'lib.py': 'class MemoryStream(Ghost):\n    async def ReadByte(self): return 1\nasync def WriteLine(x): return x',
+            'types.ts': 'export class MemoryStream { async ReadByte(){return 1;} }',
+        });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.auditAsync({}).issues, []);
+            assert.deepStrictEqual(index.auditAsync({ file: 'Calls.cs' }).issues, []);
+        } finally { rm(dir); }
+    });
+
+    it('keeps same-family aliases, typed inheritance and synchronous competitors in mixed projects', () => {
+        const dir = tmp({
+            'Calls.cs': [
+                'using System.Threading.Tasks;',
+                'class Alpha { public async Task<int> Fetch(){ await Task.Yield(); return 1; } }',
+                'class Derived : Alpha {}',
+                'class Other { public int Fetch(){ return 1; } }',
+                'class Client { public async Task Run(dynamic unknown){',
+                '    new Alpha().Fetch();',
+                '    new Derived().Fetch();',
+                '    unknown.Fetch();',
+                '    await Task.Yield();',
+                '} }',
+            ].join('\n'),
+            'lib.py': 'class Alpha:\n    def Fetch(self): return 1\nasync def Load(): return 2\ndef use(): Load()',
+            'lib.ts': 'export async function Load(){return 1;} export class Task{}',
+            'use.js': 'import {Load as read} from "./lib"; export async function use(){ read(); fetch("/a"); }',
+            'app.html': '<script>async function run(){fetch("/");}</script>',
+            'lib.rs': 'async fn Fetch(){} fn caller(){ Fetch(); }',
+        });
+        try {
+            const index = idx(dir);
+            const issues = index.auditAsync({}).issues;
+            assert.deepStrictEqual(issues.map(x => [x.file, x.line, x.calleeName]), [
+                ['Calls.cs', 6, 'Fetch'], ['Calls.cs', 7, 'Fetch'],
+                ['app.html', 1, 'fetch'], ['lib.py', 4, 'Load'], ['lib.rs', 1, 'Fetch'],
+                ['use.js', 1, 'fetch'], ['use.js', 1, 'read'],
+            ]);
+            assert.deepStrictEqual(index.auditAsync({}).issues, issues);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #939: C# static async producers require an exact class and overload', () => {
     const audit = lines => {
         const dir = tmp({ 'Calls.cs': lines.join('\n') });

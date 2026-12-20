@@ -3607,17 +3607,21 @@ function auditAsync(index, options = {}) {
         const producers = require('./async-producers');
         const isAsyncDef = def => producers.isDefAsync(def);
         const kindMemo = new Map();
-        const asyncCandidateNames = new Set();
+        const asyncNamesByFamily = new Map();
+        const auditFamily = language => (JS_AUDIT_FAMILY.has(language) || language === 'html' ? 'js' : language);
+        const familyOf = def => auditFamily(index.files.get(def.file)?.language);
         for (const [name, defs] of index.symbols) {
-            if (defs.some(def => producers.isCallableDef(def) && producers.isDefAsync(def))) {
-                asyncCandidateNames.add(name);
+            for (const def of defs) {
+                if (!producers.isCallableDef(def) || !isAsyncDef(def)) continue;
+                const family = familyOf(def);
+                if (!asyncNamesByFamily.has(family)) asyncNamesByFamily.set(family, new Set());
+                asyncNamesByFamily.get(family).add(name);
             }
         }
         // Class names (null for free functions) owning an async definition
         // of a name in a language family (a Python call never reaches a JS
         // definition), and whether a class name's ancestry or descendants
         // reach one of them (name level: a prefilter, never identity).
-        const auditFamily = language => (JS_AUDIT_FAMILY.has(language) || language === 'html' ? 'js' : language);
         const asyncOwners = new Map();
         const asyncOwnersOf = (name, family) => {
             const key = `${family}\0${name}`;
@@ -3656,10 +3660,19 @@ function auditAsync(index, options = {}) {
             for (const candidate of owners) if (candidate && family.has(candidate)) return true;
             return false;
         };
+        // A homonym in a different runtime cannot establish a producer
+        // or compete with an actual receiver, task type or extension.
+        const csharpNames = new Map();
+        const csharpDefs = name => {
+            if (!csharpNames.has(name)) {
+                csharpNames.set(name, (index.symbols.get(name) || []).filter(def => familyOf(def) === 'csharp'));
+            }
+            return csharpNames.get(name);
+        };
         // A custom C# task-like type can implement the protocol itself.
         // An extension method can even make Task<T> directly enumerable.
         const knownTasks = (defs, role) => {
-            if (role === 'async-for' && (index.symbols.get('GetAsyncEnumerator') || [])
+            if (role === 'async-for' && csharpDefs('GetAsyncEnumerator')
                 .some(def => def.isExtensionMethod)) return false;
             let found = false;
             for (const def of defs) {
@@ -3668,7 +3681,7 @@ function auditAsync(index, options = {}) {
                 const name = def.returnType.split('<', 1)[0].trim();
                 if (name !== 'Task' && name !== 'ValueTask' && name !== 'System.Threading.Tasks.Task' &&
                     name !== 'System.Threading.Tasks.ValueTask') return false;
-                if (!def.file || index.symbols.has(name)) return false;
+                if (!def.file || csharpDefs(name).length) return false;
                 const usings = require('./type-denotation').csharpUsings(index, def.file, def.namespace);
                 const first = name.split('.')[0];
                 if (usings.unreadable || usings.aliases.has(first) || usings.ambiguousAliases.has(first)) return false;
@@ -3676,22 +3689,19 @@ function auditAsync(index, options = {}) {
             }
             return found;
         };
-        // Project-wide lookup: a sync definition anywhere keeps the name
-        // ambiguous (`Map.get()` vs an async `DataService.get()`).
+        // A second synchronous C# definition keeps an untyped call
+        // ambiguous, even if it is in another file.
         const globalKinds = new Map();
         const globalKind = (name) => {
             if (!globalKinds.has(name)) {
-                globalKinds.set(name, producers.collapseKinds(index, index.symbols.get(name) || [], kindMemo, true));
+                globalKinds.set(name, producers.collapseKinds(index, csharpDefs(name), kindMemo, true));
             }
             return globalKinds.get(name);
         };
         let skippedUnknown = 0;
         // Module scopes of imported Python modules, read once per audit.
         const moduleScopes = new Map();
-        const knownAsyncGlobalNames = new Set();
-        for (const fileEntry of index.files.values()) {
-            for (const name of langTraits(fileEntry.language)?.knownAsyncGlobals || []) knownAsyncGlobalNames.add(name);
-        }
+        const noAsyncNames = new Set();
 
         // Rust futures (fix #370): producers are definitions whose call
         // returns a future; every call site is audited, sync fns included.
@@ -3768,6 +3778,9 @@ function auditAsync(index, options = {}) {
             if (!fileEntry || !_AUDIT_ASYNC_LANGS.has(fileEntry.language)) return;
             const language = fileEntry.language;
 
+            const family = auditFamily(language);
+            const asyncCandidateNames = asyncNamesByFamily.get(family) || noAsyncNames;
+            const knownAsyncGlobals = new Set(langTraits(language)?.knownAsyncGlobals || []);
             // Collect async functions for enclosing-scope attribution.
             const asyncFns = [];
             if (Array.isArray(fileEntry.symbols)) {
@@ -3792,7 +3805,7 @@ function auditAsync(index, options = {}) {
                 ? producers.createModuleImportResolver(index, fileEntry, moduleScopes) : null;
             let candidateName;
             if (language === 'csharp') {
-                candidateName = name => asyncCandidateNames.has(name) || knownAsyncGlobalNames.has(name);
+                candidateName = name => asyncCandidateNames.has(name) || knownAsyncGlobals.has(name);
             } else {
                 // A default import names the definition its project module
                 // exports as default; a module outside the project names none.
@@ -3844,7 +3857,7 @@ function auditAsync(index, options = {}) {
                     }
                     return starImport;
                 };
-                candidateName = name => knownAsyncGlobalNames.has(name) || importedProducerName(name) ||
+                candidateName = name => knownAsyncGlobals.has(name) || importedProducerName(name) ||
                     (asyncCandidateNames.has(name) && (fileAsyncNames.has(name) || hasStarImport()));
             }
             // A structural method call is audited when its receiver carries
@@ -3930,8 +3943,6 @@ function auditAsync(index, options = {}) {
             if (!tree) return;
             const stored = new Map(); // per-tree facts about stored awaitables
             const resolveLexical = producers.createLexicalResolver(fileEntry, language, moduleImports);
-            // Runtime globals that return promises (`fetch`), bare calls only.
-            const knownAsyncGlobals = new Set(langTraits(language)?.knownAsyncGlobals || []);
             // The C# parser anchors each invocation at its method name,
             // including generic and conditional calls. Two receivers of the
             // same method can share a line, and the receiver of a multi-line
@@ -4049,7 +4060,7 @@ function auditAsync(index, options = {}) {
                     if (indexed?.receiverIsTypeQualified && !indexed.receiverType) {
                         const target = require('./callers').csharpStaticCallTarget(
                             index, owner, fileEntry, indexed, nameNode);
-                        if (!target || (role && !knownTasks([target], role))) return null;
+                        if (!target || familyOf(target) !== family || (role && !knownTasks([target], role))) return null;
                         return producers.collapseKinds(index, [target], kindMemo, true);
                     }
                     let receiverType = indexed?.receiverType || null;
@@ -4071,15 +4082,21 @@ function auditAsync(index, options = {}) {
                         const owner = queue.shift();
                         if (!owner || owners.has(owner)) continue;
                         owners.add(owner);
+                        // The generic inheritance lookup can fall back to
+                        // another language's class when this is an external
+                        // receiver. Only C# edges may introduce an owner.
+                        const edges = index.extendsGraph?.get(owner);
                         for (const parent of index._getInheritanceParents?.(owner, filePath) || []) {
+                            if (edges?.[0]?.file && !edges.some(edge =>
+                                familyOf(edge) === family && edge.parents.includes(parent))) continue;
                             queue.push(typeof parent === 'string' ? parent : parent?.name);
                         }
                     }
                     const receiverDefs = owners.size > 0
-                        ? (index.symbols.get(calleeName) || []).filter(def =>
+                        ? csharpDefs(calleeName).filter(def =>
                             producers.isCallableDef(def) && owners.has(def.className))
                         : [];
-                    if (role && !knownTasks(receiverDefs.length ? receiverDefs : index.symbols.get(calleeName) || [], role)) {
+                    if (role && !knownTasks(receiverDefs.length ? receiverDefs : csharpDefs(calleeName), role)) {
                         return null;
                     }
                     if (receiverDefs.length > 0) return producers.collapseKinds(index, receiverDefs, kindMemo, true);
@@ -4107,7 +4124,7 @@ function auditAsync(index, options = {}) {
                 }
                 const typedStart = isMethodCall ? typedMethodStart(callNode) : null;
                 const targets = lexical?.external || typedStart != null
-                    ? producerCallees(callNode, typedStart ?? callNode.startIndex) : [];
+                    ? producerCallees(callNode, typedStart ?? callNode.startIndex).filter(def => familyOf(def) === family) : [];
                 if (targets.length > 0) return producers.collapseKinds(index, targets, kindMemo, true);
                 return !isMethodCall && !lexical?.external && knownAsyncGlobals.has(calleeName)
                     ? 'coroutine' : null;
