@@ -295,8 +295,13 @@ function jsConstValue(node, constructedMutable = false) {
 function jsReadsGlobal(node, name, sameScript = false) {
     if (node?.type !== 'identifier') return false;
     if (decodeJsSpelling(node.text, false) !== name) node = unwrapValueExpression(jsConstValue(node), true);
-    if (node?.type !== 'identifier' || decodeJsSpelling(node.text, false) !== name ||
-        (!sameScript && jsMayWriteModuleName(node, name))) return false;
+    return node?.type === 'identifier' && decodeJsSpelling(node.text, false) === name &&
+        jsVisibleGlobalName(node, name, sameScript);
+}
+
+// Lookup by spelling also checks a proposed destination before a rename.
+function jsVisibleGlobalName(node, name, sameScript = false) {
+    if (!sameScript && jsMayWriteModuleName(node, name)) return false;
     const state = scopeState(node.tree);
     for (let scope = node.parent; scope; scope = scope.parent) {
         if (scope.type === 'with_statement') return false;
@@ -327,6 +332,7 @@ function jsMemberName(member) {
 }
 
 module.exports = {
-    decodeJsSpelling, jsString, jsConstValue, jsReadsGlobal, jsMayWriteModuleName, jsStaticKey, jsMemberName,
+    decodeJsSpelling, jsString, jsConstValue, jsReadsGlobal, jsVisibleGlobalName, jsMayWriteModuleName,
+    jsStaticKey, jsMemberName,
     JS_VALUE_WRAPPERS, unwrapValueExpression, hasTypeKeyword, starExport, jsTypeImportNames,
 };

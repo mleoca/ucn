@@ -388,6 +388,112 @@ function extractEventHandlerCalls(htmlContent, htmlParser) {
     return calls;
 }
 
+// The script projection does not include handler bodies. Check actual
+// edited columns against every region before offering a page-wide rename.
+// A module's declarations never become properties of the browser global.
+function scriptRenameRisk(content, parser, def, renameTo, changes) {
+    const { referenceScope } = require('./lexical-scope');
+    const { decodeJsSpelling, jsMemberName, jsConstValue, jsReadsGlobal,
+        jsVisibleGlobalName, unwrapValueExpression } = require('./static-js');
+    const { safeParse, getParseOptions } = require('./index');
+    const { name, sourceSpan } = def;
+    const blocks = extractScriptBlocks(content, parser, { includeScopes: true });
+    const row = sourceSpan?.startLine - 1, col = sourceSpan?.startColumn;
+    const owner = blocks.find(b => (b.startRow < row || b.startRow === row && b.startCol <= col) &&
+        (b.endRow > row || b.endRow === row && b.endCol > col));
+    if (!owner) return def.startLine;
+    const edits = new Map(), references = new Set();
+    for (const change of changes) {
+        if (change.file !== def.relativePath) continue;
+        if (change.needsReview && change.editKind === 'reference') references.add(change.line);
+        if (!change.newExpression || change.needsReview) continue;
+        if (!edits.has(change.line)) edits.set(change.line, new Set());
+        for (const c of change._edit?.columns || []) edits.get(change.line).add(c);
+    }
+
+    const reviewedAliases = new Map(), occurrences = new Map();
+    const names = ['identifier', 'shorthand_property_identifier', 'shorthand_property_identifier_pattern',
+        'member_expression', 'subscript_expression'];
+    const check = (root, start, source, block) => {
+        const handler = !block;
+        const sameScript = owner === block;
+        const visible = sameScript || !owner.module;
+        if (!root || root.hasError || source.ambiguous) {
+            if (visible && (source.text.includes(name) || source.text.includes(renameTo) ||
+                source.ambiguous || source.text.includes('\\'))) return start.row + 1;
+            return null;
+        }
+        const memo = new Map();
+        for (const token of root.descendantsOfType(names)) {
+            const member = token.type === 'member_expression' || token.type === 'subscript_expression';
+            if (member && owner.module) continue;
+            const key = token.type === 'subscript_expression' ? jsMemberName(token)
+                : decodeJsSpelling(member ? jsMemberName(token) || '' : token.text, false);
+            if (references.size && key) occurrences.set(key, (occurrences.get(key) || 0) + 1);
+            if (key !== name && key !== renameTo) continue;
+            const { line, column } = handlerPosition(start, source, token);
+            const edited = edits.get(line)?.has(column);
+            if (member) {
+                let object = unwrapValueExpression(token.childForFieldName('object'), true);
+                object = unwrapValueExpression(jsConstValue(object), true) || object;
+                if (object?.type === 'this' || object?.type === 'identifier' &&
+                    ['globalThis', 'window', 'self'].includes(decodeJsSpelling(object.text, false))) return line;
+                continue;
+            }
+            if (!visible) {
+                if (edited) return line;
+                continue;
+            }
+            if (key === renameTo) {
+                // A classic global can capture an existing free read in
+                // a module or handler outside the declaring script.
+                if ((handler || !sameScript && block.module) && jsVisibleGlobalName(token, key)) return line;
+                continue;
+            }
+            const scope = referenceScope(token, 'javascript', memo);
+            if (scope === 'none') continue;
+            if (scope?.local) {
+                if (edited) return line;
+                continue;
+            }
+            if (scope !== 'module' || token.text !== name) return line;
+            if (edited) {
+                if (handler && (renameTo === 'event' || renameTo === 'arguments')) return line;
+                if (!sameScript && (!jsReadsGlobal(token, name) || !jsVisibleGlobalName(token, renameTo))) return line;
+                continue;
+            }
+            // Failure to prove a free read is not proof of an unrelated
+            // binding. A later write can coexist with an earlier global
+            // read. Preserve explicit reference reviews for bare values.
+            if (!handler && references.has(line)) {
+                if (token.parent.type === 'return_statement') continue;
+                if (token.parent.type === 'variable_declarator') {
+                    const alias = token.parent.childForFieldName('name');
+                    if (alias?.type === 'identifier') {
+                        reviewedAliases.set(decodeJsSpelling(alias.text, false), line);
+                        continue;
+                    }
+                }
+            }
+            return line;
+        }
+        return null;
+    };
+    for (const block of blocks) {
+        if (!references.size && !block.text.includes(name) && !block.text.includes(renameTo) && !block.text.includes('\\')) continue;
+        const tree = safeParse(getParser('javascript'), block.text, undefined, getParseOptions(block.text.length));
+        const risk = check(tree?.rootNode, { row: block.startRow, column: block.startCol }, block, block);
+        if (risk) return risk;
+    }
+    let risk;
+    visitEventHandlers(content, parser, (value, root, source) => {
+        risk ||= check(root, value.startPosition, source, null);
+    });
+    // A reviewed alias can feed a call in a different script or handler.
+    for (const [alias, line] of reviewedAliases) if (occurrences.get(alias) > 1) return line;
+    return risk;
+}
+
 // ── Exported language module interface ──────────────────────────────────────
 
 function parse(code, parser) {
@@ -526,6 +632,7 @@ module.exports = {
     extractScriptBlocks,
     createSearchTokenClassifier,
     scriptCallVisibility,
+    scriptRenameRisk,
     buildVirtualJSContent,
     extractEventHandlerCalls
 };

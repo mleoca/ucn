@@ -7416,7 +7416,15 @@ function plan(index, name, options = {}) {
         site.dispatchVia === 'conditional-import');
     const conditionalMacro = options.renameTo && planUnverified.find(site =>
         site.dispatchVia === 'conditional-prelude');
-    if (jsSpelling) {
+    const embeddedRisk = !jsSpelling && !esmRisk && options.renameTo && planTraits?.embeddedSyntax?.renameRisk &&
+        !def.className && !def.lexicalScopeStartLine && changes.some(change => change.newExpression) &&
+        planTraits.embeddedSyntax.renameRisk(index._readFile(def.file), getParser(planLang),
+            def, options.renameTo, changes);
+    if (embeddedRisk) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
+            'Check which script or event handler binds "' + name + '" at ' + definitionFile + ':' + embeddedRisk +
+            ' before renaming. A partial edit can change the function called by the page.');
+    } else if (jsSpelling) {
         require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'ambiguous-binding',
             'Check the escaped identifier "' + jsSpelling.spelling + '" at ' + jsSpelling.file + ':' + jsSpelling.line +
             ' before renaming "' + name + '". Escaped and ordinary spellings can bind the same name.');

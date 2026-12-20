@@ -38,6 +38,61 @@ function editable(plan) {
     assert.ok(!plan.changes.some(change => change.reviewReason?.startsWith('rename-target-')), text);
 }
 
+describe('fix #984: a script rename includes the binding context of inline handlers', () => {
+    const script = '<script>function compute(x){return x+1}</script>';
+    const handler = body => '<button onclick="' + body + '">Run</button>';
+    const check = (body, prefix = script + '\n') =>
+        rename({ 'page.html': prefix + body }, 'page.html:1:compute');
+
+    it('keeps exact handler edits and leaves comments, strings and unrelated receivers alone', () => {
+        const body = "const label='😀 compute()'; obj.compute(); return (compute)(2)";
+        const plan = check(handler(body));
+        editable(plan);
+        const call = plan.changes.find(c => c.line === 2);
+        assert.strictEqual(call.newExpression, handler(body.replace('(compute)', '(run)')));
+        editable(check(handler('return compute(&quot;&#x1f34e;&quot;)')));
+        editable(check('<script>function use(){return compute(2)}</script>'));
+    });
+
+    it('withholds partial edits for event references and local destinations', () => {
+        for (const body of [
+            'const run=()=>99; return compute(1)',
+            'function test(run){return compute(1)} test()',
+            'function test(ru\\u006e){return compute(1)} test()',
+            'return typeof run === \'function\' ? run() : compute(1)',
+            'return compute.call(null,1)',
+            'return [3].map(compute)',
+            'return co\\u006dpute(3)',
+            'return c&#111;mpute(3)',
+            'return compute(1',
+        ]) withheld(check(handler(body)), 'ambiguous-binding', 'page.html:2');
+    });
+
+    it('recognizes classic globals in handlers, neighboring modules and computed properties', () => {
+        for (const body of [
+            handler('return window.compute(1)'),
+            handler('return globalThis[\'compute\'](1)'),
+            '<script type="module">self.compute(1)</script>',
+            '<script type="module">const root=globalThis; root.compute(2)</script>',
+            '<script type="module">typeof run === "function" ? run() : compute(1)</script>',
+            '<script type="module">const run=()=>4; compute(1)</script>',
+            '<script>compute(1);compute=()=>9</script>',
+            '<script type="module">compute(1);compute=()=>9</script>',
+        ]) withheld(check(body), 'ambiguous-binding', 'page.html:2');
+        const module = '<script type="module">function compute(x){return x+1}</script>\n';
+        editable(check(handler('return globalThis.compute(1)'), module));
+    });
+
+    it('catches same-row shadowed edits and an alias consumed after a reviewed declaration', () => {
+        const caller = '<script>function use(){const compute=()=>7; return (0,compute)()}</script>';
+        const plan = check(caller, script);
+        for (const change of plan.changes) if (change.newExpression) {
+            assert.ok(change.newExpression.includes('(0,compute)()'));
+        }
+        withheld(check('<script>const f=compute;f(2)</script>', script), 'ambiguous-binding', 'page.html:1');
+    });
+});
+
 describe('fix #986: a C or C++ macro can capture a proposed name at an edited token', () => {
     const fn = 'int compute(int x){return x+1;}\nint other(int x){return x+4;}\n';
     const call = 'int use(void){return compute /* value */ (3);}\n';
