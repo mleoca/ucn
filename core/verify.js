@@ -657,7 +657,9 @@ function matchingCallName(node, funcName) {
         token = fn.childForFieldName('name') || fn.namedChild(fn.namedChildCount - 1);
     }
     if (token?.text === funcName) return token;
-    if (indirectCallKind(fn)) {
+    const indirect = indirectCallKind(fn);
+    if (indirect && indirect === funcName) return fn.childForFieldName('index') || token;
+    if (indirect) {
         const object = fn.childForFieldName('object');
         const target = object?.type === 'member_expression' ? object.childForFieldName('property') : object;
         if (target?.text === funcName) return target;
@@ -2014,8 +2016,11 @@ function analyzeCallSite(index, call, funcName, occurrence = 0, countForwarded =
         // Check if this is a method call (obj.func()) vs a direct call (func())
         const funcNode = callNode.childForFieldName('function') ||
                          callNode.childForFieldName('name');
-        const indirectKind = langTraits(language)?.nameReferenceFamily === 'js' ? indirectCallKind(funcNode) : null;
-        let isMethodCall = !!indirectKind;
+        // A direct method named call/apply/bind keeps the receiver's first
+        // argument. Aliases and Function.prototype edges carry a spelling.
+        const method = langTraits(language)?.nameReferenceFamily === 'js' ? indirectCallKind(funcNode) : null;
+        const indirectKind = method === funcName && !call.calledAs && !call.destructured ? null : method;
+        let isMethodCall = !!method;
         if (funcNode) {
             // member_expression (JS), attribute (Python), selector_expression (Go), field_expression (Rust)
             if (['member_expression', 'attribute', 'selector_expression', 'field_expression'].includes(funcNode.type)) {

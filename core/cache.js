@@ -1022,7 +1022,8 @@ function clearAllCaches() {
 // v358 (fix #815): virtual HTML roots do not establish module bindings.
 // v359 (fix #806): indirect calls carry lexical shadows and alias keys.
 // v360 (fix #814): quoted loads depend on the lexical loader and its base.
-const CACHE_FORMAT_VERSION = 360;
+// v361 (fix #811): proven call, apply and bind member invocations are direct calls.
+const CACHE_FORMAT_VERSION = 361;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -266,6 +266,88 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #811: methods named call, apply and bind', () => {
+    const methods = ['call', 'apply', 'bind'];
+    const members = methods.map(name => '  ' + name + '(a, b) { return [a, b]; }');
+    const handler = ['class Handler {', ...members, '}'];
+    const calls = obj => methods.map((name, i) => `  ${obj}.${name}(${i + 1}, ${i + 2});`);
+    const args = impact => impact.byFile.flatMap(group => group.sites.map(site => site.args));
+
+    for (const [label, file, source] of [
+        ['local', 'service.js', [...handler, 'function run() {', '  const h = new Handler();', ...calls('h'), '}']],
+        ['inline', 'service.jsx', [...handler, 'function run() {', ...calls('new Handler()'), '}']],
+        ['typed', 'service.ts', [...handler, 'function run(h: Handler) {', ...calls('h'), '}']],
+        ['this', 'service.tsx', ['class Handler {', ...members, '  run() {', ...calls('this'), '  }', '}']],
+        ['super', 'service.js', [...handler, 'class Child extends Handler { run() {', ...calls('super'), '}}']],
+        ['inherited', 'service.js', [...handler, 'class Child extends Handler {}',
+            'function run() {', '  const h = new Child();', ...calls('h'), '}']],
+        ['static', 'service.js', ['class Handler {', ...members.map(m => '  static ' + m), '}',
+            'function run() {', ...calls('Handler'), '}']],
+        ['overridden', 'service.js', ['class Handler extends Function {', ...members, '}',
+            'function run() {', '  const h = new Handler();', ...calls('h'), '}']],
+    ]) {
+        it(`keeps both arguments on ${label} receivers`, () => {
+            const dir = tmp({ [file]: source.join('\n') });
+            try {
+                const index = idx(dir);
+                for (const [i, name] of methods.entries()) {
+                    const impact = index.impact(name);
+                    assert.deepStrictEqual(args(impact), [[String(i + 1), String(i + 2)]], name);
+                    assert.ok(impact.account.conserved);
+                    assert.ok(!impact.callableReferences?.length);
+                    assert.strictEqual(index.verify(name).valid, 1, name);
+                }
+                const trace = execute(index, 'trace', { name: 'run', depth: 1 });
+                const sites = trace.result.treeAccount.callSites;
+                assert.ok(sites.confirmed >= 3);
+                assert.strictEqual(sites.references || 0, 0);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('distinguishes computed method names from a second call through Function.prototype', () => {
+        const dir = tmp({ 'service.js': [...handler,
+            'function run() {',
+            '  const h = new Handler(), key = "bind";',
+            '  h["call"](1, 2); h["apply"](3, 4); h[key](5, 6);',
+            '  h.call.call(h, 7, 8); h.apply.apply(h, [9, 10]); h.bind.apply(h, [11, 12]);',
+            '  return h.call.bind(h, 13);',
+            '}',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            for (const [i, name] of methods.entries()) {
+                const impact = index.impact(name);
+                assert.deepStrictEqual(args(impact), [[2 * i + 1, 2 * i + 2], [2 * i + 7, 2 * i + 8]]
+                    .map(pair => pair.map(String)), name);
+                assert.strictEqual(impact.callableReferences?.length || 0, name === 'call' ? 1 : 0);
+                assert.strictEqual(index.verify(name).valid, 2, name);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('does not use a shadowed or reassigned class as evidence for a method call', () => {
+        for (const body of [
+            'function run(fn: Function) { fn.call(null, 1); }',
+            'function run(Handler: any) { const h = new Handler(); h.call(null, 2); }',
+            'function run() { type Handler = Function; const h: Handler = () => 1; h.call(null, 3); }',
+            'function run(other: any) { let h = new Handler(); ({ h } = other); h.call(null, 4); }',
+            'function run() { class Hand\\u006cer extends Function {} const h = new Handler(); h.call(null, 5); }',
+            'function run() { class Handler extends Function {} const h = new Handler(); h.call(null, 5); }',
+            'class Callable extends Function {}\nfunction run() { const h = new Callable(); h.call(null, 6); }',
+            'Handler.prototype.call = () => [];\nfunction run() { const h = new Handler(); h.call(null, 7); }',
+        ]) {
+            const dir = tmp({ 'service.ts': [...handler, body].join('\n') });
+            try {
+                const impact = idx(dir).impact('call', { line: 2 });
+                assert.deepStrictEqual(args(impact), [], body);
+                assert.strictEqual(impact.unverifiedSites.length, 1, body);
+                assert.ok(impact.account.conserved);
+            } finally { rm(dir); }
+        }
+    });
+});
+
 describe('fix #831: repeated lexical binding lookups', () => {
     it('reuses declarations without leaking a shadow across references or closures', () => {
         const { getParser } = require('../languages');

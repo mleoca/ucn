@@ -4033,7 +4033,9 @@ function findCallsInCode(code, parser) {
         for (let p = refNode.parent; p; p = p.parent) {
             if (p.type === 'statement_block' || p.type === 'program') {
                 for (const stmt of statementsDeclaring(p, name)) {
-                    if (stmt.type !== 'lexical_declaration' && stmt.type !== 'variable_declaration') return { other: true };
+                    if (stmt.type !== 'lexical_declaration' && stmt.type !== 'variable_declaration') {
+                        return stmt.type === 'class_declaration' ? { other: true, classNode: stmt } : { other: true };
+                    }
                     if (!crossedFunction && stmt.startIndex >= refNode.startIndex) continue;
                     const found = declarationBindingNode(stmt, name);
                     if (found) return { node: found };
@@ -4066,6 +4068,97 @@ function findCallsInCode(code, parser) {
         }
         return null;
     };
+    // A project method named call/apply/bind takes ordinary arguments. Use
+    // this interpretation only when the exact slot has a local definition.
+    // Unknown and callable receivers keep the Function.prototype path.
+    let indirectMembers;
+    const hasDeclaredMethod = (obj, key) => {
+        if (!indirectMembers) {
+            const slots = new Set(), classes = new Set(), ambiguous = new Set();
+            for (const n of tree.rootNode.descendantsOfType([
+                'class_declaration', 'class', 'abstract_class_declaration', 'enum_declaration',
+                'type_parameter', 'type_alias_declaration', 'interface_declaration',
+                'method_definition', 'field_definition', 'public_field_definition', 'pair',
+            ])) {
+                if (['method_definition', 'field_definition', 'public_field_definition', 'pair'].includes(n.type)) {
+                    const prop = n.childForFieldName('name') || n.childForFieldName('property') || n.childForFieldName('key');
+                    if (prop && ['call', 'apply', 'bind'].includes(prop.text)) slots.add(prop.text);
+                } else {
+                    const name = n.childForFieldName('name')?.text;
+                    if (n.type !== 'class_declaration' || classes.has(name)) ambiguous.add(name);
+                    classes.add(name);
+                }
+            }
+            // The lexical lookup uses raw names. An escaped spelling can
+            // shadow a class, receiver or member with the same decoded name.
+            if (slots.size && code.includes('\\u')) {
+                for (const n of tree.rootNode.descendantsOfType([
+                    'identifier', 'type_identifier', 'property_identifier', 'shorthand_property_identifier_pattern',
+                ])) {
+                    if (n.text.includes('\\')) ambiguous.add(decodeJsSpelling(n.text, false));
+                }
+            }
+            indirectMembers = { slots, ambiguous };
+        }
+        if (!indirectMembers.slots.has(key) || indirectMembers.ambiguous.has(key)) return false;
+        const isStatic = member => member.children.some(c => c.type === 'static');
+        const ownerOf = name => name && innermostBinding(name, name.text)?.classNode;
+        const baseOf = owner => {
+            const heritage = owner.namedChildren.find(n => n.type === 'class_heritage')?.firstNamedChild;
+            const parent = heritage?.type === 'extends_clause' ? heritage.childForFieldName('value') : heritage;
+            return parent?.type === 'identifier' && ownerOf(parent);
+        };
+        let owner, staticCall = false;
+        if (obj.type === 'this' || obj.type === 'super') {
+            let member = obj.parent;
+            while (member && (!isFunctionNode(member) || member.type === 'arrow_function')) member = member.parent;
+            if (member?.type !== 'method_definition') return false;
+            staticCall = isStatic(member);
+            owner = member.parent.type === 'object' ? member.parent : member.parent.parent;
+            if (obj.type === 'super') owner = baseOf(owner);
+        } else if (obj.type === 'new_expression') {
+            const ctor = obj.childForFieldName('constructor');
+            owner = ctor?.type === 'identifier' && ownerOf(ctor);
+        } else if (obj.type === 'identifier') {
+            if (mutatedObjectRoots.has(obj.text) || indirectMembers.ambiguous.has(obj.text)) return false;
+            const binding = innermostBinding(obj, obj.text);
+            if (binding?.classNode) {
+                owner = binding.classNode;
+                staticCall = true;
+            } else {
+                const decl = binding?.node?.parent;
+                if (!['variable_declarator', 'required_parameter', 'optional_parameter'].includes(decl?.type) ||
+                    (decl.parent?.firstChild?.type !== 'const' && possiblyWritten(obj.text))) return false;
+                const init = decl.childForFieldName('value');
+                if (init?.type === 'object') owner = init;
+                else {
+                    const type = decl.childForFieldName('type')?.firstNamedChild || init?.childForFieldName('constructor');
+                    if (!type || type.text !== localVarTypes.get(obj.text)) return false;
+                    owner = ownerOf(type);
+                }
+            }
+        }
+        const visited = new Set();
+        while (owner && !visited.has(owner.id)) {
+            const name = owner.childForFieldName('name')?.text;
+            if (name && (indirectMembers.ambiguous.has(name) || mutatedObjectRoots.has(name))) return false;
+            visited.add(owner.id);
+            const body = owner.type === 'object' ? owner : owner.childForFieldName('body');
+            let slot;
+            for (const member of body?.namedChildren || []) {
+                const prop = member.childForFieldName('name') || member.childForFieldName('property') || member.childForFieldName('key');
+                if (member.type === 'spread_element' || prop?.type === 'computed_property_name') return false;
+                if (prop?.text === 'constructor' && member.descendantsOfType('return_statement').length) return false;
+                if (prop?.text !== key || isStatic(member) !== staticCall) continue;
+                if (slot || member.children.some(c => c.type === 'get' || c.type === 'set')) return false;
+                slot = member;
+            }
+            if (slot) return slot.type === 'method_definition' || FUNCTION_NODE_TYPES.has(slot.childForFieldName('value')?.type);
+            owner = baseOf(owner);
+        }
+        return false;
+    };
+
     // A mutable destructured binding may have been replaced before its
     // indirect call. Any possible write withholds receiver evidence. Pay
     // for the write scan only in files with such a binding.
@@ -4599,7 +4692,7 @@ function findCallsInCode(code, parser) {
                     // rather than direct call syntax — the edge surfaces as
                     // calledAs:'bound' so consumers know reference oracles see a
                     // non-call reference here.
-                    if (['call', 'apply', 'bind'].includes(propName) && objNode) {
+                    if (['call', 'apply', 'bind'].includes(propName) && objNode && !hasDeclaredMethod(objNode, propName)) {
                         let boundValue = node;
                         while (boundValue.parent?.type === 'parenthesized_expression') boundValue = boundValue.parent;
                         const bindingOnly = propName === 'bind' && !(boundValue.parent?.type === 'call_expression' &&
