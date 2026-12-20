@@ -10699,3 +10699,95 @@ describe('fix #526: a Rust impl anywhere in the crate holds its type\'s members,
         } finally { rm(dir); }
     });
 });
+
+describe('fix #803: Rust function imports follow the selected item, not just its file', () => {
+    const { applyRenamePlan } = require('./helpers');
+    const one = 'mod one {pub fn compute() -> i32 {1}}\n';
+    const two = 'mod two {pub fn compute() -> i32 {2}}\n';
+    const renamed = one.replace('compute', 'finish');
+    const cargo = '[package]\nname="rename_scope"\nversion="1.0.0"\nedition="2021"\n';
+
+    function run(code, manifest) {
+        const file = manifest ? 'src/main.rs' : 'main.rs';
+        const dir = tmp({ [file]: code, ...(manifest && { 'Cargo.toml': cargo }) });
+        try {
+            const done = execute(idx(dir), 'plan', { name: file + ':1:compute', renameTo: 'finish' });
+            assert.ok(done.ok, done.error);
+            const plan = done.result;
+            const { contents, reviews } = applyRenamePlan(dir, plan);
+            assert.ok(plan.account.conserved);
+            assert.strictEqual(plan.changes.length, new Set(plan.changes.map(c => c.line)).size);
+            return { code: contents[file], plan, reviews };
+        } finally { rm(dir); }
+    }
+
+    for (const manifest of [false, true]) {
+        const mode = manifest ? 'cargo' : 'standalone';
+        it(mode + ' selects only the imported leaf in a mixed group', () => {
+            const input = one + two + 'use {one::compute, two::compute as other};\n' +
+                'fn main(){ let actual = compute()+other(); }';
+            const result = run(input, manifest);
+            assert.deepStrictEqual(result.reviews, []);
+            assert.strictEqual(result.code, renamed + two + 'use {one::finish, two::compute as other};\n' +
+                'fn main(){ let actual = finish()+other(); }');
+        });
+
+        it(mode + ' merges a call and a local import on the same line', () => {
+            const result = run(one + 'fn main(){ use one::compute; compute(); }', manifest);
+            assert.deepStrictEqual(result.reviews, []);
+            assert.strictEqual(result.code, renamed + 'fn main(){ use one::finish; finish(); }');
+        });
+
+        it(mode + ' protects a block-local alias that hides a module', () => {
+            const input = one + two + 'fn wrap()->i32 {\n use crate::two as one;\n' +
+                ' use one::compute;\n compute()\n}\nfn main(){let _=one::compute()+wrap();}';
+            const result = run(input, manifest);
+            assert.strictEqual(result.code, input);
+            assert.ok(result.plan.changes.every(c => c.needsReview && c.reviewReason === 'rust-use-binding'));
+        });
+
+        it(mode + ' follows explicit module aliases, nested use trees and comments', () => {
+            for (const body of [
+                'use self::one::compute;\nfn main(){compute();}',
+                'use crate::{one::{\n compute,\n}};\nfn main(){compute();}',
+                'use crate::one as chosen;\nuse chosen::compute;\nfn main(){compute();}',
+                'use one /* path */ ::compute;\nfn main(){compute();}',
+                'mod sub {\n use super::one::compute;\n pub fn wrap(){compute();}\n}\nfn main(){sub::wrap();}',
+                'use one::compute as calculate;\nfn main(){calculate();}',
+                'use one::compute as compute;\nfn main(){compute();}',
+                'mod api {pub use crate::one::compute;}\nuse api::compute;\nfn main(){compute();}',
+            ]) {
+                const result = run(one + body, manifest);
+                assert.deepStrictEqual(result.reviews, [], body);
+                assert.strictEqual(result.code, renamed + body.replaceAll('compute', 'finish'), body);
+            }
+        });
+
+        it(mode + ' never edits a bare call that a different import owns', () => {
+            for (const [body, after] of [
+                ['use two::compute;\nfn main(){let _=one::compute()+compute();}',
+                    'use two::compute;\nfn main(){let _=one::finish()+compute();}'],
+                ['fn wrap()->i32 {use two::compute; compute()}\nfn main(){let _=one::compute()+wrap();}',
+                    'fn wrap()->i32 {use two::compute; compute()}\nfn main(){let _=one::finish()+wrap();}'],
+                ['use one::compute;\nfn wrap()->i32 {use two::compute; compute()}\nfn main(){let _=compute()+wrap();}',
+                    'use one::finish;\nfn wrap()->i32 {use two::compute; compute()}\nfn main(){let _=finish()+wrap();}'],
+                ['use two::compute;\nfn wrap()->i32 {use one::compute; compute()}\nfn main(){let _=compute()+wrap();}',
+                    'use two::compute;\nfn wrap()->i32 {use one::finish; finish()}\nfn main(){let _=compute()+wrap();}'],
+                ['use one::{compute as calculate};\nuse two::compute;\nfn main(){let _=calculate()+compute();}',
+                    'use one::{finish as calculate};\nuse two::compute;\nfn main(){let _=calculate()+compute();}'],
+            ]) {
+                const result = run(one + two + body, manifest);
+                if (!manifest && result.reviews.length) {
+                    // When a standalone file has no Cargo placement, a
+                    // caller and its explicit use can disagree. A partial
+                    // rename here changes which implementation is invoked.
+                    assert.strictEqual(result.code, one + two + body);
+                    assert.ok(result.plan.changes.every(c => !c.newExpression && c.reviewReason === 'rust-use-binding'));
+                } else {
+                    assert.deepStrictEqual(result.reviews, [], body);
+                    assert.strictEqual(result.code, renamed + two + after);
+                }
+            }
+        });
+    }
+});

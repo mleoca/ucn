@@ -4156,6 +4156,10 @@ function plan(index, name, options = {}) {
 
     // The rename's usage records, shared with the method-group pass below.
     let planUsages = null;
+    // Rust paths name individual items, including siblings in the same
+    // file. Defer them until the plan has closed over configuration peers.
+    const rustUseFiles = options.renameTo && langTraits(planLang)?.itemScopeResolution &&
+        def.type === 'function' && !def.className && !def.receiver ? [] : null;
     // The pin's scope binds its name by other statements too (fix #424): the
     // rename is the variable's, so references resolving there follow it.
     let pinScopeRebound = false;
@@ -4508,6 +4512,7 @@ function plan(index, name, options = {}) {
             return pythonScopeBindingKinds(importNode, name).some(site => site.kind === 'def');
         };
         for (const imp of importUsages) {
+            if (rustUseFiles && langTraits(index.files.get(imp.file)?.language)?.itemScopeResolution) continue;
             // Skip if already covered by a call site change in the same file:line
             const alreadyCovered = changes.some(c =>
                 c.file === (imp.relativePath || imp.file) && c.line === imp.line
@@ -4545,6 +4550,13 @@ function plan(index, name, options = {}) {
         // usages by their parsers, so usageType alone cannot find the import
         // line. importBindings retains the original/local pair and line.
         for (const [filePath, fileEntry] of index.files) {
+            if (rustUseFiles && langTraits(fileEntry.language)?.itemScopeResolution) {
+                if (fileEntry.importBindings?.some(binding =>
+                    (binding.name === name || binding.alias === name) && binding.kind === 'use')) {
+                    rustUseFiles.push(filePath);
+                }
+                continue;
+            }
             for (const binding of fileEntry.importBindings || []) {
                 const localAlias = binding.alias || (fileEntry.importAliases || [])
                     .find(alias => alias.original === binding.name)?.local;
@@ -4577,6 +4589,7 @@ function plan(index, name, options = {}) {
         // `module.exports = { helper }` must be renamed or the otherwise
         // complete caller/import edit set breaks the module API.
         for (const [exportPath, targetEntry] of index.files) {
+            if (rustUseFiles && langTraits(targetEntry.language)?.itemScopeResolution) continue;
             for (const exported of targetEntry.exportDetails || []) {
                 if ((exported.name !== name && exported.alias !== name) ||
                     !exported.line) continue;
@@ -6966,7 +6979,39 @@ function plan(index, name, options = {}) {
         }
     }
 
-    if (options.renameTo) {
+    let unresolvedUse = null;
+    for (const file of rustUseFiles || []) {
+        const relative = index.files.get(file).relativePath;
+        const { sites, conflict } = require('./rust-rename').rustUseRenameSites(index, file, name, renameClosure, changes);
+        if (conflict) unresolvedUse ||= relative + ':' + conflict;
+        for (const site of sites) {
+            const existing = changes.find(change => change.file === relative && change.line === site.line);
+            const edit = renameIdentifierTokens(index, file, site.line, name, options.renameTo, site.columns);
+            if (!site.review && existing?.newExpression && !existing.needsReview &&
+                edit.count === site.columns.length && mergeTokenEdit(existing, edit)) continue;
+            if (!site.review && !existing && edit.count === site.columns.length) {
+                changes.push(tagTokenEdit({
+                    file: relative, line: site.line, expression: edit.source,
+                    newExpression: edit.renamed, suggestion: 'Update import: ' + edit.renamed,
+                    editKind: 'import', isImport: true,
+                }, edit));
+                continue;
+            }
+            const manual = existing || { file: relative, line: site.line, expression: edit.source,
+                editKind: 'import', isImport: true };
+            if (!existing) changes.push(manual);
+            unresolvedUse ||= relative + ':' + site.line;
+            manual.needsReview = true;
+            manual.reviewReason = 'rust-use-binding';
+            manual.suggestion = 'Check which item this use path imports before renaming it';
+            delete manual.newExpression;
+        }
+    }
+
+    if (unresolvedUse) {
+        require('./rename-conflicts').withholdRenameEdits(changes, fileRenames, 'rust-use-binding',
+            'Check which item the use path at ' + unresolvedUse + ' binds before renaming "' + name + '".');
+    } else if (options.renameTo) {
         require('./rename-conflicts').guardRenameDestination(index, {
             def, name, renameTo: options.renameTo, changes, fileRenames,
         });

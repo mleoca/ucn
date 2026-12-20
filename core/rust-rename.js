@@ -1,0 +1,153 @@
+'use strict';
+
+const { getParser, safeParse, langTraits } = require('../languages');
+const { sameNode } = require('../languages/utils');
+const { walkRustUseTree } = require('../languages/rust');
+const { resolveRustUsePath } = require('./rust-names');
+const { rustPathModule, rustModuleItems, rustModulePathAt } = require('./rust-modules');
+
+// Rust binds each terminal use-tree leaf separately. The module path and a
+// distinct local alias stay unchanged, even if they contain the old name.
+function importsOf(tree) {
+    const leaves = [];
+    for (const statement of tree.rootNode.descendantsOfType('use_declaration')) {
+        const argument = statement.childForFieldName('argument');
+        walkRustUseTree(argument, '', leaf => {
+            if (leaf.glob) return;
+            const path = leaf.node.type === 'use_as_clause'
+                ? leaf.node.childForFieldName('path') : leaf.node;
+            const source = path?.type === 'scoped_identifier' ? path.childForFieldName('name') : path;
+            if (source?.type !== 'identifier') return;
+            leaves.push({ ...leaf, statement, source, line: statement.startPosition.row + 1 });
+        }, pathText);
+    }
+    return leaves;
+}
+
+// Comments between path segments are never part of a name.
+function pathText(node) {
+    if (node?.type !== 'scoped_identifier') return node?.text;
+    const prefix = pathText(node.childForFieldName('path')) || '';
+    return prefix + '::' + node.childForFieldName('name')?.text;
+}
+
+function visibleImports(leaves, node, name) {
+    for (let scope = node.parent; scope; scope = scope.parent) {
+        if (!['block', 'source_file', 'declaration_list'].includes(scope.type)) continue;
+        const found = leaves.filter(leaf => leaf.local === name && sameNode(leaf.statement.parent, scope));
+        if (found.length || scope.type === 'declaration_list') return found;
+    }
+    return [];
+}
+
+function sameModule(index, file, line, target) {
+    const source = rustModulePathAt(index, file, line);
+    return source && target && source.root === target.root &&
+        source.segs.length === target.segs.length && source.segs.every((segment, i) => segment === target.segs[i]);
+}
+
+// Cargo lookup can be unavailable for an individual file. Follow only
+// module paths the project's module tree can place and explicit aliases
+// visible in this scope. A module body does not inherit its parent's use.
+function directItems(index, file, leaf, leaves, seen = new Set()) {
+    if (seen.has(leaf) || seen.size >= 16) return [];
+    seen.add(leaf);
+    const parts = leaf.path.split('::');
+    const name = parts.pop();
+    if (!parts.length) return [];
+    let site = leaf;
+    while (!['crate', 'self', 'super'].includes(parts[0])) {
+        const found = visibleImports(leaves, site.statement, parts[0]).filter(other => other !== site);
+        if (!found.length) break;
+        if (found.length !== 1 || seen.has(found[0])) return [];
+        site = found[0];
+        seen.add(site);
+        parts.splice(0, 1, ...site.path.split('::'));
+    }
+    const module = rustPathModule(index, file, site.line, parts.join('::'));
+    if (!module) return [];
+    const items = rustModuleItems(index, module, name);
+    if (items.length) return items;
+    // A module may re-export a sibling's item instead of declaring it.
+    const reexports = leaves.filter(other => other.local === name &&
+        other.statement.parent.type !== 'block' && sameModule(index, file, other.line, module));
+    return reexports.length === 1 ? directItems(index, file, reexports[0], leaves, seen) : [];
+}
+
+// A bare use in an unplaced crate can have weaker evidence than the import
+// itself. Do not offer a partial rename when those two answers disagree.
+function conflictingUse(tree, leaves, name, changes, relative) {
+    if (!leaves.some(leaf => leaf.other && leaf.local === name)) return null;
+    for (const change of changes) {
+        if (change.file !== relative || change._edit?.oldName !== name) continue;
+        for (const column of change._edit.columns) {
+            const node = tree.rootNode.descendantForPosition({ row: change.line - 1, column });
+            if (node?.type !== 'identifier' || node.text !== name) continue;
+            if (node.parent.type === 'scoped_identifier' || ['.', '::'].includes(node.previousSibling?.type)) continue;
+            const imports = visibleImports(leaves, node, name);
+            if (imports.length === 1 && imports[0].other) return imports[0].line;
+        }
+    }
+    return null;
+}
+
+function rustUseRenameSites(index, file, name, closure, changes) {
+    const entry = index.files.get(file);
+    const content = index._readFile(file);
+    const tree = index._getParsedTree(file, content, entry.language) || safeParse(getParser(entry.language), content);
+    if (!tree) return { sites: [] };
+    const leaves = importsOf(tree);
+    const matches = candidate => closure.some(def => candidate.file === def.file &&
+        candidate.startLine === def.startLine && candidate.name === def.name && candidate.type === def.type);
+    const lines = new Map();
+    function add(node, review) {
+        const line = node.startPosition.row + 1;
+        if (!lines.has(line)) lines.set(line, { line, columns: [], review: false });
+        const site = lines.get(line);
+        site.columns.push(node.startPosition.column);
+        if (review) site.review = true;
+    }
+    for (const leaf of leaves) {
+        if (leaf.original !== name || leaf.source.text !== name) {
+            // A conditional re-export can supply the pin's own spelling
+            // in the configurations that do not compile its declaration.
+            if (leaf.local === name && leaf.node.type === 'use_as_clause' &&
+                entry.importDetails?.some(detail => detail.line === leaf.line && detail.conditions?.length) &&
+                entry.exportDetails?.some(detail => detail.line === leaf.line && detail.alias === name) &&
+                closure.some(def => def.file === file && def.conditions?.length &&
+                    sameModule(index, file, leaf.line, rustModulePathAt(index, file, def.startLine)))) {
+                add(leaf.node.childForFieldName('alias'), false);
+            } else if (leaf.local === name) leaf.other = true;
+            continue;
+        }
+        const named = resolveRustUsePath(index, file, leaf.line, leaf.path, 'value');
+        // resolveRustUsePath is a module-level lookup. A block-local
+        // alias can redirect its first segment even in a Cargo target.
+        // A disagreement with the call resolver needs review on either
+        // pin, including the pin whose calls the module lookup missed.
+        const head = leaf.path.split('::')[0];
+        const localPath = visibleImports(leaves, leaf.statement, head)
+            .some(other => other !== leaf && other.statement.parent.type === 'block');
+        const direct = localPath || !named ? directItems(index, file, leaf, leaves) : [];
+        if (localPath && (!direct.length || direct.some(matches) !== !!named?.defs?.some(matches))) {
+            if (!direct.length || direct.some(matches) || named?.defs?.some(matches)) add(leaf.source, true);
+            continue;
+        }
+        const items = named?.defs || direct;
+        if (named?.external || items.length && !items.some(matches) ||
+            !items.length && langTraits(entry.language).standardPathRoots.includes(head)) {
+            leaf.other = true;
+            continue;
+        }
+        if (!items.length && !closure.some(def => def.file === file)) continue;
+        const review = !items.length || !items.every(matches);
+        add(leaf.source, review);
+        if (leaf.node.type === 'use_as_clause' && leaf.local === name) {
+            add(leaf.node.childForFieldName('alias'), review);
+        }
+    }
+    return { sites: [...lines.values()].sort((a, b) => a.line - b.line),
+        conflict: conflictingUse(tree, leaves, name, changes, entry.relativePath) };
+}
+
+module.exports = { rustUseRenameSites };

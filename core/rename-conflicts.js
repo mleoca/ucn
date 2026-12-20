@@ -360,16 +360,20 @@ function guardRenameDestination(index, { def, name, renameTo, changes, fileRenam
         }
     }
     if (!conflict) return;
+    withholdRenameEdits(changes, fileRenames, conflict.reason,
+        'Choose another name. "' + renameTo + '" ' + conflict.message + ' at ' + conflict.location + '.');
+}
+
+function withholdRenameEdits(changes, fileRenames, reason, suggestion) {
     fileRenames.length = 0;
     for (const change of changes) {
         if (!change.newExpression && change.needsReview) continue;
         change.needsReview = true;
-        change.reviewReason = conflict.reason;
-        change.suggestion = 'Choose another name. "' + renameTo + '" ' + conflict.message +
-            ' at ' + conflict.location + '.';
+        change.reviewReason = reason;
+        change.suggestion = suggestion;
         delete change.newExpression;
         delete change._edit;
     }
 }
 
-module.exports = { guardRenameDestination };
+module.exports = { guardRenameDestination, withholdRenameEdits };

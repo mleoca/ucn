@@ -3586,24 +3586,24 @@ function rustJoinUsePath(prefix, suffix) {
  * `visit({ path, glob: true })` for `path::*`. `use a::b::{self}` binds
  * `b` to the path `a::b`.
  */
-function walkRustUseTree(node, prefix, visit) {
+function walkRustUseTree(node, prefix, visit, pathText = part => part?.text) {
     if (!node || node.type === 'visibility_modifier') return;
     if (node.type === 'scoped_use_list') {
         const pathNode = node.childForFieldName('path');
         const listNode = node.childForFieldName('list');
-        if (listNode) walkRustUseTree(listNode, rustJoinUsePath(prefix, pathNode?.text), visit);
+        if (listNode) walkRustUseTree(listNode, rustJoinUsePath(prefix, pathText(pathNode)), visit, pathText);
         return;
     }
     if (node.type === 'use_list') {
-        for (let i = 0; i < node.namedChildCount; i++) walkRustUseTree(node.namedChild(i), prefix, visit);
+        for (let i = 0; i < node.namedChildCount; i++) walkRustUseTree(node.namedChild(i), prefix, visit, pathText);
         return;
     }
     if (node.type === 'use_as_clause') {
         const pathNode = node.namedChild(0);
         const aliasNode = node.childForFieldName('alias') || node.namedChild(1);
         if (pathNode && aliasNode) {
-            const original = String(pathNode.text).replace(/\s+/g, '').split('::').pop();
-            visit({ path: rustJoinUsePath(prefix, pathNode.text), local: aliasNode.text, original, node });
+            const original = String(pathText(pathNode)).replace(/\s+/g, '').split('::').pop();
+            visit({ path: rustJoinUsePath(prefix, pathText(pathNode)), local: aliasNode.text, original, node });
         }
         return;
     }
@@ -3618,8 +3618,8 @@ function walkRustUseTree(node, prefix, visit) {
             visit({ path: prefix, local, original: local, node });
             return;
         }
-        const local = node.text.replace(/\s+/g, '').split('::').pop();
-        visit({ path: rustJoinUsePath(prefix, node.text), local, original: local, node });
+        const local = pathText(node).replace(/\s+/g, '').split('::').pop();
+        visit({ path: rustJoinUsePath(prefix, pathText(node)), local, original: local, node });
     }
 }
 
@@ -6623,6 +6623,7 @@ function isEntryPoint(symbol) {
 }
 
 module.exports = {
+    walkRustUseTree,
     // Query-time type lookup uses the same lexical ribs as call extraction.
     typePathScopeBinding: (node, written) => rustReceiverScopeBindingField(node, written)?.receiverScopeBinding || null,
     getPrimitiveTypeInfo,
