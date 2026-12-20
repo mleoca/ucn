@@ -18,6 +18,40 @@ const { createTempDir, cleanup, tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR } = req
 
 const os = require('os');
 
+describe('fix #968: declarations following a line break after export', () => {
+    for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' keeps the original declaration and token positions', () => {
+        const files = {
+            ['a.' + ext]: 'export // still one declaration\ndefault // class\nclass Owner{}',
+            ['b.' + ext]: 'export\r\n/* note */\r\nasync function read(input){}',
+            ['c.' + ext]: 'export\nconst { x: y,\nz } = value;',
+            ['d.' + ext]: 'export;\nclass Local{}',
+            ['e.' + ext]: 'export\ndefault;\nfunction local(){}',
+            ['f.' + ext]: 'export * from "./a";export * from "./b";',
+        };
+        const dir = tmp(files);
+        try {
+            const index = idx(dir);
+            const members = file => index.fileExports(file + '.' + ext);
+            assert.deepStrictEqual(members('a').map(r => [r.name, r.isDefault, r.startLine]), [['Owner', true, 3]]);
+            assert.deepStrictEqual(members('b').map(r => [r.name, r.params, r.startLine]), [['read', 'input', 3]]);
+            assert.deepStrictEqual(members('c').map(r => [r.name, r.startLine]), [['y', 2], ['z', 3]]);
+            assert.deepStrictEqual(members('d'), []);
+            assert.deepStrictEqual(members('e'), []);
+            assert.deepStrictEqual(members('f').map(r => [r.name, r.params]), [['read', 'input']]);
+        } finally { rm(dir); }
+    });
+    it('does not forward a default interface through a star', () => {
+        const dir = tmp({ 'source.ts': 'export\ndefault interface Item {value:string}',
+            'barrel.ts': 'export * from "./source"' });
+        try {
+            const index = idx(dir);
+            assert.deepStrictEqual(index.fileExports('source.ts').map(r => [r.name, r.isDefault, r.isTypeExport]),
+                [['Item', true, true]]);
+            assert.deepStrictEqual(index.fileExports('barrel.ts'), []);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #972: multiline export clauses retain their source and declaration line', () => {
     for (const ext of ['js', 'jsx', 'ts', 'tsx']) it(ext + ' checks a split export or from clause', () => {
         const files = {

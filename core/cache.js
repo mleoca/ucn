@@ -1068,7 +1068,8 @@ function clearAllCaches() {
 // v404 (fix #953): Remember conditional Rust macro availability and conditional prelude gaps.
 // v405 (fix #972): Recover exact multiline JS and TS forwarding clauses split by automatic semicolon insertion.
 // v406 (fix #962): Preserve same-line inline scripts, with ambiguous syntax recorded as recovery.
-const CACHE_FORMAT_VERSION = 406;
+// v407 (fix #968): Preserve split export declarations and default interface identity.
+const CACHE_FORMAT_VERSION = 407;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -2738,6 +2738,36 @@ function recoveredTypeStar(node) {
         parts[3].type === 'from' && parts[4].type === 'string' && !parts[4].hasError ? parts[2] : null;
 }
 
+function nextExportPart(node) {
+    let part = node.nextNamedSibling;
+    while (part?.type === 'comment') part = part.nextNamedSibling;
+    return part;
+}
+
+// A newline may split a legal declaration into an identifier, an
+// optional default token and an intact declaration. Validate that exact
+// sequence as a single export. Keep the original declaration for source
+// positions, including nested destructuring and leading comments.
+function splitExportDeclaration(node, parser) {
+    if (node.type !== 'expression_statement' || node.firstNamedChild?.type !== 'identifier' ||
+        node.firstNamedChild.text !== 'export' || node.lastChild?.type === ';' ||
+        node.parent?.type !== 'program' || node.hasError) return null;
+    let declaration = nextExportPart(node);
+    const isDefault = (declaration?.type === 'ERROR' || declaration?.type === 'expression_statement') &&
+        nodeTextWithoutComments(declaration).trim() === 'default';
+    if (isDefault) declaration = nextExportPart(declaration);
+    if (!declaration || declaration.hasError || !['class_declaration', 'abstract_class_declaration',
+        'function_declaration', 'generator_function_declaration', 'interface_declaration',
+        'type_alias_declaration', 'enum_declaration', 'lexical_declaration', 'variable_declaration',
+        'ambient_declaration', 'internal_module'].includes(declaration.type)) return null;
+    const prefix = isDefault ? 'export default ' : 'export ';
+    const root = parseTree(parser, prefix + declaration.text)?.rootNode;
+    const statement = root?.firstNamedChild;
+    if (root?.namedChildCount !== 1 || root.hasError || statement.type !== 'export_statement' ||
+        statement.childForFieldName('declaration')?.type !== declaration.type) return null;
+    return { statement, declaration };
+}
+
 // A line break after "export" or before "from" can make this grammar
 // insert a semicolon and parse a legal forwarding clause as several
 // top-level statements. Reparse just those sibling fragments. Accept
@@ -2750,12 +2780,7 @@ function moduleExportStatement(node, parser) {
     } else if (node.type !== 'expression_statement' || node.firstNamedChild?.type !== 'identifier' ||
         node.firstNamedChild.text !== 'export' || node.lastChild?.type === ';') return null;
     if (node.parent?.type !== 'program') return ordinary;
-    const next = current => {
-        let part = current.nextNamedSibling;
-        while (part?.type === 'comment') part = part.nextNamedSibling;
-        return part;
-    };
-    let part = next(node);
+    let part = nextExportPart(node);
     if (ordinary && part?.firstNamedChild?.text !== 'from') return ordinary;
     const parts = [node];
     // A long specifier list is still one statement block. The other
@@ -2766,8 +2791,8 @@ function moduleExportStatement(node, parser) {
         parts.push(part);
         const end = part.lastChild;
         if ((end?.type === ';' && !end.isMissing) || part.firstNamedChild?.type === 'string') break;
-        if (part.type === 'statement_block' && next(part)?.firstNamedChild?.text !== 'from') break;
-        part = next(part);
+        if (part.type === 'statement_block' && nextExportPart(part)?.firstNamedChild?.text !== 'from') break;
+        part = nextExportPart(part);
     }
     if (parts.length === 1) return ordinary;
     const root = parseTree(parser, parts.map(nodeTextWithoutComments).join(' '))?.rootNode;
@@ -6384,7 +6409,8 @@ function findExportsInCode(code, parser) {
     const exports = [];
 
     traverseTreeCached(tree.rootNode, (node) => {
-        const statement = moduleExportStatement(node, parser);
+        const split = splitExportDeclaration(node, parser);
+        const statement = split?.statement || moduleExportStatement(node, parser);
         if (statement) {
             const line = node.startPosition.row + 1;
             node = statement;
@@ -6460,7 +6486,7 @@ function findExportsInCode(code, parser) {
                 if (node.child(ci).type === 'default') { isDefaultExport = true; break; }
             }
             for (let i = 0; i < node.namedChildCount; i++) {
-                const child = node.namedChild(i);
+                const child = split?.declaration || node.namedChild(i);
                 if (child.type === 'function_declaration' || child.type === 'generator_function_declaration') {
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
@@ -6512,7 +6538,7 @@ function findExportsInCode(code, parser) {
                     // export interface X { ... }
                     const nameNode = child.childForFieldName('name');
                     if (nameNode) {
-                        expose({ name: nameNode.text, type: 'named', line, isTypeExport: true });
+                        expose({ name: nameNode.text, type: isDefaultExport ? 'default' : 'named', line, isTypeExport: true });
                     }
                 } else if (child.type === 'enum_declaration') {
                     // export enum X { ... }
