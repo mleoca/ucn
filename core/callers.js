@@ -16723,9 +16723,10 @@ function _scopedModuleReceiver(index, entry, call) {
         const owner = rel && index.files.get(path.resolve(index.root, rel));
         return owner && _moduleImportBindings(owner).some(item => (item.alias || item.name) === call.name);
     });
-    if (!call.receiverLocalBinding && !competingScope &&
+    const direct = competing && !competingScope && named.every(b => b.kind === 'import');
+    if (!call.receiverLocalBinding && !competingScope && !direct &&
         !lazyLoadedModules().pythonPatternReceiver(index, entry, call.receiver)) return null;
-    const resolved = lazyLoadedModules().pythonModuleAliasImport(index, entry.path, call);
+    const resolved = lazyLoadedModules().pythonModuleAliasImport(index, entry.path, call, direct);
     if (!resolved) return { unknown: true };
     const candidates = named.filter(b => b.line === resolved.line);
     if (candidates.length !== 1) return { unknown: true };

@@ -13233,6 +13233,34 @@ describe('fix #1010: Python __all__ publishes a spelling without proving its own
     }
 });
 
+describe('fix #1034: a later direct module import can replace a Python alias', () => {
+    const files = { 'a.py': 'def read(): return 1', 'b.py': 'def read(): return 2' };
+    for (const [source, active] of [
+        ['import a as svc\nimport b as svc\ndef run(): return svc.read()', 'b'],
+        ['import b as svc\nimport a as svc\ndef run(): return svc.read()', 'a'],
+        ['import a as svc\nif enabled:\n    import b as svc\ndef run(): return svc.read()', null],
+        ['import a as svc\ndef run(): return svc.read()\nrun()\nimport b as svc\nrun()', null],
+        ['import a as svc; import b as svc\ndef run(): return svc.read()', null],
+        ['import a as svc\ntry:\n    import b as svc\nexcept ImportError:\n    pass\ndef run(): return svc.read()', null],
+    ]) it(source.split('\n').join(' / '), () => {
+        const dir = tmp({ ...files, 'uses.py': source });
+        try {
+            const index = idx(dir);
+            const site = source.split('\n').findIndex(line => line.includes('svc.read')) + 1;
+            for (const module of ['a', 'b']) {
+                const name = module + '.py:1:read';
+                const context = execute(index, 'show', { name }).result.context;
+                const plan = execute(index, 'plan', { name, renameTo: 'loadFresh' }).result;
+                assert.ok(context.meta.account.conserved && plan.account.conserved);
+                const confirmed = module === active ? [site] : [];
+                assert.deepStrictEqual(context.callers.map(c => c.line), confirmed);
+                assert.deepStrictEqual(context.unverifiedCallers.map(c => c.line), active ? [] : [site]);
+                assert.deepStrictEqual(plan.changes.filter(s => s.file === 'uses.py').map(c => c.line), confirmed);
+            }
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #1027: a Python module receiver follows the import visible at its use', () => {
     const files = {
         'pkg/__init__.py': 'from .a import read\n__all__ = ["read"]',

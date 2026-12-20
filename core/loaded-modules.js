@@ -35,7 +35,7 @@ const path = require('path');
 const { langTraits, getParser, safeParse } = require('../languages');
 const { sameNode } = require('../languages/utils');
 const { referenceScopeNode, pythonClassBodyOrder, pythonScopeBindingTable } = require('../languages/lexical-scope');
-const { pythonPossibleIdentities, pythonSourceName } = require('./python-binding-identity');
+const { pythonPossibleIdentities, pythonResolvedOrigins, pythonSourceName } = require('./python-binding-identity');
 
 const MAX_DEPTH = 12;
 const MAX_HELPER_HOPS = 2;
@@ -415,14 +415,14 @@ function pythonPatternReceiver(index, entry, receiver) {
  * sees, with no competing root binding or member write (fix #556).
  * Keep only data in the operation memo, never nodes of the borrowed tree.
  */
-function pythonModuleAliasImport(index, file, call) {
+function pythonModuleAliasImport(index, file, call, direct = false) {
     const site = call.callSite;
     const rootName = call.receiverModuleSpecifier ? call.receiverRoot : call.receiver;
     const byPosition = site?.start == null || site.end == null;
     if (!rootName || (byPosition && (!Number.isInteger(call.column) || !Number.isInteger(call.line)))) return null;
     const memo = index._opMemo?.('pythonModuleAliasImports');
     const location = byPosition ? `${call.line}:${call.column}` : site.start;
-    const key = `${file}\0${location}`;
+    const key = `${file}\0${location}\0${direct}`;
     if (memo?.has(key)) return memo.get(key);
     let content;
     try { content = index._readFile(file); } catch { return null; }
@@ -457,6 +457,18 @@ function pythonModuleAliasImport(index, file, call) {
         }
         // Several imports of siblings bind the same package root.
         const spec = call.receiverModuleSpecifier;
+        if (!spec && direct && imports.length > 1 && scope.type === 'module') {
+            // A sequence of direct module imports can overwrite the alias.
+            // Ask the binding resolver which origins are still possible at
+            // this token. Never break ties by file order or source line alone.
+            const origins = pythonResolvedOrigins(root);
+            if (origins.length !== 1) return null;
+            const entry = index.files.get(file);
+            const candidates = entry.importBindings.filter(b => b.kind === 'import' &&
+                b.module === origins[0] && (b.alias || b.name) === rootName);
+            if (candidates.length !== 1) return null;
+            imports = imports.filter(item => item.line === candidates[0].line);
+        }
         if (spec ? imports.some(item => !item.dotted) : imports.length !== 1) return null;
         const siteImport = imports.find(item => (!spec || item.dotted === spec) &&
             (item.end <= token.startIndex || crossesFunction(root, scope)));
