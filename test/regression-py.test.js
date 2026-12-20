@@ -16,6 +16,41 @@ const { ProjectIndex } = require('../core/project');
 const { execute } = require('../core/execute');
 const { tmp, rm, idx, FIXTURES_PATH } = require('./helpers');
 
+describe('fix #979: match captures and dotted Python value patterns keep their identity', () => {
+    const base = {
+        'api.py': 'def choose(x): return x + 1',
+        'other.py': 'def choose(x): return x + 4',
+    };
+    const plan = dir => execute(idx(dir), 'plan', {
+        file: 'api.py', line: 1, name: 'choose', renameTo: 'deliver',
+    }).result;
+    it('never edits a call through the capture or the final component of another value', () => {
+        for (const body of [
+            'match other.choose:\n        case choose: return choose(1)',
+            'match other.choose:\n        case _ as choose: return choose(1)',
+            'match [other.choose]:\n        case [choose]:\n            def run(): return choose(1)\n            return run()',
+            'match [other.choose]:\n        case [other.choose]: return choose(1)',
+            'match [other]:\n        case [svc]: pass\n    return svc.choose(1)',
+        ]) {
+            const dir = tmp({ ...base,
+                'app.py': 'import api as svc, other\nfrom api import choose\ndef exercise():\n    ' + body,
+            });
+            try {
+                const result = plan(dir);
+                assert.ok(result.changes.some(c => c.reviewReason === 'ambiguous-binding'), body);
+                assert.ok(result.changes.every(c => !c.newExpression), body);
+            } finally { rm(dir); }
+        }
+    });
+    it('keeps calls editable alongside a distinct capture', () => {
+        const dir = tmp({ ...base,
+            'app.py': 'import other\nfrom api import choose\ndef run():\n    match other.choose:\n        case fn: return choose(1)',
+        });
+        try { assert.ok(plan(dir).changes.some(c => c.newExpression === 'case fn: return deliver(1)')); }
+        finally { rm(dir); }
+    });
+});
+
 describe('fix #978: runtime member names in sibling modules can survive a Python rename', () => {
     const base = {
         'api.py': 'def choose(x): return x + 1',

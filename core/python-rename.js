@@ -137,6 +137,56 @@ function competingPythonImport(index, file, tree, name, edits) {
     return null;
 }
 
+// A capture binds throughout its enclosing function, including deferred
+// reads in nested functions. A dotted value pattern instead names a member.
+// Neither is a bare read authorized by the file's import (fix #979).
+function patternRisk(tree, name, edits) {
+    const { referenceScopeNode } = require('../languages/lexical-scope');
+    const { pythonScopeBindings } = require('./python-binding-identity');
+    const memo = new Map();
+    const ambiguous = new Set();
+    // In the sequence form "match [value]: / case [capture]: pass"
+    // tree-sitter can read the entire pair as a subscript annotation
+    // without an ERROR node. Require both soft keywords in that exact
+    // multiline syntax before distrusting its apparent type parameters.
+    for (const assignment of tree.rootNode.descendantsOfType('assignment')) {
+        const lhs = assignment.childForFieldName('left');
+        if (lhs?.type !== 'subscript' || lhs.childForFieldName('value')?.text !== 'match') continue;
+        const type = assignment.childForFieldName('type')?.namedChild(0);
+        const first = type?.namedChild(0)?.namedChild(0);
+        if (type?.type !== 'constrained_type' || first?.type !== 'generic_type' ||
+            first.namedChild(0)?.text !== 'case' || first.startPosition.row <= lhs.endPosition.row) continue;
+        for (const token of first.namedChild(1)?.descendantsOfType('identifier') || []) {
+            if (token.parent?.type !== 'attribute') ambiguous.add(token.text);
+        }
+    }
+    function inPattern(node) {
+        for (let cursor = node; cursor; cursor = cursor.parent) {
+            if (cursor.type === 'case_pattern') return true;
+            if (['block', 'module', 'function_definition'].includes(cursor.type)) break;
+        }
+        return false;
+    }
+    for (const edit of edits) {
+        for (const column of edit._edit.columns) {
+            const node = tree.rootNode.descendantForPosition({ row: edit.line - 1, column });
+            if (node?.type !== 'identifier' || node.text !== name) continue;
+            if (node.parent?.type === 'attribute' && sameNode(node.parent.childForFieldName('attribute'), node)) {
+                if (ambiguous.has(node.parent.childForFieldName('object')?.text)) return edit;
+                continue;
+            }
+            if (node.parent?.type === 'dotted_name') {
+                if (inPattern(node)) return edit;
+                continue;
+            }
+            if (ambiguous.has(name)) return edit;
+            const scope = referenceScopeNode(node, name, memo);
+            if (scope && pythonScopeBindings(scope).get(name)?.some(site => inPattern(site.node))) return edit;
+        }
+    }
+    return null;
+}
+
 // A file-wide import match cannot authorize rewriting a different module's
 // attribute (fix #967). Check the binding visible at each edited occurrence,
 // including bare method values. Several imports of one local name are safe
@@ -173,9 +223,18 @@ function pythonReceiverRenameRisk(index, def, changes) {
         }
         const checkImport = edits.some(c => c.editKind === 'import') && entry.importBindings?.some(b =>
             b.kind === 'from' && b.name === def.name);
-        if (!names.size && !checkImport) continue;
+        let pattern;
+        try {
+            const code = index._readFile(abs);
+            pattern = code.includes('match') && code.includes('case');
+        } catch { return edits[0]; }
+        if (!names.size && !checkImport && !pattern) continue;
         const tree = fileTree(index, abs, entry);
         if (!tree) return edits[0];
+        if (pattern) {
+            const risk = patternRisk(tree, def.name, edits);
+            if (risk) return risk;
+        }
         if (checkImport) {
             const risk = competingPythonImport(index, abs, tree, def.name, edits);
             if (risk) return risk;
