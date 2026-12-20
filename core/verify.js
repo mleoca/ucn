@@ -347,7 +347,8 @@ function callTokenColumn(index, filePath, range, name, line) {
     return require('./rename-token-syntax').callTokenSyntax(index, absolute, entry,
         content, range, name, line, () => {
             const parser = language && getParser(language);
-            let tree = parser &&
+            const embedded = langTraits(language)?.embeddedSyntax;
+            let tree = embedded ? embeddedTree(embedded, parser, content) : parser &&
                 (index._getParsedTree?.(absolute, content, language) || safeParse(parser, content));
             // A row another configuration view reads (fix #426).
             const ownerView = tree && langTraits(language)?.queryBodyViews?.(tree)
@@ -382,6 +383,13 @@ function callTokenColumnInTree(tree, content, range, name, line) {
         node.childForFieldName?.('method') || node.childForFieldName?.('constructor') ||
         node.childForFieldName?.('macro') || null;
     if (!callee) return null;
+    // On Function.prototype indirection the receiver names the
+    // declaration. In h.call.call(h, x) the terminal call is the adapter.
+    if (range.boundCall && indirectCallKind(callee)) {
+        const receiver = callee.childForFieldName('object');
+        const target = receiver?.type === 'member_expression' ? receiver.childForFieldName('property') : receiver;
+        return isName(target) ? nameColumn(target) : null;
+    }
     if (isName(callee)) return nameColumn(callee);
     const named = ['property', 'attribute', 'field', 'name'];
     for (const field of named) {
@@ -1727,7 +1735,7 @@ function unverifiedSiteShape(u) {
     // leaves it undecided.
     const site = u.provenance?.facts?.site;
     const range = site && site.line === u.line && Number.isInteger(site.start) && Number.isInteger(site.end)
-        ? { start: site.start, end: site.end } : null;
+        ? { start: site.start, end: site.end, ...(u.calledAs === 'bound' && { boundCall: true }) } : null;
     if (Number.isInteger(u.column) || range) {
         Object.defineProperty(shape, '_token', {
             value: { file: u.file, column: Number.isInteger(u.column) ? u.column : null, range },
@@ -1819,7 +1827,8 @@ function computePlanCallSites(index, name, def, options = {}) {
         const siteFacts = c.provenance?.facts?.site;
         const siteRange = !Number.isInteger(c.column) && siteFacts &&
             siteFacts.line === c.line && Number.isInteger(siteFacts.start) &&
-            Number.isInteger(siteFacts.end) ? { start: siteFacts.start, end: siteFacts.end } : null;
+            Number.isInteger(siteFacts.end)
+            ? { start: siteFacts.start, end: siteFacts.end, ...(c.calledAs === 'bound' && { boundCall: true }) } : null;
         sites.push({
             file: call.relativePath,
             absoluteFile: call.file,

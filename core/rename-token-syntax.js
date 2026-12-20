@@ -14,9 +14,15 @@ function callTokenSyntax(index, file, entry, content, range, name, line, derive)
     const tree = index._peekParsedTree?.(file, entry?.language);
     const state = sourceState(index, file, entry, content, tree);
     if (!state?.mode) return derive();
-    let facts = state.names.get(name);
+    // The same range and name may denote different physical tokens in a
+    // direct call and a Function.prototype invocation. Keep both the
+    // operation memo and persisted positions separate.
+    const names = range.boundCall ? (state.boundNames ??= new Map()) : state.names;
+    const mode = range.boundCall
+        ? (state.boundMode ??= syntaxMode('callToken', parseViewParts(entry), 'bound')) : state.mode;
+    let facts = names.get(name);
     if (!facts) {
-        const value = cache.getUsageResult(index, file, name, state.mode);
+        const value = cache.getUsageResult(index, file, name, mode);
         const rows = Array.isArray(value) && value.every(row => Array.isArray(row) &&
             row.length === 4 && row.every(Number.isInteger) &&
             row[0] >= 0 && row[1] > row[0] && row[2] > 0 && row[3] >= 0)
@@ -29,7 +35,7 @@ function callTokenSyntax(index, file, entry, content, range, name, line, derive)
             positions.set(key, row[3]);
         }
         facts = duplicate ? { rows: [], positions: new Map() } : { rows, positions };
-        state.names.set(name, facts);
+        names.set(name, facts);
     }
     const key = `${range.start}:${range.end}:${line}`;
     const stored = facts.positions.get(key);
@@ -54,7 +60,7 @@ function callTokenSyntax(index, file, entry, content, range, name, line, derive)
         rows.push([range.start, range.end, line, column]);
         facts.rows = rows;
         facts.positions.set(key, column);
-        cache.storeUsageResult(index, file, name, state.mode, rows);
+        cache.storeUsageResult(index, file, name, mode, rows);
     }
     return column;
 }

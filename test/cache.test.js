@@ -600,6 +600,23 @@ describe('fix #415: rename-token syntax persistence', () => {
         } finally { f.index._endOp(); }
     });
 
+    it('fix #829: direct and indirect tokens with the same spelling and range retain separate positions', () => {
+        const { callTokenSyntax } = require('../core/rename-token-syntax');
+        const f = fixture('h.call.call(h, 1);');
+        let derives = 0;
+        const read = boundCall => callTokenSyntax(f.index, f.file, f.entry, f.source,
+            { start: 0, end: f.source.length - 1, boundCall }, 'call', 1,
+            () => { derives++; return boundCall ? 2 : 7; });
+        try {
+            assert.strictEqual(read(false), 7);
+            assert.strictEqual(read(true), 2);
+            f.reset();
+            assert.strictEqual(read(true), 2);
+            assert.strictEqual(read(false), 7);
+            assert.strictEqual(derives, 2);
+        } finally { f.index._endOp(); }
+    });
+
     it('source hashes and parse views invalidate saved call positions', () => {
         const { callTokenSyntax } = require('../core/rename-token-syntax');
         const f = fixture();

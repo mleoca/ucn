@@ -266,6 +266,60 @@ describe('fix #800: Function.prototype calls keep their own spans and argument m
     });
 });
 
+describe('fix #829: rename indirect invocations at the original callable token', () => {
+    const { applyRenamePlan } = require('./helpers');
+    for (const [file, name, adapter] of [
+        ['run.js', 'call', 'call(h, 1, 2)'],
+        ['run.ts', 'apply', 'apply(h, [1, 2])'],
+        ['run.tsx', 'bind', 'bind(h, 1)(2)'],
+        ['run.html', 'call', 'call(h, 1, 2)'],
+    ]) {
+        it(`keeps the terminal .${name} and any neighboring receiver intact in ${file}`, () => {
+            const source = method => [
+                'class Worker {',
+                `  ${method}(a, b) { return a + b; }`,
+                '}',
+                `class Other { ${name}(a, b) { return a - b; } }`,
+                'function run() {',
+                '  const h = new Worker(), other = new Other();',
+                `  const tag = "🍇"; h.${method}.${adapter}; h.${method}(3, 4); other.${name}.${adapter};`,
+                '  h',
+                `    .${method}`,
+                `    .${adapter};`,
+                `  return h.${method}.bind(h, 5);`,
+                '}',
+            ].join('\n');
+            const code = method => file.endsWith('.html')
+                ? '<article>Other text</article>\n<script>\n' + source(method) + '\n</script>' : source(method);
+            const dir = tmp({ [file]: code(name) });
+            try {
+                const index = idx(dir);
+                for (const renameTo of ['dispatch', 'route']) {
+                    const plan = execute(index, 'plan', { name, className: 'Worker', renameTo });
+                    assert.ok(plan.ok, plan.error);
+                    const { contents, reviews } = applyRenamePlan(dir, plan.result);
+                    assert.deepStrictEqual(reviews, []);
+                    assert.strictEqual(contents[file], code(renameTo));
+                }
+            } finally { rm(dir); }
+        });
+    }
+
+    it('edits the bare function in call.call and preserves mixed same-line argument order', () => {
+        const source = 'function call(value) { return value; }\nfunction use() { call.call(null, 1); call(2); }';
+        const dir = tmp({ 'run.js': source });
+        try {
+            const index = idx(dir);
+            const plan = execute(index, 'plan', { name: 'call', renameTo: 'invoke' });
+            const { contents, reviews } = applyRenamePlan(dir, plan.result);
+            assert.deepStrictEqual(reviews, []);
+            assert.strictEqual(contents['run.js'],
+                'function invoke(value) { return value; }\nfunction use() { invoke.call(null, 1); invoke(2); }');
+            assert.deepStrictEqual(index.impact('call').byFile.flatMap(g => g.sites.map(s => s.args)), [['1'], ['2']]);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #811: methods named call, apply and bind', () => {
     const methods = ['call', 'apply', 'bind'];
     const members = methods.map(name => '  ' + name + '(a, b) { return [a, b]; }');
@@ -402,7 +456,8 @@ describe('fix #806: indirect calls respect lexical ownership', () => {
                 '}',
             ].join('\n');
             const file = 'service.' + ext;
-            const dir = tmp({ [file]: ext === 'html' ? '<script>\n' + source + '\n</script>' : source });
+            const code = ext === 'html' ? '<script>\n' + source + '\n</script>' : source;
+            const dir = tmp({ [file]: code });
             try {
                 const index = idx(dir);
                 const impact = index.impact('price');
@@ -413,14 +468,12 @@ describe('fix #806: indirect calls respect lexical ownership', () => {
                 assert.ok(!impact.callableReferences?.length);
                 const trace = execute(index, 'trace', { name: 'probe', depth: 1 });
                 assert.strictEqual(trace.result.treeAccount.callSites.excluded, 3);
-                if (ext !== 'html') {
-                    const plan = execute(index, 'plan', { name: 'price', renameTo: 'cost' });
-                    const { contents, reviews } = applyRenamePlan(dir, plan.result);
-                    assert.deepStrictEqual(reviews, []);
-                    assert.strictEqual(contents[file], source.replace('function price(', 'function cost(')
-                        .replace('price.apply(null, [5])', 'cost.apply(null, [5])')
-                        .replace('price.call(null, 7)', 'cost.call(null, 7)'));
-                }
+                const plan = execute(index, 'plan', { name: 'price', renameTo: 'cost' });
+                const { contents, reviews } = applyRenamePlan(dir, plan.result);
+                assert.deepStrictEqual(reviews, []);
+                assert.strictEqual(contents[file], code.replace('function price(', 'function cost(')
+                    .replace('price.apply(null, [5])', 'cost.apply(null, [5])')
+                    .replace('price.call(null, 7)', 'cost.call(null, 7)'));
             } finally { rm(dir); }
         });
     }

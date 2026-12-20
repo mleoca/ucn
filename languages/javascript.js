@@ -4705,7 +4705,7 @@ function findCallsInCode(code, parser) {
                             const destructured = destructuredBindingOf(objNode, objNode.text, true);
                             calls.push({
                                 name: objNode.text,
-                                line: node.startPosition.row + 1,
+                                line: objNode.startPosition.row + 1,
                                 callStart: node.startIndex,
                                 callEnd: node.endIndex,
                                 isMethod: false,
@@ -4733,7 +4733,7 @@ function findCallsInCode(code, parser) {
                                         ? localVarTypes.get(innerObj.text) : undefined);
                                 calls.push({
                                     name: innerProp.text,
-                                    line: node.startPosition.row + 1,
+                                    line: innerProp.startPosition.row + 1,
                                     callStart: node.startIndex,
                                     callEnd: node.endIndex,
                                     isMethod: true,

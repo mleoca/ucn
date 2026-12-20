@@ -1023,7 +1023,8 @@ function clearAllCaches() {
 // v359 (fix #806): indirect calls carry lexical shadows and alias keys.
 // v360 (fix #814): quoted loads depend on the lexical loader and its base.
 // v361 (fix #811): proven call, apply and bind member invocations are direct calls.
-const CACHE_FORMAT_VERSION = 361;
+// v362 (fix #829): indirect call locations follow the callable token.
+const CACHE_FORMAT_VERSION = 362;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {
