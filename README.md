@@ -178,8 +178,8 @@ needs the compiler and tests.
 ## Accuracy and validation
 
 UCN checks caller and callee answers against independent compilers and
-language servers. The [ten-repository evaluation for 5.9.0](https://github.com/mleoca/ucn/actions/runs/50622699366)
-sampled 469 symbols on December 20, 2026. The tools agreed with all
+language servers. The [ten-repository evaluation for 5.9.1](https://github.com/mleoca/ucn/actions/runs/51825256224)
+sampled 469 symbols on December 25, 2026. The tools agreed with all
 9,614 confirmed caller links they could judge. Another 23 were unscored.
 
 Dynamic calls can escape static analysis. In particular, `check` can report
