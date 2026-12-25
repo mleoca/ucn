@@ -2,6 +2,35 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.9.1 - 2026-12-25
+
+### Security
+
+- Fixed excessive CPU use when indexing some C and C++ declarations. This
+  could delay CLI results and make the MCP server unresponsive. Upgrade
+  to 5.9.1 and restart running MCP servers.
+- Added [private reporting instructions](https://github.com/mleoca/ucn/security/policy).
+
+### Change review
+
+- `plan` separates proposed edits from calls that need review. Rename and
+  parameter previews show those calls first. A pinned rename also lists
+  competing method definitions when available, even for a free function.
+- For JavaScript changes, `check` now reports `REVIEW_REQUIRED` for some
+  omitted trailing arguments when the function guards or never reads them.
+  If that is the only finding, the change check exits 0 by default.
+  Use `--strict` to fail on review items too.
+
+### Installation and CLI
+
+- An unavailable native parser now stops indexing with a rebuild message.
+  UCN no longer saves an incomplete index for that failure. See the
+  [ARM64 setup instructions](https://github.com/mleoca/ucn/tree/v5.9.1#install).
+- The CLI rejects unknown commands before indexing or clearing the cache.
+  JSON errors from index builds include the command and its contract.
+
+[Full comparison with 5.9.0](https://github.com/mleoca/ucn/compare/v5.9.0...v5.9.1)
+
 ## 5.9.0 - 2026-12-20
 
 ### Finding the right code and tests
