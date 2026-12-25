@@ -11,7 +11,7 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { paramDefault } = require('./registry');
-const { UcnError } = require('./errors');
+const { UcnError, ParserLoadError } = require('./errors');
 const { expandGlob, findProjectRoot, detectProjectPattern, isTestFile, parseGitignore, gitTrackedPaths, gitListing, compareNames, classifyUnsupportedSourceFile, projectDiscoveryOptions, readProjectFile } = require('./discovery');
 const { cleanHtmlScriptTags } = require('./parser');
 const { detectLanguage, getParser, getLanguageAdapter, safeParse, langTraits, PARSE_OPTIONS } = require('../languages');
@@ -950,6 +950,7 @@ class ProjectIndex {
                         indexed++;
                         this._clearFailedFile(file); // Succeeded now, remove from failed
                     } catch (e) {
+                        if (e instanceof ParserLoadError) throw e;
                         this._noteFailedFile(file); // Track files that fail to index
                         if (!quiet) {
                             console.error(`  Warning: Could not index ${file}: ${e.message}`);

@@ -5,7 +5,7 @@
  */
 
 const path = require('path');
-const { UcnError } = require('../core/errors');
+const { UcnError, ParserLoadError } = require('../core/errors');
 const { createLanguageAdapter } = require('./adapter');
 
 // Modules read lazily (load cycles), each resolved once: a require() per
@@ -2104,11 +2104,7 @@ function loadTreeSitter() {
         try {
             TreeSitter = require('tree-sitter');
         } catch (e) {
-            throw new UcnError(
-                'tree-sitter is required but not installed.\n' +
-                'Install with: npm install',
-                { cause: e }
-            );
+            throw new ParserLoadError('runtime', e);
         }
         _installNodeTypeCache(TreeSitter);
         _installNodeParentCache(TreeSitter);
@@ -2366,24 +2362,24 @@ function _installNodeTypeCache(TS) {
 function getParser(language) {
     if (parsers[language]) return parsers[language];
 
-    const TS = loadTreeSitter();
-    const parser = new TS();
     const config = LANGUAGES[language];
 
     if (!config) {
         throw new UcnError(`Unsupported language: ${language}`);
     }
 
+    const TS = loadTreeSitter();
+    let parser;
+    try {
+        parser = new TS();
+    } catch (e) {
+        throw new ParserLoadError('runtime', e);
+    }
     try {
         const lang = config.treeSitterModule();
         parser.setLanguage(lang);
     } catch (e) {
-        throw new UcnError(
-            `Failed to load tree-sitter grammar for ${language}.\n` +
-            `Install with: npm install tree-sitter-${language}\n` +
-            `Original error: ${e.message}`,
-            { cause: e }
-        );
+        throw new ParserLoadError(`grammar for ${language}`, e);
     }
 
     parsers[language] = parser;

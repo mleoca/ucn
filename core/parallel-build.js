@@ -45,7 +45,7 @@ function scheduleFiles(index, files, sizes = null) {
  * @param {boolean} [options.quiet] - Suppress output
  * @param {number} [options.retainWorkers] - Parse workers kept for the build's
  *   next phase (fix #388); `options.onParsed(pool)` receives them
- * @returns {number|false} Number of changed files, or false if too few workers
+ * @returns {number|false} Number of changed files, or false for sequential fallback
  */
 function parallelBuild(index, files, options = {}) {
     const availableCpus = (typeof os.availableParallelism === 'function')
@@ -91,6 +91,10 @@ function parallelBuild(index, files, options = {}) {
 
     const ports = [];
     const workers = [];
+    function discardWorkers() {
+        for (const port of ports) port.close();
+        for (const worker of workers) worker.terminate();
+    }
     // A dictionary given as a function (fix #396: the project's C/C++ macro
     // definitions) is computed while the workers parse and posted to them;
     // a worker waits for it only when a file's recovery consults it.
@@ -134,11 +138,13 @@ function parallelBuild(index, files, options = {}) {
     }
 
     if (lazyDictionary) {
-        let dictionary = null;
         try {
-            dictionary = options.macroDictionary();
-        } finally {
+            const dictionary = options.macroDictionary();
             for (const port of ports) port.postMessage({ macroDictionary: dictionary || null });
+        } catch (e) {
+            discardWorkers();
+            throw e;
+        } finally {
             const flag = new Int32Array(dictionarySignal);
             Atomics.store(flag, 0, 1);
             Atomics.notify(flag, 0);
@@ -153,7 +159,7 @@ function parallelBuild(index, files, options = {}) {
         while (Atomics.load(signal, i) === 0) {
             const remaining = deadline - Date.now();
             if (remaining <= 0) {
-                for (const w of workers) w.terminate();
+                discardWorkers();
                 throw new Error('Parallel build timed out after 5 minutes');
             }
             Atomics.wait(signal, i, 0, Math.min(remaining, 5000));
@@ -168,6 +174,14 @@ function parallelBuild(index, files, options = {}) {
         for (let msg = receiveMessageOnPort(ports[i]); msg; msg = receiveMessageOnPort(ports[i])) {
             for (const result of msg.message) collected.push(result);
         }
+    }
+    // A worker can stop after claiming a file. Never merge its partial batch
+    // or retain the pool. A sequential retry either succeeds or surfaces the
+    // original installation error before the index can be cached.
+    if (collected.length !== files.length || signal.subarray(0, workerCount).includes(2)) {
+        discardWorkers();
+        index.lastBuildWorkerCount = 1;
+        return false;
     }
     // Every result is in hand: the parse workers can go, except those kept
     // for the build's next phase (fix #388: Rust macro expansion runs in

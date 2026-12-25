@@ -14,6 +14,7 @@
 try { require('module').enableCompileCache?.(); } catch (_) { /* optional */ }
 
 const { workerData, receiveMessageOnPort } = require('worker_threads');
+const { ParserLoadError } = require('./errors');
 const fs = require('fs');
 const { fileStamp } = require('./source-memo');
 const path = require('path');
@@ -155,6 +156,8 @@ try {
         try {
             result = processFile(filePath);
         } catch (e) {
+            // Let the parent retry the build sequentially before merging.
+            if (e instanceof ParserLoadError) throw e;
             result = { filePath, error: e.message };
         }
         port.postMessage([result]);

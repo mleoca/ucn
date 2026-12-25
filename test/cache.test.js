@@ -11,7 +11,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const crypto = require('crypto');
-const { execSync, execFileSync } = require('child_process');
+const { execSync, execFileSync, spawnSync } = require('child_process');
 
 const { parse, parseFile, detectLanguage } = require('../core/parser');
 const { ProjectIndex, parseDiff } = require('../core/project');
@@ -23,7 +23,99 @@ const {
     getLegacyProjectCacheDir,
     clearProjectCache,
 } = require('../core/cache');
-const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR } = require('./helpers');
+const { createTempDir, cleanup, tmp, rm, idx, runCli, McpClient, FIXTURES_PATH, PROJECT_DIR, CLI_PATH } = require('./helpers');
+
+describe('fix #1052: an unavailable native parser cannot produce a cached empty answer', () => {
+    // Point node-gyp-build at a directory without binaries in the child only. Keep the
+    // installed dependencies and the fixture unchanged across the retry.
+    function fixture() {
+        return tmp({
+            'package.json': '{}',
+            'add.c': 'int total(int qty) { return qty; }',
+            'other.rs': 'pub fn other() {}',
+        });
+    }
+
+    for (const [workers, missing, component] of [
+        [0, 'TREE_SITTER_PREBUILD', 'runtime'],
+        [2, 'TREE_SITTER_C_PREBUILD', 'grammar for c'],
+    ]) {
+        it('refuses a broken ' + component + ' and recovers without clearing the cache', () => {
+            const dir = fixture();
+            try {
+                const args = [CLI_PATH, dir, 'find', 'total'];
+                const env = { ...process.env, [missing]: dir, UCN_WORKERS: String(workers) };
+                const result = spawnSync(process.execPath, [...args, '--json'], { env, encoding: 'utf8', timeout: 60000 });
+                assert.strictEqual(result.status, 1, result.stderr);
+                const answer = JSON.parse(result.stdout);
+                assert.strictEqual(answer.meta.ok, false);
+                assert.strictEqual(answer.data, null);
+                assert.ok(answer.error.includes('native tree-sitter ' + component));
+                assert.match(answer.error, /rebuild UCN/);
+                assert.ok(!answer.error.includes(dir));
+                assert.ok(!fs.existsSync(getProjectCachePath(dir)));
+                assert.ok(!fs.existsSync(path.join(getProjectCacheDir(dir), 'build.lock')));
+                const recovered = execFileSync(process.execPath, args, { encoding: 'utf8', timeout: 60000 });
+                assert.match(recovered, /add\.c:1:total/);
+                assert.strictEqual(runCli(dir, 'find', ['total']), recovered);
+            } finally { rm(dir); }
+        });
+    }
+
+    it('retries the whole batch when only a worker cannot load a grammar', () => {
+        const dir = fixture();
+        const setup = tmp({
+            'worker.cjs': "if (!require('node:worker_threads').isMainThread) process.env.TREE_SITTER_C_PREBUILD = __dirname;",
+        });
+        try {
+            const result = execFileSync(process.execPath, [
+                '-r', path.join(setup, 'worker.cjs'), CLI_PATH, dir, 'find', 'total',
+            ], { encoding: 'utf8', timeout: 60000, env: { ...process.env, UCN_WORKERS: '2' } });
+            assert.match(result, /add\.c:1:total/);
+            assert.match(runCli(dir, 'find', ['other']), /other\.rs:1:other/);
+        } finally { rm(setup); rm(dir); }
+    });
+
+    it('preserves a previous index if the shared header parser fails during an incremental build', () => {
+        const dir = fixture();
+        try {
+            assert.match(runCli(dir, 'find', ['total']), /add\.c:1:total/);
+            const cache = getProjectCachePath(dir);
+            const previous = fs.readFileSync(cache);
+            fs.writeFileSync(path.join(dir, 'api.h'), '#define API extern\nint added(void);\n');
+            const result = spawnSync(process.execPath, [CLI_PATH, dir, 'find', 'added'], {
+                encoding: 'utf8', timeout: 60000,
+                env: { ...process.env, TREE_SITTER_CPP_PREBUILD: dir, UCN_WORKERS: '2' },
+            });
+            assert.strictEqual(result.status, 2, result.stderr);
+            assert.match(result.stderr, /native tree-sitter grammar for cpp/);
+            assert.strictEqual(result.stdout, '');
+            assert.deepStrictEqual(fs.readFileSync(cache), previous);
+            assert.match(runCli(dir, 'find', ['added']), /api\.h:2:added/);
+        } finally { rm(dir); }
+    });
+
+    it('reports the installation error through MCP and keeps the server responsive', async () => {
+        const dir = fixture();
+        const client = new McpClient();
+        const previous = process.env.TREE_SITTER_C_PREBUILD;
+        try {
+            try {
+                process.env.TREE_SITTER_C_PREBUILD = dir;
+                await client.start();
+            } finally {
+                if (previous === undefined) delete process.env.TREE_SITTER_C_PREBUILD;
+                else process.env.TREE_SITTER_C_PREBUILD = previous;
+            }
+            await client.initialize();
+            const response = await client.callTool({ command: 'find', name: 'total', project_dir: dir });
+            assert.strictEqual(response.isError, true);
+            assert.match(response.text, /native tree-sitter grammar for c/);
+            assert.ok(!fs.existsSync(getProjectCachePath(dir)));
+            assert.deepStrictEqual((await client.send('ping', {})).result, {});
+        } finally { client.stop(); rm(dir); }
+    });
+});
 
 describe('fix #948: module paths never resolve to inherited JS properties', () => {
     const { execute } = require('../core/execute');

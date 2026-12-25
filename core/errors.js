@@ -18,6 +18,16 @@ class UcnError extends Error {
     }
 }
 
+// A broken installation affects every file using that parser. Treating it as
+// a bad source file would cache the omission even after a successful repair.
+class ParserLoadError extends UcnError {
+    constructor(component, cause) {
+        super(`Cannot load the native tree-sitter ${component} on ${process.platform}-${process.arch} (Node ${process.version}). ` +
+            'Reinstall or rebuild UCN and its native dependencies for this platform in a trusted environment. ' +
+            'Restart any running UCN servers.', { cause });
+    }
+}
+
 const INTERNAL_ERROR_PREFIX = 'Internal error:';
 
 /**
@@ -45,6 +55,7 @@ function describeError(error) {
 
 module.exports = {
     UcnError,
+    ParserLoadError,
     INTERNAL_ERROR_PREFIX,
     isInternalError,
     internalErrorMessage,
