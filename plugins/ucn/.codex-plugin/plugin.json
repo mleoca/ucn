@@ -1,6 +1,6 @@
 {
   "name": "ucn",
-  "version": "5.9.0",
+  "version": "5.9.1",
   "description": "Find definitions, trace callers, assess changes and locate related tests with UCN's local MCP server.",
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
