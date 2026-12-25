@@ -419,16 +419,9 @@ function main() {
                 fail(`Unexpected extra argument for ${command}. Quote a target containing spaces.`, command);
             }
         }
-        if (target === '.' || (fs.existsSync(target) && fs.statSync(target).isDirectory())) {
-            // Project mode
-            runProjectCommand(target, command, arg);
-        } else if (target.includes('*') || target.includes('{')) {
-            // Glob pattern mode
-            runGlobCommand(target, command, arg);
-        } else if (fs.existsSync(target)) {
-            // Single file mode
-            runFileCommand(target, command, arg);
-        } else {
+        const glob = target.includes('*') || target.includes('{');
+        const exists = target === '.' || fs.existsSync(target);
+        if (!exists && !glob) {
             // `ucn missing-dir repo` is a target error. Any other two-token
             // form whose first token is not a path is an unknown command.
             const targetInvocation = positionalArgs.length > 1 &&
@@ -439,6 +432,18 @@ function main() {
                     : unknownCommandMessage(target),
                 targetInvocation ? null : target,
             );
+        }
+        // Resolve once, before a build can fail or clear the cache. Early
+        // errors need the same command identity as execute() refusals.
+        const canonical = resolveCommand(command, 'cli') || command;
+        activeCanonicalCommand = canonical;
+        if (!isPublicCommand(canonical)) fail(unknownCommandMessage(command));
+        if (target === '.' || (exists && fs.statSync(target).isDirectory())) {
+            runProjectCommand(target, canonical, arg);
+        } else if (glob) {
+            runGlobCommand(target, canonical, arg);
+        } else {
+            runFileCommand(target, canonical, arg);
         }
     } catch (e) {
         if (!(e instanceof CommandError)) {
@@ -485,14 +490,11 @@ function warnInapplicableFlags(canonical, parsedFlags, print) {
 // FILE MODE
 // ============================================================================
 
-function runFileCommand(filePath, command, arg) {
+function runFileCommand(filePath, canonical, arg) {
     const language = detectLanguage(filePath);
     if (!language) {
-        fail(`Unsupported file type: ${filePath}`, command);
+        fail(`Unsupported file type: ${filePath}`);
     }
-
-    const canonical = resolveCommand(command, 'cli') || command;
-    activeCanonicalCommand = canonical;
 
     // Commands that need full project index — auto-route to project mode
     const fileLocalCommands = FILE_LOCAL_COMMANDS;
@@ -510,12 +512,8 @@ function runFileCommand(filePath, command, arg) {
             flags.file = relPath;
             flags._fileFromFileMode = true; // suppress inapplicable-flag warning
         }
-        runProjectCommand(projectRoot, command, arg);
+        runProjectCommand(projectRoot, canonical, arg);
         return;
-    }
-
-    if (!isPublicCommand(canonical)) {
-        fail(unknownCommandMessage(command));
     }
 
     // Require arg for commands that need it.
@@ -613,19 +611,12 @@ function openProjectIndex(rootDir, discovery, clearCache = false) {
     return index;
 }
 
-function runProjectCommand(rootDir, command, arg) {
+function runProjectCommand(rootDir, canonical, arg) {
     const discovery = discoveryFlags();
     const index = openProjectIndex(rootDir, discovery, flags.clearCache);
     const useCache = flags.cache && canShareProjectIndex(discovery);
 
     try {
-    // Resolve CLI spelling to the canonical command ID.
-    const canonical = resolveCommand(command, 'cli') || command;
-    activeCanonicalCommand = canonical;
-
-    if (!isPublicCommand(canonical)) {
-        fail(unknownCommandMessage(command));
-    }
     warnInapplicableFlags(canonical, flags, (message) => console.error(message));
 
     // Public commands share one argument builder, executor, and formatter.
@@ -677,7 +668,7 @@ function runProjectCommand(rootDir, command, arg) {
 // GLOB MODE
 // ============================================================================
 
-function runGlobCommand(pattern, command, arg) {
+function runGlobCommand(pattern, canonical, arg) {
     const discovery = discoveryFlags();
     const discoveryIssues = [];
     const files = expandGlob(pattern, {
@@ -686,11 +677,8 @@ function runGlobCommand(pattern, command, arg) {
     });
 
     if (files.length === 0) {
-        fail(`No files match pattern: ${pattern}`, command);
+        fail(`No files match pattern: ${pattern}`);
     }
-
-    const canonical = resolveCommand(command, 'cli') || command;
-    activeCanonicalCommand = canonical;
 
     // Build a temporary index over the matched files and route through execute().
     // This gives glob mode the same semantics as project mode: test exclusions,
@@ -699,9 +687,6 @@ function runGlobCommand(pattern, command, arg) {
     const index = new ProjectIndex(rootDir);
     index.build(files, { quiet: true, ...discovery, discoveryIssues });
 
-    if (!isPublicCommand(canonical)) {
-        fail(unknownCommandMessage(command));
-    }
     warnInapplicableFlags(canonical, flags, (message) => console.error(message));
     const publicParams = buildPublicParams(canonical, arg, flags);
     const publicExecution = execute(index, canonical, publicParams);

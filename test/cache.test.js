@@ -4025,20 +4025,20 @@ describe('fix: CLI error paths still save cache', () => {
             'lib.js': 'function helper() { return 1; }'
         });
         try {
-            // Run a command that will fail (about with no name)
-            const cliPath = path.join(__dirname, '..', 'cli', 'index.js');
-            try {
-                execSync(`node ${cliPath} ${dir} about`, {
-                    encoding: 'utf-8',
-                    stdio: ['pipe', 'pipe', 'pipe']
-                });
-            } catch (e) {
-                // Expected to fail
-            }
+            // A lookup failure needs the index. Unknown commands such as the
+            // retired "about" are refused before opening it (fix #1054).
+            const result = spawnSync(process.execPath, [CLI_PATH, dir, 'show', 'missingSymbol', '--json'], {
+                encoding: 'utf8', timeout: 60000,
+            });
+            assert.strictEqual(result.status, 1, result.stderr);
+            assert.match(JSON.parse(result.stdout).error, /"missingSymbol" not found/);
 
             // Cache should exist despite the error
             const cachePath = getProjectCachePath(dir);
             assert.ok(fs.existsSync(cachePath), 'cache file exists after failed command');
+            const cached = new ProjectIndex(dir);
+            assert.ok(cached.loadCache(), 'the failed lookup left a reusable cache');
+            assert.ok(cached.symbols.has('helper'));
             assert.ok(!fs.existsSync(getLegacyProjectCacheDir(dir)),
                 'CLI failure path must not leave a project-local cache');
         } finally {

@@ -19,6 +19,44 @@ const fixture = {
     'app.js': 'const { helper } = require("./lib");\nfunction run() { return helper(1); }',
 };
 
+describe('fix #1054: command identity before CLI indexing', () => {
+    it('includes the same command and contract on project, file and glob build failures', () => {
+        const dir = tmp(fixture);
+        try {
+            for (const target of [dir, path.join(dir, 'lib.js'), path.join(dir, '*.js')]) {
+                const result = spawnSync(process.execPath, [cli, target, 'audit-async', '--json'], {
+                    encoding: 'utf8', timeout: 60000,
+                    env: { ...process.env, TREE_SITTER_PREBUILD: dir },
+                });
+                assert.equal(result.status, 1, result.stderr);
+                const { meta, data, error } = JSON.parse(result.stdout);
+                assert.equal(meta.ok, false);
+                assert.equal(meta.command, 'audit-async');
+                assert.equal(meta.canonicalCommand, 'auditAsync');
+                assert.deepEqual(meta.contract, require('../core/output').contractMeta('auditAsync'));
+                assert.equal(data, null);
+                assert.match(error, /native tree-sitter runtime/);
+            }
+        } finally { rm(dir); }
+    });
+
+    it('rejects an unknown command before clearing a valid cache or loading a parser', () => {
+        const dir = tmp(fixture);
+        try {
+            const cache = require('../core/cache').getProjectCachePath(dir);
+            idx(dir).saveCache();
+            const before = fs.readFileSync(cache);
+            const result = spawnSync(process.execPath, [cli, dir, 'finnd', '--clear-cache', '--json'], {
+                encoding: 'utf8', timeout: 60000,
+                env: { ...process.env, TREE_SITTER_PREBUILD: dir },
+            });
+            assert.equal(result.status, 1);
+            assert.match(JSON.parse(result.stdout).error, /Unknown command: finnd/);
+            assert.deepEqual(fs.readFileSync(cache), before);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #790: show and impact report the full scope of limited rows', () => {
     const files = {
         'package.json': '{}',
