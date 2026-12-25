@@ -515,6 +515,29 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         assert.match(workflow, /pattern: eval-reports-\*/);
     });
 
+    it('fix #1055: every JDT LS job restores Maven dependencies, including the release rehearsal', () => {
+        const { evaluationMatrix } = require('../eval/run-ci-plan');
+        const workflow = fs.readFileSync(path.join(ROOT, '.github/workflows/eval.yml'), 'utf8');
+        const steps = workflow.split(/\n {6}- /).slice(1);
+        const cache = steps.find(step => step.includes('key: jdtls-maven-'));
+        const server = steps.find(step => step.includes('UCN_EVAL_JDTLS='));
+        assert.ok(cache && server);
+        assert.match(workflowStep(cache).uses, /^actions\/cache@v\d+$/);
+        const paths = cache.match(/path: \|\n([\s\S]+?)\n +key: jdtls-maven-/);
+        assert.ok(paths);
+        assert.deepStrictEqual(paths[1].trim().split('\n').map(line => line.trim()).sort(),
+            ['*.jar', '*.pom', '_remote.repositories'].map(file => '~/.m2/repository/**/' + file));
+        for (const [event, full] of EVAL_TRIGGERS) {
+            for (const row of evaluationMatrix(event, full).include) {
+                const context = { event, full, row };
+                const expected = ['release', 'checks', 'oracle-java'].includes(row.id);
+                for (const step of [cache, server]) {
+                    assert.strictEqual(stepActive(workflowStep(step), context), expected, row.id);
+                }
+            }
+        }
+    });
+
     it('fix #1043: Maven can fetch plugins and dependencies separately from Central and never restores failed transfers', () => {
         const dir = path.join(ROOT, TOOLCHAIN_ACTION);
         const action = fs.readFileSync(path.join(dir, 'action.yml'), 'utf8');

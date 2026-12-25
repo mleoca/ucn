@@ -121,11 +121,10 @@ jobs:
           distribution: temurin
           java-version: 21
 
-      # Both full-board jobs import the same pinned Maven projects. Reuse
-      # their dependencies across runs, never Maven's failed-transfer markers
-      # or a language server's workspace. The projects are cloned later.
+      # Every JDT LS job imports pinned Maven projects. Reuse dependencies
+      # across runs without restoring transfer failures or workspace state.
       - name: Cache Java oracle dependencies
-        if: matrix.id == 'oracle-java' || matrix.kind == 'checks'
+        if: matrix.kind == 'release' || matrix.kind == 'checks' || matrix.id == 'oracle-java'
         uses: actions/cache@v5
         with:
           path: |
