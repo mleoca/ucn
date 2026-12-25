@@ -11,8 +11,69 @@ const { execute } = require('../core/execute');
 const { tmp, rm, idx } = require('./helpers');
 const {
     conditionalRecoverySources,
+    functionHeadAt,
     mergeExtracted,
 } = require('../languages/c-family');
+
+describe('fix #1051: bounded C and C++ declarator recovery', () => {
+    it('recognizes declarators without changing the first-name and operator rules', () => {
+        const prefix = 'RESULT(int) ';
+        for (const [head, expected] of [
+            ['read_value2 (', true],
+            ['net :: Cache\t:: read (', true],
+            ['Cache :: ~ Cache(', true],
+            ['~Cache (', true],
+            ['operator[]', true],
+            ['operatorName', false],
+            ['~operator[]', false],
+            ['noexcept (', false],
+            ['sizeof :: value(', false],
+            ['Cache :: final(', true],
+            ['Cache ::', false],
+            ['Cache :: 2bad(', false],
+            ['Cache : name(', false],
+            ['value;', false],
+            ['   ' + 'x'.repeat(255) + '(', true],
+            ['   ' + 'x'.repeat(256) + '(', false],
+        ]) assert.equal(functionHeadAt(prefix + head, prefix.length), expected, head);
+    });
+
+    it('examines a non-function name in one forward pass without a wall-clock threshold', () => {
+        const name = 'graphics :: Brush :: colour;';
+        let last = -1;
+        // A string-like window makes whole-window coercion and backwards
+        // reads observable on a small, ordinary qualified name.
+        const window = new Proxy(Object(name), {
+            get(target, key) {
+                if (key === Symbol.toPrimitive) assert.fail('unexpected whole-window match');
+                if (typeof key === 'string' && Number.isInteger(Number(key))) {
+                    assert.ok(Number(key) >= last, 'revisited an earlier character');
+                    last = Number(key);
+                }
+                const value = target[key];
+                return typeof value === 'function' ? value.bind(target) : value;
+            },
+        });
+        const source = Object(name);
+        source.slice = () => window;
+        assert.equal(functionHeadAt(source, 0), false);
+        assert.equal(last, name.length - 1);
+    });
+
+    it('keeps the following C definition at its original source line', () => {
+        const macro = 'RESULT((T), (int))';
+        const unit = parse(macro + ' read_value(int key) { return key; }\nint next(void) { return 1; }', 'c');
+        assert.deepEqual(unit.recoveryBlanks, [[0, macro.length]]);
+        assert.ok(unit.functions.some(f => f.name === 'next' && f.startLine === 2));
+    });
+
+    it('preserves the method and its owner after recovering a macro return type', () => {
+        const macro = 'RESULT((T), (T&))';
+        const unit = parse(macro + ' Net :: Cache :: read(T& key) { return key; }', 'cpp');
+        assert.deepEqual(unit.recoveryBlanks, [[0, macro.length]]);
+        assert.deepEqual(unit.functions.map(f => [f.className, f.name]), [['Cache', 'read']]);
+    });
+});
 
 describe('fix #1030: C# explicit namespace qualifiers and competing nested types', () => {
     for (const [label, declaration, receiver, line] of [

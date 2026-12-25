@@ -154,10 +154,28 @@ const NOT_DECLARATOR_WORDS = new Set(['noexcept', 'decltype', 'alignas', 'requir
 // A function head starts at `index` (after blanks): a plain or qualified
 // name (or a destructor) followed by `(`, or an operator function id.
 function functionHeadAt(code, index) {
-    const rest = code.slice(skipBlank(code, index, 1), skipBlank(code, index, 1) + 256);
-    if (/^operator\b/.test(rest)) return true;
-    const head = /^~?\s*([A-Za-z_]\w*)(?:\s*::\s*~?\s*[A-Za-z_]\w*)*\s*\(/.exec(rest);
-    return !!head && !NOT_DECLARATOR_WORDS.has(head[1]);
+    const start = skipBlank(code, index, 1);
+    const rest = code.slice(start, start + 256);
+    // Advance once through each component. A missing '(' must never make
+    // recovery reconsider how it consumed whitespace around a qualifier.
+    let cursor = 0;
+    while (cursor < rest.length) {
+        const first = cursor === 0;
+        if (rest[cursor] === '~') cursor = skipBlank(rest, cursor + 1, 1);
+        if (!isNameStart(rest[cursor])) return false;
+        const nameStart = cursor++;
+        while (cursor < rest.length && /\w/.test(rest[cursor])) cursor++;
+        if (first) {
+            const name = rest.slice(nameStart, cursor);
+            if (nameStart === 0 && name === 'operator') return true;
+            if (NOT_DECLARATOR_WORDS.has(name)) return false;
+        }
+        cursor = skipBlank(rest, cursor, 1);
+        if (rest[cursor] === '(') return true;
+        if (!rest.startsWith('::', cursor)) return false;
+        cursor = skipBlank(rest, cursor + 2, 1);
+    }
+    return false;
 }
 
 // Nothing but storage classes, qualifiers and attributes precede `typeNode`
@@ -8001,7 +8019,8 @@ module.exports = {
     objectMacroReading,
     withExternalMacros,
     hasExternalMacroContext: () => externalMacroContext !== null,
-    // Deterministic test seams for the recovery memory/order contracts.
+    // Deterministic test seams for the recovery work and ordering contracts.
+    functionHeadAt,
     conditionalRecoverySources,
     conditionalHeaderText,
     mergeExtracted,
