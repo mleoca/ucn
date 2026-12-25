@@ -165,6 +165,43 @@ describe('fix #1047: pinned rename plans identify competing dispatch owners', ()
         } finally { rm(dir); }
     });
 
+    for (const ext of ['py', 'js', 'ts']) {
+        it('fix #1053: shows a single competing method beside a free function in .' + ext, () => {
+            const api = 'api.' + ext;
+            const service = 'service.' + ext;
+            const python = ext === 'py';
+            const dir = tmp({
+                [api]: python ? 'def send(value): return value' : 'export function send(value) { return value }',
+                [service]: python
+                    ? 'class Client:\n    def send(self, value): return value\ndef deliver(app): return app.client.send(1)'
+                    : 'class Client { send(value) { return value } }\nfunction deliver(client) { client.send(1) }',
+            });
+            try {
+                const index = idx(dir);
+                const params = { name: api + ':1:send', renameTo: 'publish' };
+                const method = service + ':' + (python ? 2 : 1) + ':send';
+                const { result } = execute(index, 'plan', params);
+                const { data } = JSON.parse(output.formatPlanJson(result));
+                assert.deepStrictEqual(data.changes.map(c => c.file), [api]);
+                assert.strictEqual(data.unverifiedSites.length, 1);
+                const group = data.ambiguityCandidates;
+                assert.strictEqual(group.dispatchOwners, 1);
+                assert.strictEqual(group.selectedIsDispatchOwner, false);
+                assert.deepStrictEqual(group.items.map(c => [c.handle, c.selected]), [[params.name, true], [method, false]]);
+                for (const surface of ['cli', 'mcp']) {
+                    const text = output.formatPublicText('plan', result, params, { surface });
+                    assert.match(text, /1 unverified call, 1 other definition/);
+                    assert.match(text, /\(2; 1 dispatch owner\)/);
+                    assert.ok(text.includes(method + ' — method on Client'));
+                    assert.doesNotMatch(text, /Use find/);
+                }
+                // Pinning the sole method leaves no competing method owner.
+                const pinned = execute(index, 'plan', { ...params, name: method }).result;
+                assert.ok(!pinned.ambiguityCandidates);
+            } finally { rm(dir); }
+        });
+    }
+
     it('does not turn a collection of nested functions into dispatch owners', () => {
         const dir = tmp({ 'f.py': Array.from({ length: 13 }, (_, i) =>
             `def factory${i}():\n    def decorate(fn): return fn\n    return decorate\n`).join('\n') });

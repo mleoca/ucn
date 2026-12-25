@@ -63,7 +63,9 @@ function buildAmbiguityCandidates(index, name, selected, unverified) {
 // or an ordinary field cannot explain the reported method-owner count.
 // Keep every handle in plan JSON. Only the text presentation caps the list.
 function planAmbiguityCandidates(index, name, selected, unverified) {
-    const hasOwners = site => site.reason === 'method-ambiguous' && site.dispatchCandidates > 1;
+    // Even one method can compete with a selected free function. The group
+    // below still requires two distinct handles and an exact owner count.
+    const hasOwners = site => site.reason === 'method-ambiguous' && site.dispatchCandidates > 0;
     if (!unverified.some(hasOwners)) return null;
     const { methodOwnerKey } = require('./callers');
     const target = methodOwnerKey(index, selected);

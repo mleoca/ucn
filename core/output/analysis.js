@@ -84,7 +84,7 @@ function isTestEntry(entry) {
 function formatAmbiguityCandidates(lines, ambiguity, limit) {
     if (!ambiguity?.items?.length) return;
     const owners = ambiguity.dispatchOwners
-        ? `; ${ambiguity.dispatchOwners} dispatch owners` : '';
+        ? `; ${ambiguity.dispatchOwners} dispatch owner${ambiguity.dispatchOwners === 1 ? '' : 's'}` : '';
     const heading = ambiguity.selectedIsDispatchOwner === false
         ? 'selected target and competing method definitions' : 'competing definitions';
     lines.push(`  ${heading} (${ambiguity.totalDefinitions}${owners}):`);
