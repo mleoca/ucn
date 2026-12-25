@@ -50,7 +50,12 @@ One section per released version, written from the commit subjects by `scripts/c
 
 ### Security
 
-- Guard Node startup and isolate project files, caches and Git operations (5e5ac6f)
+- Node.js 26.15.1 fixes a `JSON.parse` vulnerability
+  ([CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability)).
+  UCN rejects earlier 26.x versions and all prerelease builds before reading
+  project configuration or MCP input. If you use Node.js 26, upgrade to 26.15.1
+  or later in your shell and MCP client, then restart the MCP server. (5e5ac6f)
+- Isolate project files, caches and Git operations (5e5ac6f)
 
 ### Installation
 

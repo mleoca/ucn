@@ -43,17 +43,30 @@ Python, Go, Rust, Java, C, C++, C#, and HTML inline scripts.
 
 ## Install
 
-Use a fully patched [Node.js LTS release](https://nodejs.org/en/about/previous-releases).
-Check the Node version used by your shell and your MCP client before installing
-or running UCN. Node 26 requires **26.15.1 or later** because of
-[CVE-2026-143945](https://nodejs.org/en/blog/vulnerability/december-2026-json-parse-vulnerability).
-Restart MCP servers after updating Node. UCN rejects vulnerable Node 26
-versions and prerelease builds before reading project configuration or MCP input.
+Use an up-to-date [Node.js LTS release](https://nodejs.org/en/about/previous-releases)
+in your shell and MCP client.
 
 ```bash
 node --version
 npm install -g ucn
 ```
+
+<details>
+<summary>Installing on Linux or Windows ARM64</summary>
+
+Set up the [node-gyp prerequisites](https://github.com/nodejs/node-gyp#installation)
+and allow npm to build the native parsers from source in a trusted environment.
+
+On Linux ARM64 with Node 24, select [C++20](https://github.com/nodejs/node/blob/v24.8.0/deps/v8/include/v8config.h#L9-L14)
+for the build. With GCC or Clang, run
+
+```bash
+CXXFLAGS="-std=c++20" npm install -g ucn --foreground-scripts
+```
+
+Restart MCP servers after rebuilding.
+
+</details>
 
 ### Working with untrusted repositories
 
@@ -74,6 +87,8 @@ destinations. To skip all symlinks during discovery, use
 `--no-follow-symlinks` or MCP `follow_symlinks: false`.
 Keep the per-user cache private. UCN ignores repository-supplied
 `.ucn-cache` directories during normal indexing.
+
+Please [report security issues privately](https://github.com/mleoca/ucn/security/policy).
 
 ## In the shell
 
@@ -122,9 +137,9 @@ the runner, `tests` and `check` print commands for running linked tests.
 The headline separates proposed edits from calls and other items that
 need review. Unverified calls appear before the edits by file. If the preview is
 truncated, raise `--max-chars` or use CLI `--json` for the full lists.
-When a method call has competing owners, check the other definitions in
-the rename preview even when the target is a free function. A test double may need its own edit. The preview
-shows up to 12 definition handles, including the selected target. CLI JSON
+Check for same-named methods even when renaming a free function. A test
+double may need its own edit. The preview shows up to 12 definition
+handles, including the selected target. CLI JSON
 lists the full group in `data.ambiguityCandidates.items` when available.
 `plan --delete` reports `no-static-dependents`, `has-static-dependents`
 with the first use, or `review` with the reason.
