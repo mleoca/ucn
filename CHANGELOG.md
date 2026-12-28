@@ -13,14 +13,16 @@ One section per released version, written from the commit subjects by `scripts/c
   namespace without an explicit `using` directive.
 - C# field results now respect the scope of a `foreach` variable. The
   collection expression can still refer to the field.
+- When a C# property or variable shares its name with its type, UCN now
+  lists possible static calls such as `Token.Make()` for review.
 - When a constructor call conflicts with a same-named method binding in
   languages such as C# and Java, UCN marks the method link for review.
 
 ### Evaluation
 
-- Added Sprache to the weekly regression checks. Performance reports now
-  show the raw sample used to calculate each throughput ratio. The
-  thresholds are unchanged.
+- Added Sprache and CommandLineParser to the weekly regression checks.
+- Performance reports now show the raw sample used to calculate each
+  throughput ratio. The thresholds are unchanged.
 
 [Full comparison with 5.9.1](https://github.com/mleoca/ucn/compare/v5.9.1...v5.9.2)
 

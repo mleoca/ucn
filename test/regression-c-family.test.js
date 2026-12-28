@@ -9143,6 +9143,47 @@ describe('fix #1058: C# fields and nominal methods with same-name locals or type
     }
 });
 
+describe('fix #1059: C# static access through a name shared by a value and its type', () => {
+    it('keeps direct and inherited properties, locals and parameters in review only for a matching overload', () => {
+        const dir = tmp({ 'Demo.cs': [
+            'class Token {',
+            ' public static Token Make(int n) => new Token();',
+            ' public static Token Make(int n, int m) => new Token();',
+            ' public Token Make(string text) => this;',
+            '}',
+            'class Parent {',
+            ' protected Token Token { get; set; }',
+            ' public Token Read() => Token.Make(1);',
+            ' public Token Instance() => this.Token.Make("one");',
+            '}',
+            'class Child : Parent {',
+            ' public Token Build() => Token.Make(2);',
+            '}',
+            'class Src {',
+            ' Token Local() { Token Token = new Token(); return Token.Make(3); }',
+            ' Token Arg(Token Token) => Token.Make(4);',
+            ' Token Direct() => Token.Make(5);',
+            ' Token Diff(Other Token) => Token.Make(6);',
+            ' Token Explicit(Token x) => x.Make("seven");',
+            '}',
+            'class Other { public Token Make(int i) => null; }',
+        ].join('\n') });
+        try {
+            const index = idx(dir);
+            const single = index.context('Make', { file: 'Demo.cs', line: 2 });
+            assert.deepStrictEqual(single.callers.map(c => c.line), [17]);
+            assert.deepStrictEqual(single.unverifiedCallers.map(c => [c.line, c.reason]),
+                [8, 12, 15, 16].map(line => [line, 'ambiguous-binding']));
+            assert.strictEqual(single.meta.account.excluded.byReason['method-kind-mismatch'].count, 3);
+            assert.ok(single.meta.account.conserved);
+            const pair = index.context('Make', { file: 'Demo.cs', line: 3 });
+            assert.deepStrictEqual(pair.callers, []);
+            assert.deepStrictEqual(pair.unverifiedCallers, []);
+            assert.ok(pair.meta.account.conserved);
+        } finally { rm(dir); }
+    });
+});
+
 describe('fix #437: generic C# constructor delegations keep type identity', () => {
     it('retains nested generic constructions as review and nested annotation test links', () => {
         const dir = tmp({

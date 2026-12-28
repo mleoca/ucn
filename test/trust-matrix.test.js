@@ -705,7 +705,7 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         }
         assert.match(readme, /ten-repository/i);
         assert.match(readme, new RegExp(`${REPOS.length} pinned repositories`, 'i'));
-        assert.strictEqual(REPOS.length, 48);
+        assert.strictEqual(REPOS.length, 49);
         for (const name of RELEASE_REPO_NAMES) {
             assert.ok(readme.includes(name), `README must name release repository ${name}`);
         }
@@ -735,7 +735,7 @@ describe('command trust matrix: fail-closed proof coverage', () => {
         for (const name of ['dayjs', 'rand', 'pino', 'tanstack-form', 'tqdm', 'zap', 'nom',
             'guice', 'dapper', 'lz4', 'pugixml', 'stateless', 'luxon', 'arrow',
             'more-itertools', 'rust-url', 'indicatif', 'cachetools', 'djangoproject', 'python-dateutil',
-            'semver', 'smallvec', 'sprache']) {
+            'semver', 'smallvec', 'sprache', 'commandline']) {
             assert.ok(pinned.has(name) && !fresh.includes(name), name);
         }
         const languages = new Set(FRESH_POOL.map(repo => repo.language));

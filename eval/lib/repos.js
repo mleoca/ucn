@@ -621,6 +621,15 @@ const REPOS = [
         language: 'csharp',
         targetCandidates: ['.'],
     },
+    {
+        // The 5.9.2 rehearsal exposed a static call through a name shared
+        // by a type and an inherited property of that type.
+        name: 'commandline',
+        url: 'https://github.com/commandlineparser/commandline',
+        commit: '1e3607b97af6141743edb3c434c06d5b492f6fb3',
+        language: 'csharp',
+        targetCandidates: ['.'],
+    },
 ];
 
 // Publish-blocking board. Keep this as a named subset of REPOS so every
@@ -679,8 +688,8 @@ const RELEASE_REPOS = Object.freeze(RELEASE_REPO_NAMES.map(name => {
 // Packaging replaces the repaired cachetools draw using source/build
 // eligibility only; it has not been screened for passing answers. So does
 // sqlparse for the repaired python-dateutil draw, smallvec for the repaired
-// semver draw, bytes for the repaired smallvec draw, and commandline for
-// the repaired sprache draw.
+// semver draw, bytes for the repaired smallvec draw, and guardclauses
+// after the sprache and commandline draws.
 const FRESH_POOL = [
     { name: 'jinja', url: 'https://github.com/pallets/jinja', language: 'python', targetCandidates: ['.'] },
     { name: 'papaparse', url: 'https://github.com/mholt/PapaParse', language: 'javascript', targetCandidates: ['.'] },
@@ -692,7 +701,7 @@ const FRESH_POOL = [
     { name: 'bytes', url: 'https://github.com/tokio-rs/bytes', language: 'rust', targetCandidates: ['.'] },
     { name: 'humantime', url: 'https://github.com/chronotope/humantime', language: 'rust', targetCandidates: ['.'] },
     { name: 'commons-csv', url: 'https://github.com/apache/commons-csv', language: 'java', targetCandidates: ['.'] },
-    { name: 'commandline', url: 'https://github.com/commandlineparser/commandline', language: 'csharp', targetCandidates: ['.'] },
+    { name: 'guardclauses', url: 'https://github.com/ardalis/GuardClauses', language: 'csharp', targetCandidates: ['.'] },
     { name: 'http-parser', url: 'https://github.com/nodejs/http-parser', language: 'c', targetCandidates: ['.'] },
     { name: 'tinyxml2', url: 'https://github.com/leethomason/tinyxml2', language: 'cpp', targetCandidates: ['.'] },
 ];

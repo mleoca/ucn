@@ -33,7 +33,7 @@ Publish checks the version and approval, audits production dependencies, then ru
 | Run | Coverage |
 | --- | --- |
 | Local verification | Production audit, clean install, performance in isolation, lint, tests with zero skips, ten-repository release gates, agent benchmark, all three compiler and test matrices, task outcomes and 360 pinned upstream changes |
-| Scheduled or full manual Eval | Lint, tests and release checks, plus conservation, 48 pinned repositories and two rotating repositories. The ten release repositories get their stricter thresholds within the 48. Each matrix runs once. |
+| Scheduled or full manual Eval | Lint, tests and release checks, plus conservation, 49 pinned repositories and two rotating repositories. The ten release repositories get their stricter thresholds within the 49. Each matrix runs once. |
 | Manual release rehearsal | One worker runs the audit, full trust gate and 360-change replay. Publish still runs its own tests. |
 
 ### Recovery and the first release

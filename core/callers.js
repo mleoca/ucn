@@ -5004,6 +5004,19 @@ function findCallers(index, name, options = {}) {
                         (call.receiverField && !call.receiverRootIsType) ||
                         (call.receiverType && ['declared', 'constructor', 'parameter', 'annotation', 'literal', 'cast']
                             .includes(call.receiverTypeSource)))) {
+                    // C# §12.8.7.2 (fix #1059): in Token.Make(), a value
+                    // named Token of type Token does not rule out the type.
+                    // Keep both readings open for a simple name only. An
+                    // explicit this.Token or a result is still a value.
+                    const sameName = !call.receiverIsChainRoot && (call.receiverField
+                        ? call.receiverRoot === 'this' && call.receiverField === call.receiver &&
+                            fieldHopType === call.receiver
+                        : call.receiverType === call.receiver);
+                    if (sameName && targetDefs.some(d => d.className === call.receiver &&
+                        _callArityCompatible(call, [d], fileEntry.language))) {
+                        routeUnverified(filePath, fileEntry, call, 'ambiguous-binding', calledAs);
+                        continue;
+                    }
                     recordExcluded(filePath, call.line, 'method-kind-mismatch');
                     continue;
                 }
