@@ -2,6 +2,28 @@
 
 One section per released version, written from the commit subjects by `scripts/changelog.js` when the version is cut.
 
+## 5.9.2 - 2026-12-28
+
+### Caller and test accuracy
+
+- C# caller and callee results now include generic constructors after a
+  cast, such as `(IBox<T>) new Box<T>(value)`. UCN rebuilds older indexes
+  on first use to recover the missing argument information.
+- `tests` now finds C# type references in test helpers that use a parent
+  namespace without an explicit `using` directive.
+- C# field results now respect the scope of a `foreach` variable. The
+  collection expression can still refer to the field.
+- When a constructor call conflicts with a same-named method binding in
+  languages such as C# and Java, UCN marks the method link for review.
+
+### Evaluation
+
+- Added Sprache to the weekly regression checks. Performance reports now
+  show the raw sample used to calculate each throughput ratio. The
+  thresholds are unchanged.
+
+[Full comparison with 5.9.1](https://github.com/mleoca/ucn/compare/v5.9.1...v5.9.2)
+
 ## 5.9.1 - 2026-12-25
 
 ### Security
