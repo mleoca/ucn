@@ -178,9 +178,14 @@ needs the compiler and tests.
 ## Accuracy and validation
 
 UCN checks caller and callee answers against independent compilers and
-language servers. The [ten-repository evaluation for 5.9.1](https://github.com/mleoca/ucn/actions/runs/51825256224)
-sampled 469 symbols on December 25, 2026. The tools agreed with all
-9,614 confirmed caller links they could judge. Another 23 were unscored.
+language servers. The [5.9.2 evaluation](https://github.com/mleoca/ucn/actions/runs/52392274237)
+ran on December 28, 2026. In the ten-repository release sample, the
+tools agreed with all 9,614 confirmed caller links they could judge
+across 469 symbols. Another 23 links were unscored.
+
+Across all 51 pinned repositories, including the release sample, the
+tools agreed with 34,037 of 34,045 scored links. The eight disagreements
+were in dayjs, fluentresults and smallvec. Another 651 links were unscored.
 
 Dynamic calls can escape static analysis. In particular, `check` can report
 `READY` for changes a compiler rejects. Verify changes and deletions with
