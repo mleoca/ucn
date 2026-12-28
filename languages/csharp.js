@@ -2348,6 +2348,31 @@ function callArgs(node, variableTypes) {
     };
 }
 
+// After a cast the grammar can parse "(I<T>) new Box<T>(x)" as two
+// comparisons, leaving a bare "new Box" with neither arguments nor an
+// initializer. Reparse just the operand without its cast. Keep the original
+// name token and scope, and let the normal walk collect any calls inside x.
+function castConstruction(node, code, parser, nameNode) {
+    let cast = node.parent;
+    if (cast?.type !== 'cast_expression' || node.childForFieldName('arguments') ||
+        node.childForFieldName('initializer')) return null;
+    while (cast.parent?.type === 'cast_expression') cast = cast.parent;
+    const less = cast.parent;
+    const greater = less?.parent;
+    if (less?.type !== 'binary_expression' || less.childForFieldName('operator')?.text !== '<' ||
+        !sameNode(less.childForFieldName('left'), cast) ||
+        greater?.type !== 'binary_expression' || greater.childForFieldName('operator')?.text !== '>' ||
+        !sameNode(greater.childForFieldName('left'), less)) return null;
+    const fragment = code.slice(node.startIndex, greater.endIndex);
+    const tree = safeParse(parser, fragment + ';');
+    if (!tree || tree.rootNode.hasError) return null;
+    const creation = tree.rootNode.descendantsOfType('object_creation_expression')[0];
+    if (creation?.startIndex !== 0 || !creation.childForFieldName('arguments')) return null;
+    const type = constructionType(creation.childForFieldName('type'));
+    if (!type?.typeArgs || type.node.startIndex + node.startIndex !== nameNode.startIndex) return null;
+    return { creation, typeArgs: type.typeArgs };
+}
+
 function assignmentTargetOf(callNode) {
     let value = callNode;
     let assignedUnwrap = false;
@@ -2756,10 +2781,13 @@ function findCallsInTree(code, parser, tree, reaches = null) {
                 return true;
             }
             if (!typeNode) return true;
-            const args = callArgs(node, typesAt(node));
             const constructed = typeNode.type ? constructionType(typeNode) : constructionTypeText(typeNode.text);
             if (!constructed) return true;
-            const { name, typeArgs } = constructed;
+            const recovered = node.type === 'object_creation_expression' && !constructed.typeArgs
+                ? castConstruction(node, code, parser, constructed.node) : null;
+            const args = callArgs(recovered?.creation || node, typesAt(node));
+            const { name } = constructed;
+            const typeArgs = recovered?.typeArgs || constructed.typeArgs;
             // A target-typed site is the `new` token; its type is written
             // elsewhere.
             const targetTyped = !node.childForFieldName('type');

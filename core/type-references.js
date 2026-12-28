@@ -322,7 +322,10 @@ function classifyCSharp(node) {
         case 'parameter':
             if (field === 'name') return skip('parameter', { binding: true });
             break;
-        case 'catch_declaration': case 'foreach_statement': case 'single_variable_designation':
+        case 'foreach_statement':
+            if (field === 'left') return skip('variable', { binding: true });
+            break;
+        case 'catch_declaration': case 'single_variable_designation':
             if (field === 'name' || parent.type === 'single_variable_designation') {
                 return skip('variable', { binding: true });
             }
@@ -937,6 +940,11 @@ const TYPE_PARAM_OWNERS = new Set(['class_declaration', 'interface_declaration',
     'generic_function', 'call_signature', 'construct_signature', 'function_type']);
 
 function bindingScope(node, family, token) {
+    // In C# `foreach (var entry in entry)` reads the outer name in the
+    // collection expression. Only the body sees the iteration variable.
+    if (family === 'csharp' && token.binding && node.parent?.type === 'foreach_statement') {
+        return node.parent.childForFieldName('body');
+    }
     const functions = FUNCTION_SCOPES[family] || new Set();
     const blocks = BLOCK_SCOPES[family] || new Set();
     // JS `var` and function declarations are function-scoped; everything

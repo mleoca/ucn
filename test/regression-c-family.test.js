@@ -9037,6 +9037,112 @@ describe('fix #431: C++ accesses in macro-generated scopes and qualified templat
     });
 });
 
+describe('fix #1056: cast generic C# constructions and enclosing-namespace test links', () => {
+    it('keeps the original call site and resolves the constructed arity after a cast', () => {
+        const code = [
+            'namespace Kit;',
+            'class Box<T> {',
+            ' public Box(T v) {}',
+            ' public Box(T v, int n) {}',
+            '}',
+            'class Box { public Box() {} }',
+            'class Maker {',
+            ' object Wrap<U>(U value) => (object) new Box<U>(value);',
+            ' object Repeat<U>(U value) => (object) new Box<U>(value, 3);',
+            ' object Choose<U>(bool ok, U value) => ok ? (object)new Kit.Box<U>(',
+            '     Identity(value)) : null;',
+            ' U Identity<U>(U x) => x;',
+            '}',
+        ].join('\n');
+        const dir = tmp({ 'Box.cs': code });
+        try {
+            const index = idx(dir);
+            const calls = index.getCachedCalls(path.join(dir, 'Box.cs'));
+            const boxes = calls.filter(call => call.name === 'Box');
+            assert.deepEqual(boxes.map(c => [c.line, c.typeArgs, c.argCount]),
+                [[8, 1, 1], [9, 1, 2], [10, 1, 1]]);
+            assert.equal(boxes[1].argKinds[1], 'int');
+            assert.equal(boxes[2].constructorQualifier, 'Kit');
+            assert.equal(boxes[2].callSite.start, code.lastIndexOf('Box<U>'));
+            assert.deepEqual(calls.filter(c => c.name === 'Identity').map(c => c.line), [11]);
+            const callers = line => index.context('Box', { file: 'Box.cs', line }).callers.map(c => c.line);
+            assert.deepEqual(callers(3), [8, 10]);
+            assert.deepEqual(callers(4), [9]);
+            assert.deepEqual(callers(6), []);
+            assert.ok(index.context('Wrap', { file: 'Box.cs' }).callees.some(c => c.startLine === 3));
+        } finally { rm(dir); }
+    });
+
+    it('leaves completed constructions in relational expressions alone', () => {
+        const code = 'class C { bool M(dynamic x, dynamic y) => (dynamic)new Box() < x > (y);' +
+            ' bool N(dynamic x, dynamic y) => (dynamic)new Box {} < x > (y); }';
+        const calls = getLanguageAdapter('csharp').findCallsInCode(code, getParser('csharp'));
+        assert.deepEqual(calls.filter(c => c.name === 'Box').map(c => [c.typeArgs, c.argCount]),
+            [[undefined, 0], [undefined, 0]]);
+    });
+
+    it('finds a test helper parameter without an import and respects the pinned namespace', () => {
+        const dir = tmp({
+            'src/Token.cs': 'namespace Kit;\npublic class Token {}',
+            'src/Other.cs': 'namespace Other;\npublic class Token {}',
+            'tests/Helpers.cs': 'namespace Kit.Tests;\nstatic class Helpers {\n public static void Check(this Token t) {}\n}',
+            'tests/Sibling.cs': 'namespace Other.Tests;\nclass Sibling { void Check(Token t) {} }',
+        });
+        try {
+            const index = idx(dir);
+            const tests = options => execute(index, 'tests', { name: 'src/Token.cs:2:Token', ...options }).result;
+            const rows = tests({});
+            assert.deepEqual(rows.map(r => r.file), ['tests/Helpers.cs']);
+            assert.deepEqual(rows[0].matches.map(m => [m.line, m.matchType, m.evidenceTier]),
+                [[3, 'reference', 'confirmed']]);
+            assert.ok(!rows[0].run);
+            assert.deepEqual(tests({ callsOnly: true }), []);
+            assert.deepEqual(tests({ exclude: ['Helpers.cs'] }), []);
+        } finally { rm(dir); }
+    });
+});
+
+describe('fix #1058: C# fields and nominal methods with same-name locals or types', () => {
+    it('limits a foreach binding to its body, keeping the outer collection and later field reads', () => {
+        const code = [
+            'class Holder {',
+            ' string[] tag;',
+            ' void Print() {',
+            '  foreach (var tag in tag)',
+            '   System.Console.WriteLine(tag);',
+            '  System.Console.WriteLine(tag);',
+            ' }',
+            '}',
+        ];
+        const dir = tmp({ 'Holder.cs': code.join('\n') });
+        try {
+            const result = execute(idx(dir), 'impact', { name: 'Holder.cs:2:tag' });
+            assert.ok(result.ok);
+            const values = result.result.valueAccesses;
+            assert.deepEqual(values.byFile.flatMap(f => f.sites.map(s => [s.line, s.column])),
+                [[4, code[3].lastIndexOf('tag')], [6, code[5].lastIndexOf('tag')]]);
+            assert.equal(values.excluded.byReason['local-binding'], 1);
+            assert.ok(values.account.conserved);
+        } finally { rm(dir); }
+    });
+
+    for (const [file, code] of [
+        ['Catalog.cs', 'class Catalog {\n public object Key(string text) => new Key(text);\n object Use() => Key("a");\n}'],
+        ['Catalog.java', 'class Catalog {\n public Object Key(String text) { return new Key(text); }\n Object use() { return Key("a"); }\n}'],
+    ]) {
+        it(`does not certify a construction as an ordinary method invocation in ${file}`, () => {
+            const dir = tmp({ [file]: code });
+            try {
+                const ctx = idx(dir).context('Key', { file, line: 2 });
+                assert.deepEqual(ctx.callers.map(c => c.line), [3]);
+                assert.deepEqual(ctx.unverifiedCallers.map(c => [c.line, c.provenance.diagnostic]),
+                    [[2, 'construction-method-mismatch']]);
+                assert.ok(ctx.meta.account.conserved);
+            } finally { rm(dir); }
+        });
+    }
+});
+
 describe('fix #437: generic C# constructor delegations keep type identity', () => {
     it('retains nested generic constructions as review and nested annotation test links', () => {
         const dir = tmp({

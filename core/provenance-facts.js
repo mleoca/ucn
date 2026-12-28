@@ -256,6 +256,7 @@ function confirmationFacts(index, file, call, targets, options = {}) {
         receiverType: options.receiverType || call.receiverType || null,
         receiverTypeSource: options.receiverTypeSource || call.receiverTypeSource || 'unknown',
         receiverOrigin: options.receiverOrigin || call.receiverTypeEvidence || null,
+        ...(call.isConstructor && { isConstructor: true }),
         ...(call.isFunctionReference && { valueReference: true }),
         ownerCount: ownerCountOf(index, call.name),
         ...((options.originFile || call.receiverTypeFlowFile) && {

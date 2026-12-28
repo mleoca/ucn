@@ -1079,7 +1079,8 @@ function clearAllCaches() {
 // v415 (fix #1037): Use the original Go type declaration as evidence for indexed, ranged and copied receivers.
 // v416 (fix #1038): Preserve aliased Python overload signatures and module namespace writes.
 // v417 (fix #1041): Omit Python registry evictions from persisted module replacement sites.
-const CACHE_FORMAT_VERSION = 417;
+// v418 (fix #1056): Preserve generic and argument arities of C# constructions after casts.
+const CACHE_FORMAT_VERSION = 418;
 const USAGE_CACHE_FILE = 'usage-results.json';
 
 function usageResultKey(index, filePath, name, mode) {

@@ -92,6 +92,13 @@ function validateConfirmation(provenance, target, invalidCall = false) {
         ? { verdict: 'establishes-target' }
         : { verdict: 'establishes-other', declaration };
     if (!targets.length || targets.some(t => !validIdentity(t))) return incomplete('missing-target-identity');
+    // In a nominal language an explicit construction cannot prove a call
+    // to an ordinary method, even if its name and parameter list match.
+    // A conflicting binding is insufficient evidence for either target.
+    if (facts.isConstructor && targets.every(t => t.kind === 'method') &&
+        require('../languages').langTraits(facts.language)?.typeSystem === 'nominal') {
+        return inconsistent('construction-method-mismatch');
+    }
     if (facts.implicitBaseBinding) {
         const owner = facts.implicitBaseBinding.binding?.owner;
         return validIdentity(owner) && require('./provenance-constructor-base').validateImplicitBase(facts.implicitBaseBinding, owner, facts.site)

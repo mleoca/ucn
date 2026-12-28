@@ -1817,12 +1817,13 @@ function tests(index, nameOrFile, options = {}) {
         // receiver identity the accessor engine proves are test links; the
         // unverified ones join only for a globally unique name, as above.
         const accessorDefs = targetDefs.filter(isAccessorDefinition);
-        // A nested type's annotations and qualifiers are type references,
-        // not instance-member accesses of its containing class. Reuse the
-        // same language lookup as impact instead of requiring a receiver.
-        const nestedTypeDefs = targetDefs.filter(def => def.enclosingType &&
-            ['class', 'struct', 'interface', 'type', 'enum', 'trait', 'record', 'union'].includes(def.type));
-        if (accessorDefs.length > 0 || nestedTypeDefs.length > 0) {
+        // Nested types can be used without an instance receiver. C# tests
+        // can also see a type in an enclosing namespace without an import.
+        // Reuse impact's type lookup for both cases.
+        const typeDefs = targetDefs.filter(def =>
+            ['class', 'struct', 'interface', 'type', 'enum', 'trait', 'record', 'union'].includes(def.type) &&
+            (def.enclosingType || langTraits(index.files.get(def.file)?.language)?.typeNameScoping === 'namespace-usings'));
+        if (!options.callsOnly && (accessorDefs.length > 0 || typeDefs.length > 0)) {
             // Reference-only tests have no call site to add their file to
             // testFiles above. Let the reference engines find their sites
             // first, then ask the same model which lines a test executes.
@@ -1831,13 +1832,15 @@ function tests(index, nameOrFile, options = {}) {
             const referencePaths = new Set([...index.files.keys()].filter(filePath =>
                 testInfoByPath.get(filePath) || model.mayHoldTests(filePath)));
             const globallyUnique = index.find(searchTerm, { exact: true }).length === 1;
-            for (const def of [...accessorDefs, ...nestedTypeDefs]) {
-                const types = nestedTypeDefs.includes(def)
+            for (const def of [...accessorDefs, ...typeDefs]) {
+                const types = typeDefs.includes(def)
                     ? require('./analysis').findTypeReferences(index, searchTerm, def, { files: referencePaths }) : null;
                 const typeSite = site => ({ ...site, absoluteFile: path.join(index.root, site.file) });
                 const refs = types ? {
                     confirmed: types.byFile.flatMap(group => group.sites).map(typeSite),
-                    unverified: types.unverifiedSites.map(typeSite),
+                    // A missing import permits the namespace lookup above.
+                    // Only a proved binding can add a top-level test link.
+                    unverified: def.enclosingType ? types.unverifiedSites.map(typeSite) : [],
                 } : findAccessorReferences(index, searchTerm, def, { files: referencePaths });
                 if (!refs) continue;
                 const rows = [
