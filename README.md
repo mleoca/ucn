@@ -196,12 +196,12 @@ and change predictions with compiler results and test selection with
 native test runners.
 
 The [scheduled evaluation](https://github.com/mleoca/ucn/actions/workflows/eval.yml)
-covers 50 pinned repositories. Alongside the ten above it checks zod,
+covers 51 pinned repositories. Alongside the ten above it checks zod,
 express, hono, zustand, fastify, dayjs, rich, click, attrs, grpc-go, chi, cursive,
 itertools, rayon, rand, gson, jsoup, pino, tanstack-form, tqdm, zap, nom, guice,
 dapper, lz4, pugixml, stateless, luxon, arrow, more-itertools, rust-url,
 indicatif, cachetools, python-dateutil, semver, smallvec, djangoproject,
-sprache, commandline, and guardclauses.
+sprache, commandline, guardclauses, and fluentresults.
 A rotating sample adds codebases that UCN has never been tuned against.
 
 The [repository manifest](eval/lib/repos.js) records the exact revisions.

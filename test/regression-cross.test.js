@@ -18,6 +18,37 @@ const { execute } = require('../core/execute');
 const { computeReachability } = require('../core/entrypoints');
 const { tmp, rm, idx, FIXTURES_PATH, PROJECT_DIR, runCli, runInteractive } = require('./helpers');
 
+describe('fix #1061: a generic return parameter is not a class identity', () => {
+    for (const [file, inheritance, empty] of [
+        ['Worker.cs', ':', 'default(TItem)'],
+        ['Worker.java', 'extends', 'null'],
+    ]) {
+        it(`keeps an inherited chain visible without crediting a namesake in ${file}`, () => {
+            const dir = tmp({ [file]: [
+                'class Chain<TItem> {',
+                ` public TItem Next() { return ${empty}; }`,
+                ' public void Save() {}',
+                '}',
+                `class Worker ${inheritance} Chain<Worker> {`,
+                ' void Direct() { new Worker().Next().Save(); }',
+                ' Worker Same() { return new Worker(); }',
+                ' void Concrete() { Same().Save(); }',
+                '}',
+                'class TItem { public void Save() {} }',
+            ].join('\n') });
+            try {
+                const index = idx(dir);
+                for (const line of [3, 10]) {
+                    const ctx = index.context('Save', { file, line });
+                    assert.deepStrictEqual(ctx.callers.map(c => c.line), line === 3 ? [8] : []);
+                    assert.deepStrictEqual(ctx.unverifiedCallers.map(c => c.line), [6]);
+                    assert.ok(ctx.meta.account.conserved);
+                }
+            } finally { rm(dir); }
+        });
+    }
+});
+
 describe('fix #885: applied decorator members are visible to callers and rename', () => {
     const { clearProjectCache } = require('../core/cache');
     function inspect(index, name, lines) {

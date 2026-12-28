@@ -639,6 +639,15 @@ const REPOS = [
         language: 'csharp',
         targetCandidates: ['.'],
     },
+    {
+        // A fluent chain returning an owner type parameter must not
+        // exclude a subsequent call on that result.
+        name: 'fluentresults',
+        url: 'https://github.com/altmann/FluentResults',
+        commit: '36284d3633abc3dbf8e165f665cff754c5bfceb7',
+        language: 'csharp',
+        targetCandidates: ['.'],
+    },
 ];
 
 // Publish-blocking board. Keep this as a named subset of REPOS so every
@@ -697,8 +706,8 @@ const RELEASE_REPOS = Object.freeze(RELEASE_REPO_NAMES.map(name => {
 // Packaging replaces the repaired cachetools draw using source/build
 // eligibility only; it has not been screened for passing answers. So does
 // sqlparse for the repaired python-dateutil draw, smallvec for the repaired
-// semver draw, bytes for the repaired smallvec draw, and fluentresults
-// after the sprache, commandline and guardclauses draws.
+// semver draw and bytes for the repaired smallvec draw. Respawn is the
+// C# holdout after sprache, commandline, guardclauses and fluentresults.
 const FRESH_POOL = [
     { name: 'jinja', url: 'https://github.com/pallets/jinja', language: 'python', targetCandidates: ['.'] },
     { name: 'papaparse', url: 'https://github.com/mholt/PapaParse', language: 'javascript', targetCandidates: ['.'] },
@@ -710,7 +719,7 @@ const FRESH_POOL = [
     { name: 'bytes', url: 'https://github.com/tokio-rs/bytes', language: 'rust', targetCandidates: ['.'] },
     { name: 'humantime', url: 'https://github.com/chronotope/humantime', language: 'rust', targetCandidates: ['.'] },
     { name: 'commons-csv', url: 'https://github.com/apache/commons-csv', language: 'java', targetCandidates: ['.'] },
-    { name: 'fluentresults', url: 'https://github.com/altmann/FluentResults', language: 'csharp', targetCandidates: ['.'] },
+    { name: 'respawn', url: 'https://github.com/jbogard/Respawn', language: 'csharp', targetCandidates: ['.'] },
     { name: 'http-parser', url: 'https://github.com/nodejs/http-parser', language: 'c', targetCandidates: ['.'] },
     { name: 'tinyxml2', url: 'https://github.com/leethomason/tinyxml2', language: 'cpp', targetCandidates: ['.'] },
 ];

@@ -31937,6 +31937,12 @@ function _methodReturnOnType(index, typeName, fromFile, methodName, language, op
         const def = owned[0];
         const parsed = _returnTypeNameNominal(_declaredReturnText(def), language, { selfClass: selfType });
         if (!parsed) return null;
+        // A producer's type parameter is not a concrete receiver (fix
+        // #1061). Even an unrelated class with that exact spelling cannot
+        // justify confirming or excluding the next call in the chain.
+        if (!parsed.qualifier && owned.some(d => _declaredTypeParameterNames(d).has(parsed.name))) {
+            return { suppressFallback: true };
+        }
         const origin = _returnTypeOrigin(index, def.file || opts.filePath, parsed);
         const wrappers = language === 'rust' ? owned.map(candidate =>
             _rustReturnWrapper(index, _declaredReturnText(candidate), candidate.file || opts.filePath,

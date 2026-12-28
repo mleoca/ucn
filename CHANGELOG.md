@@ -15,12 +15,15 @@ One section per released version, written from the commit subjects by `scripts/c
   collection expression can still refer to the field.
 - When a C# property or variable shares its name with its type, UCN now
   lists possible static calls such as `Token.Make()` for review.
+- Chained calls in C# and Java stay visible for review when a method
+  returns a type parameter such as `TResult`. A class named `TResult`
+  can no longer claim the next call on that evidence alone.
 - When a constructor call conflicts with a same-named method binding in
   languages such as C# and Java, UCN marks the method link for review.
 
 ### Evaluation
 
-- Added Sprache, CommandLineParser and GuardClauses to the weekly
+- Added Sprache, CommandLineParser, GuardClauses and FluentResults to the weekly
   regression checks. The C# reference checker now respects accessibility
   when resolving same-named types across assemblies.
 - Performance reports now show the raw sample used to calculate each
