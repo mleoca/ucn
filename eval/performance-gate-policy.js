@@ -248,10 +248,7 @@ function evaluatePerformanceBudgets(metrics, budgets = DEFAULT_BUDGETS) {
     const substantialProject = metrics.lines >= THROUGHPUT_MIN_LINES;
     const normalizedColdLocPerSec = scaled(metrics.coldLocPerSec, hostFactor);
     const normalizedColdLocPerCpuSec = scaled(metrics.coldLocPerCpuSec, hostFactor);
-    const note = hostFactor === 1 ? ''
-        : ` (raw ${metrics.coldLocPerCpuSec} x host factor ${hostFactor})`;
-    const wallNote = hostFactor === 1 ? ''
-        : ` (raw ${metrics.coldLocPerSec} x host factor ${hostFactor})`;
+    const rawNote = raw => hostFactor === 1 ? '' : ` (raw ${raw} x host factor ${hostFactor})`;
 
     // The absolute floors are a claim about the REFERENCE host class (fix
     // #279): the probe factor bridges SKU variation within a class, never
@@ -272,13 +269,13 @@ function evaluatePerformanceBudgets(metrics, budgets = DEFAULT_BUDGETS) {
         : `no ${metrics.repo} baseline is pinned, so its throughput is reported, not gated`);
 
     if (substantialProject && normalizedColdLocPerCpuSec < budgets.minColdLocPerCpuSec) {
-        const message = `cold CPU throughput ${normalizedColdLocPerCpuSec} LOC/CPU-s${note} < ` +
+        const message = `cold CPU throughput ${normalizedColdLocPerCpuSec} LOC/CPU-s${rawNote(metrics.coldLocPerCpuSec)} < ` +
             budgets.minColdLocPerCpuSec;
         if (offReferenceClass) warnings.push(`${message}${advisoryFloorSuffix}`);
         else failures.push(message);
     }
     if (substantialProject && normalizedColdLocPerSec < budgets.minColdLocPerSec) {
-        const message = `cold wall throughput ${normalizedColdLocPerSec} LOC/s${wallNote} < ` +
+        const message = `cold wall throughput ${normalizedColdLocPerSec} LOC/s${rawNote(metrics.coldLocPerSec)} < ` +
             `${budgets.minColdLocPerSec}`;
         if (offReferenceClass) {
             warnings.push(`${message}${advisoryFloorSuffix}`);
@@ -307,10 +304,10 @@ function evaluatePerformanceBudgets(metrics, budgets = DEFAULT_BUDGETS) {
     // their behaviour is untouched.
     const baselineCpu = metrics.baselineLocPerCpuSec;
     const baselineWall = metrics.baselineLocPerSec;
-    const peakCpu = scaled(
-        metrics.peakColdLocPerCpuSec ?? metrics.coldLocPerCpuSec, hostFactor);
-    const peakWall = scaled(
-        metrics.peakColdLocPerSec ?? metrics.coldLocPerSec, hostFactor);
+    const rawPeakCpu = metrics.peakColdLocPerCpuSec ?? metrics.coldLocPerCpuSec;
+    const rawPeakWall = metrics.peakColdLocPerSec ?? metrics.coldLocPerSec;
+    const peakCpu = scaled(rawPeakCpu, hostFactor);
+    const peakWall = scaled(rawPeakWall, hostFactor);
     let cpuThroughputRatio = null;
     let wallThroughputRatio = null;
     const guard = (kind, value, extra, ratio, floor, baseline) => {
@@ -322,14 +319,14 @@ function evaluatePerformanceBudgets(metrics, budgets = DEFAULT_BUDGETS) {
     if (substantialProject && Number.isFinite(baselineCpu) && baselineCpu > 0) {
         cpuThroughputRatio = Number((peakCpu / baselineCpu).toFixed(4));
         if (cpuThroughputRatio < budgets.minCpuThroughputRatio) {
-            guard('CPU', peakCpu, note, cpuThroughputRatio,
+            guard('CPU', peakCpu, rawNote(rawPeakCpu), cpuThroughputRatio,
                 budgets.minCpuThroughputRatio, baselineCpu);
         }
     }
     if (substantialProject && Number.isFinite(baselineWall) && baselineWall > 0) {
         wallThroughputRatio = Number((peakWall / baselineWall).toFixed(4));
         if (wallThroughputRatio < budgets.minWallThroughputRatio) {
-            guard('wall', peakWall, wallNote, wallThroughputRatio,
+            guard('wall', peakWall, rawNote(rawPeakWall), wallThroughputRatio,
                 budgets.minWallThroughputRatio, baselineWall);
         }
     }

@@ -612,6 +612,15 @@ const REPOS = [
         language: 'python',
         targetCandidates: ['.'],
     },
+    {
+        // The 2026-12-28 fresh draw exposed a cast followed by a generic
+        // construction and an enclosing-namespace type in a test helper.
+        name: 'sprache',
+        url: 'https://github.com/sprache/Sprache',
+        commit: '9d1721bb0dea638e35b9bbb2334fea6f99bf778e',
+        language: 'csharp',
+        targetCandidates: ['.'],
+    },
 ];
 
 // Publish-blocking board. Keep this as a named subset of REPOS so every
@@ -670,7 +679,8 @@ const RELEASE_REPOS = Object.freeze(RELEASE_REPO_NAMES.map(name => {
 // Packaging replaces the repaired cachetools draw using source/build
 // eligibility only; it has not been screened for passing answers. So does
 // sqlparse for the repaired python-dateutil draw, smallvec for the repaired
-// semver draw, and bytes for the repaired smallvec draw.
+// semver draw, bytes for the repaired smallvec draw, and commandline for
+// the repaired sprache draw.
 const FRESH_POOL = [
     { name: 'jinja', url: 'https://github.com/pallets/jinja', language: 'python', targetCandidates: ['.'] },
     { name: 'papaparse', url: 'https://github.com/mholt/PapaParse', language: 'javascript', targetCandidates: ['.'] },
@@ -682,7 +692,7 @@ const FRESH_POOL = [
     { name: 'bytes', url: 'https://github.com/tokio-rs/bytes', language: 'rust', targetCandidates: ['.'] },
     { name: 'humantime', url: 'https://github.com/chronotope/humantime', language: 'rust', targetCandidates: ['.'] },
     { name: 'commons-csv', url: 'https://github.com/apache/commons-csv', language: 'java', targetCandidates: ['.'] },
-    { name: 'sprache', url: 'https://github.com/sprache/Sprache', language: 'csharp', targetCandidates: ['.'] },
+    { name: 'commandline', url: 'https://github.com/commandlineparser/commandline', language: 'csharp', targetCandidates: ['.'] },
     { name: 'http-parser', url: 'https://github.com/nodejs/http-parser', language: 'c', targetCandidates: ['.'] },
     { name: 'tinyxml2', url: 'https://github.com/leethomason/tinyxml2', language: 'cpp', targetCandidates: ['.'] },
 ];

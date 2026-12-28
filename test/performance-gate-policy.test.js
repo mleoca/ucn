@@ -108,6 +108,24 @@ function linuxBoard(repo, overrides = {}) {
 }
 
 describe('performance gate host normalization', () => {
+    it('fix #1057: explains each normalized verdict with the raw sample it used', () => {
+        const metrics = {
+            hostFactor: 0.6692,
+            coldLocPerCpuSec: 3568.773, peakColdLocPerCpuSec: 3684.973,
+            coldLocPerSec: 13529.236, peakColdLocPerSec: 13921.631,
+        };
+        const verdict = evaluatePerformanceBudgets(linuxBoard('fmt', metrics), GATING_BUDGETS);
+        assert.equal(verdict.cpuThroughputRatio, 0.8477);
+        assert.equal(verdict.failures.length, 1);
+        assert.ok(verdict.failures[0].includes('2465.984 (raw 3684.973 x host factor 0.6692)'));
+        assert.ok(verdict.warnings.some(w => w.includes('2388.223 LOC/CPU-s (raw 3568.773')));
+        const slower = evaluatePerformanceBudgets(linuxBoard('fmt', {
+            ...metrics, coldLocPerSec: 8000, peakColdLocPerSec: 9000,
+        }), GATING_BUDGETS);
+        assert.ok(slower.failures.some(f => f.includes('cold wall throughput 6022.8 (raw 9000')));
+        assert.ok(slower.warnings.some(w => w.includes('5353.6 LOC/s (raw 8000')));
+    });
+
     it('passes a healthy run on the reference host', () => {
         // Measured 2026-08-11, full release board on the reference laptop.
         const cjson = evaluatePerformanceBudgets(boardMetrics('cjson', {
