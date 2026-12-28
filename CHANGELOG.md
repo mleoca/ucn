@@ -20,7 +20,9 @@ One section per released version, written from the commit subjects by `scripts/c
 
 ### Evaluation
 
-- Added Sprache and CommandLineParser to the weekly regression checks.
+- Added Sprache, CommandLineParser and GuardClauses to the weekly
+  regression checks. The C# reference checker now respects accessibility
+  when resolving same-named types across assemblies.
 - Performance reports now show the raw sample used to calculate each
   throughput ratio. The thresholds are unchanged.
 

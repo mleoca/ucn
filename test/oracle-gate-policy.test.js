@@ -957,6 +957,13 @@ describe('fix #437: Roslyn identity through a linked project root', () => {
             'lib/B.cs': 'namespace N;\npublic partial class Box<T> { public int Value => 1; }\n',
             'lib/C.cs': 'namespace N;\npublic class Box { public Box() {}\n[System.Obsolete]\npublic int Field;\n}\n',
             'app/Use.cs': 'class Use {\n object A() => new N.Box<int>();\n object B() => new N.Box<string>(2);\n object C() => new N.Box();\n}\n',
+            'lib/Access.cs': [
+                'namespace PublicApi { public class Entry {',
+                ' public static int Value => 1;',
+                '} }',
+                'namespace Details { internal class Entry { public static int Value => 2; } }',
+            ].join('\n'),
+            'app/Read.cs': 'using PublicApi;\nusing Details;\nclass Read { int Get() => Entry.Value; }\n',
         });
         const alias = root + '-link';
         let handle;
@@ -986,6 +993,15 @@ describe('fix #437: Roslyn identity through a linked project root', () => {
             });
             assert.ok(definitions.some(def => def.file === 'lib/B.cs'));
             assert.ok(definitions.every(def => def.file !== 'lib/C.cs'));
+            // fix #1060: an internal namesake in a referenced assembly cannot
+            // compete with the public type, in either lookup direction.
+            const value = { file: 'lib/Access.cs', line: 2, name: 'Value' };
+            const read = { file: 'app/Read.cs', line: 3, name: 'Value' };
+            assert.deepStrictEqual(await roslynOracle.resolveDefinition(handle, read),
+                [{ file: value.file, line: value.line }]);
+            const uses = (await roslynOracle.findReferences(handle, value))
+                .filter(ref => ref.kind === 'reference').map(ref => [ref.file, ref.line]);
+            assert.deepStrictEqual(uses, [[read.file, read.line]]);
         } finally {
             if (handle) await roslynOracle.dispose(handle);
             if (fs.existsSync(alias)) fs.unlinkSync(alias);

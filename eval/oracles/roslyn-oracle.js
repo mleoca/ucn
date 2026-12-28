@@ -284,6 +284,8 @@ function prepareProjectConfig(repoDir, sdk) {
                 '-getProperty:DefineConstants',
                 '-getProperty:LangVersion',
                 '-getProperty:AssemblyName',
+                '-getProperty:SignAssembly',
+                '-getProperty:AssemblyOriginatorKeyFile',
                 '-getProperty:AllowUnsafeBlocks',
                 '-getItem:Compile',
                 '-getItem:ReferencePath',
@@ -337,6 +339,7 @@ function prepareProjectConfig(repoDir, sdk) {
             name,
             project: path.relative(repoDir, project),
             assemblyName: evaluated.Properties?.AssemblyName || path.basename(project, '.csproj'),
+            keyFile: assemblyKeyFile(repoDir, project, evaluated.Properties),
             targetFramework: framework,
             files,
             references,
@@ -368,6 +371,18 @@ function prepareProjectConfig(repoDir, sdk) {
         `ucn-roslyn-${process.pid}-${Math.random().toString(36).slice(2)}.json`);
     fs.writeFileSync(configPath, JSON.stringify(config));
     return { path: configPath, unloadable };
+}
+
+// A signed InternalsVisibleTo grant requires the referenced assembly's
+// public identity. Only point Roslyn at a regular in-tree strong-name file.
+function assemblyKeyFile(repoDir, project, properties) {
+    const key = properties?.AssemblyOriginatorKeyFile;
+    if (!/^true$/i.test(properties?.SignAssembly) || !key) return null;
+    const file = path.resolve(path.dirname(project), key.replace(/\\/g, '/'));
+    if (!fs.existsSync(file)) return null;
+    const real = fs.realpathSync(file);
+    if (!real.startsWith(repoDir + path.sep) || !/\.snk$/i.test(real) || !fs.statSync(real).isFile()) return null;
+    return real;
 }
 
 function unitName(repoDir, project, framework) {

@@ -47,7 +47,8 @@ internal sealed record UnitConfig(
     string[]? Defines,
     string? LanguageVersion,
     bool AllowUnsafe,
-    UsingItem[]? Usings);
+    UsingItem[]? Usings,
+    string? KeyFile = null);
 
 internal sealed record OracleConfig(
     UnitConfig[] Units);
@@ -158,18 +159,29 @@ internal sealed class RoslynOracle
                     .Where(File.Exists)
                     .Select(file => (MetadataReference)MetadataReference.CreateFromFile(file))
                 : TrustedPlatformReferences();
+            var options = new CSharpCompilationOptions(
+                OutputKind.DynamicallyLinkedLibrary,
+                allowUnsafe: true,
+                nullableContextOptions: NullableContextOptions.Enable);
+            // Friend assemblies must match the public key in a signed
+            // InternalsVisibleTo grant. Only bind symbols, never emit.
+            if (unit.KeyFile is not null)
+            {
+                options = options.WithStrongNameProvider(new DesktopStrongNameProvider())
+                    .WithCryptoKeyFile(unit.KeyFile);
+            }
             var compilation = CSharpCompilation.Create(
                 string.IsNullOrWhiteSpace(unit.AssemblyName) ? unit.Name : unit.AssemblyName,
                 trees,
                 metadata.Concat(compilationReferences),
-                new CSharpCompilationOptions(
-                    OutputKind.DynamicallyLinkedLibrary,
-                    allowUnsafe: true,
-                    nullableContextOptions: NullableContextOptions.Enable));
+                options);
             var result = new Unit { Config = unit, Compilation = compilation };
             foreach (var tree in compilation.SyntaxTrees)
             {
-                result.Models[tree] = compilation.GetSemanticModel(tree, ignoreAccessibility: true);
+                // Use the compiler's normal visibility rules. Including an
+                // inaccessible namesake can make a valid receiver ambiguous
+                // and erase every reference through it (fix #1060).
+                result.Models[tree] = compilation.GetSemanticModel(tree);
                 result.TreesByFile[Relative(tree.FilePath)] = tree;
             }
             visiting.Remove(unit.Name);
